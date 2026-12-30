@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 
-VERSION = "4.0.2"
+VERSION = "4.1.0"
 WIRE_VER = 0x05
 DEFAULT_PORT = 43117
 
@@ -48,6 +48,11 @@ REC_DATA, REC_FIN, REC_RST, REC_STATUS, REC_UDPDG = 1, 2, 3, 4, 5
 # UDP datagram types (header)
 DG_HELLO, DG_RETRY, DG_DATA, DG_ACK, DG_FIN, DG_RST = 1, 2, 3, 4, 5, 6
 DG_CHALLENGE, DG_PATHRESP, DG_UDPDG, DG_STATUS = 7, 8, 9, 10
+
+# Sequence ceilings: terminate before the sequence space can wrap or
+# reuse a nonce. Unreachable in practice; exhaustion is a clean close.
+SEQ_CEILING = 1 << 63
+CTRL_SEQ_CEILING = 1 << 55
 
 MAX_TCP_DATA = 16384
 MAX_PAD = 512
@@ -126,7 +131,7 @@ CFG = None  # set in main(); import must stay side-effect free for tests
 _ALLOWED_KEYS = {
     "server", "port", "psk", "transport", "mux", "mux_trunks", "early_reply",
     "socks_listen", "socks_user", "socks_pass", "allow_insecure_bind",
-    "server_ip", "idle_timeout_sec", "udp_mbps",
+    "server_ip", "idle_timeout_sec", "udp_mbps", "udp_cc",
 }
 
 
@@ -319,6 +324,15 @@ def load_config(argv):
     if isinstance(udp_mbps, bool) or not math.isfinite(c.udp_mbps) \
             or not 1 <= c.udp_mbps <= 10000:
         _fatal("udp_mbps must be 1..10000 (true Mbit/s ceiling).")
+
+    # Accepted for config compatibility with the Go client; the Python
+    # client's congestion control is the legacy AIMD behavior either way.
+    udp_cc = env.get("SPECTER_UDP_CC") or cfg.get("udp_cc", "delay")
+    _check_type("udp_cc", udp_cc, str)
+    udp_cc = udp_cc.strip().lower()
+    if udp_cc not in ("delay", "aimd"):
+        _fatal('udp_cc must be "delay" or "aimd".')
+    c.udp_cc = udp_cc
 
     lvl = env.get("SPECTER_LOG", "info").strip().lower()
     if lvl not in LOG_LEVELS:
@@ -855,6 +869,9 @@ class TCPSession:
                 raise OSError("session closed")
             if self.fin_sent and typ == REC_DATA and data:
                 raise OSError("DATA after FIN")
+            if self.send_seq >= SEQ_CEILING:
+                self.close()
+                raise OSError("sequence space exhausted")
             wire = self._seal_record(self.keys["c2s_key"], self.keys["c2s_iv"],
                                      self.send_seq, typ, data, full)
             self.send_seq += 1
@@ -874,6 +891,9 @@ class TCPSession:
                 raise OSError("DATA after FIN")
             off = 0
             while off < len(data):
+                if self.send_seq >= SEQ_CEILING:
+                    self.close()
+                    raise OSError("sequence space exhausted")
                 chunk = data[off:off + MAX_TCP_DATA]
                 wires.append(self._seal_record(
                     self.keys["c2s_key"], self.keys["c2s_iv"], self.send_seq,
@@ -890,6 +910,9 @@ class TCPSession:
             self.pending_bytes -= len(data)
             return typ, data
         while True:
+            if self.recv_seq >= SEQ_CEILING:
+                self.close()
+                raise OSError("sequence space exhausted")
             ln = struct.unpack(">H", self._read_exact(2, deadline))[0]
             # ln = AEAD body: pt (3+dlen+pad) + 16B tag.
             if ln < 3 + 16 or ln > MAX_TCP_PT + 16:
@@ -1212,12 +1235,19 @@ class UDPSession:
 
     def _next_ctrl_seq_locked(self, typ):
         """Monotonic control counter shared by ACK/STATUS/RST/PATHRESP.
-        Caller must hold self.lock."""
+        Caller must hold self.lock. At the ceiling the session is
+        marked dead and None returned; _seal/_send_raw refuse it, so
+        no datagram is sent with a wrapped counter."""
+        if self.ack_counter >= CTRL_SEQ_CEILING:
+            self.dead.set()
+            return None
         seq = (typ << 56) | self.ack_counter
         self.ack_counter += 1
         return seq
 
     def _seal(self, typ, seq, data, early=False, pad_to=None):
+        if seq is None:
+            return None
         pt = struct.pack(">H", len(data)) + data
         if pad_to:
             pt += b"\x00" * max(0, pad_to - UDP_HDR - 16 - len(pt))
@@ -1238,6 +1268,8 @@ class UDPSession:
                 + aead_seal(key, make_nonce(iv, seq), pt, ad))
 
     def _send_raw(self, dg, addr=None):
+        if dg is None:
+            return False
         try:
             self.sock.sendto(dg, addr or self.peer)
             self.last_send_at = time.monotonic()
@@ -1316,6 +1348,9 @@ class UDPSession:
             self.assoc_token_at = now
             cost = UDP_HDR + 2 + len(payload) + 16
             if self.assoc_tokens < cost:
+                return False
+            if self.dgram_seq >= CTRL_SEQ_CEILING:
+                self.dead.set()
                 return False
             self.assoc_tokens -= cost
             seq = (DG_UDPDG << 56) | self.dgram_seq
@@ -1411,6 +1446,9 @@ class UDPSession:
                                     EARLY_MAX_BYTES - self.early_sent_bytes)
                 if chunk_len <= 0:
                     return
+            if self.next_seq >= SEQ_CEILING:
+                self.dead.set()
+                return
             cost = UDP_HDR + 2 + DATA_PREFIX + chunk_len + 16
             if not self._take_tokens(cost, now):
                 return

@@ -8,12 +8,14 @@ will block Specter too. Point any SOCKS-capable app (v2ray, browsers, curl) at t
 local client and it rides to the server inside Specter's framing. The
 full wire protocol is specified in [docs/SPEC.md](docs/SPEC.md).
 
-**Version 4.0.2 (wire break was 4.0.0).** The wire version is `0x05` only.
+**Version 4.1.0 (wire break was 4.0.0).** The wire version is `0x05` only.
 Servers silently reject `0x03`/`0x04` hellos and clients never fall back to
 an older mode: the mode is chosen by client configuration and authenticated
 in the handshake, never negotiated down by the network. **Both ends must
 upgrade together** — a 4.0.0 client cannot talk to a 3.x server or vice
-versa. Patch releases within 4.x (4.0.0, 4.0.1) interoperate freely.
+versa. Releases within 4.x interoperate for the modes both ends know;
+the `udp-mux` mode added in 4.1.0 needs a 4.1.0+ server (an older server
+silently rejects it and the client fails honestly, with no fallback).
 
 **Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases):
 
@@ -73,8 +75,9 @@ app → SOCKS5 127.0.0.1:10867 → [Specter/TCP or /UDP] → server → target
 |------|-----------|-------|-----|
 | `mux` | TCP | One trunk connection carries up to 256 streams, with per-stream credit flow control | Go client default |
 | `single` | TCP | One session per SOCKS connection | `mux:"off"`, Python client |
-| `udp-stream` | UDP | Reliable ordered byte stream to one TCP target, retransmit + congestion control both directions | `transport:"udp"` |
-| `udp-dgram` | UDP | Unreliable per-packet datagram relay | UDP ASSOCIATE over UDP |
+| `udp-mux` | UDP | The mux frame layer over one persistent reliable-UDP session: many streams, no per-connection handshake or slow-start | `transport:"udp"`, `mux:"on"` (Go client) |
+| `udp-stream` | UDP | Reliable ordered byte stream to one TCP target, retransmit + congestion control both directions | `transport:"udp"`, `mux:"off"` |
+| `udp-dgram` | UDP | Unreliable per-packet datagram relay | UDP ASSOCIATE over UDP, `mux:"off"` |
 
 Client `transport` is `tcp`, `udp`, or `auto` (default; races a TCP leg
 against a UDP leg and keeps the first that establishes, tearing the
@@ -86,7 +89,10 @@ any mode — if the handshake fails, the connection fails.
 With mux, the client keeps a small pool of trunks (`mux_trunks`, default 4,
 range 1–8), created lazily as load grows. Each stream is pinned to one
 trunk for its whole life, so one lossy trunk stalls only its own streams
-instead of everything.
+instead of everything. That holds on both carriers: TCP trunks are record
+connections, UDP trunks are persistent reliable-UDP sessions carrying the
+same mux frames. In `auto` with mux on, the race is TCP mux against
+UDP mux; with mux off, single against `udp-stream`.
 
 ## Wire format (v4)
 
@@ -216,6 +222,31 @@ across a gap. Sessions can roam to a new client address only after a
 challenge/response proves the FS keys from that address; replayed packets
 cannot move a session.
 
+`udp-mux` runs that same reliable session as a trunk: mux frames ride the
+byte stream length-prefixed (`len u16 | frame`), with the same frame
+types, credit flow control, half-close and UDPDG ASSOCIATE datagrams as
+TCP mux. One warm session carries every stream, so opening a connection
+costs a SYN frame instead of a handshake plus slow-start. The hello
+target is unused; streams dial via SYN under the same caps and address
+policy as TCP mux, and only after FS proof or valid-ticket early
+acceptance, so a replayed hello never re-dials. A dead session kills its
+streams; the pool replaces it lazily.
+
+Congestion control on reliable-UDP sessions is delay-based by default
+(`SPECTER_UDP_CC=delay` on the server, `udp_cc` in the client config,
+overridable by the same env var). Loss-based AIMD alone fills a slow
+link's modem buffer until RTT inflates to seconds and throughput
+oscillates; delay mode instead tracks a windowed minimum RTT (10 s) as
+the propagation baseline, estimates bottleneck rate from ACK delivery
+rate, caps inflight at estimated BDP × 1.25 + 16 KiB, paces at the
+estimated rate (×1.1 probing gain, burst bounded to ~10 ms of rate,
+8–64 KiB), and cuts the congestion window when RTT inflates past the
+baseline by more than max(25 ms, minRTT/10) — before loss, at most once
+per RTT, and exiting slow start on that signal. Loss still halves the
+window. `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
+loss-only behavior exactly. Receivers ACK every second data datagram or
+after 10 ms, whichever comes first.
+
 Return routability: a cold client (no valid ticket) first gets a stateless
 RETRY cookie and must echo it before the server allocates state or dials.
 Until a peer is **validated** — by presenting a valid cookie or by
@@ -252,8 +283,9 @@ go build -o specter-server ./server
 | `SPECTER_PSK_FILE` | — | Read PSK(s) from this file instead (see below) |
 | `SPECTER_LISTEN` | `:43117` | Listen address, TCP+UDP same port |
 | `SPECTER_TRANSPORT` | `both` | `tcp`, `udp`, or `both` |
-| `SPECTER_MUX` | `on` | `off` refuses mux trunks (single-stream only) |
+| `SPECTER_MUX` | `on` | `off` refuses mux trunks on both carriers (single-stream / udp-stream only) |
 | `SPECTER_BLOCK_PRIVATE` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
+| `SPECTER_UDP_CC` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (legacy loss-only) |
 | `SPECTER_UDP_MBPS` | `400` | Per-session UDP pacing ceiling, true Mbit/s |
 | `SPECTER_UDP_GLOBAL_MBPS` | `1600` | Total server UDP egress ceiling, Mbit/s |
 | `SPECTER_LOG` | `warn` | `error` \| `warn` \| `info` \| `debug` |
@@ -297,9 +329,15 @@ client address, with a global cap of 256 concurrent unauthenticated
 handshakes; target dials burst 300, refill 60/s per address and burst
 1500, refill 300/s globally. Mux flow-control grants are batched in
 64 KiB quanta. The server does not log target hostnames at any level.
-Per-address limits key on the exact address, not a prefix, so source
-rotation across an IPv6 range gets a fresh allowance per address;
-only the global budgets bound aggregate load.
+**IPv6 rotation warning:** per-address limits key on the exact
+address, not a prefix, so a client rotating source addresses across
+an IPv6 range (a /64 is effectively unlimited) gets a fresh
+per-address allowance for every address it uses. Per-address limits
+therefore do not bound a determined IPv6 source; only the global
+budgets (concurrent unauthenticated handshakes, global dial rate,
+session/stream/target caps) bound aggregate load. If you expose the
+server on IPv6, keep the global caps in mind as the real limit and
+consider firewall prefix rules upstream if that is not enough.
 
 ## Run the client
 
@@ -317,7 +355,8 @@ Windows). Or build: `go build -o specter-client ./client-go`.
 
 **Python client (legacy, portable, slower):** `client/client.py` — same
 config file, with one change: it speaks single-stream TCP and UDP modes
-and has **no mux** and no trunk pool, so set `"mux": "off"` for it. The
+and has **no mux at all** — neither TCP mux nor UDP mux — and no trunk
+pool, so set `"mux": "off"` for it. The
 shared `config.example.json` ships `"mux": "on"` (the Go client
 default); the Python client refuses to start with `mux:"on"` rather
 than silently downgrading (`mux:"auto"` runs single-stream with a
@@ -344,9 +383,10 @@ config file containing a PSK that is group/world-readable draws a warning
 | `server_ip` | — | Pin the server address, skipping local DNS entirely |
 | `port` | `43117` | Server port |
 | `psk` | — | 64 hex chars, must match one of the server's PSKs |
-| `transport` | `auto` | `tcp`, `udp`, or `auto` (race) |
-| `mux` | `on` | Go client: `on` = mux trunks, `off` = single-stream. Python never muxes: `on` is fatal there, use `off` |
-| `mux_trunks` | `4` | Go client trunk pool size, 1–8 (ignored by Python) |
+| `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
+| `mux` | `on` | Go client: `on` = mux trunks (TCP and UDP carriers), `off` = single-stream / udp-stream. Python never muxes: `on` is fatal there, use `off` |
+| `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
+| `udp_cc` | `delay` | Go client UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides |
 | `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s (see semantics warning above) |
 | `early_reply` | `false` | Optimistic SOCKS success before dial result (see below) |
 | `socks_listen` | `127.0.0.1:10867` | SOCKS5 listen address |
@@ -357,7 +397,7 @@ config file containing a PSK that is group/world-readable draws a warning
 Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_PSK`, `SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_SOCKS_LISTEN`,
 `SPECTER_SOCKS_USER`, `SPECTER_SOCKS_PASS`, `SPECTER_UDP_MBPS`,
-`SPECTER_LOG` (plus `SPECTER_STRICT_CONFIG=1`, above). Note
+`SPECTER_UDP_CC`, `SPECTER_LOG` (plus `SPECTER_STRICT_CONFIG=1`, above). Note
 `SPECTER_UDP_MBPS` here is the client pacing ceiling in true Mbit/s —
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
@@ -395,6 +435,15 @@ the server unresolved and resolved there.)
   IPv6 minimum MTU, so it is safe there; on IPv4 paths with a smaller
   PMTU (some tunnels/VPNs) datagrams can be IP-fragmented at the
   network layer, which some middleboxes drop.
+  **Mux ASSOCIATE isolation:** on a mux trunk (TCP or UDP carrier)
+  all associations sharing that trunk share one server NAT table, and
+  replies are not tagged per association — they are routed by
+  destination, so two apps associating to the same destination over
+  one trunk can receive each other's replies. If you need isolation,
+  give each app its own trunk: run separate client instances (own
+  `socks_listen` port, e.g. `127.0.0.1:10867` and `127.0.0.1:10868`,
+  each with `"mux_trunks": 1`), or set `"mux": "off"` so each
+  association owns its session and NAT table.
 - **Auth and bind.** With `socks_user` set, only username/password auth is
   accepted; setting `socks_pass` without `socks_user` (or an empty
   password) is a fatal config error, never silently unauthenticated.

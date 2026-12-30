@@ -1,6 +1,6 @@
 # Specter wire protocol specification
 
-Version 4.0.2. Wire version byte `0x05`.
+Version 4.1.0. Wire version byte `0x05`.
 
 This document specifies the wire format and protocol rules for
 implementations of Specter 4.x. All multi-byte integers are big-endian
@@ -42,9 +42,12 @@ input.
 | single     | 0x02  | TCP       | One session per target connection |
 | udp-stream | 0x03  | UDP       | Reliable ordered byte stream to one TCP target |
 | udp-dgram  | 0x04  | UDP       | Unreliable datagram relay with per-datagram addresses |
+| udp-mux    | 0x05  | UDP       | Mux frame layer (Section 7) over one persistent reliable-UDP session (Section 9.8) |
 
-Only the four combinations above are valid. Any other combination is
-invalid input (Section 13).
+Only the five combinations above are valid. Any other combination is
+invalid input (Section 13). A server may refuse mux and udp-mux
+sessions by configuration (`SPECTER_MUX=off` in the reference server);
+refusal is silent, like other invalid hellos.
 
 Target addresses are encoded as `atyp(1) || addr || port(u16)`:
 
@@ -85,8 +88,11 @@ The complete hello is `helloC || tagC`, 95 bytes.
 On TCP, the client sends the 95-byte hello first. In single mode it
 must then send one early record (Section 6.3). In mux mode it sends
 no early record and waits for the server reply before sending stream
-frames. In mux mode `earlyAccepted` reports nonce freshness only
-(Section 5.3); there is no early data to accept.
+frames. `earlyAccepted` has one global definition in every mode
+(Section 5.3): it is 1 exactly when the hello nonce is fresh and a
+valid ticket was presented; it never reports nonce freshness alone.
+In mux modes there is no early data to deliver (Section 5.3 lists
+what the flag authorizes per mode).
 
 On UDP, the hello is sent as a HELLO datagram (Section 9.3).
 
@@ -164,10 +170,17 @@ dials no target in response to such a hello.
 The RETRY datagram is plaintext (no session keys exist yet):
 
 ```
-sid(16) || type=RETRY(2) || seq u64 (=0) || expiry u32 || cookie(32) || pad
+offset 0–15   sid(16)
+offset 16     type = RETRY (2)
+offset 17–24  seq u64 = 0
+offset 25–28  expiry u32
+offset 29–60  cookie(32)
+offset 61–575 zero pad
 ```
 
-padded with zero bytes to a total of 576 bytes. The client accepts a
+576 bytes total. Note the RETRY header layout differs from the
+HELLO layout (Section 9.3): there is no helloC/tagC prefix, so the
+type byte is at offset 16, not 111. The client accepts a
 RETRY only when the sid matches its hello, the type is 2, the
 sequence is 0, the total length is 576, and it arrives from the
 pinned server address; anything else is ignored, so a forged RETRY
@@ -280,6 +293,18 @@ plaintexts. Retransmissions are byte-identical copies of the original
 ciphertext. Re-sealing unacknowledged early data under FS keys after
 the reply uses a different key and is permitted.
 
+Sequence exhaustion: counters never wrap. Before sealing a message
+whose sequence would reuse a value under the same key — the TCP
+per-direction record counter reaching 2^64, the UDP stream sequence
+reaching 2^64, or the UDP control counter reaching 2^56 (past which
+it would collide with the type bits) — the sender MUST terminate
+the session (close the trunk or send RST, as applicable) and
+establish a fresh session with fresh keys if it still needs one.
+Wrapping, masking the counter back into range, or reusing a sequence
+under the same key is a protocol violation. At any achievable send
+rate these bounds are unreachable in a session's lifetime; the rule
+exists so the behavior is defined rather than accidental.
+
 ### 5.2 Hello sealing
 
 The UDP hello datagram payload and the TCP single-mode early record are
@@ -289,7 +314,8 @@ attempts sequence 0 first; if that fails and a valid cookie is
 present, it attempts sequence 1.
 
 The hello plaintext (UDP) is `dlen u16 || data || zero pad`, where
-`data` is the target address (udp-stream) or empty (udp-dgram) and
+`data` is the target address (udp-stream) or empty (udp-dgram,
+udp-mux) and
 the padding fills the datagram to its fixed total (Section 9.3). The
 TCP early record plaintext is the record plaintext of Section 6.1
 (`type || dlen u16 || data || zero pad`, type DATA). In both cases a
@@ -306,12 +332,27 @@ server-to-client data only when both conditions hold:
 2. the client presents a valid ticket, or (UDP only) a valid RETRY
    cookie.
 
-`earlyAccepted` in the server reply reports whether early DATA will
-be delivered: it is set only when the nonce is fresh and a valid
-ticket was presented, on either transport. A
-valid cookie permits early dialing and early server-to-client data
-but does not set `earlyAccepted`; the client re-sends its early DATA
-under FS keys. When neither condition set holds, the early target and
+`earlyAccepted` in the server reply has one global definition, in
+every mode and on both transports: it is 1 exactly when the hello
+nonce is fresh **and** a valid ticket was presented, and 0 otherwise
+(in particular, a valid RETRY cookie alone never sets it, and nonce
+freshness alone never sets it). What the flag authorizes depends on
+the mode:
+
+| Mode | `earlyAccepted`=1 authorizes |
+|------|------------------------------|
+| single (TCP) | acting on the early record's target and delivering its DATA |
+| udp-stream | early dial and delivery of early DATA datagrams |
+| mux (TCP) | nothing; SYN frames arrive inside FS records, so FS proof precedes any dial by construction. Flag is informational |
+| udp-mux | acting on SYN frames received before FS proof; there is no early data in mux modes |
+| udp-dgram | nothing; no early data exists, flag is informational only |
+
+A valid cookie (UDP only) permits early dialing and early
+server-to-client data in udp-stream mode but does not set
+`earlyAccepted` and does not authorize delivery of the client's early
+DATA; the client re-sends its early DATA under FS keys. In udp-mux
+mode a cookie does not authorize pre-FS-proof SYN dialing either;
+only `earlyAccepted`=1 or FS proof does. When neither condition set holds, the early target and
 early data are not acted on; the session is still established, and
 the client sends the target and data again under FS keys after the
 reply. On UDP, dialing then waits for the client's FS-sealed STATUS
@@ -409,9 +450,11 @@ and `3 + 16384 + 512` in single mode; receivers enforce these caps
 before allocating. A record whose `dlen` exceeds the mode maximum is
 invalid even if padding allowance would cover the excess.
 
-The receiver rule is only: padding is zero bytes and at most 512
-bytes. Sender bucketing is an implementation choice within those
-bounds. The reference implementations send full records with no
+Records are variable-length. Padding is bucket padding, not
+fixed-size cells: record sizes still vary with payload size, blurred
+to a bucket step, and bulk records are near-exact-fit. The receiver
+rule is only: padding is zero bytes and at most 512 bytes. Sender
+bucketing is an implementation choice within those bounds. The reference implementations send full records with no
 padding and pad shorter records so the total length reaches a bucket
 step: 64-byte steps below 1 KiB, 128-byte steps below 4 KiB, 256-byte
 steps at and above 4 KiB, plus a jitter of 0 to step-1 bytes.
@@ -467,6 +510,11 @@ with the mux maximum.
 
 ## 7. Mux frames
 
+Mux frames are carried two ways: one frame per TCP record in mux mode
+(Section 6.4), or length-prefixed over the reliable byte stream in
+udp-mux mode (Section 9.8). Frame format and stream semantics in this
+section are identical on both carriers; "trunk" means either carrier.
+
 ### 7.1 Frame format
 
 ```
@@ -493,15 +541,42 @@ frame header within the record payload budget.
 `flags` bit 0 is FIN-on-DATA, valid only on DATA frames: the DATA
 frame is the last data in that direction, equivalent to DATA
 followed by FIN. All other flag bits must be zero, and bit 0 must be
-zero on non-DATA frames. A frame with invalid flags for a non-zero
-`sid` resets that stream; invalid trunk-level frames (including
-unknown types, and stream-only types on sid 0) close the trunk.
+zero on non-DATA frames.
 
 FIN and RST frames carry no data. PING data is 8 bytes; PONG echoes it
-at the same length. WIN for `sid` 0 or with a data length other than 4
-is invalid. SYNACK data length is exactly 4; SYNFAIL data length is
-exactly 1, and reason codes are clamped to the defined range
-(Section 10) before use.
+at the same length. WIN data length is exactly 4. SYNACK data length
+is exactly 4; SYNFAIL data length is exactly 1, and reason codes are
+clamped to the defined range (Section 10) before use.
+
+Invalid frames are handled per level. "Reset stream" means the
+receiver kills that stream and sends RST for its `sid` (rate-limited,
+Section 7.4); "close trunk" means the whole trunk/session is torn
+down. The two directions differ for unknown types, deliberately:
+the server treats any frame type a client may not send as a trunk
+violation, while the client resets only the named stream so one bad
+frame cannot kill unrelated streams.
+
+| Violation | Server receiving | Client receiving |
+|-----------|------------------|------------------|
+| frame shorter than 8 bytes, or `dlen` not matching the frame length | close trunk | close trunk |
+| invalid flags, `sid` = 0 | close trunk | close trunk |
+| invalid flags, `sid` ≠ 0 | reset stream | reset stream |
+| unknown type, `sid` = 0 | close trunk | close trunk |
+| unknown type, `sid` ≠ 0 | close trunk | reset stream |
+| SYNACK/SYNFAIL from client (any `sid`) | close trunk | n/a |
+| stream-only type (SYN/DATA/FIN/RST/WIN/SYNACK/SYNFAIL) on `sid` 0 | close trunk, except WIN which is ignored | close trunk |
+| trunk-only type (PING/PONG/UDPDG) on `sid` ≠ 0 | close trunk, except PONG which is ignored | close trunk |
+| DATA payload over the frame data cap (8184) | reset stream (silently dropped if the stream is unknown) | close trunk (frame length check) |
+| FIN with non-empty payload | reset stream | reset stream |
+| WIN payload length ≠ 4 | ignored | reset stream |
+| SYNFAIL payload length ≠ 1 | n/a | close trunk |
+| SYNACK payload length ≠ 4 | n/a | reset stream |
+| PING/PONG payload length ≠ 8 | PING: ignored (no PONG); PONG: ignored | close trunk |
+| UDPDG payload over the frame data cap | dropped, trunk stays up | delivered to association layer, which drops oversize |
+
+Frames for an unknown `sid` that are otherwise well-formed: DATA and
+FIN are answered with RST (rate-limited); RST, WIN, SYNACK, and
+SYNFAIL for unknown ids are ignored.
 
 ### 7.2 Stream establishment
 
@@ -595,9 +670,25 @@ alive with ACK datagrams every 25 seconds.
 
 Target and datagram addresses use the encoding of Section 2:
 `atyp(1) || addr || port(u16)`. Domain-name targets are resolved by
-the server; names are validated label by label (1–63 bytes per label,
-letters, digits, hyphen, underscore; no leading hyphen) before
-resolution. The server dials resolved IP literals only. Address
+the server. Before resolution the server validates the name with
+exactly these rules (a name that fails is a resolution failure,
+status code 4, never a dial):
+
+- total length 1–253 bytes;
+- labels separated by `.`, each label 1–63 bytes — empty labels are
+  invalid, so a leading dot, consecutive dots, and a trailing dot
+  followed by another dot all fail;
+- one optional trailing dot is stripped before label checks, so
+  `example.com.` is valid and equivalent to `example.com`;
+- label bytes are ASCII letters, digits, hyphen, and underscore only;
+  a label must not start or end with a hyphen (underscore may appear
+  anywhere, including first and last);
+- case is preserved on the wire and in validation; resolution is
+  case-insensitive as usual for DNS;
+- no IDNA processing: non-ASCII bytes fail validation, so
+  internationalized names must arrive already punycode-encoded
+  (`xn--…`) from the application; the server neither encodes nor
+  decodes them. The server dials resolved IP literals only. Address
 policy is applied to every resolved address first, and only then is
 the allowed list truncated (to 4 addresses for TCP dialing, tried in
 order; the first allowed address for UDP ASSOCIATE); if all resolved
@@ -701,15 +792,44 @@ the stream. FIN may still be sent when the window is closed.
 
 ### 9.3 Hello datagram
 
-```
-helloC(79) || tagC(16) || sid(16) || type=HELLO(1) || seq u64 (=0) || AEAD(plaintext) [|| expiry u32 || cookie(32)]
-```
+Both forms are exactly 576 bytes. Byte offsets (0-based, ranges
+inclusive):
 
-The total size is 576 bytes, padded inside the AEAD plaintext. The
-plaintext data is the target address (udp-stream) or empty
-(udp-dgram), sealed under the hello key. A cookie-retry hello appends
-the expiry and cookie after the ciphertext and is sealed with
-sequence 1 (Sections 3.5, 5.2); the total remains 576 bytes.
+Initial hello (seq 0, no cookie):
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0–78   | 79   | helloC |
+| 79–94  | 16   | tagC |
+| 95–110 | 16   | sid |
+| 111    | 1    | type = HELLO (1) |
+| 112–119 | 8   | seq u64 = 0 |
+| 120–575 | 456 | AEAD ciphertext: 440 bytes plaintext + 16-byte tag |
+
+Cookie-retry hello (seq 1, after RETRY, Section 3.5):
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0–78   | 79   | helloC (identical to the initial hello) |
+| 79–94  | 16   | tagC |
+| 95–110 | 16   | sid (identical) |
+| 111    | 1    | type = HELLO (1) |
+| 112–119 | 8   | seq u64 = 1 |
+| 120–539 | 420 | AEAD ciphertext: 404 bytes plaintext + 16-byte tag |
+| 540–543 | 4   | expiry u32, plaintext, copied from the RETRY |
+| 544–575 | 32  | cookie, plaintext, copied from the RETRY |
+
+The expiry and cookie sit **after** the ciphertext, in plaintext;
+they are not part of the AEAD plaintext or associated data. The
+ciphertext boundary moves: the retry plaintext is 36 bytes shorter
+so the total stays 576. A receiver decides which form it has from
+the seq field alone (0 or 1; any other value is dropped) and slices
+the ciphertext accordingly before opening it.
+
+The AEAD plaintext is `dlen u16 || data || zero pad` (Section 5.2),
+padded inside the plaintext to the fixed length above. The data is
+the target address (udp-stream) or empty (udp-dgram, udp-mux),
+sealed under the hello key.
 
 Early DATA datagrams under the early client-to-server key, sequence
 1 and above, may follow immediately, subject to Section 5.
@@ -771,11 +891,31 @@ Sender rules:
   `max(cwnd / 2, 16 KiB)` and `cwnd` becomes `ssthresh` (fast
   retransmit) or 16 KiB (RTO loss), at most once per window of data.
   The send window is the minimum of congestion window, peer `rwnd`,
-  and the unacknowledged cap. Sending is paced by a token bucket
-  checked before each write, at a rate no greater than the
-  configured ceiling and no greater than congestion window divided
-  by smoothed RTT, with burst at most the smaller of 64 KiB and
-  rate times 10 ms.
+  the unacknowledged cap, and (in delay mode, below) the inflight
+  cap. Sending is paced by a token bucket checked before each write,
+  at a rate no greater than the configured ceiling, with burst
+  bounded to about 10 ms of rate, clamped to [8 KiB, 64 KiB].
+- Congestion control is delay-based by default
+  (`SPECTER_UDP_CC=delay`; client config `udp_cc`, overridden by the
+  same env var). The sender tracks a windowed minimum RTT over 10 s
+  as the propagation baseline and estimates bottleneck delivery rate
+  from ACK clocking (newly acknowledged bytes per interval of at
+  least 5 ms, smoothed with fast attack and slow decay). Inflight
+  bytes are capped at `estimatedRate * minRTT * 1.25 + 16 KiB`
+  (and at the 2 MiB unacknowledged cap). Pacing rate is the
+  estimated rate times a 1.1 probing gain, ceiling-capped; before
+  any estimate exists it falls back to `cwnd / minRTT`. When
+  `srtt` exceeds `minRTT + max(25 ms, minRTT / 10)`, `cwnd` is cut
+  multiplicatively toward the bandwidth-delay product plus a 25 ms
+  queue allowance (factor clamped to [0.5, 0.95]), at most once per
+  RTT, and slow start exits (`ssthresh = cwnd`) on that signal.
+  Loss handling is unchanged. With `SPECTER_UDP_CC=aimd` (or
+  `"udp_cc": "aimd"`) the delay estimates, inflight cap and delay
+  cut are disabled and pacing is bounded by `cwnd / srtt` instead:
+  the legacy loss-only behavior. Each endpoint selects its own mode
+  for what it sends; the choice is not negotiated on the wire.
+  Delay mode applies to every reliable-UDP session (udp-stream,
+  udp-mux, and the datagram carrier's reliable side where present).
 
 Receiver rules:
 
@@ -788,7 +928,7 @@ Receiver rules:
   hole timer is cleared.
 - Piggybacked acknowledgement fields are processed only after
   duplicate suppression.
-- Delayed ACK: every second data datagram or after 25 ms; immediate
+- Delayed ACK: every second data datagram or after 10 ms; immediate
   ACK on gap, duplicate, or FIN.
 - The delivery queue is capped at 2 MiB; overflow resets the session.
   Received data is never silently dropped mid-stream.
@@ -806,7 +946,9 @@ UDP egress across sessions.
 
 STATUS plaintext data is 1 byte: a result code (Section 10). The
 server sends STATUS under FS keys as soon as a udp-stream or
-udp-dgram session's dial resolves, success or failure, and re-sends it
+udp-dgram session's dial resolves, success or failure (for udp-mux,
+STATUS 0 confirms session establishment; per-stream results ride
+SYNACK/SYNFAIL), and re-sends it
 in response to a client STATUS request, rate-limited. The client
 accepts and buffers a STATUS that arrives before the hello reply. When
 early acceptance did not dial the target (Section 5.3), the client
@@ -860,6 +1002,36 @@ and congestion window and RTT estimates reset. The client never
 moves its pinned server address on its own; if the server address
 changes, the client re-establishes the session.
 
+### 9.8 udp-mux mode
+
+A udp-mux session is a reliable ordered byte stream with exactly the
+datagram format, reliability, congestion control, migration and
+amplification rules of Sections 9.1–9.7, carrying mux frames
+(Section 7) instead of one target's bytes. Each frame is prefixed
+with its total length:
+
+```
+len u16 || frame        (len counts the frame only, 8..8192)
+```
+
+A length outside [8, 8192] is a protocol violation and closes the
+session, since the byte stream cannot resynchronize. Frame data is
+capped at 8184 bytes, as on the TCP carrier. The hello target is
+unused (empty); streams are established by SYN frames and dialed
+under the same caps, rate limits and address policy as TCP mux.
+SYN dialing is gated exactly like early acceptance: a SYN is acted
+on only after FS proof, or under valid-ticket early acceptance with
+a fresh nonce (Sections 5.3–5.4); a replayed hello never re-dials.
+Early data bounds, ticket and RETRY-cookie rules are unchanged from
+udp-stream.
+
+STATUS follows Section 9.5 with an empty target: the server reports
+session establishment, not a target dial. Keepalive is the mux
+PING/PONG of Section 7.5 plus the UDP session idle rules; session
+failure tears down all its streams and associations, and a client
+pool replaces the session lazily. UDP ASSOCIATE rides UDPDG frames
+(Section 12), one NAT table per session.
+
 ## 10. Status and reason codes
 
 STATUS records, STATUS datagrams, and SYNFAIL reasons use one code
@@ -896,9 +1068,10 @@ than the datagram that triggered it.
 ## 12. UDP ASSOCIATE
 
 A client may relay UDP datagrams for an application (SOCKS5 UDP
-ASSOCIATE) over three carriers:
+ASSOCIATE) over four carriers:
 
-- mux mode: UDPDG frames on a trunk (sid 0);
+- mux mode: UDPDG frames on a TCP trunk (sid 0);
+- udp-mux mode: UDPDG frames on a UDP session trunk (sid 0);
 - single mode: UDPDG records, with an empty target (Section 6.2);
 - udp-dgram mode: UDPDG datagrams (Section 9.6).
 
@@ -982,7 +1155,8 @@ unauthenticated handshakes.
 
 Client transport selection `auto` is a client-side race, not a wire
 feature: the client starts a TCP leg (mux or single) and a UDP leg
-concurrently, keeps the first that completes establishment, and
+(udp-mux when mux is on, else udp-stream) concurrently, keeps the
+first that completes establishment, and
 tears the loser down. Both legs may dial the target, so the target
 can see two connections, one of which is closed immediately;
 applications with non-idempotent first bytes should pick a transport
@@ -1010,12 +1184,106 @@ explicitly.
 
 ## 15. Versioning and compatibility
 
-Wire version 0x05 is the only version defined by this specification.
-Earlier wire versions (0x03, 0x04) are silently rejected; there is no
-version negotiation and no automatic fallback. Client and server must
-both implement wire version 0x05 to interoperate. The mode and
+Wire version 0x05 is the only wire version defined by this
+specification. (The wire version byte is not the release version:
+releases 4.0.0 and later all speak wire 0x05.) Earlier wire versions
+(0x03, 0x04) are silently rejected; there is no version negotiation
+and no automatic fallback. Client and server must both implement
+wire version 0x05 to interoperate. The mode and
 transport are authenticated in the hello, so a session cannot be
-moved to a different mode by network input. Patch releases within
-4.x (for example 4.0.0 and 4.0.1) share wire version 0x05 and
-interoperate in any combination; upgrading one end does not require
-upgrading the other.
+moved to a different mode by network input. Releases within 4.x
+share wire version 0x05 and interoperate in any combination for the
+modes both ends implement; upgrading one end does not require
+upgrading the other. The udp-mux mode (0x05) was added in 4.1.0: a
+pre-4.1.0 server treats it as an invalid combination and silently
+drops the hello, and the client must fail that connection honestly
+rather than falling back to another mode on its own.
+
+## Appendix A. Test vectors
+
+Deterministic vectors for the key schedule, AEAD construction, and
+hello layout. These are KDF/AEAD/framing vectors, not a full
+handshake transcript: `shared` and the ephemerals are fixed inputs,
+not a real X25519 exchange, and ticket/cookie issuance (which needs
+server-held keys and time) is not covered. All values hex, lowercase.
+
+Inputs:
+
+```
+PSK          = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+transport    = 02 (UDP), mode = 05 (udp-mux)
+clientRandom = 01020304
+nonce        = 101112131415161718191a1b1c1d1e1f
+ephC         = 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+ticket       = 24 zero bytes
+ephS         = 404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+shared       = 606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f
+sid          = 808182838485868788898a8b8c8d8e8f
+```
+
+Hello layout (Section 3.1) and tag:
+
+```
+helloC = 05020501020304101112131415161718191a1b1c1d1e1f
+         202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+         000000000000000000000000000000000000000000000000
+tagC   = 8abf253b428aea178231beda1656726d
+```
+
+Session keys (Section 4.1):
+
+```
+TH      = 0c5b2bda41bc71681b7d9d1456ca56e5b6ec9ccabe474f5a414b9cc9b514e21c
+PRK     = ed4960c4ade4a5c1dface60954972464a8d1a2f317f342385830fa30ccdeb1df
+c2s key = c9e8ad81e150eab0a8df409ddb6ad50c0db3defdcb0b8db7ade3a697b6036211
+c2s iv  = 4d0f2e6aeee5d7629f8af994
+s2c key = 076cfacff2efe32581084ac52573942969d8b80782e55409a0373e4ffdea86df
+s2c iv  = a8b0e3c3be1117fb65119de2
+```
+
+Early keys (Section 4.2):
+
+```
+SHA256(helloC) = dc23aa45b12c7b417c88b7c08d66d2b0485601134292d7e8a501b2a7414c178f
+EHK            = f53c78f0f550cc0993befcacb15d8e42462835dcf9dbf1aece3ef58b2c6761c9
+early c2s key  = f583cb578d14a94359dab722e16505c8041117dde89fc541c74653d548d9d7f3
+early c2s iv   = 6e2bc5fc51eb5b5b7f174e39
+early s2c key  = 384924e113c9833fa43e792c91ee20114888502ab00b4d2c16899419ffd353e3
+early s2c iv   = 42db3dd99420a5e28afbf64f
+hello key      = ec53aafffa01339af59818a0be796850757e8627108648271b1edf57c4fc3575
+hello iv       = 9705077930d97be21d34853e
+```
+
+AEAD: FS client-to-server DATA datagram, type 3, seq 1, plaintext =
+24 zero bytes (reliability prefix) followed by ASCII `hello`
+(29 bytes). ChaCha20-Poly1305, nonce = c2s iv XOR seq (Section 5.1):
+
+```
+AD         = 737065637465722d763405020500030000000000000001
+             808182838485868788898a8b8c8d8e8f
+AEAD nonce = 4d0f2e6aeee5d7629f8af995
+ciphertext = 0231fe23d0e4e6410d7716930c5b16874cb05fb10e0c813d5acead77
+             ecad5708a3c262bf8e9e7d148994e32a2a
+```
+
+AEAD: initial UDP hello sealing, type 1 (HELLO), seq 0, empty target:
+plaintext is 440 zero bytes (`dlen` 0 plus zero pad, Section 9.3),
+sealed under the hello key. Ciphertext is 456 bytes; first 32 and
+last 16 bytes:
+
+```
+AD            = 737065637465722d763405020500010000000000000000
+                808182838485868788898a8b8c8d8e8f
+AEAD nonce    = 9705077930d97be21d34853e
+ciphertext[0:32]   = fc5cfd8671ffb0517d9f20d1d5c544db8f638ad20503cfdb6e83a1fddeb41643
+ciphertext[440:456] = 1c16753e2a9e6f432779715a9e4f90c5
+```
+
+Framing: a mux DATA frame, sid 0x01020304, flags FIN (0x01), payload
+ASCII `hi` (Section 7.1); and a domain address encoding for
+`example.com:443` (Section 8):
+
+```
+mux frame = 01020304 02 01 0002 6869
+address   = 03 0b 6578616d706c652e636f6d 01bb
+```
