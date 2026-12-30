@@ -89,16 +89,16 @@ func TestParseHelloModeTransportPairing(t *testing.T) {
 func TestCCInflightCap(t *testing.T) {
 	// Unknown rate or baseline: bounded slow-start cap so the first
 	// bulk transfer cannot flood a slow link before a sample lands.
-	if got := ccInflightCap(0, 300*time.Millisecond); got != 32<<10 {
+	if got := ccInflightCap(0, 300*time.Millisecond, 300*time.Millisecond); got != 32<<10 {
 		t.Fatalf("zero rate cap = %d", got)
 	}
-	if got := ccInflightCap(50_000, 0); got != 32<<10 {
+	if got := ccInflightCap(50_000, 0, 0); got != 32<<10 {
 		t.Fatalf("zero minRTT cap = %d", got)
 	}
 	// 400 kb/s line, 300ms baseline: cap = BDP + 1-packet floor.
 	// Queue above BDP is one packet, not the 16KiB floor that
 	// stood as 320ms of queue.
-	got := ccInflightCap(50_000, 300*time.Millisecond)
+	got := ccInflightCap(50_000, 300*time.Millisecond, 600*time.Millisecond)
 	want := int(50_000*0.300) + udpDataMax
 	if got != want {
 		t.Fatalf("slow-link cap = %d want %d", got, want)
@@ -106,13 +106,23 @@ func TestCCInflightCap(t *testing.T) {
 	// Fast path, 1ms baseline: the queue-target term keeps the cap
 	// far above estRate*minRTT, so it cannot bind below the delivery
 	// rate ACKs actually clock (srtt > minRTT on loopback).
-	got = ccInflightCap(7_300_000, time.Millisecond)
+	got = ccInflightCap(7_300_000, time.Millisecond, 10*time.Millisecond)
 	want = int(7_300_000*0.026) + (16 << 10)
 	if got != want {
 		t.Fatalf("fast-link cap = %d want %d", got, want)
 	}
+	// ACK-clock floor: host-delay srtt inflation must not cap
+	// delivery below ~90% of the estimate (spiral guard).
+	got = ccInflightCap(7_300_000, time.Millisecond, 68*time.Millisecond)
+	if float64(got) < 7_300_000*0.068*0.9 {
+		t.Fatalf("ack-clock floor cap = %d, throttles below estimate", got)
+	}
+	// Huge estimate clamps in float space (32-bit int safety).
+	if got := ccInflightCap(1e18, time.Second, time.Second); got != 2<<20 {
+		t.Fatalf("huge estimate cap = %d", got)
+	}
 	// Fast path: cap clamps at the session maximum.
-	if got := ccInflightCap(50<<20, 100*time.Millisecond); got != 2<<20 {
+	if got := ccInflightCap(50<<20, 100*time.Millisecond, 100*time.Millisecond); got != 2<<20 {
 		t.Fatalf("fast cap = %d", got)
 	}
 }
@@ -165,9 +175,15 @@ func TestCCMinRTTUpdate(t *testing.T) {
 	if got := ccMinRTTUpdate(300*time.Millisecond, 400*time.Millisecond, time.Second); got != 300*time.Millisecond {
 		t.Fatalf("fresh baseline moved = %v", got)
 	}
-	// Stale baseline rises a quarter of the way to the sample.
-	if got := ccMinRTTUpdate(300*time.Millisecond, 700*time.Millisecond, ccMinRTTWindow+time.Second); got != 400*time.Millisecond {
-		t.Fatalf("stale baseline = %v want 400ms", got)
+	// Stale baseline rises halfway to the sample per sample (the
+	// timestamp is not reset while rising, so convergence is a few
+	// samples, not one step per window).
+	if got := ccMinRTTUpdate(300*time.Millisecond, 700*time.Millisecond, ccMinRTTWindow+time.Second); got != 500*time.Millisecond {
+		t.Fatalf("stale baseline = %v want 500ms", got)
+	}
+	// Long-idle baseline re-baselines to the sample outright.
+	if got := ccMinRTTUpdate(300*time.Millisecond, 700*time.Millisecond, 4*ccMinRTTWindow); got != 700*time.Millisecond {
+		t.Fatalf("idle baseline = %v want 700ms", got)
 	}
 	// Sub-millisecond samples floor at 1ms.
 	if got := ccMinRTTUpdate(0, 0, 0); got != time.Millisecond {

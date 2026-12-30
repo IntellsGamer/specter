@@ -506,13 +506,19 @@ func TestAmplificationCap(t *testing.T) {
 	if s.sendRaw(make([]byte, 2000), s.peer) || s.bytesSent.Load() != 576 {
 		t.Fatal("send beyond 3x amplification cap must drop")
 	}
-	s.sendRaw(make([]byte, 100), s.peer)
-	if s.bytesSent.Load() != 676 {
-		t.Fatal("send within cap should be attempted")
+	// Within cap: charged only if the write succeeds (some
+	// sandboxes block UDP sendto entirely); a failed write must
+	// not burn amplification allowance.
+	if s.sendRaw(make([]byte, 100), s.peer) {
+		if s.bytesSent.Load() != 676 {
+			t.Fatal("successful send within cap must be charged")
+		}
+	} else if s.bytesSent.Load() != 576 {
+		t.Fatal("failed send burned amplification allowance")
 	}
 	s.validated = true
-	s.sendRaw(make([]byte, 5000), s.peer)
-	if s.bytesSent.Load() != 5676 {
+	before := s.bytesSent.Load()
+	if s.sendRaw(make([]byte, 5000), s.peer) && s.bytesSent.Load() != before+5000 {
 		t.Fatal("validated session must not be capped")
 	}
 }

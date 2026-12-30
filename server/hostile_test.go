@@ -1,0 +1,493 @@
+package main
+
+import (
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// H1: UDP mux protocol violation -> killSession -> onKill (session
+// close) -> mux.kill must not deadlock on the trunk Once, and
+// session accounting/registry/keys must be released.
+func TestKillSessionNoDeadlock(t *testing.T) {
+	s, conn := testUDPSession(t)
+	defer conn.Close()
+	s.mode = modeUDPMux
+	trunk := &muxTrunk{
+		sk: s.sk, streams: map[uint32]*muxStream{},
+		pending: map[uint32]*muxPending{},
+		dead:    make(chan struct{}), drained: make(chan struct{}),
+		udpOut: s.muxOut, onKill: s.close,
+		dialGate: func() bool { return true },
+	}
+	trunk.writer = &muxWriter{
+		trunk: trunk, winPending: map[uint32]uint32{},
+		queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
+		deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
+	}
+	s.mux = trunk
+	s.muxOut = make(chan []byte)
+	closed := make(chan struct{})
+	s.onClose = func(*udpSession) { close(closed) }
+	base := globalStreams.Load()
+	globalStreams.Add(1)
+	done := make(chan struct{})
+	go func() {
+		// Bad frame length: protocol violation kill path.
+		s.muxFeed([]byte{0, 1, 2}, false)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("killSession deadlocked")
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("onClose did not run")
+	}
+	select {
+	case <-s.done:
+	default:
+		t.Fatal("session done not closed")
+	}
+	if globalStreams.Load() != base {
+		t.Fatalf("globalStreams leak: %d vs %d", globalStreams.Load(), base)
+	}
+	if !s.sk.s2c.retired.Load() {
+		t.Fatal("keys not zeroized/retired")
+	}
+	// Plain kill racing ahead must not swallow a later killSession.
+	s2, conn2 := testUDPSession(t)
+	defer conn2.Close()
+	trunk2 := &muxTrunk{
+		sk: s2.sk, streams: map[uint32]*muxStream{},
+		pending: map[uint32]*muxPending{},
+		dead:    make(chan struct{}), drained: make(chan struct{}),
+		onKill: s2.close,
+	}
+	trunk2.writer = &muxWriter{
+		trunk: trunk2, winPending: map[uint32]uint32{},
+		queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
+		deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
+	}
+	s2.mux = trunk2
+	globalStreams.Add(1)
+	trunk2.kill()
+	trunk2.killSession()
+	select {
+	case <-s2.done:
+	default:
+		t.Fatal("killSession after plain kill did not close session")
+	}
+	if globalStreams.Load() != base {
+		t.Fatalf("globalStreams leak after kill race: %d vs %d", globalStreams.Load(), base)
+	}
+}
+
+// H3: delay cut must not compound when delivery proves the rate on a
+// host-delay path; without proof it still cuts.
+func TestDelayCutDeliveryProof(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+	mk := func(proven bool) *udpSession {
+		s := &udpSession{
+			cwnd: 1 << 20, ssthresh: 2 << 20, estRate: 7_300_000,
+			minRTT: time.Millisecond, minRTTAt: time.Now(), srtt: 68 * time.Millisecond,
+			rttvar: 10 * time.Millisecond, nextSeq: 2, lastAckNext: 1,
+			inflight: 500_000,
+			unacked:  map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200)}},
+		}
+		if proven {
+			s.lastSample = s.estRate
+			s.lastSampleAt = time.Now()
+		}
+		return s
+	}
+	echo := uint32(time.Now().Add(-68 * time.Millisecond).UnixMilli())
+	s := mk(true)
+	s.onAck(2, 0, 2<<20, echo)
+	if s.estRate != 7_300_000 {
+		t.Fatalf("proven rate cut anyway: estRate=%v", s.estRate)
+	}
+	s2 := mk(false)
+	s2.onAck(2, 0, 2<<20, echo)
+	if s2.estRate >= 7_300_000 {
+		t.Fatalf("unproven inflation not cut: estRate=%v srtt=%v minRTT=%v inflight=%d factor=%v lastSample=%v",
+			s2.estRate, s2.srtt, s2.minRTT, s2.inflight, ccDelayFactor(s2.srtt, s2.minRTT), s2.lastSample)
+	}
+}
+
+// H3 feedback-loop simulation: cap -> delivery -> estimate must not
+// spiral down on a host-delay path.
+func TestCCNoSpiralSimulation(t *testing.T) {
+	est := 7_300_000.0
+	minRTT, srtt := time.Millisecond, 68*time.Millisecond
+	for i := 0; i < 200; i++ {
+		cap := ccInflightCap(est, minRTT, srtt)
+		delivery := float64(cap) / srtt.Seconds()
+		if delivery > est*1.25 {
+			delivery = est * 1.25 // pacing probe ceiling
+		}
+		est = ccEstRateUpdate(est, delivery, 0)
+	}
+	if est < 7_300_000*0.9 {
+		t.Fatalf("estimate spiralled to %v", est)
+	}
+}
+
+// H5: oversize first control frame must not wedge the lane.
+func TestControlOversizeFirstFrame(t *testing.T) {
+	trunk := &muxTrunk{dead: make(chan struct{}), udpOut: make(chan []byte)}
+	trunk.rateHint.Store(40_000) // batchCap = 2000
+	w := &muxWriter{
+		trunk: trunk, winPending: map[uint32]uint32{},
+		queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
+		deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
+	}
+	trunk.writer = w
+	w.control = append(w.control, controlFrame{
+		frame: muxEncode(0, muxUDPDG, 0, make([]byte, 8000)), droppable: true})
+	frames := w.gather()
+	if len(frames) != 1 {
+		t.Fatalf("oversize control frame wedged: %d frames", len(frames))
+	}
+	if len(w.control) != 0 {
+		t.Fatal("control queue not drained")
+	}
+}
+
+// H8: tuner sizing reachable at high RTT, both directions, no idle
+// shrink below proven.
+func TestTrunkBufTuner(t *testing.T) {
+	if got := trunkBufWant(50_000); got != 16<<10 {
+		t.Fatalf("slow link want=%d", got)
+	}
+	// 32KiB effective at 300ms clocks ~109KB/s; that rate must
+	// already prove the next level.
+	if got := trunkBufWant(109_000); got != 32<<10 {
+		t.Fatalf("high-RTT bootstrap want=%d", got)
+	}
+	var tuner trunkBufTuner
+	// Upload-only (read direction) growth.
+	tuner.start = time.Now().Add(-time.Second)
+	tuner.observe(nil, 2<<20, false)
+	if tuner.level != 256<<10 {
+		t.Fatalf("read-direction level=%d", tuner.level)
+	}
+	// Idle window: no shrink.
+	tuner.start = time.Now().Add(-time.Second)
+	tuner.observe(nil, 0, true)
+	if tuner.level != 256<<10 {
+		t.Fatalf("idle shrink to %d", tuner.level)
+	}
+}
+
+// H9: stale baseline converges in a few samples.
+func TestMinRTTConvergence(t *testing.T) {
+	cur := 10 * time.Millisecond
+	for i := 0; i < 6; i++ {
+		cur = ccMinRTTUpdate(cur, 300*time.Millisecond, ccMinRTTWindow+time.Second)
+	}
+	if cur < 280*time.Millisecond {
+		t.Fatalf("baseline converged only to %v", cur)
+	}
+}
+
+// M1: decay must not refresh the peak timestamp.
+func TestEstPeakNotRefreshedByDecay(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+	peakAt := time.Now().Add(-10 * time.Second)
+	s := &udpSession{
+		cwnd: 1 << 20, ssthresh: 2 << 20, estRate: 1_000_000,
+		estPeakAt: peakAt, minRTT: 10 * time.Millisecond,
+		nextSeq: 2, lastAckNext: 1, inflight: 1200,
+		sendBuf:     make([]byte, 1<<20),
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200)}},
+		ackWinStart: time.Now().Add(-50 * time.Millisecond),
+	}
+	s.onAck(2, 0, 2<<20, 0)
+	if s.estRate >= 1_000_000 {
+		t.Fatalf("stale estimate did not decay: %v", s.estRate)
+	}
+	if !s.estPeakAt.Equal(peakAt) {
+		t.Fatal("decay refreshed estPeakAt")
+	}
+}
+
+// M2: cwnd regrows fast toward proven BDP despite ssthresh trap.
+func TestSsthreshTrapRegrow(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+	s := &udpSession{
+		cwnd: 16 << 10, ssthresh: 16 << 10, estRate: 10_000_000,
+		minRTT: 10 * time.Millisecond, srtt: 10 * time.Millisecond,
+		nextSeq: 2, lastAckNext: 1, inflight: 1200,
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200)}},
+		ackWinStart: time.Now(),
+	}
+	s.onAck(2, 0, 2<<20, 0)
+	if s.cwnd < (16<<10)+1200 {
+		t.Fatalf("cwnd trapped at %v, want slow-start regrow", s.cwnd)
+	}
+}
+
+// M4: retransmit burst budget bounds.
+func TestRetransmitBudget(t *testing.T) {
+	if retransmitBudget(0) != 16<<10 || retransmitBudget(1<<20) != 256<<10 ||
+		retransmitBudget(128<<10) != 64<<10 {
+		t.Fatal("retransmit budget bounds wrong")
+	}
+}
+
+// M5: clientIP concurrent access (race detector).
+func TestMuxClientIPRace(t *testing.T) {
+	trunk := &muxTrunk{clientIP: netip.MustParseAddr("127.0.0.1")}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				trunk.setClientIP(netip.AddrFrom4([4]byte{127, 0, 0, byte(i + 1)}))
+				_ = trunk.getClientIP()
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// M8: interactive lane aggregate bound + deficit charge.
+func TestInteractiveLaneBound(t *testing.T) {
+	trunk := &muxTrunk{dead: make(chan struct{})}
+	w := &muxWriter{
+		trunk: trunk, winPending: map[uint32]uint32{},
+		queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
+		deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
+	}
+	trunk.writer = w
+	// One bulk stream, registered first as in a live download.
+	bulk := newOutQueue()
+	for i := 0; i < 20; i++ {
+		bulk.enqueue(outItem{frame: muxEncode(99, muxDATA, 0, make([]byte, 4000)), data: 4000}, trunk.dead, trunk.dead)
+	}
+	w.register(99, bulk)
+	defer bulk.drain()
+	// 20 small-queue streams: interactive lane would fill the
+	// whole 16KiB TCP batch without an aggregate bound.
+	for sid := uint32(1); sid <= 20; sid++ {
+		q := newOutQueue()
+		for i := 0; i < 3; i++ {
+			q.enqueue(outItem{frame: muxEncode(sid, muxDATA, 0, make([]byte, 1000)), data: 1000}, trunk.dead, trunk.dead)
+		}
+		w.register(sid, q)
+		defer q.drain()
+	}
+	frames := w.gather()
+	bulkBytes := 0
+	for _, f := range frames {
+		if binary.BigEndian.Uint32(f.frame[0:4]) == 99 {
+			bulkBytes += frameWireLen(f.frame)
+		}
+	}
+	if bulkBytes == 0 {
+		t.Fatalf("interactive lane starved bulk entirely: frames=%d deficits=%v", len(frames), w.deficits)
+	}
+	charged := false
+	for sid := uint32(1); sid <= 20; sid++ {
+		// Served streams had interactive bytes charged against
+		// the quantum DRR then added; unserved accumulate >quantum.
+		if w.deficits[sid] < drrQuantum {
+			charged = true
+		}
+	}
+	if !charged {
+		t.Fatal("interactive service not charged to deficits")
+	}
+}
+
+// Global queued fairness: one trunk at its cap cannot block another.
+func TestPerTrunkQueuedFairness(t *testing.T) {
+	var a, b atomic.Int64
+	a.Store(perTrunkQueuedCap)
+	if reserveQueued(&a, 1024) {
+		t.Fatal("trunk over its queued cap reserved more")
+	}
+	if !reserveQueued(&b, 1024) {
+		t.Fatal("unrelated trunk blocked by abusive trunk")
+	}
+	releaseQueued(&b, 1024)
+	if b.Load() != 0 {
+		t.Fatal("queued accounting leak")
+	}
+}
+
+// Early gate: pre-FS frames other than SYN must not act, especially
+// UDPDG through NAT.
+func TestEarlyFrameGate(t *testing.T) {
+	trunk := &muxTrunk{
+		streams: map[uint32]*muxStream{}, pending: map[uint32]*muxPending{},
+		dead: make(chan struct{}), drained: make(chan struct{}),
+		dialGate: func() bool { return false },
+	}
+	trunk.writer = &muxWriter{
+		trunk: trunk, winPending: map[uint32]uint32{},
+		queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
+		deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
+	}
+	handled := false
+	trunk.nat = newNATTable(netip.MustParseAddr("127.0.0.1"), 1024,
+		func([]byte, []byte) bool { handled = true; return true })
+	// UDPDG with a valid address payload.
+	payload := append([]byte{1, 127, 0, 0, 1, 0, 53}, []byte("x")...)
+	if !trunk.handleFrame(muxEncode(0, muxUDPDG, 0, payload)) {
+		t.Fatal("early UDPDG killed trunk")
+	}
+	trunk.nat.mu.Lock()
+	ndests := len(trunk.nat.dests)
+	trunk.nat.mu.Unlock()
+	if ndests != 0 || handled {
+		t.Fatal("early UDPDG reached NAT")
+	}
+	// DATA/WIN/RST/FIN dropped silently, no control queued.
+	for _, f := range [][]byte{
+		muxEncode(5, muxDATA, 0, []byte("hello")),
+		muxEncode(5, muxWIN, 0, []byte{0, 1, 0, 0}),
+		muxEncode(5, muxRST, 0, nil),
+		muxEncode(5, muxFIN, 0, nil),
+	} {
+		trunk.handleFrame(f)
+	}
+	if len(trunk.writer.control) != 0 {
+		t.Fatal("early frames queued control replies")
+	}
+	// SYN gets honest SYNFAIL.
+	trunk.handleFrame(muxEncode(5, muxSYN, 0, []byte{1, 127, 0, 0, 1, 0, 80}))
+	if len(trunk.writer.control) != 1 ||
+		trunk.writer.control[0].frame[4] != muxSYNFAIL {
+		t.Fatal("gated SYN did not SYNFAIL")
+	}
+}
+
+// Token burn: global-bucket failure must not leave pacer debt;
+// control charging refunds on write failure.
+func TestTokenBurnOrder(t *testing.T) {
+	s, conn := testUDPSession(t)
+	defer conn.Close()
+	oldDelay := cfg.udpCCDelay
+	cfg.udpCCDelay = true
+	defer func() { cfg.udpCCDelay = oldDelay }()
+	oldBucket := udpGlobalBucket
+	defer func() { udpGlobalBucket = oldBucket }()
+	udpGlobalBucket = &tokenBucket{tokens: 0, last: time.Now(), rate: 1, burst: 1}
+	s.validated = true
+	s.estRate = 50_000
+	s.pacerTokens = 0
+	pkt := &udpPkt{wire: make([]byte, 1243)}
+	if s.retransmit(pkt) {
+		t.Fatal("retransmit succeeded with empty global bucket")
+	}
+	if s.pacerTokens < 0 {
+		t.Fatalf("global drop left pacer debt %v", s.pacerTokens)
+	}
+	// Control: global charged, refunded if write fails; deducted
+	// only on success.
+	udpGlobalBucket = &tokenBucket{tokens: 1 << 20, last: time.Now(), rate: 1 << 20, burst: 1 << 20}
+	before := udpGlobalBucket.tokens
+	ok := s.sendControl(make([]byte, 100), s.peer)
+	udpGlobalBucket.mu.Lock()
+	after := udpGlobalBucket.tokens
+	udpGlobalBucket.mu.Unlock()
+	if ok && after > before-100 {
+		t.Fatal("control send not charged to global egress")
+	}
+	if !ok && after < before {
+		t.Fatal("failed control send burned global tokens")
+	}
+}
+
+// Migration replay: trigger datagram cannot issue a second challenge.
+func TestMigrationReplayNoSecondChallenge(t *testing.T) {
+	s, conn := testUDPSession(t)
+	defer conn.Close()
+	s.validated = true
+	candidate := &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: 10}
+	seq := uint64(udpACK)<<56 | 7
+	data := make([]byte, 24)
+	ev := udpEvent{pkt: sealClientDatagram(s, udpACK, seq, data), addr: candidate}
+	s.handleMigration(ev, udpACK, seq, ev.pkt[25:])
+	if s.candidateAddr == nil {
+		t.Fatal("first trigger issued no challenge")
+	}
+	// Expire candidate, replay the identical datagram.
+	s.candidateAddr = nil
+	s.candidateNonce = nil
+	s.challengeTries = 0
+	s.lastChallenge = time.Time{}
+	s.handleMigration(ev, udpACK, seq, ev.pkt[25:])
+	if s.candidateAddr != nil {
+		t.Fatal("replayed trigger issued a second challenge")
+	}
+}
+
+// FIN drain: queued writer data reaches the actor before drained
+// signals, so session FIN queues behind it.
+func TestMuxFinDrainOrder(t *testing.T) {
+	trunk := &muxTrunk{
+		streams: map[uint32]*muxStream{}, pending: map[uint32]*muxPending{},
+		dead: make(chan struct{}), drained: make(chan struct{}),
+		udpOut: make(chan []byte),
+	}
+	trunk.writer = &muxWriter{
+		trunk: trunk, winPending: map[uint32]uint32{},
+		queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
+		deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
+	}
+	q := newOutQueue()
+	q.enqueue(outItem{frame: muxEncode(1, muxDATA, 0, []byte("payload")), data: 7}, trunk.dead, trunk.dead)
+	trunk.writer.register(1, q)
+	go trunk.writer.run()
+	trunk.beginDrain()
+	select {
+	case chunk := <-trunk.udpOut:
+		if len(chunk) == 0 {
+			t.Fatal("empty drain chunk")
+		}
+	case <-trunk.drained:
+		t.Fatal("drained signalled before queued data")
+	case <-time.After(5 * time.Second):
+		t.Fatal("drain never delivered queued data")
+	}
+	select {
+	case <-trunk.drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drained never signalled")
+	}
+	q.drain()
+}
+
+// NAT token burn: closed table / dropped datagram charges nothing.
+func TestNATNoBurnOnDrop(t *testing.T) {
+	nt := newNATTable(netip.MustParseAddr("127.0.0.1"), 1024,
+		func([]byte, []byte) bool { return true })
+	nt.bucket.rate = 1 // negligible refill during the test
+	nt.bucket.tokens = 1000
+	nt.bucket.burst = 1000
+	nt.closed = true
+	nt.handle(append([]byte{1, 127, 0, 0, 1, 0, 53}, []byte("hello")...))
+	nt.bucket.mu.Lock()
+	tokens := nt.bucket.tokens
+	nt.bucket.mu.Unlock()
+	if tokens < 1000 {
+		t.Fatalf("closed-table drop burned tokens: %v", tokens)
+	}
+}

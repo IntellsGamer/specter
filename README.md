@@ -11,11 +11,12 @@ full wire protocol is specified in [docs/SPEC.md](docs/SPEC.md).
 **Version 4.1.0 (wire break was 4.0.0).** The wire version is `0x05` only.
 Servers silently reject `0x03`/`0x04` hellos and clients never fall back to
 an older mode: the mode is chosen by client configuration and authenticated
-in the handshake, never negotiated down by the network. **Both ends must
-upgrade together** — a 4.0.0 client cannot talk to a 3.x server or vice
-versa. Releases within 4.x interoperate for the modes both ends know;
-the `udp-mux` mode added in 4.1.0 needs a 4.1.0+ server (an older server
-silently rejects it and the client fails honestly, with no fallback).
+in the handshake, never negotiated down by the network. Upgrading
+across the wire break requires both ends: a 4.x client cannot talk to
+a 3.x server or vice versa. Within 4.x, releases interoperate for the
+modes both ends know, so one end can upgrade first; the `udp-mux`
+mode added in 4.1.0 needs a 4.1.0+ server (an older server silently
+rejects it and the client fails honestly, with no fallback).
 
 **Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases):
 
@@ -118,7 +119,9 @@ ver(0x05) | ephS(32) | ticket'(24) | earlyAccepted(1) | tag(16)
 tag = HMAC-SHA256(PSK, "specter-v4 server-hello" || helloC || sid || reply)[0:16]
 ```
 
-The client verifies the reply tag — a MITM without the PSK cannot complete
+(`sid` here is the 16-byte session id on UDP and zero bytes on TCP —
+`sidOrEmpty` in the spec; the transcript hash below uses the same
+convention.) The client verifies the reply tag — a MITM without the PSK cannot complete
 the handshake. Low-order X25519 points are rejected on both sides before
 anything is dialed.
 
@@ -158,7 +161,12 @@ Early keys have no forward secrecy, so they are bounded hard:
   **and** the client presents a valid server-issued **ticket** (on UDP,
   a **RETRY cookie** also allows the early dial, without early-data
   delivery). Tickets are presented in the hello, refreshed in every
-  reply, valid 120 s, and bound to the client address and mode;
+  reply, valid 120 s, and bound to the client address and mode. A
+  ticket is a **plaintext bearer token**: it travels unencrypted in
+  hello and reply, so an observer learns it — but alone it gains
+  nothing without the PSK, and even with the PSK it only skips the
+  RETRY round trip, from the same egress IP (NAT-mates share that
+  binding), for the same mode, for 120 s. It is not a credential;
   cookies are likewise bound to address, mode and target. A
   **replayed** hello never re-dials the target and early data is never
   re-delivered: within the nonce-cache window (130 s) the nonce is not
@@ -222,15 +230,23 @@ across a gap. Sessions can roam to a new client address only after a
 challenge/response proves the FS keys from that address; replayed packets
 cannot move a session.
 
-`udp-mux` runs that same reliable session as a trunk: mux frames ride the
-byte stream length-prefixed (`len u16 | frame`), with the same frame
-types, credit flow control, half-close and UDPDG ASSOCIATE datagrams as
-TCP mux. One warm session carries every stream, so opening a connection
-costs a SYN frame instead of a handshake plus slow-start. The hello
-target is unused; streams dial via SYN under the same caps and address
-policy as TCP mux, and only after FS proof or valid-ticket early
-acceptance, so a replayed hello never re-dials. A dead session kills its
-streams; the pool replaces it lazily.
+`udp-mux` runs that same reliable session as a trunk: DATA/FIN/UDPDG
+mux frames ride the byte stream length-prefixed (`len u16 | frame`),
+with the same frame types, credit flow control, half-close and UDPDG
+ASSOCIATE datagrams as TCP mux. Control frames (SYN/SYNACK/SYNFAIL/
+WIN/PING/PONG/RST) ride out of band in MUXCTRL datagrams (type 11) in
+the same reliable sequence space — ACK, SACK and retransmission apply
+unchanged — but are dispatched immediately instead of queueing behind
+a data hole or bulk backlog, and are exempt from data pacing on
+bounded debt, so credit return cannot be starved by the congestion
+controller it feeds. MUXCTRL is FS-keys only; before FS proof, control
+frames ride the byte stream within the early-data bounds. One warm
+session carries every stream, so opening a connection costs a SYN
+frame instead of a handshake plus slow-start. The hello target is
+unused; streams dial via SYN under the same caps and address policy
+as TCP mux, and only after FS proof or valid-ticket early acceptance,
+so a replayed hello never re-dials. A dead session kills its streams;
+the pool replaces it lazily.
 
 Congestion control on reliable-UDP sessions is delay-based by default
 (`SPECTER_UDP_CC=delay` on the server, `udp_cc` in the client config,
@@ -238,14 +254,19 @@ overridable by the same env var). Loss-based AIMD alone fills a slow
 link's modem buffer until RTT inflates to seconds and throughput
 oscillates; delay mode instead tracks a windowed minimum RTT (10 s) as
 the propagation baseline, estimates bottleneck rate from ACK delivery
-rate, caps inflight at estimated BDP × 1.25 + 16 KiB, paces at the
-estimated rate (×1.1 probing gain, burst bounded to ~10 ms of rate,
-8–64 KiB), and cuts the congestion window when RTT inflates past the
-baseline by more than max(25 ms, minRTT/10) — before loss, at most once
-per RTT, and exiting slow start on that signal. Loss still halves the
-window. `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
+rate (max-filtered), caps inflight near estimated BDP plus a small
+queue allowance (25 ms on short paths, none on long ones; floor of a
+few datagrams, never the old flat 16 KiB that alone was 320 ms of
+queue at 400 kb/s), paces at the estimated rate (probing gain while no
+queue stands, at or below the estimate while one does, so the queue
+drains), and cuts window and estimate when RTT inflates past the
+baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
+slow start on that signal. Loss still halves the window. This is all
+per session: N udp-mux trunks run N independent controllers, so on a
+very slow link use few trunks (`mux_trunks: 1` or `2`).
+`SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
 loss-only behavior exactly. Receivers ACK every second data datagram or
-after 10 ms, whichever comes first.
+after 10 ms, whichever comes first. Full constants: SPEC Section 9.4.
 
 Return routability: a cold client (no valid ticket) first gets a stateless
 RETRY cookie and must echo it before the server allocates state or dials.
@@ -384,7 +405,7 @@ config file containing a PSK that is group/world-readable draws a warning
 | `port` | `43117` | Server port |
 | `psk` | — | 64 hex chars, must match one of the server's PSKs |
 | `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
-| `mux` | `on` | Go client: `on` = mux trunks (TCP and UDP carriers), `off` = single-stream / udp-stream. Python never muxes: `on` is fatal there, use `off` |
+| `mux` | `on` | Go client: `on` = mux trunks (TCP and UDP carriers), `off` = single-stream / udp-stream, `auto` = legacy alias for `on` (no network-selected fallback). Python never muxes: `on` is fatal there, `auto` runs single-stream with a warning, use `off` |
 | `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
 | `udp_cc` | `delay` | Go client UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides |
 | `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s (see semantics warning above) |

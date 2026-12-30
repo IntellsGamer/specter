@@ -83,9 +83,10 @@ func TestCCInflightCapAndPaceRate(t *testing.T) {
 	if r := u.paceRateLocked(); r >= 50000 {
 		t.Fatalf("queueing pace rate = %v, want below estimate (drain)", r)
 	}
-	// Ceiling still caps pacing.
+	// Ceiling still caps pacing (estimate clamped to ceiling,
+	// drain gain applies below it).
 	u.bwEst = 1e12
-	if r := u.paceRateLocked(); r != u.ceiling {
+	if r := u.paceRateLocked(); r > u.ceiling {
 		t.Fatalf("pace rate %v exceeds ceiling %v", r, u.ceiling)
 	}
 }
@@ -199,10 +200,12 @@ func TestCCBwEstStallAndDecay(t *testing.T) {
 	if u.bwEst < 9e6 {
 		t.Fatalf("bwEst decayed too fast per sample: %v", u.bwEst)
 	}
-	// Upward tracking is instant.
+	// Upward tracking is fast but bounded per sample: an ACK
+	// compression burst must not multiply the estimate without
+	// limit in one interval.
 	u.ccSampleLocked(0, 200000, now.Add(2*time.Second+10*time.Millisecond))
-	if u.bwEst < 20e6 {
-		t.Fatalf("bwEst did not track up instantly: %v", u.bwEst)
+	if u.bwEst < 15e6 || u.bwEst > 21e6 {
+		t.Fatalf("bwEst upward tracking out of bounds: %v", u.bwEst)
 	}
 }
 
