@@ -1,0 +1,113 @@
+package main
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"testing"
+
+	"golang.org/x/crypto/curve25519"
+)
+
+// A forged reply racing the genuine one must not destroy the ephemeral
+// private key: after bad replies, the genuine reply still verifies and
+// derives the same FS keys as the server side.
+func TestVerifyReplyForgedFirst(t *testing.T) {
+	setupPSK(t)
+	h, err := makeHello(transportUDP, modeUDPStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := bytes.Repeat([]byte{7}, 16)
+	privBefore := append([]byte(nil), h.priv...)
+
+	forged := make([]byte, 74)
+	forged[0] = wireVer
+	_, _ = rand.Read(forged[1:])
+	if _, err := h.verifyReply(forged, sid); err == nil {
+		t.Fatal("forged reply accepted")
+	}
+	if _, err := h.verifyReply(forged[:40], sid); err == nil {
+		t.Fatal("short reply accepted")
+	}
+	badVer := append([]byte(nil), forged...)
+	badVer[0] = wireVer + 1
+	if _, err := h.verifyReply(badVer, sid); err == nil {
+		t.Fatal("bad-version reply accepted")
+	}
+	if !bytes.Equal(h.priv, privBefore) {
+		t.Fatal("ephemeral private key modified by unverified replies")
+	}
+
+	// Genuine server reply.
+	ephC := h.helloC[23:55]
+	privS := make([]byte, 32)
+	_, _ = rand.Read(privS)
+	ephS, err := curve25519.X25519(privS, curve25519.Basepoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedS, err := curve25519.X25519(privS, ephC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := []byte{wireVer}
+	reply = append(reply, ephS...)
+	reply = append(reply, make([]byte, 24)...)
+	reply = append(reply, 1)
+	mac := hmac.New(sha256.New, psk)
+	mac.Write([]byte("specter-v4 server-hello"))
+	mac.Write(h.helloC)
+	mac.Write(sid)
+	mac.Write(reply)
+	replyTag := append(reply, mac.Sum(nil)[:16]...)
+
+	accepted, err := h.verifyReply(replyTag, sid)
+	if err != nil || !accepted {
+		t.Fatalf("genuine reply after forged: err=%v accepted=%v", err, accepted)
+	}
+	if h.priv != nil {
+		t.Fatal("ephemeral private key not discarded after success")
+	}
+	serverKS := &keySet{}
+	deriveFSKeys(h.helloC, ephS, sid, sharedS, serverKS)
+	if !bytes.Equal(h.ks.c2sIV, serverKS.c2sIV) || !bytes.Equal(h.ks.s2cIV, serverKS.s2cIV) {
+		t.Fatal("FS IVs differ from server derivation")
+	}
+	var rng uint64 = 1
+	rec := sealRecord(nil, h.ks.c2s, h.ks.c2sIV, 0, modeUDPStream, recData, []byte("x"), &rng)
+	_ = rec
+	body := serverKS.s2c.Seal(nil, nonceFor(serverKS.s2cIV, 0), []byte{recStatus, 0, 1, 0},
+		adFor(transportUDP, modeUDPStream, 1, 0, 0, sid))
+	if _, err := h.ks.s2c.Open(nil, nonceFor(h.ks.s2cIV, 0), body,
+		adFor(transportUDP, modeUDPStream, 1, 0, 0, sid)); err != nil {
+		t.Fatalf("FS keys do not match server side: %v", err)
+	}
+	// A consumed hello cannot verify a second reply.
+	if _, err := h.verifyReply(replyTag, sid); err == nil {
+		t.Fatal("second verifyReply on consumed hello accepted")
+	}
+	h.discard() // idempotent
+}
+
+// discard clears the key and blocks later verification.
+func TestHelloDiscard(t *testing.T) {
+	setupPSK(t)
+	h, err := makeHello(transportTCP, modeSingle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv := h.priv
+	h.discard()
+	if h.priv != nil {
+		t.Fatal("priv not nil after discard")
+	}
+	if !bytes.Equal(priv, make([]byte, 32)) {
+		t.Fatal("priv bytes not cleared by discard")
+	}
+	if _, err := h.verifyReply(make([]byte, 74), nil); err == nil {
+		t.Fatal("verifyReply after discard accepted")
+	}
+	h.discard()
+}

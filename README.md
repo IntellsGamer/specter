@@ -1,16 +1,19 @@
 # Specter
 
 A tiny obfuscated TCP/UDP relay protocol: a Go server plus Go and Python
-SOCKS5 clients. Point any SOCKS-capable app (v2ray, browsers, curl) at the
+SOCKS5 clients. Obfuscation here means bucket padding, no QUIC
+fingerprint, and silent close on bad input — not protocol mimicry; there
+is no TLS cover, and a network that blocks unknown protocols outright
+will block Specter too. Point any SOCKS-capable app (v2ray, browsers, curl) at the
 local client and it rides to the server inside Specter's framing. The
 full wire protocol is specified in [docs/SPEC.md](docs/SPEC.md).
 
-**Version 4.0.0 — clean wire break.** The wire version is `0x05` only.
+**Version 4.0.1 (wire break was 4.0.0).** The wire version is `0x05` only.
 Servers silently reject `0x03`/`0x04` hellos and clients never fall back to
 an older mode: the mode is chosen by client configuration and authenticated
 in the handshake, never negotiated down by the network. **Both ends must
 upgrade together** — a 4.0.0 client cannot talk to a 3.x server or vice
-versa.
+versa. Patch releases within 4.x (4.0.0, 4.0.1) interoperate freely.
 
 **Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases):
 
@@ -46,6 +49,7 @@ specter/
 ├── client/                  # Python SOCKS5 client (legacy, portable)
 │   ├── client.py
 │   └── config.example.json
+├── docs/SPEC.md             # full wire protocol specification
 ├── specter-server.service   # hardened systemd unit
 └── README.md
 ```
@@ -72,10 +76,12 @@ app → SOCKS5 127.0.0.1:10867 → [Specter/TCP or /UDP] → server → target
 | `udp-stream` | UDP | Reliable ordered byte stream to one TCP target, retransmit + congestion control both directions | `transport:"udp"` |
 | `udp-dgram` | UDP | Unreliable per-packet datagram relay | UDP ASSOCIATE over UDP |
 
-Client `transport` is `tcp`, `udp`, or `auto` (default; races a mux trunk
-against a UDP stream and keeps the winner). There is no fallback to an
-older protocol version in any mode — if the handshake fails, the
-connection fails.
+Client `transport` is `tcp`, `udp`, or `auto` (default; races a TCP leg
+against a UDP leg and keeps the first that establishes, tearing the
+loser down). Both legs may dial the target, so the target can see two
+connections with one closed immediately — pick a transport explicitly
+if that matters. There is no fallback to an older protocol version in
+any mode — if the handshake fails, the connection fails.
 
 With mux, the client keeps a small pool of trunks (`mux_trunks`, default 4,
 range 1–8), created lazily as load grows. Each stream is pinned to one
@@ -136,8 +142,10 @@ compromise, not against a current holder. Issue distinct PSKs per person.
 
 ### Early data (0-RTT) and tickets
 
-Single-stream and UDP modes can send the target (and, on UDP, first data)
-in the first flight, under early keys derived from the PSK and the hello.
+Single-stream and UDP modes send the target in the first flight (on
+UDP, first data can ride along when the application has already sent
+bytes; on the SOCKS path that is usually just the target), under
+early keys derived from the PSK and the hello.
 Early keys have no forward secrecy, so they are bounded hard:
 
 - Dialed/sent early only when the hello nonce is **fresh** (never seen)
@@ -146,11 +154,18 @@ Early keys have no forward secrecy, so they are bounded hard:
   connection itself proves return routability). Tickets are presented in
   the hello, refreshed in every reply, valid 120 s, and bound to the
   client address and mode; cookies are likewise bound to address, mode
-  and target. A **replayed** hello never re-dials the target and early
-  data is never re-delivered or re-sent: the session is established
-  under forward-secret keys and dialing waits for the client's
-  FS-sealed status request. This holds after the ticket window and
-  after a server restart (the ticket key is per-boot). A cold UDP
+  and target. Within the server's nonce-cache window (130 s, same
+  boot), a **replayed** hello never re-dials the target and early
+  data is never re-delivered: the session is established under
+  forward-secret keys and dialing waits for the client to re-send
+  under FS keys. Be precise about the bound, though: after the cache
+  entry expires or the server restarts, a captured TCP hello plus
+  early record looks fresh again and will early-dial once more
+  (bounded by the caps below; the attacker still cannot read or
+  inject FS traffic). On UDP, a captured hello that was only ever
+  answered with RETRY can be presented with a cookie the attacker
+  gets for its own address and will early-dial the same way. Tickets
+  do not replay across restarts (per-boot key). A cold UDP
   client with no ticket pays one extra RTT for the cookie exchange
   once, then steady-state 0-RTT. Early acceptance covers data only —
   early ACK/status/datagram/reset frames are not acted on.
@@ -246,9 +261,10 @@ go build -o specter-server ./server
 | `SPECTER_LOG` | `warn` | `error` \| `warn` \| `info` \| `debug` |
 | `SPECTER_STATS_SEC` | `300` | Counters summary interval (5–86400) |
 
-PSK resolution order: `SPECTER_PSK_FILE`, then
-`$CREDENTIALS_DIRECTORY/specter-psk` (systemd `LoadCredential`), then
-`SPECTER_PSK`. Setting both a file and the env var is fatal. A
+PSK sources: `SPECTER_PSK_FILE`, or `$CREDENTIALS_DIRECTORY/specter-psk`
+(systemd `LoadCredential`) when the file variable is unset, or
+`SPECTER_PSK`. Setting both a file source and the env var is fatal;
+there is no silent precedence between them. At most 64 PSKs. A
 group/world-readable PSK file draws a loud warning. Prefer the file or
 credential over the env var: environment variables are visible to
 same-user processes via `/proc`.
@@ -278,11 +294,14 @@ Unauthenticated handshakes have a 10 s absolute deadline and their own
 concurrency budget, so idle-connection floods cannot starve real clients.
 Caches and queues have hard caps (nonce, DNS, streams, buffered bytes and
 chunk counts, target connections). Token-bucket rate limits apply per
-client address and globally: handshakes burst 240, refill 80/s; target
-dials burst 300, refill 60/s per address and burst 1500, refill 300/s
-globally. Mux flow-control grants are batched in 64 KiB quanta. Target
-hostnames appear only in `debug` logs; `warn` logs carry error class and
-duration, not destinations.
+client address and globally: handshakes burst 240, refill 80/s per
+client address, with a global cap of 256 concurrent unauthenticated
+handshakes; target dials burst 300, refill 60/s per address and burst
+1500, refill 300/s globally. Mux flow-control grants are batched in
+64 KiB quanta. The server does not log target hostnames at any level.
+Per-address limits key on the exact address, not a prefix, so source
+rotation across an IPv6 range gets a fresh allowance per address;
+only the global budgets bound aggregate load.
 
 ## Run the client
 
@@ -307,7 +326,8 @@ than silently downgrading (`mux:"auto"` runs single-stream with a
 warning). Uses `cryptography` if installed (fast AEAD and
 constant-time X25519), else a pure-Python fallback (browsing only; the
 pure-Python X25519 ladder is not constant-time, though low-order points
-are rejected either way).
+are rejected either way — do not use that path on a machine with
+untrusted local users, the ladder timing is a local side channel).
 
 ```bash
 python3 client/client.py [path/to/config.json]
@@ -343,8 +363,9 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_UDP_MBPS` here is the client pacing ceiling in true Mbit/s —
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
-PSK. The repo `.gitignore` covers `client/config.json` only, so check
-before committing a config placed anywhere else.
+PSK. The repo `.gitignore` covers `config.json` at the root and in
+`client/`, `client-go/`, and `server/`; check before committing a
+config placed anywhere else.
 
 If `server` is a hostname it is resolved by your local resolver, which
 leaks the name and can be poisoned; the client warns about this at
@@ -372,7 +393,10 @@ the server unresolved and resolved there.)
   datagram floods cannot bypass flow control. Datagrams too large for one
   record/datagram (roughly >1.2 KB over UDP, more over TCP) are dropped,
   not fragmented — QUIC's PMTU discovery adapts; there is no
-  Specter-layer fragmentation.
+  Specter-layer fragmentation. Note the 1280-byte datagram cap is the
+  IPv6 minimum MTU, so it is safe there; on IPv4 paths with a smaller
+  PMTU (some tunnels/VPNs) datagrams can be IP-fragmented at the
+  network layer, which some middleboxes drop.
 - **Auth and bind.** With `socks_user` set, only username/password auth is
   accepted; setting `socks_pass` without `socks_user` (or an empty
   password) is a fatal config error, never silently unauthenticated.
@@ -392,17 +416,15 @@ The server and both clients log to stderr.
 `SPECTER_LOG=error|warn|info|debug` (default `warn`). Nothing secret
 (no keys, no PSKs) is ever logged.
 
-- `warn` (default): dial failures by error class and duration (target
-  hostnames are **not** logged at this level), slow dials, handshake
-  failures with hints (`wrong PSK?`, `UDP blocked?`), drops at caps.
-  Repeated noise is rate-limited with a suppressed count.
-- `info`: periodic counters summary; client access log with the target
-  redacted (address type and port only). **Changed in 4.0.0:** the access
-  log used to be always on with full hostnames; full destinations now
-  appear only at `debug`.
-- `debug`: handshake rejects, retries, relay ends, full target names.
-  Scanner/probe noise stays rate-limited, so the port still looks dead
-  while you keep signal.
+- `warn` (default): configuration warnings (world-readable PSK file,
+  private blocking off), failed connects with the target redacted
+  (address type and port only), carrier failures. Repeated noise is
+  rate-limited with a suppressed count.
+- `info`: startup line, periodic counters summary, and a client
+  access log with the target redacted (address type and port only).
+- `debug`: the same plus internal detail. The server never logs
+  target hostnames; the Go client logs only the redacted form, the
+  Python client logs the full target at `debug`.
 
 ## Why it looks the way it does
 

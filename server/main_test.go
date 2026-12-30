@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -210,6 +211,21 @@ func TestNonceCache(t *testing.T) {
 	}
 	if !nc.checkAndRecord(n, []byte("client-b")) {
 		t.Fatal("same nonce under another identity is not a replay")
+	}
+	// Rollback: a session rejected after recording frees the nonce, so
+	// the legitimate hello that follows is fresh again.
+	nc.unrecord(n, []byte("client-a"))
+	if !nc.checkAndRecord(n, []byte("client-a")) {
+		t.Fatal("nonce should record again after rollback")
+	}
+	if nc.checkAndRecord(n, []byte("client-a")) {
+		t.Fatal("re-recorded nonce must reject replays again")
+	}
+	// Rolling back one identity never frees another's record, and
+	// rolling back an unknown nonce is a no-op.
+	nc.unrecord(n, []byte("client-c"))
+	if nc.checkAndRecord(n, []byte("client-b")) {
+		t.Fatal("rollback under another identity must not free the record")
 	}
 }
 
@@ -530,7 +546,7 @@ func TestDeliverCapAndDataAfterFIN(t *testing.T) {
 		}
 	}
 	// Deliver queue overflow RSTs and closes.
-	s.deliverBytes = udpDeliverCap
+	s.deliverBytes.Store(udpDeliverCap)
 	s.deliver([]byte("x"), false)
 	select {
 	case <-s.done:
@@ -574,5 +590,87 @@ func TestMuxFrameCapMatchesRecordCap(t *testing.T) {
 func TestUDPDataMaxWireConstant(t *testing.T) {
 	if udpDataMax != 1200 {
 		t.Fatalf("udpDataMax %d, want 1200", udpDataMax)
+	}
+}
+
+func TestTicketReservedBytesMustBeZero(t *testing.T) {
+	ticketKey = make([]byte, 32)
+	psk := make([]byte, 32)
+	ip := netip.MustParseAddr("203.0.114.9")
+	for i := 20; i < 24; i++ {
+		ticket := makeTicket(psk, ip, modeUDPStream)
+		ticket[i] = 1
+		if validTicket(ticket, psk, ip, modeUDPStream) {
+			t.Fatalf("ticket with reserved byte %d set must be invalid", i)
+		}
+	}
+}
+
+func TestClassifyNetUnreach(t *testing.T) {
+	if got := classifyDialErr(syscall.ENETUNREACH); got != statusNetUnreach {
+		t.Fatalf("ENETUNREACH class %d, want %d", got, statusNetUnreach)
+	}
+	if got := classifyDialErr(syscall.EHOSTUNREACH); got != statusHostUnreach {
+		t.Fatalf("EHOSTUNREACH class %d, want %d", got, statusHostUnreach)
+	}
+}
+
+func TestOnAckClampsRwnd(t *testing.T) {
+	s := &udpSession{unacked: map[uint64]*udpPkt{}, cwnd: 16 << 10, ssthresh: 2 << 20}
+	s.onAck(0, 0, 64<<20, 0)
+	if s.peerRwnd != 2<<20 {
+		t.Fatalf("peerRwnd %d, want clamped to 2MiB", s.peerRwnd)
+	}
+}
+
+func TestFinArrivedAtClearedOnResolve(t *testing.T) {
+	s := &udpSession{
+		expect:     1,
+		pending:    map[uint64][]byte{},
+		pendingFIN: map[uint64]bool{},
+	}
+	s.onDataSeq(2, nil, true)
+	if s.finArrivedAt.IsZero() {
+		t.Fatal("parked FIN must stamp finArrivedAt")
+	}
+	s.onDataSeq(1, []byte("x"), false)
+	if !s.recvFIN {
+		t.Fatal("FIN should have resolved")
+	}
+	if !s.finArrivedAt.IsZero() {
+		t.Fatal("finArrivedAt must clear when the FIN resolves")
+	}
+}
+
+func TestPaddedWireLenMatchesSeal(t *testing.T) {
+	psk := make([]byte, 32)
+	helloC := make([]byte, 79)
+	helloC[0], helloC[1], helloC[2] = wireVer, transportUDP, modeUDPStream
+	_, ephS := genEphemeral()
+	sk := deriveKeys(psk, helloC, ephS, make([]byte, 16), make([]byte, 32))
+	s := &udpSession{sk: sk, sid: make([]byte, 16)}
+	for _, n := range []int{0, 1, 24, 100, 500, 1200, 1224} {
+		wire := s.sealDatagram(&sk.s2c, udpDATA, 1, make([]byte, n))
+		if len(wire) != paddedWireLen(n) {
+			t.Fatalf("ptData %d: sealed %d, paddedWireLen %d", n, len(wire), paddedWireLen(n))
+		}
+	}
+}
+
+func TestDeliverCountsWriterChannelBytes(t *testing.T) {
+	s := &udpSession{
+		done:         make(chan struct{}),
+		targetWriter: make(chan deliverItem, 4),
+	}
+	s.deliver([]byte("hello"), false)
+	if got := s.deliverBytes.Load(); got != 5 {
+		t.Fatalf("deliverBytes %d, want 5 while in writer channel", got)
+	}
+	if len(s.deliverQueue) != 0 {
+		t.Fatal("item should have gone straight to the writer channel")
+	}
+	_, _, rwnd := s.ackFields()
+	if rwnd != (512<<10)-5 {
+		t.Fatalf("rwnd %d must reflect writer-channel bytes", rwnd)
 	}
 }

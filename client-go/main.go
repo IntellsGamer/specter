@@ -35,7 +35,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-const version = "4.0.0"
+const version = "4.0.1"
 
 const (
 	wireVer       = 0x05
@@ -239,6 +239,9 @@ func loadConfig() {
 	if v := os.Getenv("SPECTER_MUX"); v != "" {
 		cfg.Mux = v
 	}
+	if v := os.Getenv("SPECTER_SOCKS_LISTEN"); v != "" {
+		cfg.SocksListen = v
+	}
 	if v := os.Getenv("SPECTER_SOCKS_USER"); v != "" {
 		cfg.SocksUser = v
 	}
@@ -340,19 +343,28 @@ func serverDialAddr() string {
 
 func idleTimeout() time.Duration { return time.Duration(cfg.IdleTimeoutSec) * time.Second }
 
-// Ticket cache: memory plus a 0600 file next to the config, keyed by server.
+// Ticket cache: memory plus a 0600 file next to the config, keyed by
+// server, transport, and mode (tickets are MAC'd over the mode, so a
+// ticket issued for one mode never verifies for another).
 var ticketMu sync.Mutex
 var ticketMem = map[string][]byte{}
 
-func ticketKey() string { return net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port)) }
+func ticketKey(transport, mode byte) string {
+	// The ticket MAC also covers the PSK fingerprint, so the cache key
+	// does too: rotating the PSK must not resurrect a stale ticket.
+	fp := sha256.Sum256(psk)
+	return net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port)) +
+		"/" + strconv.Itoa(int(transport)) + "/" + strconv.Itoa(int(mode)) +
+		"/" + hex.EncodeToString(fp[:8])
+}
 func ticketFile() string {
 	return filepath.Join(filepath.Dir(cfgPath), ".specter-tickets.json")
 }
 
-func loadTicket() []byte {
+func loadTicket(transport, mode byte) []byte {
 	ticketMu.Lock()
 	defer ticketMu.Unlock()
-	if t, ok := ticketMem[ticketKey()]; ok {
+	if t, ok := ticketMem[ticketKey(transport, mode)]; ok {
 		return append([]byte(nil), t...)
 	}
 	data, err := os.ReadFile(ticketFile())
@@ -363,26 +375,26 @@ func loadTicket() []byte {
 	if json.Unmarshal(data, &m) != nil {
 		return make([]byte, 24)
 	}
-	raw, err := base64.StdEncoding.DecodeString(m[ticketKey()])
+	raw, err := base64.StdEncoding.DecodeString(m[ticketKey(transport, mode)])
 	if err != nil || len(raw) != 24 {
 		return make([]byte, 24)
 	}
-	ticketMem[ticketKey()] = raw
+	ticketMem[ticketKey(transport, mode)] = raw
 	return append([]byte(nil), raw...)
 }
 
-func saveTicket(t []byte) {
+func saveTicket(t []byte, transport, mode byte) {
 	if len(t) != 24 {
 		return
 	}
 	ticketMu.Lock()
 	defer ticketMu.Unlock()
-	ticketMem[ticketKey()] = append([]byte(nil), t...)
+	ticketMem[ticketKey(transport, mode)] = append([]byte(nil), t...)
 	m := map[string]string{}
 	if data, err := os.ReadFile(ticketFile()); err == nil {
 		_ = json.Unmarshal(data, &m)
 	}
-	m[ticketKey()] = base64.StdEncoding.EncodeToString(t)
+	m[ticketKey(transport, mode)] = base64.StdEncoding.EncodeToString(t)
 	out, err := json.Marshal(m)
 	if err != nil {
 		return
@@ -482,20 +494,24 @@ func (ks *keySet) retireFS() {
 }
 
 type helloState struct {
-	helloC []byte
-	tag    []byte
-	priv   []byte
-	nonce  []byte
-	ks     *keySet
+	helloC    []byte
+	tag       []byte
+	priv      []byte
+	nonce     []byte
+	ks        *keySet
+	transport byte
+	mode      byte
 }
 
 func makeHello(transport, mode byte) (*helloState, error) {
 	priv := make([]byte, 32)
 	if _, err := rand.Read(priv); err != nil {
+		clear(priv)
 		return nil, err
 	}
 	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
 	if err != nil {
+		clear(priv)
 		return nil, err
 	}
 	helloC := make([]byte, 0, 79)
@@ -503,15 +519,17 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	rnd := make([]byte, 4)
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(rnd); err != nil {
+		clear(priv)
 		return nil, err
 	}
 	if _, err := rand.Read(nonce); err != nil {
+		clear(priv)
 		return nil, err
 	}
 	helloC = append(helloC, rnd...)
 	helloC = append(helloC, nonce...)
 	helloC = append(helloC, pub...)
-	helloC = append(helloC, loadTicket()...)
+	helloC = append(helloC, loadTicket(transport, mode)...)
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 client-hello"))
 	mac.Write(helloC)
@@ -519,11 +537,24 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	ks := &keySet{}
 	ks.earlyC2S, ks.earlyS2C, ks.hello, ks.earlyC2SIV, ks.earlyS2CIV, ks.helloIV, ks.earlyRaw =
 		earlyKeys(helloC, nonce)
-	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks}, nil
+	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode}, nil
+}
+
+// discard clears the ephemeral private key. Callers defer it so the key
+// is cleared when the hello is abandoned; it is a no-op after a
+// successful verifyReply, which discards the key itself.
+func (h *helloState) discard() {
+	clear(h.priv)
+	h.priv = nil
 }
 
 func (h *helloState) verifyReply(replyTag, sid []byte) (bool, error) {
-	defer clear(h.priv)
+	if h.priv == nil {
+		return false, errors.New("hello already consumed")
+	}
+	// A reply that fails length, version, or tag checks may be forged
+	// and racing the genuine reply, so it must not destroy the
+	// ephemeral key: the caller may still accept the real reply.
 	if len(replyTag) != 74 {
 		return false, fmt.Errorf("bad reply length %d", len(replyTag))
 	}
@@ -542,15 +573,20 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, error) {
 	ephS := reply[1:33]
 	shared, err := curve25519.X25519(h.priv, ephS)
 	if err != nil {
+		// The tag verified, so this reply is genuine but unusable;
+		// no later reply can complete this hello.
+		h.discard()
 		return false, fmt.Errorf("bad server ephemeral: %w", err)
 	}
 	if subtle.ConstantTimeCompare(shared, make([]byte, 32)) == 1 {
+		clear(shared)
+		h.discard()
 		return false, errors.New("zero shared secret")
 	}
 	deriveFSKeys(h.helloC, ephS, sid, shared, h.ks)
 	clear(shared)
-	clear(h.priv)
-	saveTicket(reply[33:57])
+	h.discard()
+	saveTicket(reply[33:57], h.transport, h.mode)
 	return reply[57] == 1, nil
 }
 
@@ -840,27 +876,28 @@ func dialServerTCP() (net.Conn, error) {
 }
 
 type singleConn struct {
-	conn         net.Conn
-	br           *bufio.Reader
-	ks           *keySet
-	wmu          sync.Mutex
-	sendSeq      uint64
-	recvSeq      uint64
-	earlyRecvSeq uint64
-	earlyUntil   time.Time
-	rng          uint64
-	readBuf      []byte
-	pending      [][]byte
-	pendingBytes int
-	eof          bool
-	finSent      atomic.Bool
-	closed       atomic.Bool
-	dgMu         sync.Mutex
-	dgHandler    func([]byte)
-	onDead       func()
-	deadOnce     sync.Once
-	lastActivity atomic.Int64
-	deadline     time.Time // establishment deadline override
+	conn           net.Conn
+	br             *bufio.Reader
+	ks             *keySet
+	wmu            sync.Mutex
+	sendSeq        uint64
+	recvSeq        uint64
+	earlyRecvSeq   uint64
+	earlyRecvBytes int
+	earlyUntil     time.Time
+	rng            uint64
+	readBuf        []byte
+	pending        [][]byte
+	pendingBytes   int
+	eof            bool
+	finSent        atomic.Bool
+	closed         atomic.Bool
+	dgMu           sync.Mutex
+	dgHandler      func([]byte)
+	onDead         func()
+	deadOnce       sync.Once
+	lastActivity   atomic.Int64
+	deadline       time.Time // establishment deadline override
 }
 
 func (s *singleConn) touch() { s.lastActivity.Store(time.Now().UnixNano()) }
@@ -935,8 +972,9 @@ func (s *singleConn) readRecord() (byte, []byte, error) {
 	// FS keys.
 	if s.ks.earlyS2C != nil && time.Now().Before(s.earlyUntil) {
 		typ, data, err2 := openRecordPt(body, s.ks.earlyS2C, s.ks.earlyS2CIV, s.earlyRecvSeq, modeSingle)
-		if err2 == nil && typ == recData {
+		if err2 == nil && typ == recData && s.earlyRecvBytes+len(data) <= earlyMaxBytes {
 			s.earlyRecvSeq++
+			s.earlyRecvBytes += len(data)
 			if len(data) > 0 {
 				s.touch()
 			}
@@ -1111,8 +1149,9 @@ func establishSingle(target []byte) (*singleConn, error) {
 		_ = c.Close()
 		return nil, err
 	}
+	defer h.discard()
 	s := &singleConn{conn: c, br: bufio.NewReaderSize(c, 64<<10), ks: h.ks,
-		earlyUntil: time.Now().Add(statusTimeout), rng: randSeed()}
+		earlyUntil: time.Now().Add(3 * time.Second), rng: randSeed()}
 	s.touch()
 	// Hello + early target record in one write (0-RTT dial when ticket valid).
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
@@ -1133,7 +1172,9 @@ func establishSingle(target []byte) (*singleConn, error) {
 		_ = c.Close()
 		return nil, err
 	}
-	s.earlyUntil = time.Now().Add(2 * time.Second)
+	if until := time.Now().Add(2 * time.Second); until.After(s.earlyUntil) {
+		s.earlyUntil = until
+	}
 	if earlyAccepted {
 		// FS proof right after the reply: an empty DATA record under
 		// FS keys, so a download-only session is not held at the
@@ -1474,6 +1515,8 @@ type muxTrunk struct {
 	dead           atomic.Bool
 	killOne        sync.Once
 	lastMeaningful atomic.Int64
+	lastActivity   atomic.Int64 // last non-PING frame either direction
+	lastPing       atomic.Int64
 
 	winMu      sync.Mutex
 	winPending map[uint32]uint64
@@ -1656,6 +1699,9 @@ func (t *muxTrunk) writerLoop() {
 		sealFrame := func(frame []byte) {
 			batch = sealRecord(batch, t.ks.c2s, t.ks.c2sIV, t.sendSeq, modeMux, recData, frame, &t.rng)
 			t.sendSeq++
+			if len(frame) < muxFrameHdr || frame[4] != muxPING {
+				t.lastActivity.Store(time.Now().UnixNano())
+			}
 		}
 		// Control frames, bounded share; leftovers stay queued.
 		for {
@@ -1887,24 +1933,29 @@ func (t *muxTrunk) lastRTT() time.Duration {
 func (t *muxTrunk) keepaliveLoop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	n := 0
 	for range tick.C {
 		if t.dead.Load() {
 			return
 		}
-		n++
-		if n%25 != 0 {
+		// PING only when the trunk has been idle 25s in both
+		// directions, and at most once per 25s while it stays idle.
+		now := time.Now()
+		last := t.lastMeaningful.Load()
+		if a := t.lastActivity.Load(); a > last {
+			last = a
+		}
+		if now.Sub(time.Unix(0, last)) < 25*time.Second ||
+			now.Sub(time.Unix(0, t.lastPing.Load())) < 25*time.Second {
 			continue
 		}
+		t.lastPing.Store(now.UnixNano())
 		var d [8]byte
-		binary.BigEndian.PutUint64(d[:], uint64(time.Now().UnixNano()))
+		binary.BigEndian.PutUint64(d[:], uint64(now.UnixNano()))
 		t.sendControl(muxFrame(0, muxPING, 0, d[:]))
-		if (n/25)%2 == 0 {
-			t.rttMu.Lock()
-			logf(logInfo, "mux trunk RTT last=%v min=%v ema=%v streams=%d queued=%d",
-				t.rttLast, t.rttMin, t.rttEMA, t.streamCount(), t.queued.Load())
-			t.rttMu.Unlock()
-		}
+		t.rttMu.Lock()
+		logf(logInfo, "mux trunk RTT last=%v min=%v ema=%v streams=%d queued=%d",
+			t.rttLast, t.rttMin, t.rttEMA, t.streamCount(), t.queued.Load())
+		t.rttMu.Unlock()
 	}
 }
 
@@ -1995,8 +2046,12 @@ func (t *muxTrunk) readLoop() {
 		}
 		data := frame[muxFrameHdr:]
 		if flags&^1 != 0 || (flags != 0 && ftyp != muxDATA) {
+			if sid == 0 {
+				logf(logWarn, "mux trunk bad flags on sid 0")
+				return
+			}
 			// Bad flags reset the stream, not the trunk.
-			if sid != 0 && t.rstAllowed() {
+			if t.rstAllowed() {
 				t.mu.Lock()
 				s := t.streams[sid]
 				t.mu.Unlock()
@@ -2013,32 +2068,42 @@ func (t *muxTrunk) readLoop() {
 		}
 		switch ftyp {
 		case muxPING:
-			if sid == 0 && len(data) <= 64 {
-				t.sendControl(muxFrame(0, muxPONG, 0, data))
+			if sid != 0 || len(data) != 8 {
+				logf(logWarn, "mux trunk malformed PING")
+				return
 			}
+			t.sendControl(muxFrame(0, muxPONG, 0, data))
 		case muxPONG:
-			if sid == 0 && len(data) == 8 {
-				sent := int64(binary.BigEndian.Uint64(data))
-				rtt := time.Duration(time.Now().UnixNano() - sent)
-				if rtt >= 0 {
-					t.rttMu.Lock()
-					t.rttLast = rtt
-					if t.rttMin == 0 || rtt < t.rttMin {
-						t.rttMin = rtt
-					}
-					if t.rttEMA == 0 {
-						t.rttEMA = rtt
-					} else {
-						t.rttEMA = (t.rttEMA*7 + rtt) / 8
-					}
-					t.rttMu.Unlock()
+			if sid != 0 || len(data) != 8 {
+				logf(logWarn, "mux trunk malformed PONG")
+				return
+			}
+			sent := int64(binary.BigEndian.Uint64(data))
+			rtt := time.Duration(time.Now().UnixNano() - sent)
+			if rtt >= 0 {
+				t.rttMu.Lock()
+				t.rttLast = rtt
+				if t.rttMin == 0 || rtt < t.rttMin {
+					t.rttMin = rtt
 				}
+				if t.rttEMA == 0 {
+					t.rttEMA = rtt
+				} else {
+					t.rttEMA = (t.rttEMA*7 + rtt) / 8
+				}
+				t.rttMu.Unlock()
 			}
 		case muxUDPDG:
-			if sid == 0 {
-				t.deliverDG(data)
+			if sid != 0 {
+				logf(logWarn, "mux trunk UDPDG on nonzero sid")
+				return
 			}
+			t.deliverDG(data)
 		case muxSYNACK, muxSYNFAIL, muxWIN, muxDATA, muxFIN, muxRST:
+			if sid == 0 {
+				logf(logWarn, "mux trunk stream frame on sid 0")
+				return
+			}
 			t.mu.Lock()
 			s := t.streams[sid]
 			t.mu.Unlock()
@@ -2054,10 +2119,11 @@ func (t *muxTrunk) readLoop() {
 					t.killStream(s, true)
 				}
 			case muxSYNFAIL:
-				code := byte(1)
-				if len(data) >= 1 {
-					code = clampStatus(data[0])
+				if len(data) != 1 {
+					logf(logWarn, "mux trunk malformed SYNFAIL")
+					return
 				}
+				code := clampStatus(data[0])
 				t.removeStream(s)
 				s.killLocal(code)
 			case muxWIN:
@@ -2102,7 +2168,11 @@ func (t *muxTrunk) readLoop() {
 				t.killStream(s, false)
 			}
 		default:
-			if sid != 0 && t.rstAllowed() {
+			if sid == 0 {
+				logf(logWarn, "mux trunk unknown frame type %d on sid 0", ftyp)
+				return
+			}
+			if t.rstAllowed() {
 				t.mu.Lock()
 				s := t.streams[sid]
 				t.mu.Unlock()
@@ -2198,6 +2268,7 @@ func createTrunk() (*muxTrunk, error) {
 		_ = c.Close()
 		return nil, err
 	}
+	defer h.discard()
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
 	_ = c.SetWriteDeadline(time.Now().Add(dialTimeout))
 	if _, err := c.Write(out); err != nil {
@@ -2230,6 +2301,7 @@ func createTrunk() (*muxTrunk, error) {
 		rng:        randSeed(),
 	}
 	t.lastMeaningful.Store(time.Now().UnixNano())
+	t.lastActivity.Store(time.Now().UnixNano())
 	go t.writerLoop()
 	go t.readLoop()
 	go t.keepaliveLoop()
@@ -2477,6 +2549,9 @@ type udpSession struct {
 	ctrlSeen    map[byte]uint64 // last accepted control counter per type
 	dgSeq       uint64
 	dgSeen      map[uint64]bool
+	dgMaxSeen   uint64
+	earlyBytes  int
+	earlyDgrams int
 	dgMu        sync.Mutex
 	dgHandler   func([]byte)
 	onDead      func()
@@ -2589,7 +2664,7 @@ func (u *udpSession) seal(typ byte, seq uint64, data []byte, early bool) []byte 
 }
 
 func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early bool, err error) {
-	if len(dg) < udpHdrLen+16+2 || len(dg) > udpMaxTotal {
+	if len(dg) < 64 || len(dg) > udpMaxTotal {
 		return 0, 0, nil, false, errors.New("bad datagram size")
 	}
 	if !bytes.Equal(dg[:16], u.sid) {
@@ -2634,9 +2709,19 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 			return typ, seq, data, false, nil
 		}
 	}
-	// Early acceptance is DATA only.
+	// Early acceptance is DATA only, bounded to 16 KiB of stream
+	// bytes (excluding the 24-byte prefix) and 64 datagrams.
 	if typ == udpData && u.ks.earlyS2C != nil && time.Now().Before(u.earlyUntil) {
 		if data, err = try(u.ks.earlyS2C, u.ks.earlyS2CIV); err == nil {
+			streamBytes := len(data) - udpDataPrefix
+			if streamBytes < 0 {
+				streamBytes = 0
+			}
+			if u.earlyDgrams >= earlyMaxDgrams || u.earlyBytes+streamBytes > earlyMaxBytes {
+				return 0, 0, nil, false, errors.New("early data exceeds receiver cap")
+			}
+			u.earlyDgrams++
+			u.earlyBytes += streamBytes
 			return typ, seq, data, true, nil
 		}
 	}
@@ -2670,11 +2755,16 @@ func (u *udpSession) lossEventLocked() {
 }
 
 func (u *udpSession) processAckLocked(ackNext uint64, sack uint64, rwnd uint32, echoTs uint32) {
-	// rwnd=0 is a real signal (receiver buffer full), not "unknown".
-	u.rwndRemote = rwnd
 	if ackNext > u.nextSeq {
 		ackNext = u.nextSeq
 	}
+	if ackNext < u.ackNextRemote {
+		// Stale ACK (reordered piggyback): its rwnd and SACK describe
+		// an older receiver state and must not move sender state.
+		return
+	}
+	// rwnd=0 is a real signal (receiver buffer full), not "unknown".
+	u.rwndRemote = rwnd
 	if ackNext == u.ackNextRemote && len(u.unacked) > 0 {
 		if _, ok := u.unacked[ackNext]; ok {
 			u.dupAcks++
@@ -2875,6 +2965,26 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		if byte(seq>>56) != typ {
 			return true
 		}
+		// Payload length is validated before the counter is recorded,
+		// so a malformed datagram cannot burn a freshness slot.
+		switch typ {
+		case udpAck:
+			if len(data) != 24 {
+				return true
+			}
+		case udpStatus:
+			if len(data) != 1 {
+				return true
+			}
+		case udpRST:
+			if len(data) > 1 {
+				return true
+			}
+		case udpChall:
+			if len(data) != 16 {
+				return true
+			}
+		}
 		counter := seq & ((1 << 56) - 1)
 		u.mu.Lock()
 		if counter <= u.ctrlSeen[typ] {
@@ -3039,16 +3149,29 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		_, _ = u.conn.Write(dg)
 		u.ctrlWriteMu.Unlock()
 	case udpUDPDG:
-		if u.dgSeen[seq] {
+		if byte(seq>>56) != udpUDPDG {
 			u.mu.Unlock()
 			return true
 		}
-		u.dgSeen[seq] = true
-		if len(u.dgSeen) > 4096 {
-			// Prune old seqs outside the dedup window.
-			for s := range u.dgSeen {
-				if seq > 1024 && s < seq-1024 {
-					delete(u.dgSeen, s)
+		counter := seq & ((1 << 56) - 1)
+		// Dedup window is 1024 counters behind the highest seen;
+		// anything at or below that floor is rejected as ancient.
+		if u.dgMaxSeen > 1024 && counter <= u.dgMaxSeen-1024 {
+			u.mu.Unlock()
+			return true
+		}
+		if u.dgSeen[counter] {
+			u.mu.Unlock()
+			return true
+		}
+		u.dgSeen[counter] = true
+		if counter > u.dgMaxSeen {
+			u.dgMaxSeen = counter
+			if u.dgMaxSeen > 1024 {
+				for s := range u.dgSeen {
+					if s <= u.dgMaxSeen-1024 {
+						delete(u.dgSeen, s)
+					}
 				}
 			}
 		}
@@ -3094,7 +3217,16 @@ func (u *udpSession) sendLoop() {
 			return
 		}
 		// FIN parked behind a hole older than 4*RTO: reset rather
-		// than splice or hang.
+		// than splice or hang. A parked FIN whose expect sequence is
+		// already buffered is behind local backpressure (readQ cap),
+		// not a network hole; that never resets.
+		if !u.recvFIN && u.finSeq > u.expect {
+			if _, buffered := u.pending[u.expect]; buffered {
+				u.finHole = time.Time{}
+			} else if u.finHole.IsZero() {
+				u.finHole = now
+			}
+		}
 		if !u.finHole.IsZero() && !u.recvFIN && now.Sub(u.finHole) > 4*u.rtoLocked() {
 			u.mu.Unlock()
 			u.sendRST(1)
@@ -3136,10 +3268,11 @@ func (u *udpSession) sendLoop() {
 		if int(u.rwndRemote) < window {
 			window = int(u.rwndRemote)
 		}
-		// rwnd=0 is respected; a single persist probe per second
+		rto := u.rtoLocked()
+		// rwnd=0 is respected; a single persist probe per RTO
 		// checks for window reopening when nothing is in flight.
 		persistProbe := window == 0 && inflight == 0 &&
-			now.Sub(u.lastPersist) > time.Second
+			now.Sub(u.lastPersist) > rto
 		var seqs []uint64
 		for seq := range u.unacked {
 			seqs = append(seqs, seq)
@@ -3147,13 +3280,14 @@ func (u *udpSession) sendLoop() {
 		// Insertion sort is fine at these sizes; use simple sort via sortSeqs.
 		sortSeqs(seqs)
 		var toSend []*udpPkt
-		rto := u.rtoLocked()
+		var persistPkt *udpPkt
 		for _, seq := range seqs {
 			p := u.unacked[seq]
 			due := false
 			if u.retxNow[seq] {
+				// The flag is cleared only when the packet is
+				// actually sent; a pacer drop must not consume it.
 				due = true
-				delete(u.retxNow, seq)
 			} else if p.sentAt.IsZero() {
 				if inflight+len(p.data)+udpDataPrefix <= window ||
 					(inflight == 0 && window > 0) || persistProbe {
@@ -3161,11 +3295,11 @@ func (u *udpSession) sendLoop() {
 					inflight += len(p.data) + udpDataPrefix
 					if persistProbe {
 						persistProbe = false
-						u.lastPersist = now
+						persistPkt = p
 					}
 				}
 			} else {
-				backoff := rto << min(p.retries, 3)
+				backoff := rto << min(p.retries, 4)
 				if now.Sub(p.sentAt) > backoff {
 					due = true
 				}
@@ -3174,9 +3308,14 @@ func (u *udpSession) sendLoop() {
 				toSend = append(toSend, p)
 			}
 		}
-		// Tail-loss probe: single unacked packet, probe at 2*SRTT.
-		if len(toSend) == 0 && len(u.unacked) == 1 && oldest != nil && u.srtt > 0 &&
+		// Tail-loss probe: single transmitted unacked packet, probe
+		// at 2*SRTT. Never probes an unsent packet, and never while
+		// rwnd is closed (the persist probe covers that case).
+		var tailProbe *udpPkt
+		if len(toSend) == 0 && len(u.unacked) == 1 && oldest != nil &&
+			!oldest.sentAt.IsZero() && u.rwndRemote > 0 && u.srtt > 0 &&
 			now.Sub(oldest.sentAt) > 2*u.srtt {
+			tailProbe = oldest
 			toSend = append(toSend, oldest)
 		}
 		var dgrams [][]byte
@@ -3199,6 +3338,13 @@ func (u *udpSession) sendLoop() {
 				break
 			}
 			u.tokens -= float64(len(p.sealed))
+			delete(u.retxNow, p.seq)
+			if p == persistPkt {
+				u.lastPersist = now
+			}
+			if p == tailProbe {
+				u.lossEventLocked()
+			}
 			if !p.sentAt.IsZero() {
 				p.retries++
 			}
@@ -3458,6 +3604,7 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 		_ = conn.Close()
 		return nil, err
 	}
+	defer h.discard()
 	sid := make([]byte, 16)
 	if _, err := rand.Read(sid); err != nil {
 		_ = conn.Close()
@@ -3469,10 +3616,10 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 		unacked: map[uint64]*udpPkt{}, pending: map[uint64]*udpPkt{},
 		retxNow: map[uint64]bool{}, dgSeen: map[uint64]bool{},
 		ctrlSeen: map[byte]uint64{},
-		cwnd:     16 << 10, ssthresh: 1 << 20, rwndRemote: 256 << 10,
+		cwnd:     16 << 10, ssthresh: 2 << 20, rwndRemote: 256 << 10,
 		ceiling: udpCeiling(), tokens: 64 << 10, lastPace: time.Now(),
 		statusCh: make(chan byte, 1), wake: make(chan struct{}, 1),
-		earlyUntil: time.Now().Add(statusTimeout),
+		earlyUntil: time.Now().Add(3 * time.Second),
 		lastRecv:   time.Now(), lastSend: time.Now(),
 		rng: randSeed(),
 	}
@@ -3574,7 +3721,9 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	u.flipped = true
-	u.earlyUntil = time.Now().Add(2 * time.Second)
+	if until := time.Now().Add(2 * time.Second); until.After(u.earlyUntil) {
+		u.earlyUntil = until
+	}
 	u.lastRecv = time.Now()
 	// Re-seal unacked early packets under FS keys; sender retransmits
 	// them. First-sent age is kept for the retry budget.
@@ -3817,59 +3966,171 @@ func (a *dgAssoc) run() {
 
 var errDatagramTooLarge = errors.New("datagram too large")
 
-// setupCarrier establishes the ASSOCIATE carrier and wires it to assoc.
-// Returns a teardown func.
-func setupCarrier(assoc *dgAssoc) (func(), error) {
-	if cfg.Transport == "udp" {
+type carrierResult struct {
+	teardown func()
+	send     func([]byte) error
+	note     func([]byte)
+}
+
+type dgSinkFuncs struct {
+	deliver func([]byte)
+	dead    func()
+}
+
+// Pointer receiver: sinks are map keys and must be hashable by identity.
+func (s *dgSinkFuncs) deliverDG(data []byte) { s.deliver(data) }
+func (s *dgSinkFuncs) carrierDead()          { s.dead() }
+
+// carrierRace tracks which ASSOCIATE carrier won an auto race. A
+// loser's death (including its teardown) never tears down the
+// association; a winner that died before being declared still does.
+type carrierRace struct {
+	mu     sync.Mutex
+	winner string
+	dead   map[string]bool
+	assoc  *dgAssoc
+}
+
+func (r *carrierRace) onDead(kind string) func() {
+	return func() {
+		r.mu.Lock()
+		r.dead[kind] = true
+		isWinner := r.winner == kind
+		r.mu.Unlock()
+		if isWinner {
+			r.assoc.carrierDead()
+		}
+	}
+}
+
+func (r *carrierRace) declare(kind string) {
+	r.mu.Lock()
+	r.winner = kind
+	alreadyDead := r.dead[kind]
+	r.mu.Unlock()
+	if alreadyDead {
+		r.assoc.carrierDead()
+	}
+}
+
+// raceCarriers runs both carrier setups concurrently; the first
+// success wins and the loser is torn down when it lands.
+func raceCarriers(assoc *dgAssoc, setup func(kind string, onDead func()) (carrierResult, error)) (carrierResult, error) {
+	race := &carrierRace{dead: map[string]bool{}, assoc: assoc}
+	type res struct {
+		kind string
+		cr   carrierResult
+		err  error
+	}
+	ch := make(chan res, 2)
+	for _, kind := range []string{"tcp", "udp"} {
+		go func(kind string) {
+			cr, err := setup(kind, race.onDead(kind))
+			ch <- res{kind, cr, err}
+		}(kind)
+	}
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		r := <-ch
+		if r.err == nil {
+			race.declare(r.kind)
+			go func() {
+				if loser := <-ch; loser.err == nil && loser.cr.teardown != nil {
+					loser.cr.teardown()
+				}
+			}()
+			return r.cr, nil
+		}
+		if firstErr == nil {
+			firstErr = r.err
+		}
+	}
+	return carrierResult{}, firstErr
+}
+
+// setupCarrierKind establishes one ASSOCIATE carrier ("tcp" honoring
+// the mux setting, or "udp") without wiring its send path into assoc;
+// the caller does that for the winning carrier only.
+func setupCarrierKind(assoc *dgAssoc, kind string, onDead func()) (carrierResult, error) {
+	if kind == "udp" {
 		u, err := establishUDP(modeUDPDgram, nil, nil)
 		if err != nil {
-			return nil, err
+			return carrierResult{}, err
 		}
 		u.setDGHandler(assoc.deliverDG)
-		u.setOnDead(assoc.carrierDead)
-		assoc.setSend(u.sendDG, nil)
-		return func() { _ = u.Close() }, nil
+		u.setOnDead(onDead)
+		return carrierResult{teardown: func() { _ = u.Close() }, send: u.sendDG}, nil
 	}
 	if cfg.Mux == "off" {
 		s, err := establishSingle(nil)
 		if err != nil {
-			return nil, err
+			return carrierResult{}, err
 		}
 		s.setDGHandler(assoc.deliverDG)
-		s.setOnDead(assoc.carrierDead)
+		s.setOnDead(onDead)
 		go func() {
 			buf := make([]byte, 4096)
 			for {
 				if _, err := s.Read(buf); err != nil {
-					assoc.carrierDead()
+					onDead()
 					return
 				}
 			}
 		}()
-		assoc.setSend(func(data []byte) error {
-			if len(data) > singleMaxData {
-				return errDatagramTooLarge
-			}
-			return s.sendRecord(recUDPDG, data)
-		}, nil)
-		return func() { _ = s.Close() }, nil
+		return carrierResult{
+			teardown: func() { _ = s.Close() },
+			send: func(data []byte) error {
+				if len(data) > singleMaxData {
+					return errDatagramTooLarge
+				}
+				return s.sendRecord(recUDPDG, data)
+			},
+		}, nil
 	}
 	t, err := getTrunk()
 	if err != nil {
+		return carrierResult{}, err
+	}
+	sink := &dgSinkFuncs{deliver: assoc.deliverDG, dead: onDead}
+	t.registerDG(sink)
+	return carrierResult{
+		teardown: func() { t.unregisterDG(sink) },
+		send: func(data []byte) error {
+			if len(data) > muxMaxFrame-muxFrameHdr {
+				return errDatagramTooLarge
+			}
+			if t.dead.Load() {
+				return errors.New("trunk dead")
+			}
+			t.sendControl(muxFrame(0, muxUDPDG, 0, data))
+			return nil
+		},
+		note: func(addr []byte) { t.noteDest(sink, addr) },
+	}, nil
+}
+
+// setupCarrier establishes the ASSOCIATE carrier and wires it to assoc.
+// In auto transport the TCP carrier (mux or single) races the UDP
+// carrier, first success wins, loser is torn down. Returns a teardown
+// func.
+func setupCarrier(assoc *dgAssoc) (func(), error) {
+	var cr carrierResult
+	var err error
+	switch cfg.Transport {
+	case "udp":
+		cr, err = setupCarrierKind(assoc, "udp", assoc.carrierDead)
+	case "tcp":
+		cr, err = setupCarrierKind(assoc, "tcp", assoc.carrierDead)
+	default:
+		cr, err = raceCarriers(assoc, func(kind string, onDead func()) (carrierResult, error) {
+			return setupCarrierKind(assoc, kind, onDead)
+		})
+	}
+	if err != nil {
 		return nil, err
 	}
-	t.registerDG(assoc)
-	assoc.setSend(func(data []byte) error {
-		if len(data) > muxMaxFrame-muxFrameHdr {
-			return errDatagramTooLarge
-		}
-		if t.dead.Load() {
-			return errors.New("trunk dead")
-		}
-		t.sendControl(muxFrame(0, muxUDPDG, 0, data))
-		return nil
-	}, func(addr []byte) { t.noteDest(assoc, addr) })
-	return func() { t.unregisterDG(assoc) }, nil
+	assoc.setSend(cr.send, cr.note)
+	return cr.teardown, nil
 }
 
 func handleAssociate(app net.Conn) {
@@ -4168,7 +4429,7 @@ func main() {
 		log.Fatalf("listen %s: %v", cfg.SocksListen, err)
 	}
 	logf(logInfo, "specter-client %s socks %s server %s transport %s mux %s trunks %d",
-		version, cfg.SocksListen, ticketKey(), cfg.Transport, cfg.Mux, cfg.MuxTrunks)
+		version, cfg.SocksListen, net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port)), cfg.Transport, cfg.Mux, cfg.MuxTrunks)
 	sem := make(chan struct{}, 512)
 	backoff := 5 * time.Millisecond
 	for {

@@ -6,8 +6,10 @@ Modes: TCP single-stream, UDP reliable stream, UDP datagram relay
 authenticated in the handshake, never negotiated by the network.
 Config: config.json next to this file (see config.example.json), or
   python3 client.py other.json
-Env overrides: SPECTER_SERVER/PORT/PSK/TRANSPORT/SOCKS_USER/SOCKS_PASS/
-  SPECTER_SOCKS_LISTEN/SPECTER_UDP_MBPS/SPECTER_LOG/SPECTER_STRICT_CONFIG.
+Env overrides: SPECTER_SERVER/PORT/PSK/TRANSPORT/MUX/SOCKS_USER/
+  SPECTER_SOCKS_PASS/SPECTER_SOCKS_LISTEN/SPECTER_UDP_MBPS/SPECTER_LOG/
+  SPECTER_STRICT_CONFIG. Mux defaults to "off" in this client (the shared
+  example config sets "on" for the Go client; set SPECTER_MUX=off here).
 AEAD/X25519: uses `cryptography` if installed, else embedded pure-Python
 fallback (the pure-Python X25519 ladder is not constant-time).
 Not audited crypto.
@@ -34,7 +36,7 @@ import sys
 import threading
 import time
 
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 WIRE_VER = 0x05
 DEFAULT_PORT = 43117
 
@@ -259,16 +261,18 @@ def load_config(argv):
     if c.transport not in ("tcp", "udp", "auto"):
         _fatal('transport must be "tcp", "udp" or "auto".')
 
-    mux = cfg.get("mux", "off")
+    # Python has no mux; default is "off" (unlike the Go client's "on").
+    mux = env.get("SPECTER_MUX") or cfg.get("mux", "off")
     _check_type("mux", mux, str)
     mux = mux.strip().lower()
     if mux not in ("off", "auto", "on"):
         _fatal('mux must be "off", "auto" or "on".')
     if mux == "on":
         _fatal("mux is not supported by the Python client; use mux=off/auto "
-               "or the Go client.")
+               "(SPECTER_MUX=off) or the Go client.")
     if mux == "auto":
         log("warn", "mux=auto: Python client has no mux, using single-stream")
+    c.mux = mux
     c.mux_trunks = cfg.get("mux_trunks", 4)
     _check_type("mux_trunks", c.mux_trunks, int)
     if not 1 <= c.mux_trunks <= 8:
@@ -620,20 +624,27 @@ def bucket_pad_len(total, max_total, rng, full=False):
     return max(0, min(target, max_total, total + MAX_PAD) - total)
 
 
-# Ticket cache: (server, port) -> 24B ticket issued by that server.
+# Ticket cache: (server, port, transport, mode, psk fingerprint) -> 24B
+# ticket. Tickets are MAC'd over mode and PSK fingerprint, so neither a
+# mode switch nor a PSK rotation can resurrect a stale ticket.
 _ticket_lock = threading.Lock()
 _tickets = {}
 
 
-def get_ticket():
+def _ticket_key(transport, mode):
+    fp = hashlib.sha256(CFG.psk).digest()[:8]
+    return (CFG.server, CFG.port, transport, mode, fp)
+
+
+def get_ticket(transport, mode):
     with _ticket_lock:
-        return _tickets.get((CFG.server, CFG.port), b"\x00" * 24)
+        return _tickets.get(_ticket_key(transport, mode), b"\x00" * 24)
 
 
-def put_ticket(ticket):
+def put_ticket(ticket, transport, mode):
     if len(ticket) == 24 and ticket != b"\x00" * 24:
         with _ticket_lock:
-            _tickets[(CFG.server, CFG.port)] = ticket
+            _tickets[_ticket_key(transport, mode)] = ticket
 
 
 # ---------------- server resolution ----------------
@@ -780,7 +791,8 @@ class TCPSession:
         eph_priv = bytearray(os.urandom(32))
         eph_pub = x25519_pub(eph_priv)
         hello_c, tag = build_hello(CFG.psk, TR_TCP, MODE_SINGLE,
-                                   os.urandom(4), nonce, eph_pub, get_ticket())
+                                   os.urandom(4), nonce, eph_pub,
+                                   get_ticket(TR_TCP, MODE_SINGLE))
         early = derive_early(CFG.psk, hello_c, nonce)
         try:
             self.sock = connect_tcp_server(timeout=10)
@@ -794,7 +806,7 @@ class TCPSession:
                                    deadline=time.monotonic() + 15)
             eph_s, ticket, self.early_accepted = verify_reply(
                 CFG.psk, hello_c, b"", rep[:58], rep[58:74])
-            put_ticket(ticket)
+            put_ticket(ticket, TR_TCP, MODE_SINGLE)
             shared = bytearray(x25519_exchange(eph_priv, eph_s))
             try:
                 self.keys = derive_fs(CFG.psk, hello_c, eph_s, b"", shared)
@@ -820,7 +832,11 @@ class TCPSession:
     def wait_status(self, timeout=12):
         deadline = time.monotonic() + timeout
         while self.status is None:
-            typ, data = self.read_record(deadline=deadline)
+            if time.monotonic() >= deadline:
+                raise socket.timeout("STATUS deadline exceeded")
+            # Wire records only: DATA arriving before STATUS is queued
+            # in pending for the relay, and must not be re-read here.
+            typ, data = self.read_record(deadline=deadline, wire_only=True)
             if typ == REC_STATUS:
                 code = data[0] if data else 1
                 self.status = code if 0 <= code <= 6 else 1
@@ -868,8 +884,8 @@ class TCPSession:
             if data:
                 self._touch()
 
-    def read_record(self, deadline=None):
-        if self.pending:
+    def read_record(self, deadline=None, wire_only=False):
+        if self.pending and not wire_only:
             typ, data = self.pending.popleft()
             self.pending_bytes -= len(data)
             return typ, data
@@ -1070,12 +1086,10 @@ class UDPSession:
         self.echo_ts = 0
         self.ack_due_at = None
         self.ack_count = 0
-        self.seen_dgram = set()
-        from collections import deque
-        self.seen_dgram_order = deque()
+        self.seen_dgram = set()  # UDPDG counters inside the dedup window
+        self.max_dgram_counter = 0
         self.last_ctrl_seq = {}  # type -> highest control counter seen
         self.fin_hole_since = None
-        self.overflow = False
         self.last_dup_ack_at = 0.0
         self.last_challenge_at = 0.0
         self.status_requested_at = 0.0
@@ -1096,8 +1110,10 @@ class UDPSession:
         self.rto = 1.0
         self.last_ack_at = time.monotonic()
         self.last_probe_at = 0.0
+        self.last_persist_at = 0.0
         self.last_loss_at = 0.0
         self.dup_acks = 0
+        self.fast_retx_for = 0
         self.last_ack_next = 1
         self.last_echo = None
         self.tokens = 65536.0
@@ -1148,11 +1164,13 @@ class UDPSession:
         eph_pub = x25519_pub(self.eph_priv)
         self.hello_c, self.hello_tag = build_hello(
             CFG.psk, TR_UDP, self.mode, os.urandom(4), self.nonce, eph_pub,
-            get_ticket())
+            get_ticket(TR_UDP, self.mode))
         self.early = derive_early(CFG.psk, self.hello_c, self.nonce)
         self.hello_started = time.monotonic()
         self.sock.settimeout(0.25)
-        threading.Thread(target=self._recv_loop, daemon=True).start()
+        self.recv_thread = threading.Thread(target=self._recv_loop,
+                                            daemon=True)
+        self.recv_thread.start()
         threading.Thread(target=self._send_loop, daemon=True).start()
         self._send_hello()
         return self
@@ -1363,9 +1381,14 @@ class UDPSession:
             window = min(self.cwnd, float(self.peer_rwnd),
                          float(UNACKED_MAX_BYTES))
             room = int(window - inflight)
-            # rwnd=0 is respected for DATA; FIN may still go out so a
-            # half-close is not stuck behind a closed window.
-            if typ == DG_DATA and room <= 0:
+            # rwnd=0 is respected for DATA, except one persist probe
+            # per second when nothing is in flight, so a lost window
+            # reopening cannot stall the stream forever. FIN may still
+            # go out so a half-close is not stuck behind a closed window.
+            persist_probe = (typ == DG_DATA and self.peer_rwnd == 0
+                             and not self.unacked
+                             and now - self.last_persist_at >= 1.0)
+            if typ == DG_DATA and room <= 0 and not persist_probe:
                 return
             if inflight > 0 and room < 256 and typ == DG_DATA:
                 return
@@ -1380,7 +1403,8 @@ class UDPSession:
                     return  # buffered until FS keys arrive
             chunk_len = 0
             if typ == DG_DATA:
-                chunk_len = min(len(self.out_buf), MAX_UDP_STREAM, room)
+                chunk_len = min(len(self.out_buf), MAX_UDP_STREAM,
+                                room if room > 0 else MAX_UDP_STREAM)
                 if early:
                     chunk_len = min(chunk_len,
                                     EARLY_MAX_BYTES - self.early_sent_bytes)
@@ -1398,6 +1422,8 @@ class UDPSession:
             self.unacked[pkt.seq] = pkt
             self.unacked_bytes += len(data) + DATA_PREFIX
             self._transmit_locked(pkt, now, early)
+            if persist_probe:
+                self.last_persist_at = now
             self.cond.notify_all()
 
     def _transmit_locked(self, pkt, now, early=None):
@@ -1508,13 +1534,19 @@ class UDPSession:
                             pkt.retries += 1
                             self._loss_event_locked(now)
                             self._retransmit_locked(pkt, now)
-                    # tail-loss probe (byte-identical)
-                    if (self.unacked and self.srtt
+                    # Tail-loss probe (byte-identical): only with a
+                    # single packet in flight, and it counts as a
+                    # retransmission for the retry budget and as a loss
+                    # event, so probing cannot extend a dead stream.
+                    if (len(self.unacked) == 1 and self.srtt
                             and now - self.last_ack_at > 2 * self.srtt
                             and now - self.last_probe_at > self.srtt):
                         oldest = self.unacked[min(self.unacked)]
-                        if oldest.wire is not None:
+                        if (oldest.wire is not None
+                                and now - oldest.first_sent <= 30):
                             self.last_probe_at = now
+                            oldest.retries += 1
+                            self._loss_event_locked(now)
                             self._retransmit_locked(oldest, now)
                     if self.ack_due_at and now >= self.ack_due_at:
                         self._send_ack_locked()
@@ -1550,7 +1582,12 @@ class UDPSession:
         # Clamp to what has actually been sent: ackNext is the peer's
         # next-expected seq, so it can be at most next_seq.
         ack_next = max(1, min(ack_next, self.next_seq))
-        self.peer_rwnd = max(rwnd, 0)
+        # A stale ACK (ackNext behind what we have already seen) must
+        # not move rwnd or any other sender state: its fields describe
+        # an older receiver state than the one already applied.
+        if ack_next < self.last_ack_next:
+            return
+        self.peer_rwnd = min(max(rwnd, 0), UNACKED_MAX_BYTES)
         acked = 0
         sacked = set()
         for i in range(64):
@@ -1563,7 +1600,6 @@ class UDPSession:
                 acked += len(pkt.data) + DATA_PREFIX
         if acked:
             self.last_ack_at = now
-            self.dup_acks = 0
             if self.cwnd < self.ssthresh:
                 self.cwnd = min(self.cwnd + acked, UNACKED_MAX_BYTES)
             else:
@@ -1571,9 +1607,17 @@ class UDPSession:
                     self.cwnd + float(MAX_UDP_STREAM) * acked / self.cwnd,
                     UNACKED_MAX_BYTES)
             self.cond.notify_all()
-        elif self.unacked and ack_next == self.last_ack_next and ack_next > 1:
+        # Duplicate-ACK counting keys on ackNext alone: SACK progress
+        # above a hole does not reset it, because the hole is exactly
+        # what the duplicate ACKs are reporting.
+        if ack_next > self.last_ack_next:
+            self.dup_acks = 0
+            self.fast_retx_for = 0
+        elif (ack_next == self.last_ack_next and ack_next in self.unacked
+                and (ack_next > 1 or sack)):
             self.dup_acks += 1
-            if self.dup_acks >= 3 and ack_next in self.unacked:
+            if self.dup_acks >= 3 and self.fast_retx_for != ack_next:
+                self.fast_retx_for = ack_next
                 self.dup_acks = 0
                 self._loss_event_locked(now)
                 # Fast retransmit via the send loop (paced, identical).
@@ -1619,7 +1663,8 @@ class UDPSession:
 
     def _deliver_locked(self, seq, typ, data, now):
         """Returns list of (typ, data) to deliver in order. DATA after
-        FIN is never delivered; receiver-queue overflow flags RST."""
+        FIN is never delivered; pending-queue overflow drops the
+        datagram and SACKs what is held, never RSTs the session."""
         out = []
         if self.recv_fin or seq < self.expect or seq in self.pending:
             self._dup_ack_locked(now)
@@ -1628,9 +1673,9 @@ class UDPSession:
             if (len(self.pending) >= PENDING_MAX_PKTS
                     or self.pending_bytes + len(data)
                     > PENDING_MAX_BYTES):
-                # Sender exceeded the advertised window: RST the session
-                # rather than buffering without bound.
-                self.overflow = True
+                # Beyond the pending cap: drop and report the held set
+                # via SACK; the sender retransmits once the hole fills.
+                self._dup_ack_locked(now)
                 return out
             self.pending[seq] = (typ, data)
             self.pending_bytes += len(data)
@@ -1704,7 +1749,7 @@ class UDPSession:
                 # Early target was not acted on; ask the server to dial.
                 self._send_status_request_locked()
             self.cond.notify_all()
-        put_ticket(ticket)
+        put_ticket(ticket, TR_UDP, self.mode)
         self.reply_event.set()
         log("debug", "udp reply early_accepted=%d" % early_acc)
         return True
@@ -1764,12 +1809,15 @@ class UDPSession:
 
     def _handle_datagram(self, dg, addr, now):
         """Process one datagram; returns deliveries for the callbacks.
-        Source validation: the peer is pinned at start; the reply and
-        RETRY are accepted only from the pinned peer and never move it.
-        The peer moves only on a fresh, FS-verified datagram."""
+        Source validation: the peer is pinned at start and never moves.
+        Datagrams from any other address are dropped, fresh FS or not;
+        if the server address changes, the session fails and a new
+        hello is made to the new address instead of migrating."""
         if len(dg) < UDP_MIN_TOTAL or len(dg) > UDP_MAX_TOTAL:
             return []
         if dg[:16] != self.sid:
+            return []
+        if self.peer is not None and addr != self.peer:
             return []
         # Hello reply is sid|ver(0x05)|... and DG_FIN is also 5. A reply
         # is 90B (or 576B padded) with a valid tag; anything else with
@@ -1850,6 +1898,22 @@ class UDPSession:
         if len(pad) > MAX_PAD or any(pad):
             return []
         data = pt[2:2 + dlen]
+        # Payload shape is validated before any freshness counter is
+        # recorded, so a malformed datagram cannot burn a control
+        # sequence number and lock out the legitimate one behind it.
+        if typ in (DG_DATA, DG_FIN):
+            if len(data) < DATA_PREFIX:
+                return []
+            if typ == DG_FIN and len(data) != DATA_PREFIX:
+                return []
+        elif typ == DG_ACK and len(data) != 24:
+            return []
+        elif typ == DG_STATUS and len(data) != 1:
+            return []
+        elif typ == DG_RST and len(data) > 1:
+            return []
+        elif typ == DG_CHALLENGE and len(data) != 16:
+            return []
         if used_early:
             stream_len = max(0, len(data) - DATA_PREFIX)
             if self.early_recv_bytes + stream_len > EARLY_MAX_BYTES:
@@ -1858,29 +1922,24 @@ class UDPSession:
             self.early_recv_dgrams += 1
         deliveries = []
         with self.lock:
-            # Freshness decides both acceptance and peer migration: a
-            # replayed datagram from a new address changes nothing.
             if typ in (DG_DATA, DG_FIN):
                 fresh = (seq >= self.expect and seq not in self.pending
                          and not self.recv_fin)
             elif typ == DG_UDPDG:
-                fresh = seq not in self.seen_dgram
+                # Dedup window of 1024 counters behind the highest
+                # seen; anything older is rejected as ancient, so a
+                # replay cannot re-enter once it leaves the window.
+                counter = seq & ((1 << 56) - 1)
+                fresh = (counter not in self.seen_dgram
+                         and counter + 1024 > self.max_dgram_counter)
             else:
                 fresh = self._ctrl_fresh_locked(typ, seq)
-            if not fresh and addr != self.peer:
-                return []
             if not used_early and self.keys is not None:
                 if not self.early_retired:
                     self.early_retired = True
                     _zeroize(self.early)
-                if fresh and addr != self.peer and typ != DG_CHALLENGE:
-                    self.peer = addr  # fresh FS datagram: peer migrated
             self.last_recv_at = now
             if typ in (DG_DATA, DG_FIN):
-                if len(data) < DATA_PREFIX:
-                    return []
-                if typ == DG_FIN and len(data) != DATA_PREFIX:
-                    return []
                 send_ts, ack_next, sack, rwnd = struct.unpack(
                     ">IQQI", data[:DATA_PREFIX])
                 # Dedup before piggyback ACK: a duplicate's ack fields
@@ -1892,19 +1951,14 @@ class UDPSession:
                         self.last_activity = now
                 deliveries = self._deliver_locked(
                     seq, typ, data[DATA_PREFIX:], now)
-                if self.overflow:
-                    self.overflow = False
-                    self._send_rst_locked()
-                    self.dead.set()
-                    self.on_rst()
             elif typ == DG_ACK:
-                if fresh and len(data) == 24:
+                if fresh:
                     ack_next, sack, rwnd, echo = struct.unpack(
                         ">QQII", data[:24])
                     self._process_ack_locked(ack_next, sack, rwnd,
                                              echo, now)
             elif typ == DG_STATUS:
-                if fresh and len(data) == 1:
+                if fresh:
                     if not self.status_event.is_set():
                         code = data[0]
                         self.status = code if 0 <= code <= 6 else 1
@@ -1912,7 +1966,7 @@ class UDPSession:
                     # FS proof after STATUS as well as after the reply.
                     self._send_ack_locked()
             elif typ == DG_RST:
-                if fresh and len(data) <= 1:
+                if fresh:
                     if not self.status_event.is_set():
                         code = data[0] if data else 1
                         self.status = code if 0 <= code <= 6 else 1
@@ -1921,19 +1975,20 @@ class UDPSession:
                     self.on_rst()
             elif typ == DG_CHALLENGE:
                 # Answered only from the pinned peer, rate-limited.
-                if (fresh and addr == self.peer and len(data) == 16
-                        and now - self.last_challenge_at >= 1.0):
+                if fresh and now - self.last_challenge_at >= 1.0:
                     self.last_challenge_at = now
                     pseq = self._next_ctrl_seq_locked(DG_PATHRESP)
                     self._send_raw(self._seal(DG_PATHRESP, pseq, data),
                                    addr=addr)
             elif typ == DG_UDPDG:
                 if fresh:
-                    self.seen_dgram.add(seq)
-                    self.seen_dgram_order.append(seq)
-                    if len(self.seen_dgram_order) > 4096:
-                        self.seen_dgram.discard(
-                            self.seen_dgram_order.popleft())
+                    counter = seq & ((1 << 56) - 1)
+                    self.seen_dgram.add(counter)
+                    if counter > self.max_dgram_counter:
+                        self.max_dgram_counter = counter
+                        floor = counter - 1024
+                        self.seen_dgram = {
+                            c for c in self.seen_dgram if c > floor}
                     self.last_activity = now
                     deliveries = [(typ, data)]
         return deliveries
@@ -2003,6 +2058,10 @@ class AppWriter:
         self.cond = threading.Condition()
         self.gate = threading.Event()  # opened once SOCKS reply is sent
         self.aborted = threading.Event()
+        self.done = threading.Event()
+        self.eof_queued = False
+        self.put_waiters = 0
+        self.sent_bytes = 0
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -2020,41 +2079,66 @@ class AppWriter:
             return self.queued
 
     def _run(self):
-        self.gate.wait()
-        if self.aborted.is_set():
-            return
-        while True:
-            with self.cond:
-                while not self.q and not self.aborted.is_set():
-                    self.cond.wait(0.5)
-                if self.aborted.is_set():
-                    return
-                item = self.q.popleft()
-                if item is not None:
-                    self.queued -= len(item)
-                self.cond.notify_all()
-            if item is None:
-                try:
-                    self.app.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-                return
-            try:
-                self.app.sendall(item)
-            except OSError:
-                self.abort()
-                return
-
-    def _put(self, item):
-        size = len(item) if item is not None else 0
-        with self.cond:
-            while not self.aborted.is_set() and (
-                    len(self.q) >= APP_QUEUE_MAX_CHUNKS
-                    or self.queued + size > APP_QUEUE_MAX_BYTES):
-                self.cond.wait(0.5)
+        try:
+            self.gate.wait()
             if self.aborted.is_set():
                 return
-            self.q.append(item)
+            while True:
+                with self.cond:
+                    while not self.q and not self.aborted.is_set():
+                        self.cond.wait(0.5)
+                    if self.aborted.is_set():
+                        return
+                    item = self.q.popleft()
+                    if item is not None:
+                        self.queued -= len(item)
+                    elif self.q or self.put_waiters:
+                        # Data is still arriving ahead of the EOF
+                        # marker (a producer blocked on a full queue, or
+                        # a late chunk): keep the marker last.
+                        self.q.append(None)
+                        self.cond.notify_all()
+                        self.cond.wait(0.05)
+                        continue
+                    self.cond.notify_all()
+                if item is None:
+                    try:
+                        self.app.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    return
+                try:
+                    self.app.sendall(item)
+                except OSError:
+                    self.abort()
+                    return
+                with self.cond:
+                    self.sent_bytes += len(item)
+                    self.cond.notify_all()
+        finally:
+            self.done.set()
+            with self.cond:
+                self.cond.notify_all()
+
+    def _put(self, item):
+        size = len(item)
+        with self.cond:
+            while not self.aborted.is_set() and not self.done.is_set() and (
+                    len(self.q) >= APP_QUEUE_MAX_CHUNKS
+                    or self.queued + size > APP_QUEUE_MAX_BYTES):
+                self.put_waiters += 1
+                try:
+                    self.cond.wait(0.5)
+                finally:
+                    self.put_waiters -= 1
+            if self.aborted.is_set() or self.done.is_set():
+                return
+            if self.eof_queued and self.q and self.q[-1] is None:
+                # Keep the EOF marker behind data that was already in
+                # flight when the session ended.
+                self.q.insert(len(self.q) - 1, item)
+            else:
+                self.q.append(item)
             self.queued += size
             self.cond.notify_all()
 
@@ -2062,8 +2146,40 @@ class AppWriter:
         if b:
             self._put(b)
 
+    def finish(self):
+        """Queue EOF behind everything already queued. Never blocks:
+        the marker bypasses the queue caps."""
+        with self.cond:
+            if not self.eof_queued and not self.done.is_set():
+                self.eof_queued = True
+                self.q.append(None)
+                self.cond.notify_all()
+
     def eof(self):
-        self._put(None)
+        self.finish()
+
+    def wait_drained(self, no_progress_timeout=30.0):
+        """Wait until queued bytes reach the app and EOF is sent.
+        Bounded: if the app makes no progress for the timeout, abort
+        and shut the socket down so a blocked sendall cannot hang."""
+        last_sent = -1
+        last_progress = time.monotonic()
+        while self.thread.is_alive():
+            with self.cond:
+                sent = self.sent_bytes
+            now = time.monotonic()
+            if sent != last_sent:
+                last_sent = sent
+                last_progress = now
+            elif now - last_progress > no_progress_timeout:
+                self.abort()
+                try:
+                    self.app.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                break
+            self.thread.join(0.1)
+        self.thread.join(5)
 
 
 def relay_udp_stream(app, sess, writer, reader_started):
@@ -2081,22 +2197,31 @@ def relay_udp_stream(app, sess, writer, reader_started):
             sess.close(send_rst=True)
     if not reader_started:
         threading.Thread(target=reader, daemon=True).start()
-    # wait until session dead and writer drained, or app gone
+    # Wait until the session dies or the app goes away, then drain
+    # whatever is still queued toward the app before EOF: closing the
+    # app socket under a slow reader would truncate the tail.
     while not sess.dead.is_set():
         if not writer.thread.is_alive():
             break
         time.sleep(0.1)
     sess.close()
+    recv_thread = getattr(sess, "recv_thread", None)
+    if recv_thread is not None and recv_thread is not threading.current_thread():
+        # Let an in-flight delivery land in the writer queue first. A
+        # receiver blocked on a full queue is covered by the writer's
+        # EOF-marker ordering, so this join stays bounded.
+        recv_thread.join(5)
+    writer.finish()
+    writer.wait_drained()
 
 
 def make_udp_stream(app, target):
     writer = AppWriter(app)
 
     def on_rst():
-        try:
-            app.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        # Drain queued bytes, then EOF. Shutting the app socket down
+        # here would discard whatever the writer has not sent yet.
+        writer.finish()
     sess = UDPSession(MODE_UDP_STREAM, target, on_data=writer.data,
                       on_eof=writer.eof, on_rst=on_rst)
     sess.app_queued = writer.queued_bytes

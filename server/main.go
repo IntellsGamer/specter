@@ -36,7 +36,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-const version = "4.0.0"
+const version = "4.0.1"
 
 const (
 	wireVer       = 0x05
@@ -472,15 +472,23 @@ type nonceCacheT struct {
 
 var nonceCache = &nonceCacheT{m: map[[32]byte]time.Time{}}
 
-// checkAndRecord records nonce under nonce+identity (PSK fingerprint and
-// client IP), so one client's nonce cannot burn another's. Callers invoke
-// it only after hello authentication has succeeded.
-func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
+func nonceKey(nonce, identity []byte) [32]byte {
 	h := sha256.New()
 	h.Write(nonce)
 	h.Write(identity)
 	var k [32]byte
 	copy(k[:], h.Sum(nil))
+	return k
+}
+
+// checkAndRecord records nonce under nonce+identity (PSK fingerprint and
+// client IP), so one client's nonce cannot burn another's. Callers invoke
+// it only after hello authentication has succeeded. Where the record must
+// precede a later admission check (the TCP reply carries the freshness
+// flag), the caller rolls back with unrecord if admission then fails, so
+// a replayed hello that never proves itself cannot burn the nonce.
+func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
+	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
@@ -502,6 +510,15 @@ func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 	nc.m[k] = exp
 	nc.order = append(nc.order, nonceEntry{k, exp})
 	return true
+}
+
+// unrecord rolls back a checkAndRecord from a session that was then
+// rejected. The stale order entry is harmless: expiry only deletes a map
+// entry whose expiry has passed, so a later re-record survives it.
+func (nc *nonceCacheT) unrecord(nonce, identity []byte) {
+	nc.mu.Lock()
+	delete(nc.m, nonceKey(nonce, identity))
+	nc.mu.Unlock()
 }
 
 // ---- address encoding ----
@@ -644,7 +661,10 @@ func classifyDialErr(err error) byte {
 	if errors.Is(err, syscall.ECONNREFUSED) {
 		return statusRefused
 	}
-	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
+	if errors.Is(err, syscall.ENETUNREACH) {
+		return statusNetUnreach
+	}
+	if errors.Is(err, syscall.EHOSTUNREACH) {
 		return statusHostUnreach
 	}
 	var de *net.DNSError
@@ -732,8 +752,11 @@ func resolveHost(host string) ([]netip.Addr, error) {
 		}
 	}
 	sort.SliceStable(ips, func(i, j int) bool { return ips[i].Is4() && !ips[j].Is4() })
-	if len(ips) > 4 {
-		ips = ips[:4]
+	// Bound the cached list, but do not truncate to the dial set here:
+	// address policy filtering happens first, in the caller, so blocked
+	// addresses cannot crowd allowed ones out of the dial set.
+	if len(ips) > 64 {
+		ips = ips[:64]
 	}
 
 	dnsMu.Lock()
@@ -824,6 +847,9 @@ func dialTarget(kind string, clientIP netip.Addr, host string, port int) (net.Co
 		statInc("dial_blocked")
 		logRL("dialblocked-debug", logDebug, 10*time.Second, "dial blocked kind=%s target=%s:%d", kind, host, port)
 		return nil, errBlocked
+	}
+	if len(filtered) > 4 {
+		filtered = filtered[:4]
 	}
 	conn, err := dialRace(filtered, port)
 	dur := time.Since(start)
@@ -933,9 +959,10 @@ func hkdfExpand(prk []byte, label string, n int) []byte {
 }
 
 type dirKeys struct {
-	aead cipher.AEAD
-	iv   [12]byte
-	raw  []byte
+	aead    cipher.AEAD
+	iv      [12]byte
+	raw     []byte
+	retired *atomic.Bool
 }
 
 func makeDirKeys(key, iv []byte) dirKeys {
@@ -943,17 +970,18 @@ func makeDirKeys(key, iv []byte) dirKeys {
 	if err != nil {
 		panic(err)
 	}
-	var d dirKeys
-	d.aead = a
+	d := dirKeys{aead: a, raw: append([]byte{}, key...), retired: &atomic.Bool{}}
 	copy(d.iv[:], iv)
-	d.raw = append([]byte{}, key...)
 	return d
 }
 
+// zeroize retires the key. It must be safe against concurrent seal/open
+// users (session teardown races pumps), so it never nils the AEAD or
+// clears the IV under them; users check retired and stop. The raw key
+// copy is wiped; the AEAD's internal schedule cannot be.
 func (d *dirKeys) zeroize() {
+	d.retired.Store(true)
 	clear(d.raw)
-	clear(d.iv[:])
-	d.aead = nil
 }
 
 type sessionKeys struct {
@@ -1050,7 +1078,7 @@ func sealWith(sk *sessionKeys, d *dirKeys, dir, typ byte, seq uint64, pt []byte)
 }
 
 func openWith(sk *sessionKeys, d *dirKeys, dir, typ byte, seq uint64, ct []byte) ([]byte, error) {
-	if d.aead == nil {
+	if d.retired.Load() {
 		return nil, errors.New("key retired")
 	}
 	return d.aead.Open(nil, nonceFor(d, seq), ct, sk.ad(dir, typ, seq))
@@ -1118,6 +1146,10 @@ func makeTicket(psk []byte, clientIP netip.Addr, mode byte) []byte {
 
 func validTicket(ticket, psk []byte, clientIP netip.Addr, mode byte) bool {
 	if len(ticket) != 24 {
+		return false
+	}
+	// Reserved bytes must be zero.
+	if ticket[20] != 0 || ticket[21] != 0 || ticket[22] != 0 || ticket[23] != 0 {
 		return false
 	}
 	issued := int64(binary.BigEndian.Uint32(ticket[0:4]))
@@ -1281,7 +1313,7 @@ func newRecordWriter(sk *sessionKeys, keys *dirKeys, maxData int) *recordWriter 
 
 // appendRecord seals one record onto dst.
 func (w *recordWriter) appendRecord(dst []byte, typ byte, data []byte) []byte {
-	if w.keys.aead == nil || len(data) > w.maxData {
+	if w.keys.retired.Load() || len(data) > w.maxData {
 		statInc("record_oversize_drop")
 		return dst
 	}
@@ -1320,7 +1352,7 @@ var errBadRecord = errors.New("bad record")
 
 // read returns type and data (valid until next read).
 func (r *recordReader) read() (byte, []byte, error) {
-	if r.keys.aead == nil {
+	if r.keys.retired.Load() {
 		return 0, nil, errBadRecord
 	}
 	var hdr [2]byte
@@ -1420,8 +1452,9 @@ type natTable struct {
 	send       func(addrEncoded, payload []byte) bool
 	clientIP   netip.Addr
 	maxPayload int
-	inBucket   *tokenBucket
-	outBucket  *tokenBucket
+	// One bucket shared by both directions: the association ceiling
+	// applies to in+out combined, not per direction.
+	bucket *tokenBucket
 }
 
 func newNATTable(clientIP netip.Addr, maxPayload int, send func([]byte, []byte) bool) *natTable {
@@ -1433,12 +1466,10 @@ func newNATTable(clientIP netip.Addr, maxPayload int, send func([]byte, []byte) 
 	if burst < 8192 {
 		burst = 8192
 	}
-	mk := func() *tokenBucket {
-		return &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst}
-	}
 	return &natTable{
 		dests: map[string]*natDest{}, send: send, clientIP: clientIP,
-		maxPayload: maxPayload, inBucket: mk(), outBucket: mk(),
+		maxPayload: maxPayload,
+		bucket:     &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst},
 	}
 }
 
@@ -1452,7 +1483,7 @@ func (nt *natTable) handle(data []byte) {
 		statInc("assoc_oversize_drop")
 		return
 	}
-	if !nt.inBucket.tryTake(len(payload)) {
+	if !nt.bucket.tryTake(len(payload)) {
 		statInc("assoc_pacing_drop")
 		return
 	}
@@ -1606,7 +1637,7 @@ func (nt *natTable) pumpDest(key string, d *natDest) {
 			statInc("assoc_oversize_drop")
 			continue
 		}
-		if !nt.outBucket.tryTake(len(payload)) {
+		if !nt.bucket.tryTake(len(payload)) {
 			statInc("assoc_pacing_drop")
 			continue
 		}
@@ -2263,12 +2294,14 @@ const (
 )
 
 type muxTrunk struct {
-	conn     net.Conn
-	br       *bufio.Reader
-	sk       *sessionKeys
-	writer   *muxWriter
-	clientIP netip.Addr
-	nat      *natTable
+	conn         net.Conn
+	br           *bufio.Reader
+	sk           *sessionKeys
+	writer       *muxWriter
+	clientIP     netip.Addr
+	helloTime    time.Time
+	releaseNonce func()
+	nat          *natTable
 
 	mu          sync.Mutex
 	streams     map[uint32]*muxStream
@@ -2670,17 +2703,31 @@ func (t *muxTrunk) lookup(sid uint32) (*muxStream, *muxPending) {
 func (t *muxTrunk) run() {
 	go t.writer.run()
 	rr := newRecordReader(t.br, t.sk, &t.sk.c2s, muxRecordMaxData)
-	// First meaningful record is due within the handshake window; empty
-	// DATA frames do not refresh the idle deadline.
-	deadline := time.Now().Add(handshakeTimeout)
+	// FS proof: the first FS record is due within 5s of the hello.
+	// After that, empty DATA frames do not refresh the idle deadline.
+	deadline := t.helloTime.Add(5 * time.Second)
+	if t.helloTime.IsZero() {
+		deadline = time.Now().Add(5 * time.Second)
+	}
+	fsProven := false
 	emptyWinStart := time.Now()
 	emptyCount := 0
 	for {
 		t.conn.SetReadDeadline(deadline)
 		typ, data, err := rr.read()
 		if err != nil {
+			if !fsProven {
+				statInc("tcp_no_fs_proof")
+				if t.releaseNonce != nil {
+					t.releaseNonce()
+				}
+			}
 			t.kill()
 			return
+		}
+		if !fsProven {
+			fsProven = true
+			deadline = time.Now().Add(idleTimeout)
 		}
 		if typ != recData || len(data) < 8 {
 			t.kill()
@@ -2984,8 +3031,9 @@ func (s *singleSession) targetPump() {
 	}
 }
 
-func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool) {
+func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool, helloTime time.Time, releaseNonce func()) {
 	if !reserveCounter(&globalStreams, globalStreamCap) {
+		releaseNonce()
 		c.Close()
 		return
 	}
@@ -3001,11 +3049,19 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 	s.touch()
 	defer s.closeAll()
 
-	// Early record (hello key, seq 0) always sent by the client.
-	c.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	// Early record (hello key, seq 0) always sent by the client. The
+	// early record alone is not FS proof: the first FS record is due
+	// within 5s of the hello.
+	fsDeadline := helloTime.Add(5 * time.Second)
+	if helloTime.IsZero() {
+		fsDeadline = time.Now().Add(5 * time.Second)
+	}
+	c.SetReadDeadline(fsDeadline)
 	earlyReader := newRecordReader(br, sk, &sk.hello, 16384)
 	typ, earlyData, err := earlyReader.read()
 	if err != nil || typ != recData {
+		// No valid early record: the hello alone must not burn the nonce.
+		releaseNonce()
 		statInc("tcp_hs_reject")
 		return
 	}
@@ -3014,26 +3070,39 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 	sk.earlyS2C.zeroize()
 	sk.hello.zeroize()
 	var targetData []byte
+	fsReader := newRecordReader(br, sk, &sk.c2s, 16384)
 	if earlyAccepted {
 		targetData = append([]byte{}, earlyData...)
-	} else {
-		// Wait for the FS target record.
-		fsReader := newRecordReader(br, sk, &sk.c2s, 16384)
+		// Read the FS proof record now, before dialing, so a slow dial
+		// cannot make a prompt proof look late. It is processed by the
+		// relay loop after STATUS.
 		typ, data, err := fsReader.read()
-		if err != nil || typ != recData {
-			statInc("tcp_hs_reject")
+		if err != nil {
+			// A replayed early record without FS proof burns nothing.
+			releaseNonce()
+			statInc("tcp_no_fs_proof")
 			return
 		}
-		targetData = append([]byte{}, data...)
-		// Continue with this reader (counter advanced).
-		s.runRelay(fsReader, targetData)
+		s.runRelay(fsReader, targetData, &pendingRecord{typ: typ, data: append([]byte{}, data...)})
 		return
 	}
-	fsReader := newRecordReader(br, sk, &sk.c2s, 16384)
-	s.runRelay(fsReader, targetData)
+	// Wait for the FS target record; it is also the FS proof.
+	typ, data, err := fsReader.read()
+	if err != nil || typ != recData {
+		statInc("tcp_no_fs_proof")
+		return
+	}
+	targetData = append([]byte{}, data...)
+	// Continue with this reader (counter advanced).
+	s.runRelay(fsReader, targetData, nil)
 }
 
-func (s *singleSession) runRelay(rr *recordReader, targetData []byte) {
+type pendingRecord struct {
+	typ  byte
+	data []byte
+}
+
+func (s *singleSession) runRelay(rr *recordReader, targetData []byte, first *pendingRecord) {
 	if len(targetData) > 0 {
 		host, port, consumed, ok := parseAddr(targetData)
 		if !ok || consumed != len(targetData) || port < 1 || port > 65535 {
@@ -3063,8 +3132,15 @@ func (s *singleSession) runRelay(rr *recordReader, targetData []byte) {
 	}
 	deadline := time.Now().Add(idleTimeout)
 	for {
-		s.conn.SetReadDeadline(deadline)
-		typ, data, err := rr.read()
+		var typ byte
+		var data []byte
+		var err error
+		if first != nil {
+			typ, data, first = first.typ, first.data, nil
+		} else {
+			s.conn.SetReadDeadline(deadline)
+			typ, data, err = rr.read()
+		}
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() &&
@@ -3169,17 +3245,28 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	// succeed. TCP itself proves return routability, so a fresh nonce is
 	// sufficient for early dial in single mode; a replayed nonce gets an
 	// FS session with no early dial, and the client resends the target
-	// under FS keys. Mux has no early data and does not burn the nonce.
-	earlyAccepted := false
-	if hi.helloC[2] == modeSingle {
-		identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
-		earlyAccepted = nonceCache.checkAndRecord(hi.nonce, identity)
+	// under FS keys. Mux has no early data; its earlyAccepted flag
+	// reports nonce freshness the same way.
+	identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
+	earlyAccepted := nonceCache.checkAndRecord(hi.nonce, identity)
+	// The reply below must carry the freshness flag, so the record
+	// precedes early-record AEAD verification and FS proof. If either
+	// fails, releaseNonce rolls the record back (once, and only if this
+	// session recorded it) so a captured hello cannot burn the nonce.
+	released := false
+	releaseNonce := func() {
+		if earlyAccepted && !released {
+			released = true
+			nonceCache.unrecord(hi.nonce, identity)
+		}
 	}
+	helloTime := time.Now()
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, nil, shared)
 	clear(shared)
 	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted)
 	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	if _, err := c.Write(reply); err != nil {
+		releaseNonce()
 		sk.c2s.zeroize()
 		sk.s2c.zeroize()
 		sk.earlyC2S.zeroize()
@@ -3191,10 +3278,11 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	statInc("tcp_hs_ok")
 	if hi.helloC[2] == modeMux {
 		trunk := &muxTrunk{
-			conn: c, br: br, sk: sk, clientIP: clientIP,
-			streams: map[uint32]*muxStream{},
-			pending: map[uint32]*muxPending{},
-			dead:    make(chan struct{}),
+			conn: c, br: br, sk: sk, clientIP: clientIP, helloTime: helloTime,
+			releaseNonce: releaseNonce,
+			streams:      map[uint32]*muxStream{},
+			pending:      map[uint32]*muxPending{},
+			dead:         make(chan struct{}),
 		}
 		trunk.writer = &muxWriter{
 			trunk: trunk, winPending: map[uint32]uint32{},
@@ -3213,7 +3301,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		trunk.run()
 		return
 	}
-	handleSingle(c, br, sk, clientIP, earlyAccepted)
+	handleSingle(c, br, sk, clientIP, earlyAccepted, helloTime, releaseNonce)
 }
 
 // ---- UDP ----
@@ -3290,8 +3378,11 @@ type udpSession struct {
 	sk       *sessionKeys
 	mode     byte
 	clientIP netip.Addr
-	peer     *net.UDPAddr
-	conn     *net.UDPConn
+	// countedIP is the address charged in the per-IP session count;
+	// migration moves the charge so close decrements the right entry.
+	countedIP netip.Addr
+	peer      *net.UDPAddr
+	conn      *net.UDPConn
 
 	helloNonce []byte
 	ephC       []byte
@@ -3351,6 +3442,8 @@ type udpSession struct {
 	pacerLast     time.Time
 	fastRetxSeq   uint64
 	fastRetxAt    time.Time
+	persistProbe  bool
+	lastPersist   time.Time
 	lastCtrlSeq   map[byte]uint64
 	dupAckLast    time.Time
 	statusRepLast time.Time
@@ -3364,7 +3457,10 @@ type udpSession struct {
 	recvFIN      bool
 	finArrivedAt time.Time
 	deliverQueue []deliverItem
-	deliverBytes int
+	// deliverBytes counts queued bytes plus bytes handed to the target
+	// writer channel but not yet written; the writer goroutine
+	// decrements it, hence atomic.
+	deliverBytes atomic.Int64
 	ackCount     int
 	ackDeadline  time.Time
 	lastEchoTs   uint32
@@ -3416,7 +3512,7 @@ func (s *udpSession) sendControl(wire []byte, addr *net.UDPAddr) bool {
 
 // sealDatagram builds a full datagram. ptData is the inner data (after dlen).
 func (s *udpSession) sealDatagram(keys *dirKeys, typ byte, seq uint64, ptData []byte) []byte {
-	if keys.aead == nil {
+	if keys.retired.Load() {
 		return nil
 	}
 	total := 25 + 16 + 2 + len(ptData)
@@ -3448,7 +3544,7 @@ func (s *udpSession) ackFields() (ackNext, sack uint64, rwnd uint32) {
 			sack |= 1 << i
 		}
 	}
-	used := s.pendingBytes + s.deliverBytes
+	used := s.pendingBytes + int(s.deliverBytes.Load())
 	if used < 512<<10 {
 		rwnd = uint32((512 << 10) - used)
 	}
@@ -3572,7 +3668,9 @@ func (s *udpSession) targetWritePump() {
 		case item := <-s.targetWriter:
 			if len(item.data) > 0 {
 				s.target.SetWriteDeadline(time.Now().Add(30 * time.Second))
-				if _, err := s.target.Write(item.data); err != nil {
+				_, err := s.target.Write(item.data)
+				s.deliverBytes.Add(-int64(len(item.data)))
+				if err != nil {
 					// RST is allocated and sent by the actor goroutine.
 					select {
 					case s.rstCh <- statusGeneral:
@@ -3630,13 +3728,16 @@ const udpDeliverCap = 2 << 20
 // capped; overflow RSTs the session rather than growing without bound
 // or dropping bytes mid-stream.
 func (s *udpSession) deliver(data []byte, fin bool) {
-	if s.deliverBytes+len(data) > udpDeliverCap || len(s.deliverQueue) >= queueChunkCap {
+	if int(s.deliverBytes.Load())+len(data) > udpDeliverCap || len(s.deliverQueue) >= queueChunkCap {
 		statInc("udp_deliver_overflow")
 		s.sendRST(statusGeneral)
 		s.close()
 		return
 	}
 	item := deliverItem{data: data, fin: fin}
+	// Counted from enqueue until the writer has written it, whether it
+	// waits in the queue or in the writer channel.
+	s.deliverBytes.Add(int64(len(data)))
 	if s.targetWriter != nil && len(s.deliverQueue) == 0 {
 		select {
 		case s.targetWriter <- item:
@@ -3645,7 +3746,6 @@ func (s *udpSession) deliver(data []byte, fin bool) {
 		}
 	}
 	s.deliverQueue = append(s.deliverQueue, item)
-	s.deliverBytes += len(data)
 }
 
 // onDataSeq handles an in-order-or-parked DATA/FIN seq. Returns true if an
@@ -3667,6 +3767,7 @@ func (s *udpSession) onDataSeq(seq uint64, data []byte, fin bool) bool {
 		if fin {
 			s.recvFIN = true
 			s.recvFINSeq = seq
+			s.finArrivedAt = time.Time{}
 			s.deliver(nil, true)
 			// Anything parked beyond the FIN is discarded.
 			for pseq, chunk := range s.pending {
@@ -3697,6 +3798,7 @@ func (s *udpSession) onDataSeq(seq uint64, data []byte, fin bool) bool {
 				delete(s.pendingFIN, s.expect)
 				s.recvFIN = true
 				s.recvFINSeq = s.expect
+				s.finArrivedAt = time.Time{}
 				s.expect++
 				s.deliver(nil, true)
 				continue
@@ -3736,6 +3838,9 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	}
 	if ackNext < s.lastAckNext {
 		return // stale ACK must not move rwnd or sender state
+	}
+	if rwnd > 2<<20 {
+		rwnd = 2 << 20
 	}
 	s.peerRwnd = rwnd
 	now := time.Now()
@@ -3807,13 +3912,14 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 			}
 		}
 		if (s.dupAcks >= 3 || later >= 3) && hole >= 1 {
-			if pkt, ok := s.unacked[hole]; ok && now.Sub(pkt.sentAt) > s.rto/2 &&
+			if pkt, ok := s.unacked[hole]; ok &&
 				!(s.fastRetxSeq == hole && now.Sub(s.fastRetxAt) < s.rto) {
-				s.fastRetxSeq = hole
-				s.fastRetxAt = now
-				s.retransmit(pkt)
-				s.onLoss(false)
-				s.dupAcks = 0
+				if s.retransmit(pkt) {
+					s.fastRetxSeq = hole
+					s.fastRetxAt = now
+					s.onLoss(false)
+					s.dupAcks = 0
+				}
 			}
 		}
 	}
@@ -3835,16 +3941,62 @@ func (s *udpSession) onLoss(rtoLoss bool) {
 	}
 }
 
-func (s *udpSession) retransmit(pkt *udpPkt) {
+// paddedWireLen is the on-wire length sealDatagram produces for an
+// inner data length, including bucket padding. Pacing budgets this,
+// not the unpadded length.
+func paddedWireLen(ptDataLen int) int {
+	total := 25 + 16 + 2 + ptDataLen
+	pad := 0
+	if total < udpMaxDatagram {
+		pad = (64 - total%64) % 64
+	}
+	if total+pad > udpMaxDatagram {
+		pad = udpMaxDatagram - total
+	}
+	return total + pad
+}
+
+// pacerTake refills the per-session pacer and deducts n wire bytes if
+// available.
+func (s *udpSession) pacerTake(n int) bool {
+	now := time.Now()
+	rate := s.pacerRate()
+	burst := rate * 0.010
+	if burst > 64<<10 {
+		burst = 64 << 10
+	}
+	if burst < udpMaxDatagram {
+		burst = udpMaxDatagram
+	}
+	s.pacerTokens += now.Sub(s.pacerLast).Seconds() * rate
+	if s.pacerTokens > burst {
+		s.pacerTokens = burst
+	}
+	s.pacerLast = now
+	if s.pacerTokens < float64(n) {
+		return false
+	}
+	s.pacerTokens -= float64(n)
+	return true
+}
+
+// retransmit resends one unacked packet through the per-session pacer
+// and the global bucket. It reports whether the packet went out; on a
+// pacing drop sentAt/retries are untouched so the timer retries it.
+func (s *udpSession) retransmit(pkt *udpPkt) bool {
+	if !s.pacerTake(len(pkt.wire)) {
+		return false
+	}
 	if !udpGlobalBucket.tryTake(len(pkt.wire)) {
-		return
+		return false
 	}
 	if !s.sendRaw(pkt.wire, s.peer) {
-		return
+		return false
 	}
 	pkt.sentAt = time.Now()
 	pkt.retries++
 	statInc("udp_retransmit")
+	return true
 }
 
 func (s *udpSession) pacerRate() float64 {
@@ -3860,22 +4012,8 @@ func (s *udpSession) pacerRate() float64 {
 
 func (s *udpSession) trySend() {
 	now := time.Now()
-	rate := s.pacerRate()
-	burst := rate * 0.010
-	if burst > 64<<10 {
-		burst = 64 << 10
-	}
-	if burst < udpMaxDatagram {
-		burst = udpMaxDatagram
-	}
-	s.pacerTokens += now.Sub(s.pacerLast).Seconds() * rate
-	if s.pacerTokens > burst {
-		s.pacerTokens = burst
-	}
-	s.pacerLast = now
-
 	for len(s.sendBuf) > 0 || (s.finQueued && !s.finSent) {
-		if len(s.unacked) >= 1024 {
+		if len(s.unacked) >= 1024 || s.inflight >= 2<<20 {
 			return
 		}
 		chunkLen := len(s.sendBuf)
@@ -3885,21 +4023,27 @@ func (s *udpSession) trySend() {
 		} else if chunkLen > udpDataMax {
 			chunkLen = udpDataMax
 		}
-		// The advertised rwnd is a hard cap, including rwnd=0.
-		window := int(s.cwnd)
-		if int(s.peerRwnd) < window {
-			window = int(s.peerRwnd)
+		if chunkLen > (2<<20)-s.inflight {
+			chunkLen = (2 << 20) - s.inflight
 		}
-		if chunkLen > 0 && s.inflight >= window {
-			return
+		// The advertised rwnd is a hard cap, including rwnd=0; the
+		// only exception is a 1-byte persist probe armed by tick.
+		probe := s.persistProbe && s.peerRwnd == 0 && chunkLen > 0 && s.inflight == 0
+		if probe {
+			chunkLen = 1
+		} else {
+			window := int(s.cwnd)
+			if int(s.peerRwnd) < window {
+				window = int(s.peerRwnd)
+			}
+			if chunkLen > 0 && s.inflight >= window {
+				return
+			}
+			if chunkLen > window-s.inflight && window > s.inflight {
+				chunkLen = window - s.inflight
+			}
 		}
-		if chunkLen > window-s.inflight && window > s.inflight {
-			chunkLen = window - s.inflight
-		}
-		wireLen := 25 + 16 + 2 + 24 + chunkLen
-		if s.pacerTokens < float64(wireLen) {
-			return
-		}
+		wireLen := paddedWireLen(24 + chunkLen)
 		if !s.validated && s.bytesSent.Load()+int64(wireLen) > 3*s.bytesRecv.Load() {
 			return // amplification cap; queued until validated
 		}
@@ -3916,7 +4060,12 @@ func (s *udpSession) trySend() {
 		if !udpGlobalBucket.tryTake(wireLen) {
 			return
 		}
-		s.pacerTokens -= float64(wireLen)
+		if !s.pacerTake(wireLen) {
+			return
+		}
+		if probe {
+			s.persistProbe = false
+		}
 		data := append([]byte{}, s.sendBuf[:chunkLen]...)
 		s.sendBuf = s.sendBuf[chunkLen:]
 		ptData := append(s.dataPrefix(), data...)
@@ -3969,10 +4118,12 @@ func (s *udpSession) proveFS() {
 		}
 		pkt.wire = s.sealDatagram(&s.sk.s2c, typ, pkt.seq, ptData)
 		pkt.early = false
-		pkt.sentAt = time.Now()
-		pkt.retries++
-		if udpGlobalBucket.tryTake(len(pkt.wire)) {
-			s.sendRaw(pkt.wire, s.peer)
+		// Through the pacer and global bucket like any retransmit; on
+		// a pacing drop the packet stays due and the timer resends it.
+		if s.pacerTake(len(pkt.wire)) && udpGlobalBucket.tryTake(len(pkt.wire)) &&
+			s.sendRaw(pkt.wire, s.peer) {
+			pkt.sentAt = time.Now()
+			pkt.retries++
 		}
 	}
 	statInc("udp_fs_proven")
@@ -3984,7 +4135,7 @@ func (s *udpSession) openDatagram(typ byte, seq uint64, ct []byte) ([]byte, bool
 	if pt, err := openWith(s.sk, &s.sk.c2s, 0, typ, seq, ct); err == nil {
 		return pt, false, true
 	}
-	if !s.fsProven && s.sk.earlyC2S.aead != nil {
+	if !s.fsProven && !s.sk.earlyC2S.retired.Load() {
 		if pt, err := openWith(s.sk, &s.sk.earlyC2S, 0, typ, seq, ct); err == nil {
 			return pt, true, true
 		}
@@ -4023,7 +4174,7 @@ func (s *udpSession) ctrlFresh(typ byte, counter uint64, record bool) bool {
 
 func (s *udpSession) handleDatagram(ev udpEvent) {
 	pkt := ev.pkt
-	if len(pkt) < 25+16+2 || len(pkt) > udpMaxDatagram {
+	if len(pkt) < 64 || len(pkt) > udpMaxDatagram {
 		return
 	}
 	if !bytes.Equal(pkt[:16], s.sid) {
@@ -4049,28 +4200,49 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		return
 	}
 	// Activity and amplification credit count authenticated bytes only.
+	// FS proof is deferred until ACK fields in this datagram have been
+	// processed, so the FS resend does not duplicate covered packets.
+	fsDatagram := !early
 	if early {
 		// Early acceptance is DATA-only, only when the hello was
-		// accepted for early delivery, within byte/datagram/time bounds.
+		// accepted for early delivery, within byte/datagram/time
+		// bounds. Byte accounting counts stream bytes, excluding the
+		// 24-byte acknowledgement prefix.
 		if typ != udpDATA || !s.earlyAccept || time.Since(s.helloTime) > 3*time.Second ||
-			s.earlyDgramsIn >= earlyMaxDgrams || s.earlyBytesIn+len(data) > earlyMaxBytes {
+			len(data) < 24 ||
+			s.earlyDgramsIn >= earlyMaxDgrams || s.earlyBytesIn+len(data)-24 > earlyMaxBytes {
 			statInc("udp_early_drop")
 			return
 		}
 		s.earlyDgramsIn++
-		s.earlyBytesIn += len(data)
-	} else {
-		s.proveFS()
+		s.earlyBytesIn += len(data) - 24
 	}
 	s.lastSeen = time.Now()
 	s.lastActivity.Store(time.Now().UnixNano())
 	s.bytesRecv.Add(int64(len(pkt)))
 
 	// Control datagrams carry (type<<56)|counter seqs and must be
-	// strictly fresh per type; replays are dropped.
+	// strictly fresh per type; replays are dropped. Payload length is
+	// validated before freshness is recorded, so a malformed datagram
+	// cannot burn a counter.
 	switch typ {
 	case udpACK, udpSTATUS, udpRST, udpCHALLENGE, udpPATHRESP:
 		if seq>>56 != uint64(typ) {
+			statInc("udp_bad_datagram")
+			return
+		}
+		validLen := false
+		switch typ {
+		case udpACK:
+			validLen = len(data) == 24
+		case udpSTATUS:
+			validLen = len(data) == 1 && data[0] == 0
+		case udpRST:
+			validLen = len(data) <= 1
+		case udpCHALLENGE, udpPATHRESP:
+			validLen = len(data) == 16
+		}
+		if !validLen {
 			statInc("udp_bad_datagram")
 			return
 		}
@@ -4084,15 +4256,24 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 	switch typ {
 	case udpDATA, udpFIN:
 		if s.mode != modeUDPStream {
+			if fsDatagram {
+				s.proveFS()
+			}
 			return
 		}
 		if len(data) < 24 || (typ == udpFIN && len(data) != 24) {
+			if fsDatagram {
+				s.proveFS()
+			}
 			return
 		}
 		// Dedup before processing the piggyback ACK, so a replayed
 		// datagram cannot move sender state. Duplicate ACK replies
 		// are rate-limited.
 		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] {
+			if fsDatagram {
+				s.proveFS()
+			}
 			if time.Since(s.dupAckLast) >= 10*time.Millisecond {
 				s.dupAckLast = time.Now()
 				s.sendACK()
@@ -4103,8 +4284,14 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		ackNext := binary.BigEndian.Uint64(data[4:12])
 		sack := binary.BigEndian.Uint64(data[12:20])
 		rwnd := binary.BigEndian.Uint32(data[20:24])
-		s.lastEchoTs = sendTs
-		s.onAck(ackNext, sack, rwnd, 0)
+		if !early {
+			// Piggyback fields of early DATA are ignored.
+			s.lastEchoTs = sendTs
+			s.onAck(ackNext, sack, rwnd, 0)
+		}
+		if fsDatagram {
+			s.proveFS()
+		}
 		streamBytes := append([]byte{}, data[24:]...)
 		immediate := s.onDataSeq(seq, streamBytes, typ == udpFIN)
 		s.ackCount++
@@ -4115,19 +4302,22 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		}
 		s.trySend()
 	case udpACK:
-		if len(data) != 24 {
-			return
-		}
 		ackNext := binary.BigEndian.Uint64(data[0:8])
 		sack := binary.BigEndian.Uint64(data[8:16])
 		rwnd := binary.BigEndian.Uint32(data[16:20])
 		echoTs := binary.BigEndian.Uint32(data[20:24])
 		s.onAck(ackNext, sack, rwnd, echoTs)
+		if fsDatagram {
+			s.proveFS()
+		}
 		s.trySend()
 	case udpSTATUS:
-		// Client STATUS request: data is a single zero byte (a target
-		// address is also accepted). Dial if early dial was not
-		// accepted, and (re)send the dial result, rate-limited.
+		if fsDatagram {
+			s.proveFS()
+		}
+		// Client STATUS request: data is exactly one zero byte. Dial
+		// if early dial was not accepted, and (re)send the dial
+		// result, rate-limited.
 		resend := func(code byte) {
 			if time.Since(s.statusRepLast) >= 50*time.Millisecond {
 				s.statusRepLast = time.Now()
@@ -4150,9 +4340,6 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			return
 		}
 		target := s.earlyTarget
-		if len(data) > 1 {
-			target = data
-		}
 		if len(target) == 0 {
 			s.statusCode = statusOK
 			resend(statusOK)
@@ -4166,6 +4353,9 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			resend(statusGeneral)
 		}
 	case udpUDPDG:
+		if fsDatagram {
+			s.proveFS()
+		}
 		if s.mode != modeUDPDgram {
 			return
 		}
@@ -4188,13 +4378,16 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		}
 		s.nat.handle(append([]byte{}, data...))
 	case udpRST:
-		if len(data) > 1 {
-			return
-		}
 		s.close()
 	case udpPATHRESP:
+		if fsDatagram {
+			s.proveFS()
+		}
 		// Only meaningful from a candidate address; ignore from peer.
 	default:
+		if fsDatagram {
+			s.proveFS()
+		}
 		statInc("udp_bad_datagram")
 	}
 }
@@ -4209,6 +4402,13 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	data, ok := parsePtData(pt)
 	if !ok {
 		return
+	}
+	// An expired candidate is cleared, so the same or another address
+	// can be challenged again instead of being blocked forever.
+	if s.candidateAddr != nil && !time.Now().Before(s.candidateExpiry) {
+		s.candidateAddr = nil
+		s.candidateNonce = nil
+		s.challengeTries = 0
 	}
 	if typ == udpPATHRESP {
 		if seq>>56 != uint64(udpPATHRESP) || len(data) != 16 {
@@ -4225,11 +4425,23 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.lastCtrlSeq[udpPATHRESP] = counter
 			s.peer = ev.addr
 			s.clientIP = remoteIP(ev.addr)
+			// Move the per-IP session charge to the new address.
+			if ipKey(s.countedIP) != ipKey(s.clientIP) {
+				udpMu.Lock()
+				oldKey := ipKey(s.countedIP)
+				udpPerIP[oldKey]--
+				if udpPerIP[oldKey] <= 0 {
+					delete(udpPerIP, oldKey)
+				}
+				udpPerIP[ipKey(s.clientIP)]++
+				udpMu.Unlock()
+				s.countedIP = s.clientIP
+			}
 			s.candidateAddr = nil
 			s.candidateNonce = nil
 			s.challengeTries = 0
 			s.cwnd = 16 << 10
-			s.ssthresh = 1 << 30
+			s.ssthresh = 2 << 20
 			s.srtt = 0
 			s.rttvar = 0
 			s.rto = time.Second
@@ -4309,14 +4521,15 @@ func (s *udpSession) tick() {
 		s.sendACK()
 	}
 	// Retransmission timers; oldest unacked past budget kills the stream
-	// rather than splicing over the hole.
-	var oldest *udpPkt
-	for _, pkt := range s.unacked {
-		if oldest == nil || pkt.seq < oldest.seq {
-			oldest = pkt
-		}
+	// rather than splicing over the hole. Every due packet is resent,
+	// in seq order, each with its own backed-off RTO (cap x16).
+	var seqs []uint64
+	for seq := range s.unacked {
+		seqs = append(seqs, seq)
 	}
-	if oldest != nil {
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	if len(seqs) > 0 {
+		oldest := s.unacked[seqs[0]]
 		// Retry budget is measured from first transmission;
 		// retransmits do not reset it.
 		if now.Sub(oldest.firstSent) > 30*time.Second && oldest.retries > 0 {
@@ -4324,17 +4537,37 @@ func (s *udpSession) tick() {
 			s.close()
 			return
 		}
-		rto := s.rto
-		for i := 0; i < oldest.retries && i < 4; i++ {
-			rto *= 2
+		sentAny := false
+		for _, seq := range seqs {
+			pkt := s.unacked[seq]
+			rto := s.rto
+			for i := 0; i < pkt.retries && i < 4; i++ {
+				rto *= 2
+			}
+			if now.Sub(pkt.sentAt) > rto {
+				if s.retransmit(pkt) {
+					sentAny = true
+				}
+			}
 		}
-		if now.Sub(oldest.sentAt) > rto {
-			s.retransmit(oldest)
+		if sentAny {
 			s.onLoss(true)
 		} else if s.srtt > 0 && now.Sub(oldest.sentAt) > 2*s.srtt && oldest.retries == 0 &&
 			len(s.unacked) == 1 {
 			// Tail-loss probe.
 			s.retransmit(oldest)
+		}
+	}
+	// Persist probe: with rwnd=0 and data queued, probe once per RTO
+	// (retransmit the oldest unacked, or arm a 1-byte send) so a lost
+	// window update cannot deadlock the stream.
+	if s.peerRwnd == 0 && (len(s.sendBuf) > 0 || (s.finQueued && !s.finSent)) &&
+		now.Sub(s.lastPersist) >= s.rto {
+		s.lastPersist = now
+		if len(seqs) > 0 {
+			s.retransmit(s.unacked[seqs[0]])
+		} else {
+			s.persistProbe = true
 		}
 	}
 	// FIN arrived but the hole never filled.
@@ -4350,7 +4583,7 @@ func (s *udpSession) tick() {
 		for _, item := range s.deliverQueue {
 			select {
 			case s.targetWriter <- item:
-				s.deliverBytes -= len(item.data)
+				// Still counted in deliverBytes until written.
 			default:
 				remaining = append(remaining, item)
 			}
@@ -4393,6 +4626,19 @@ func (s *udpSession) run() {
 			s.trySend()
 		case err := <-s.targetDone:
 			if errors.Is(err, io.EOF) {
+				// The read pump queues chunks before signalling EOF,
+				// but select may deliver EOF while chunks still sit
+				// in the buffered channel. Drain them first: FIN
+				// must never overtake target data.
+			drain:
+				for {
+					select {
+					case chunk := <-s.targetChunks:
+						s.sendBuf = append(s.sendBuf, chunk...)
+					default:
+						break drain
+					}
+				}
 				s.finQueued = true
 			} else {
 				select {
@@ -4432,7 +4678,7 @@ func udpSessionClose(s *udpSession) {
 	udpMu.Lock()
 	if udpSessions[s.sidKey] == s {
 		delete(udpSessions, s.sidKey)
-		key := ipKey(s.clientIP)
+		key := ipKey(s.countedIP)
 		udpPerIP[key]--
 		if udpPerIP[key] <= 0 {
 			delete(udpPerIP, key)
@@ -4468,7 +4714,8 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 	udpMu.Unlock()
 	if existing != nil {
 		if bytes.Equal(existing.helloNonce, hi.nonce) && bytes.Equal(existing.ephC, hi.ephC) {
-			existing.bytesRecv.Add(int64(len(pkt)))
+			// Repeated hellos earn no further amplification credit;
+			// only the first hello counted.
 			existing.helloMu.Lock()
 			ampOK := existing.fsProvenAtom.Load() || existing.cookieValid ||
 				existing.bytesSent.Load()+udpHelloTotal <= 3*existing.bytesRecv.Load()
@@ -4547,10 +4794,6 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 		statInc("udp_hello_reject")
 		return
 	}
-	identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
-	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
-	earlyAccepted := ticketValid && freshNonce
-	canDialEarly := freshNonce && (ticketValid || cookieValid)
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, append([]byte{}, sid...), shared)
 	clear(shared)
 
@@ -4575,6 +4818,13 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 		return
 	}
 	udpPerIP[ipKey(clientIP)]++
+	// Admission has succeeded (AEAD validated above, caps passed, sid
+	// claimed below under this lock): only now record the nonce, so a
+	// rejected session never burns it.
+	identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
+	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
+	earlyAccepted := ticketValid && freshNonce
+	canDialEarly := freshNonce && (ticketValid || cookieValid)
 
 	reply := buildReply(hi.psk, hi.helloC, sid, ephS, clientIP, earlyAccepted)
 	// Reply datagram is sid || 74B reply, zero-padded to 576.
@@ -4584,7 +4834,7 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 
 	s := &udpSession{
 		sid: append([]byte{}, sid...), sidKey: sidKey, sk: sk,
-		mode: mode, clientIP: clientIP, peer: addr, conn: conn,
+		mode: mode, clientIP: clientIP, countedIP: clientIP, peer: addr, conn: conn,
 		helloNonce: append([]byte{}, hi.nonce...), ephC: append([]byte{}, hi.ephC...),
 		replyDgram:   replyDgram,
 		inbox:        make(chan udpEvent, 256),
@@ -4608,7 +4858,7 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 		nextSeq:      1,
 		unacked:      map[uint64]*udpPkt{},
 		cwnd:         16 << 10,
-		ssthresh:     1 << 30,
+		ssthresh:     2 << 20,
 		rto:          time.Second,
 		peerRwnd:     256 << 10,
 		pacerLast:    time.Now(),
