@@ -2,29 +2,51 @@
 
 A tiny obfuscated TCP/UDP relay protocol: a Go server plus Go and Python
 SOCKS5 clients. Point any SOCKS-capable app (v2ray, browsers, curl) at the
-local client and it rides to the server inside Specter's framing.
+local client and it rides to the server inside Specter's framing. The
+full wire protocol is specified in [docs/SPEC.md](docs/SPEC.md).
 
-**Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases)
-— `specter-client-*` for Windows/macOS/Linux, `specter-server-linux-*`.
+**Version 4.0.0 — clean wire break.** The wire version is `0x05` only.
+Servers silently reject `0x03`/`0x04` hellos and clients never fall back to
+an older mode: the mode is chosen by client configuration and authenticated
+in the handshake, never negotiated down by the network. **Both ends must
+upgrade together** — a 4.0.0 client cannot talk to a 3.x server or vice
+versa.
+
+**Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases):
+
+- Client: `specter-client-darwin-amd64`, `specter-client-darwin-arm64`,
+  `specter-client-linux-amd64`, `specter-client-linux-arm64`,
+  `specter-client-windows-amd64.exe`, `specter-client-windows-arm64.exe`
+- Server: `specter-server-linux-amd64`, `specter-server-linux-arm64`
+
 Run the client once and it writes a dummy `config.json` next to itself
 (with a popup when a display is present) — fill in your server details.
-
 
 > **Warning:** Specter has real forward secrecy (X25519 + HKDF per
 > connection) and authenticated frames, but it is NOT independently audited.
 > Use WireGuard / Trojan for anything that needs a certified guarantee.
 
+> **Warning — what the PSK means:** anyone holding the PSK can make the
+> server connect to anything the server can reach. Since 4.0.0, private,
+> loopback, link-local and other non-public target ranges are **blocked by
+> default** (`SPECTER_BLOCK_PRIVATE=on`); set it to `off` only if you
+> deliberately want LAN/localhost targets, and understand that every PSK
+> holder then has that reach too. Issue per-client PSKs (below) if more
+> than one person uses the server.
+
 ## Layout
 
 ```
 specter/
-├── server/      # Go relay server (stdlib + x/crypto only)
+├── server/                  # Go relay server (stdlib + x/crypto only)
 │   ├── main.go
 │   ├── go.mod / go.sum
-│   └── config.example.json
-├── client/      # Python SOCKS5 client (stdlib only, optional `cryptography` accel)
+│   └── env.example          # server is configured by environment only
+├── client-go/               # Go SOCKS5 client (use this)
+├── client/                  # Python SOCKS5 client (legacy, portable)
 │   ├── client.py
 │   └── config.example.json
+├── specter-server.service   # hardened systemd unit
 └── README.md
 ```
 
@@ -34,123 +56,329 @@ specter/
 app → SOCKS5 127.0.0.1:10867 → [Specter/TCP or /UDP] → server → target
 ```
 
-1. The app makes a normal SOCKS5 `CONNECT` (IPv4 / domain / IPv6) to the client.
-2. The client opens a Specter session (TCP handshake or first UDP datagram),
-   then streams both directions as authenticated fixed-size records.
-3. The server verifies, dials the target, and relays.
+1. The app makes a normal SOCKS5 `CONNECT` (IPv4 / domain / IPv6) or
+   `UDP ASSOCIATE` to the client.
+2. The client opens (or reuses) a Specter session to the server and streams
+   both directions as authenticated records/datagrams.
+3. The server verifies, dials the target itself (domain names are resolved
+   server-side, never by the client), and relays.
 
-## Wire format (v3)
+### Modes
 
-All integers big-endian. `PSK` is a 32-byte long-term key used **only** as
-HMAC salt and HKDF salt — never directly for encryption. Per-connection
-session key: `sk = HKDF-SHA256(shared, salt=PSK, info="specter-v3")` where
-`shared = X25519(client_eph, server_eph)`. Stealing the PSK later does not
-decrypt past sessions (both ephemerals are discarded afterwards).
+| Mode | Transport | Shape | Use |
+|------|-----------|-------|-----|
+| `mux` | TCP | One trunk connection carries up to 256 streams, with per-stream credit flow control | Go client default |
+| `single` | TCP | One session per SOCKS connection | `mux:"off"`, Python client |
+| `udp-stream` | UDP | Reliable ordered byte stream to one TCP target, retransmit + congestion control both directions | `transport:"udp"` |
+| `udp-dgram` | UDP | Unreliable per-packet datagram relay | UDP ASSOCIATE over UDP |
+
+Client `transport` is `tcp`, `udp`, or `auto` (default; races a mux trunk
+against a UDP stream and keeps the winner). There is no fallback to an
+older protocol version in any mode — if the handshake fails, the
+connection fails.
+
+With mux, the client keeps a small pool of trunks (`mux_trunks`, default 4,
+range 1–8), created lazily as load grows. Each stream is pinned to one
+trunk for its whole life, so one lossy trunk stalls only its own streams
+instead of everything.
+
+## Wire format (v4)
+
+All integers big-endian. The PSK is a 32-byte long-term key used for
+handshake authentication and as key-schedule input — never directly as a
+traffic key. Stealing the PSK later does not decrypt past sessions (both
+ephemerals are discarded after the handshake). ChaCha20-Poly1305 everywhere.
 
 ### Handshake
 
-Client → server (69 bytes):
-
-| Field   | Size | Value                                              |
-|---------|------|----------------------------------------------------|
-| ver     | 1    | `0x02` (anything else → silent close)              |
-| magic   | 4    | fresh random bytes, every connection               |
-| nonce   | 16   | fresh random bytes (replay cache, 10 min window)   |
-| ephC    | 32   | client ephemeral X25519 public key                 |
-| tag     | 16   | `HMAC-SHA256(PSK, ver \|\| magic \|\| nonce \|\| ephC)[0:16]` |
-
-Server → client (49 bytes): `ver \|\| ephS(32) \|\|
-HMAC-SHA256(PSK, ver \|\| ephS \|\| ephC \|\| nonce)[0:16]`.
-The client verifies this — a MITM without the PSK cannot complete the
-handshake. Both sides then derive the same `sk` and forget the ephemerals.
-
-### TCP cells (fixed 1024 bytes)
+Client hello (95 bytes):
 
 ```
-+-------------+------------------------------------------+
-| rnonce : 12 | AEAD(sk, rnonce, pt) : 996 + 16 tag       |
-+-------------+------------------------------------------+
-pt = dlen u16 || data (≤994) || random pad to 996
+ver(0x05) | transport | mode | clientRandom(4) | nonce(16) | ephC(32) | ticket(24) | tag(16)
+tag = HMAC-SHA256(PSK, "specter-v4 client-hello" || hello)[0:16]
 ```
 
-Fresh random nonce per cell, no counters to desync. First cell's data is
-`atyp+addr+port` (SOCKS5 encoding); the rest carry stream bytes.
-
-### UDP datagrams (fixed 1280 bytes)
-
-First datagram of a session (fixed 1280 B):
+Server reply (74 bytes on TCP; on UDP prefixed with the session id and
+padded to 576):
 
 ```
-ver(1) magic(4) nonceC(16) ephC(32) tag(16) sid(8) seq(4) flags(1)=0x01
-  + AEAD(sk0, nonce=nonceC[:12], AD=sid||flags||seq, pt)   # pt: atyp+addr+port+pad
+ver(0x05) | ephS(32) | ticket'(24) | earlyAccepted(1) | tag(16)
+tag = HMAC-SHA256(PSK, "specter-v4 server-hello" || helloC || sid || reply)[0:16]
 ```
 
-`sk0 = SHA256(PSK || "specter-v3-hs" || nonceC)` protects only this hello
-(the FS key doesn't exist yet). The server dials the target immediately
-and answers with a fixed 1280 B reply:
+The client verifies the reply tag — a MITM without the PSK cannot complete
+the handshake. Low-order X25519 points are rejected on both sides before
+anything is dialed.
+
+### Keys
 
 ```
-sid(8) ephS(32) tagS(16) + random pad
-tagS = HMAC-SHA256(PSK, ver || ephS || ephC || nonceC || sid)[0:16]
+TH  = SHA256("specter-v4" || helloC || ephS || sid)
+PRK = HKDF-Extract(salt=TH, IKM=X25519(shared) || PSK)
+keys = HKDF-Expand(PRK, "c2s key"/"c2s iv"/"s2c key"/"s2c iv")
 ```
 
-The client retransmits the hello until the reply arrives (8 s), verifies
-`tagS`, derives `sk`, and starts data. Retransmitted hellos get the reply
-re-sent (idempotent).
+The transcript hash binds version, transport, mode, both ephemerals and
+the session id into every key. Directions use separate keys and IVs, so a
+record reflected back at its sender cannot decrypt. Nonces are counters
+(`IV XOR seq`), never transmitted and never reused under the same key.
+Associated data binds version, transport, mode, direction, frame type,
+sequence number and session id.
 
-Later datagrams:
+**Per-client PSKs:** `SPECTER_PSK` (or the PSK file) may hold a
+comma-separated list. The server trial-verifies the hello tag against all
+of them and derives the session from the matched one. Holders of different
+PSKs cannot read or forge each other's traffic, including early data.
+With a single shared PSK, every holder can still decrypt and forge other
+holders' *early* data (below) and actively MITM their handshakes — forward
+secrecy protects recorded post-handshake traffic against later PSK
+compromise, not against a current holder. Issue distinct PSKs per person.
+
+### Early data (0-RTT) and tickets
+
+Single-stream and UDP modes can send the target (and, on UDP, first data)
+in the first flight, under early keys derived from the PSK and the hello.
+Early keys have no forward secrecy, so they are bounded hard:
+
+- Dialed/sent early only when the hello nonce is **fresh** (never seen)
+  **and** the client presents a valid server-issued **ticket** or
+  **RETRY cookie** (on TCP, a fresh nonce alone is enough, since the
+  connection itself proves return routability). Tickets are presented in
+  the hello, refreshed in every reply, valid 120 s, and bound to the
+  client address and mode; cookies are likewise bound to address, mode
+  and target. A **replayed** hello never re-dials the target and early
+  data is never re-delivered or re-sent: the session is established
+  under forward-secret keys and dialing waits for the client's
+  FS-sealed status request. This holds after the ticket window and
+  after a server restart (the ticket key is per-boot). A cold UDP
+  client with no ticket pays one extra RTT for the cookie exchange
+  once, then steady-state 0-RTT. Early acceptance covers data only —
+  early ACK/status/datagram/reset frames are not acted on.
+- Caps: at most 16 KiB / 64 datagrams / 3 s of early data each direction,
+  then the sender pauses until forward-secret keys are proven. No FS
+  proof within 5 s of the hello kills the session, so an attacker dropping
+  FS packets cannot pin a session on early keys.
+- On the first FS packet, early keys are zeroized and early packets are
+  rejected outright. Unacked early data is re-sent under FS keys.
+
+### TCP records
 
 ```
-sid(8) rnonce(12) flags(1) seq u32(4) + AEAD(sk, rnonce, AD=sid||flags||seq, pt)
-  # pt = dlen u16 || data (≤1237) || pad; total always 1280
+len u16 | AEAD(type u8 | dlen u16 | data | zero pad)
 ```
 
-`sid` is a random 8-byte session id (target sent once, never again).
-Per-datagram keys/nonces make loss and reorder harmless to crypto;
-a 64-deep reorder buffer with 300–500 ms gap-skip keeps streams flowing.
-Server sessions roam across client IPs and expire after 120 s idle.
+Max payload 8 KiB per record in mux mode, 16 KiB single-stream. Full
+records carry no padding; short tail records are padded up to a size
+bucket (64/128/256 B steps plus jitter). Reads are coalesced, so bulk
+overhead is small — padding exists to blur small-message sizes, not to
+make every record the same size. Measured on loopback (counting proxy,
+bulk transfer, wire bytes vs payload):
+
+| Mode | 4.0.0 down | 4.0.0 up | 3.5.1 |
+|------|-----------|----------|-------|
+| mux | +0.6% | +0.4% | ≈ +51% |
+| single | +0.3% | +0.3% | ≈ +35% |
+
+Loopback numbers isolate framing/padding cost; on a real path, TCP/IP
+headers and retransmissions add their own share. Record types cover
+data, FIN/RST half-close, dial status, and UDP-associate datagrams.
+
+Mux frames ride one per record: `sid u32 | type u8 | flags u8 | dlen u16 |
+data`, with SYN/SYNACK/SYNFAIL/DATA/FIN/RST/WIN/PING/PONG/UDPDG types.
+Flow control is credit-based from byte zero (1 MiB initial window per
+stream per direction, exact-byte grants, autotuning up to 16 MiB), so a
+bulk stream cannot starve interactive ones and a slow target cannot block
+the trunk. FIN is a real half-close in both directions; errors RST the
+stream, not the trunk. Idle trunks PING every 25 s (NAT survival) and the
+client tracks RTT.
+
+### UDP
+
+Datagrams are at most 1280 bytes: `sid(16) | type u8 | seq u64 | AEAD(...)`.
+`udp-stream` is a reliable ordered stream: cumulative + selective ACKs,
+retransmission with Jacobson/Karels RTO, fast retransmit, congestion
+window with pacing, and FIN/RST semantics — both directions. Holes are
+filled by retransmission or the stream is reset; bytes are never spliced
+across a gap. Sessions can roam to a new client address only after a
+challenge/response proves the FS keys from that address; replayed packets
+cannot move a session.
+
+Return routability: a cold client (no valid ticket) first gets a stateless
+RETRY cookie and must echo it before the server allocates state or dials.
+Until a peer is **validated** — by presenting a valid cookie or by
+proving the forward-secret keys — total server-to-client bytes (data,
+ACKs, status, resets, challenges and NAT replies combined) are capped
+at 3× the bytes received from that peer, so the server cannot be used
+as a UDP amplifier. Returning clients with a ticket skip the cookie
+exchange and keep 0-RTT.
+
+`SPECTER_UDP_MBPS` is a pacing ceiling in **true Mbit/s** (default 400).
+Note the semantics change from 3.x, where the same variable was
+effectively MiB/s: a tuned value of `100` now means 100 Mbit/s, about
+8.4× less than before. `SPECTER_UDP_GLOBAL_MBPS` (default 1600) caps total
+server UDP egress across sessions.
 
 ## Run the server
 
+The server is configured by environment only (see `server/env.example`).
+Configuration parsing is strict: unknown or malformed values are fatal at
+startup, with the valid values named — a typo can no longer silently
+enable a transport you meant to disable.
+
 ```bash
 export SPECTER_PSK="$(openssl rand -hex 32)"   # 64 hex chars, keep secret!
-export SPECTER_LISTEN="0.0.0.0:43117"          # optional, TCP+UDP same port
-export SPECTER_TRANSPORT=udp                   # tcp = TCP only, else TCP+UDP
+export SPECTER_LISTEN=":43117"                 # optional, TCP+UDP, dual-stack
+export SPECTER_TRANSPORT=both                  # tcp | udp | both
 go build -o specter-server ./server
 ./specter-server
 ```
 
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SPECTER_PSK` | — | 64 hex chars; comma-separated list = per-client PSKs |
+| `SPECTER_PSK_FILE` | — | Read PSK(s) from this file instead (see below) |
+| `SPECTER_LISTEN` | `:43117` | Listen address, TCP+UDP same port |
+| `SPECTER_TRANSPORT` | `both` | `tcp`, `udp`, or `both` |
+| `SPECTER_MUX` | `on` | `off` refuses mux trunks (single-stream only) |
+| `SPECTER_BLOCK_PRIVATE` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
+| `SPECTER_UDP_MBPS` | `400` | Per-session UDP pacing ceiling, true Mbit/s |
+| `SPECTER_UDP_GLOBAL_MBPS` | `1600` | Total server UDP egress ceiling, Mbit/s |
+| `SPECTER_LOG` | `warn` | `error` \| `warn` \| `info` \| `debug` |
+| `SPECTER_STATS_SEC` | `300` | Counters summary interval (5–86400) |
+
+PSK resolution order: `SPECTER_PSK_FILE`, then
+`$CREDENTIALS_DIRECTORY/specter-psk` (systemd `LoadCredential`), then
+`SPECTER_PSK`. Setting both a file and the env var is fatal. A
+group/world-readable PSK file draws a loud warning. Prefer the file or
+credential over the env var: environment variables are visible to
+same-user processes via `/proc`.
+
+### systemd
+
+`specter-server.service` in the repo root is a hardened unit
+(`DynamicUser`, `LoadCredential`, strict filesystem/namespace/device
+restrictions, no capabilities). Install:
+
+```bash
+sudo install -m755 specter-server /usr/local/bin/
+sudo install -d -m700 /etc/specter
+openssl rand -hex 32 | sudo tee /etc/specter/psk >/dev/null
+sudo chmod 600 /etc/specter/psk
+sudo install -m644 specter-server.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now specter-server
+```
+
+Port 43117 is unprivileged, so the unit needs no `CAP_NET_BIND_SERVICE`.
+If you need LAN targets, uncomment `SPECTER_BLOCK_PRIVATE=off` in the unit
+and re-read the PSK warning at the top of this file.
+
+### Server hardening notes
+
+Unauthenticated handshakes have a 10 s absolute deadline and their own
+concurrency budget, so idle-connection floods cannot starve real clients.
+Caches and queues have hard caps (nonce, DNS, streams, buffered bytes and
+chunk counts, target connections). Token-bucket rate limits apply per
+client address and globally: handshakes burst 240, refill 80/s; target
+dials burst 300, refill 60/s per address and burst 1500, refill 300/s
+globally. Mux flow-control grants are batched in 64 KiB quanta. Target
+hostnames appear only in `debug` logs; `warn` logs carry error class and
+duration, not destinations.
+
 ## Run the client
 
-Two clients, same `client/config.json`, same SOCKS5 on `127.0.0.1:10867`:
+Two clients, same `config.json`, same SOCKS5 on `127.0.0.1:10867` by
+default:
 
 ```bash
-cp client/config.example.json client/config.json
-# edit client/config.json: server, port, psk, transport ("tcp" or "udp")
+cp client/config.example.json config.json
+# edit config.json: server, port, psk, transport
 ```
 
-**Go client (fast — ~540 MB/s AEAD, use this):**
-
-```bash
-# Windows: download client-go/specter-client.exe from the repo, put it
-# next to your config.json, double-click (or: specter-client.exe config.json)
-# Linux:
-go build -o specter-client ./client-go && ./specter-client [config.json]
-```
+**Go client (fast, use this):** download the `specter-client-*` binary for
+your platform, put it next to `config.json`, run it (double-click works on
+Windows). Or build: `go build -o specter-client ./client-go`.
 
 **Python client (legacy, portable, slower):** `client/client.py` — same
-protocol and config, kept for platforms without a Go build. Uses
-`cryptography` (~68 MB/s) if installed, else a pure-Python fallback
-(~0.5 MB/s — browsing only).
+config file, with one change: it speaks single-stream TCP and UDP modes
+and has **no mux** and no trunk pool, so set `"mux": "off"` for it. The
+shared `config.example.json` ships `"mux": "on"` (the Go client
+default); the Python client refuses to start with `mux:"on"` rather
+than silently downgrading (`mux:"auto"` runs single-stream with a
+warning). Uses `cryptography` if installed (fast AEAD and
+constant-time X25519), else a pure-Python fallback (browsing only; the
+pure-Python X25519 ladder is not constant-time, though low-order points
+are rejected either way).
 
 ```bash
-python3 client/client.py
-# or: python3 client/client.py path/to/myconfig.json
+python3 client/client.py [path/to/config.json]
 ```
 
-Env vars (`SPECTER_SERVER` / `SPECTER_PORT` / `SPECTER_PSK` /
-`SPECTER_TRANSPORT`) override config.json. `client/config.json` is
-git-ignored so your key never gets committed.
+### Client configuration
+
+Config parsing is strict in both clients: malformed JSON, unknown fields,
+wrong types and out-of-range values are fatal, not silently ignored. A
+config file containing a PSK that is group/world-readable draws a warning
+(`SPECTER_STRICT_CONFIG=1` makes it fatal).
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `server` | — | Server IP or hostname (IP literal recommended, see below) |
+| `server_ip` | — | Pin the server address, skipping local DNS entirely |
+| `port` | `43117` | Server port |
+| `psk` | — | 64 hex chars, must match one of the server's PSKs |
+| `transport` | `auto` | `tcp`, `udp`, or `auto` (race) |
+| `mux` | `on` | Go client: `on` = mux trunks, `off` = single-stream. Python never muxes: `on` is fatal there, use `off` |
+| `mux_trunks` | `4` | Go client trunk pool size, 1–8 (ignored by Python) |
+| `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s (see semantics warning above) |
+| `early_reply` | `false` | Optimistic SOCKS success before dial result (see below) |
+| `socks_listen` | `127.0.0.1:10867` | SOCKS5 listen address |
+| `socks_user` / `socks_pass` | — | Require SOCKS5 username/password auth (RFC 1929) |
+| `allow_insecure_bind` | `false` | Allow non-loopback SOCKS bind without auth |
+| `idle_timeout_sec` | `180` | Relay idle timeout |
+
+Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
+`SPECTER_PSK`, `SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_SOCKS_LISTEN`,
+`SPECTER_SOCKS_USER`, `SPECTER_SOCKS_PASS`, `SPECTER_UDP_MBPS`,
+`SPECTER_LOG` (plus `SPECTER_STRICT_CONFIG=1`, above). Note
+`SPECTER_UDP_MBPS` here is the client pacing ceiling in true Mbit/s —
+the same 8.4× semantics change from 3.x described in the UDP section.
+Keep your real `config.json` out of version control: it contains the
+PSK. The repo `.gitignore` covers `client/config.json` only, so check
+before committing a config placed anywhere else.
+
+If `server` is a hostname it is resolved by your local resolver, which
+leaks the name and can be poisoned; the client warns about this at
+startup. Prefer an IP literal, or set `server_ip` to pin the address.
+(Target hostnames from your apps are different: those are always sent to
+the server unresolved and resolved there.)
+
+### SOCKS behavior
+
+- **Honest replies (changed in 4.0.0).** SOCKS success now means the
+  server actually dialed the target: the client waits for the mux
+  SYNACK/SYNFAIL, the single-stream status, or the UDP dial status, and
+  maps failures to real REP codes (refused, host unreachable,
+  not-allowed for private-blocked targets, timeout). Earlier versions
+  answered success optimistically before the tunnel was up, which turned
+  dial failures into mysterious resets. The cost is about one RTT plus
+  server dial time before the reply. Set `"early_reply": true` to restore
+  the old optimistic behavior if your app prefers it.
+- **UDP ASSOCIATE** works in both clients. Datagrams ride the mux trunk,
+  the single-stream session, or a UDP datagram session depending on
+  transport, so it works even where UDP to the server is blocked. The
+  server keeps a per-association NAT table (64 destinations max, counted
+  against the global target budget, private ranges blocked like TCP
+  targets) and rate-limits each association at the UDP ceiling, so
+  datagram floods cannot bypass flow control. Datagrams too large for one
+  record/datagram (roughly >1.2 KB over UDP, more over TCP) are dropped,
+  not fragmented — QUIC's PMTU discovery adapts; there is no
+  Specter-layer fragmentation.
+- **Auth and bind.** With `socks_user` set, only username/password auth is
+  accepted; setting `socks_pass` without `socks_user` (or an empty
+  password) is a fatal config error, never silently unauthenticated.
+  Binding SOCKS to a non-loopback address without auth is
+  refused unless `allow_insecure_bind` is set — an open SOCKS proxy
+  hands your PSK-backed egress to anyone who can reach it.
 
 v2ray outbound example:
 
@@ -158,100 +386,34 @@ v2ray outbound example:
 { "protocol": "socks", "settings": { "servers": [{ "address": "127.0.0.1", "port": 10867 }] } }
 ```
 
+## Observability
+
+The server and both clients log to stderr.
+`SPECTER_LOG=error|warn|info|debug` (default `warn`). Nothing secret
+(no keys, no PSKs) is ever logged.
+
+- `warn` (default): dial failures by error class and duration (target
+  hostnames are **not** logged at this level), slow dials, handshake
+  failures with hints (`wrong PSK?`, `UDP blocked?`), drops at caps.
+  Repeated noise is rate-limited with a suppressed count.
+- `info`: periodic counters summary; client access log with the target
+  redacted (address type and port only). **Changed in 4.0.0:** the access
+  log used to be always on with full hostnames; full destinations now
+  appear only at `debug`.
+- `debug`: handshake rejects, retries, relay ends, full target names.
+  Scanner/probe noise stays rate-limited, so the port still looks dead
+  while you keep signal.
+
 ## Why it looks the way it does
 
-- **TCP, not QUIC** — survives networks that fingerprint and drop QUIC.
+- **TCP, not QUIC** — survives networks that fingerprint and drop QUIC;
+  UDP mode exists for paths where it is treated better.
 - **Silent close on bad tag** — scanners see a dead port, not an error.
-- **Fixed-size records** — 1024 B cells / 1280 B datagrams; lengths and
-  padding hide inside the AEAD.
+- **Bucket-padded records, coalesced bulk** — small messages are blurred,
+  bulk pays a few percent overhead at most (loopback table above)
+  instead of a fixed-size-cell tax.
 - **Small static binaries / one Python file** — almost no dependencies to rot.
 
 ## License
 
 MIT — do what you want, don't blame us.
-
-## Transport modes
-
-| Mode  | Config                | Wire                       | Use case                      |
-|-------|-----------------------|----------------------------|-------------------------------|
-| `tcp` | `"transport":"tcp"`  | 1024 B AEAD cells          | Direct path. Fastest when clean. |
-| `udp` | `"transport":"udp"`  | 1280 B AEAD datagrams      | Independent of TCP order/retransmit; tries a different path treatment by DPI. |
-
-UDP is selected client-side by the config value. The server serves the
-mode(s) it is started with: `SPECTER_TRANSPORT=tcp` → TCP only, anything
-else → TCP+UDP on the same port. **Both ends must agree** — a `udp` client
-against a TCP-only server stalls silently (by design).
-
-## Multiplexing (v3.4, TCP legs)
-
-One TCP trunk carries many SOCKS streams; the per-connection handshake
-happens once per trunk instead of once per tab.
-
-| Client `mux` | Server `SPECTER_MUX` | Result |
-|---|---|---|
-| `off` | either | Legacy single-stream (pre-mux behavior) |
-| `on` | `on` (default) | Mux trunk, fails closed otherwise |
-| `on` | `off` | Refused, client logs and fails the connection |
-| `on` | — | `transport=udp` refused: mux needs a TCP leg |
-| `auto` (default) | `on` | Trunk, transparent fallback to legacy |
-| `auto` | `off` / old server | Legacy single-stream |
-
-Negotiation is the handshake version byte (`0x03` legacy, `0x04` mux);
-crypto is identical, so old clients and `mux=off` work against new
-servers and vice versa. UDP legs stay single-stream. `SPECTER_MUX`
-overrides `config.json` on the client.
-
-## Trunk health + flow control (v3.5, wire-compatible)
-
-- Idle trunks PING every 25s (NAT survival); PONGs feed a client-side
-  RTT tracker — per-minute `info` summary plus last-RTT on trunk death.
-  This is the permanent answer to "is it the proxy or the path".
-- Per-stream credit windows (1MB start, 64KB grants as the receiver
-  consumes) so one bulk download can't starve sibling streams. Grants
-  only engage after the first WINDOW_UPDATE, so old peers behave
-  exactly as before — no flag day.
-
-## Reliability notes (v3.4, wire-compatible)
-
-- Target dials race all resolved addresses (250ms stagger, first wins),
-  fixing slow tails when the first address is dead. IPv6 dialing fixed
-  as a side effect (proper host:port joining).
-- UDP first flight is selectively acked: the server sends cumulative +
-  SACK ACKs (only to clients advertising support), the client resends
-  unacked leading datagrams for ~3s. Kills the hung-connection case on
-  slow dials, at no cost to old peers.
-
-## Observability (v3.3+, wire unchanged — v3.3 servers work with v3.2 clients)
-
-Both binaries log to stderr. `SPECTER_LOG=error|warn|info|debug`
-(default `warn`). Nothing secret (no keys) is ever logged.
-
-- Client access log (always on, console):
-  `from 127.0.0.1:21834 accepted //github.com:443 [socks -> proxy]`
-  — one line per SOCKS connection with source and target.
-- `warn` (default): target dial failures and slow dials (`>2s`) with the
-  target host — this is where user-visible `-1`s and spikes come from;
-  client handshake failures with hints (`wrong PSK?`, `UDP blocked?`);
-  drops at the connection cap.
-- `info`: 5-minute counters summary
-  (`tcp_accept/drop/hs_ok/hs_reject/dial_fail/dial_slow`,
-  `udp_hello_ok/hello_reject/dial_fail/dial_slow/done`,
-  `orphan_drained/expired`). `SPECTER_STATS_SEC` overrides the interval
-  (min 5, for tests).
-- `debug`: handshake rejects, hello retries/dups, relay ends, orphan
-  drains. Scanner/probe noise in these categories is rate-limited
-  (1 line / 5 s + suppressed count), so the port still looks dead
-  while you keep signal.
-
-## SOCKS reply semantics (read this if a client shows odd errors)
-
-For latency, the client answers SOCKS5 success **before** the Specter
-handshake to the server completes (TCP) or concurrently with it (auto
-race) — the browser pipelines its first bytes while the tunnel is still
-being established. Consequence: **SOCKS success means "accepted locally",
-not "tunnel is up".** If the handshake then fails (wrong PSK, server
-down, both transports lost), the connection is closed right after the
-success reply. Browsers absorb this as a reset and retry; scripted
-clients may surface it confusingly (`curl: (52) Empty reply`,
-`connection reset`) — check the client log (`SPECTER_LOG=warn` names the
-cause) rather than the exit code.

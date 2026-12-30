@@ -1,134 +1,401 @@
 #!/usr/bin/env python3
-"""Specter v2 client (Python, LEGACY — prefer the Go client in ../client-go):
-SOCKS5 on 127.0.0.1:10867 -> Specter AEAD protocol.
+"""Specter v4 client (Python): SOCKS5 -> Specter AEAD protocol.
+
+Modes: TCP single-stream, UDP reliable stream, UDP datagram relay
+(UDP ASSOCIATE). No mux; the mode byte is chosen by config only and is
+authenticated in the handshake, never negotiated by the network.
 Config: config.json next to this file (see config.example.json), or
-  python3 client.py other.json. Env SPECTER_SERVER/PORT/PSK/TRANSPORT override.
-AEAD: uses `cryptography` lib if installed, else embedded pure-Python fallback.
-Not audited crypto; toy obfuscation with real authentication."""
+  python3 client.py other.json
+Env overrides: SPECTER_SERVER/PORT/PSK/TRANSPORT/SOCKS_USER/SOCKS_PASS/
+  SPECTER_SOCKS_LISTEN/SPECTER_UDP_MBPS/SPECTER_LOG/SPECTER_STRICT_CONFIG.
+AEAD/X25519: uses `cryptography` if installed, else embedded pure-Python
+fallback (the pure-Python X25519 ladder is not constant-time).
+Not audited crypto.
+
+Wire summary (v4, version byte 0x05):
+  helloC = ver|transport|mode|clientRandom(4)|nonce(16)|ephC(32)|ticket(24)
+  tagC   = HMAC-SHA256(PSK, "specter-v4 client-hello"|helloC)[:16]
+  reply  = ver|ephS(32)|ticket'(24)|earlyAccepted(1), tagS appended (16)
+  TH     = SHA256("specter-v4"|helloC|ephS|sidOrEmpty)
+  PRK    = HKDF-Extract(salt=TH, IKM=shared|PSK); per-direction key/iv labels
+  nonce  = IV XOR seq (u64be in low 8 bytes); AD binds ver/transport/mode/
+           direction/type/seq/sid.
+"""
 import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import os
+import select
 import socket
 import struct
 import sys
 import threading
 import time
 
-VERSION = 0x03
+VERSION = "4.0.0"
+WIRE_VER = 0x05
 DEFAULT_PORT = 43117
-TCP_CLASSES = (320, 576, 1024, 1420)
-UDP_CLASSES = (576, 1024, 1280)
-UDP_CHUNK = 1200
-UDP_REORDER_MAX = 64
-UDP_GAP_WAIT = 0.3
+
+TR_TCP, TR_UDP = 0x01, 0x02
+MODE_MUX, MODE_SINGLE, MODE_UDP_STREAM, MODE_UDP_DGRAM = 0x01, 0x02, 0x03, 0x04
+
+# TCP record types (inside plaintext)
+REC_DATA, REC_FIN, REC_RST, REC_STATUS, REC_UDPDG = 1, 2, 3, 4, 5
+# UDP datagram types (header)
+DG_HELLO, DG_RETRY, DG_DATA, DG_ACK, DG_FIN, DG_RST = 1, 2, 3, 4, 5, 6
+DG_CHALLENGE, DG_PATHRESP, DG_UDPDG, DG_STATUS = 7, 8, 9, 10
+
+MAX_TCP_DATA = 16384
+MAX_PAD = 512
+MAX_TCP_PT = 3 + MAX_TCP_DATA + MAX_PAD  # type|dlen|data|pad body cap
+MAX_TCP_TOTAL = 2 + MAX_TCP_PT + 16
+UDP_MAX_TOTAL = 1280
+UDP_MIN_TOTAL = 64
+UDP_HDR = 16 + 1 + 8
+MAX_UDP_DATA = UDP_MAX_TOTAL - UDP_HDR - 2 - 16  # pt data budget: 1237
+DATA_PREFIX = 4 + 8 + 8 + 4  # sendTs|ackNext|sack|rwnd
+MAX_UDP_STREAM = 1200  # stream bytes per datagram
+HELLO_TOTAL = 576
+EARLY_MAX_BYTES = 16 * 1024
+EARLY_MAX_DGRAMS = 64
+EARLY_MAX_SEC = 3.0
+UNACKED_MAX_BYTES = 2 * 1024 * 1024
+UNACKED_MAX_PKTS = 1024
+PENDING_MAX_PKTS = 4096
+PENDING_MAX_BYTES = 2 * 1024 * 1024
+APP_QUEUE_MAX_BYTES = 2 * 1024 * 1024
+APP_QUEUE_MAX_CHUNKS = 4096
+PRE_REPLY_MAX_PKTS = 64
+PRE_REPLY_MAX_BYTES = 128 * 1024
+DG_DEST_MAX = 64
+DG_DEST_TTL = 120.0
+
+LOG_LEVELS = {"error": 0, "warn": 1, "info": 2, "debug": 3}
+_log_level = LOG_LEVELS.get(os.environ.get("SPECTER_LOG", "warn").strip().lower(), 1)
 
 
-def _pick_class(classes):
-    return classes[os.urandom(1)[0] % len(classes)]
+_log_lock = threading.Lock()
+_log_windows = {}
 
 
-def _load_config():
-    cfg = {}
-    arg_path = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
-    candidates = [arg_path] if arg_path else []
-    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json"))
-    for path in candidates:
-        if path and os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    cfg = json.load(f)
-            except (OSError, ValueError):
-                raise SystemExit("Specter: cannot parse %s (must be valid JSON)." % path)
-            break
-    server = os.environ.get("SPECTER_SERVER") or cfg.get("server", "")
-    port = os.environ.get("SPECTER_PORT") or cfg.get("port", DEFAULT_PORT)
-    transport = (os.environ.get("SPECTER_TRANSPORT") or cfg.get("transport", "tcp")).lower()
-    if transport not in ("tcp", "udp", "auto"):
-        raise SystemExit('Specter: transport must be "tcp", "udp" or "auto".')
-    raw = os.environ.get("SPECTER_PSK") or cfg.get("psk", "")
-    if (not server or server in ("YOUR_SERVER_IP", "REPLACE_ME")
-            or not raw or "REPLACE" in str(raw)):
-        _first_run(candidates)
-    try:
-        port = int(port)
-    except (TypeError, ValueError):
-        raise SystemExit("Specter: port must be a number.")
-    try:
-        key = bytes.fromhex(str(raw).strip())
-    except ValueError:
-        raise SystemExit("Specter: psk is not valid hex (need 64 hex chars).")
-    if len(key) != 32:
-        raise SystemExit("Specter: psk must decode to exactly 32 bytes.")
-    return server, port, key, transport
+def log(level, msg):
+    if LOG_LEVELS[level] > _log_level:
+        return
+    if level in ("warn", "error"):
+        # Rate-limit repeated warnings so a flood cannot fill the log.
+        key = (level, msg[:64])
+        now = time.monotonic()
+        with _log_lock:
+            if len(_log_windows) > 256:
+                _log_windows.clear()
+            start, count = _log_windows.get(key, (now, 0))
+            if now - start >= 5.0:
+                start, count = now, 0
+            count += 1
+            _log_windows[key] = (start, count)
+            if count > 10:
+                if count == 11:
+                    msg = msg + " (further repeats suppressed for 5s)"
+                else:
+                    return
+    print("specter %s %s" % (level, msg), file=sys.stderr, flush=True)
+
+
+def _zeroize(obj):
+    """Best-effort overwrite of key material held in bytearrays."""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _zeroize(v)
+    elif isinstance(obj, bytearray):
+        for i in range(len(obj)):
+            obj[i] = 0
+
+
+# ---------------- config ----------------
+
+class Config:
+    pass
+
+
+CFG = None  # set in main(); import must stay side-effect free for tests
+
+_ALLOWED_KEYS = {
+    "server", "port", "psk", "transport", "mux", "mux_trunks", "early_reply",
+    "socks_listen", "socks_user", "socks_pass", "allow_insecure_bind",
+    "server_ip", "idle_timeout_sec", "udp_mbps",
+}
+
+
+def _fatal(msg):
+    raise SystemExit("Specter: " + msg)
+
+
+def _check_type(name, val, types):
+    if not isinstance(types, tuple):
+        types = (types,)
+    if isinstance(val, bool) and bool not in types:
+        _fatal("config %s has wrong type" % name)
+    if not isinstance(val, types):
+        _fatal("config %s has wrong type" % name)
+    return val
 
 
 def _notify(title, msg):
-    """GUI popup when a display exists, else stderr."""
-    import sys as _sys
     try:
         if os.name == "nt":
-            import ctypes as _ct
-            _ct.windll.user32.MessageBoxW(0, msg, title, 0x40)
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, msg, title, 0x40)
             return
-        if _sys.platform == "darwin":
-            import subprocess as _sp
-            _sp.run(["osascript", "-e",
-                     'display dialog "%s" with title "%s" buttons {"OK"}' % (msg, title)],
-                    timeout=30)
+        if sys.platform == "darwin":
+            import subprocess
+            subprocess.run(["osascript", "-e",
+                            'display dialog "%s" with title "%s" buttons {"OK"}'
+                            % (msg, title)], timeout=30)
             return
         if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-            import shutil as _sh, subprocess as _sp
-            if _sh.which("zenity"):
-                _sp.run(["zenity", "--info", "--title=" + title, "--text=" + msg],
-                        timeout=30)
+            import shutil
+            import subprocess
+            if shutil.which("zenity"):
+                subprocess.run(["zenity", "--info", "--title=" + title,
+                                "--text=" + msg], timeout=30)
                 return
     except Exception:
         pass
     print("%s: %s" % (title, msg))
 
 
-def _first_run(candidates):
-    """Write a dummy config.json (never overwrite) + explain, then exit."""
-    target = None
-    for path in candidates:
-        if path:
-            target = path
-            break
+def _first_run(target):
+    wrote = False
     if target and not os.path.exists(target):
         try:
-            with open(target, "w", encoding="utf-8") as f:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"server": "203.0.113.10", "port": DEFAULT_PORT,
-                           "transport": "tcp",
-                           "psk": "REPLACE_WITH_64_HEX_CHARS_FROM_SERVER"}, f, indent=2)
-            os.chmod(target, 0o600)
+                           "transport": "auto",
+                           "psk": "REPLACE_WITH_64_HEX_CHARS_FROM_SERVER"},
+                          f, indent=2)
+            wrote = True
         except OSError:
-            target = None
-    msg = ("I wrote a dummy config.json%s — fill in server/port/psk "
-           "and run me again." % (" at " + target if target else ""))
+            pass
+    msg = ("I wrote a dummy config.json%s - fill in server/port/psk "
+           "and run me again." % (" at " + target if wrote else ""))
     _notify("Specter", msg)
-    raise SystemExit("Specter: " + msg)
+    _fatal(msg)
 
 
-SERVER, SPORT, PSK, TRANSPORT = _load_config()
+def load_config(argv):
+    global _log_level
+    arg_path = None
+    for a in argv:
+        if a.startswith("-"):
+            _fatal("unknown argument: %s" % a)
+        if arg_path is not None:
+            _fatal("unexpected extra argument: %s" % a)
+        arg_path = a
+    default_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "config.json")
+    path = arg_path or default_path
+    cfg = {}
+    cfg_from_file = False
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            _fatal("cannot parse %s (must be valid JSON)." % path)
+        cfg_from_file = True
+        if not isinstance(cfg, dict):
+            _fatal("config must be a JSON object.")
+        unknown = sorted(set(cfg) - _ALLOWED_KEYS)
+        if unknown:
+            _fatal("unknown config key(s): %s" % ", ".join(unknown))
+    elif arg_path:
+        _fatal("config file not found: %s" % arg_path)
+
+    c = Config()
+    env = os.environ
+    c.server = env.get("SPECTER_SERVER") or cfg.get("server", "")
+    _check_type("server", c.server, str)
+    raw_psk = env.get("SPECTER_PSK") or cfg.get("psk", "")
+    _check_type("psk", raw_psk, str)
+    if (not c.server or c.server in ("YOUR_SERVER_IP", "REPLACE_ME")
+            or not raw_psk or "REPLACE" in raw_psk):
+        _first_run(path)
+    try:
+        c.psk = bytes.fromhex(raw_psk.strip())
+    except ValueError:
+        _fatal("psk is not valid hex (need 64 hex chars).")
+    if len(c.psk) != 32:
+        _fatal("psk must decode to exactly 32 bytes.")
+    if cfg_from_file and "psk" in cfg and not env.get("SPECTER_PSK"):
+        try:
+            mode = os.stat(path).st_mode
+        except OSError:
+            mode = 0
+        if os.name != "nt" and mode & 0o077:
+            msg = ("config file %s is group/world-readable and holds the PSK; "
+                   "chmod 600 it" % path)
+            if env.get("SPECTER_STRICT_CONFIG") == "1":
+                _fatal(msg)
+            log("warn", msg)
+
+    port = env.get("SPECTER_PORT") or cfg.get("port", DEFAULT_PORT)
+    if isinstance(port, str):
+        try:
+            port = int(port, 10)
+        except ValueError:
+            _fatal("port must be a number.")
+    _check_type("port", port, int)
+    if not 1 <= port <= 65535:
+        _fatal("port must be 1..65535.")
+    c.port = port
+
+    c.transport = (env.get("SPECTER_TRANSPORT")
+                   or cfg.get("transport", "auto"))
+    _check_type("transport", c.transport, str)
+    c.transport = c.transport.strip().lower()
+    if c.transport not in ("tcp", "udp", "auto"):
+        _fatal('transport must be "tcp", "udp" or "auto".')
+
+    mux = cfg.get("mux", "off")
+    _check_type("mux", mux, str)
+    mux = mux.strip().lower()
+    if mux not in ("off", "auto", "on"):
+        _fatal('mux must be "off", "auto" or "on".')
+    if mux == "on":
+        _fatal("mux is not supported by the Python client; use mux=off/auto "
+               "or the Go client.")
+    if mux == "auto":
+        log("warn", "mux=auto: Python client has no mux, using single-stream")
+    c.mux_trunks = cfg.get("mux_trunks", 4)
+    _check_type("mux_trunks", c.mux_trunks, int)
+    if not 1 <= c.mux_trunks <= 8:
+        _fatal("mux_trunks must be 1..8 (ignored by Python client).")
+
+    c.early_reply = cfg.get("early_reply", False)
+    _check_type("early_reply", c.early_reply, bool)
+    c.allow_insecure_bind = cfg.get("allow_insecure_bind", False)
+    _check_type("allow_insecure_bind", c.allow_insecure_bind, bool)
+
+    c.socks_listen = env.get("SPECTER_SOCKS_LISTEN") or cfg.get(
+        "socks_listen", "127.0.0.1:10867")
+    _check_type("socks_listen", c.socks_listen, str)
+    c.socks_user = env.get("SPECTER_SOCKS_USER") or cfg.get("socks_user", "")
+    c.socks_pass = env.get("SPECTER_SOCKS_PASS") or cfg.get("socks_pass", "")
+    _check_type("socks_user", c.socks_user, str)
+    _check_type("socks_pass", c.socks_pass, str)
+    if c.socks_user and not c.socks_pass:
+        _fatal("socks_user set but socks_pass empty.")
+    if c.socks_pass and not c.socks_user:
+        _fatal("socks_pass set but socks_user empty (auth would be off).")
+    if len(c.socks_user.encode()) > 255 or len(c.socks_pass.encode()) > 255:
+        _fatal("socks_user/socks_pass too long (max 255 bytes).")
+
+    c.server_ip = cfg.get("server_ip", "")
+    _check_type("server_ip", c.server_ip, str)
+    if c.server_ip:
+        try:
+            ipaddress.ip_address(c.server_ip)
+        except ValueError:
+            _fatal("server_ip is not an IP literal.")
+
+    c.idle_timeout = cfg.get("idle_timeout_sec", 180)
+    _check_type("idle_timeout_sec", c.idle_timeout, (int, float))
+    if not math.isfinite(c.idle_timeout) \
+            or not 5 <= c.idle_timeout <= 86400:
+        _fatal("idle_timeout_sec must be 5..86400.")
+
+    udp_mbps = env.get("SPECTER_UDP_MBPS") or cfg.get("udp_mbps", 400)
+    try:
+        c.udp_mbps = float(udp_mbps)
+    except (TypeError, ValueError):
+        _fatal("udp_mbps must be a number.")
+    if isinstance(udp_mbps, bool) or not math.isfinite(c.udp_mbps) \
+            or not 1 <= c.udp_mbps <= 10000:
+        _fatal("udp_mbps must be 1..10000 (true Mbit/s ceiling).")
+
+    lvl = env.get("SPECTER_LOG", "warn").strip().lower()
+    if lvl not in LOG_LEVELS:
+        _fatal("SPECTER_LOG must be error|warn|info|debug.")
+    _log_level = LOG_LEVELS[lvl]
+    return c
 
 
-# ---------- AEAD (fast lib if present, else pure Python) ----------
+def parse_listen(s):
+    host, sep, port = s.rpartition(":")
+    if not sep or not host:
+        _fatal("socks_listen must be host:port.")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        port = int(port, 10)
+    except ValueError:
+        _fatal("socks_listen port must be a number.")
+    if not 1 <= port <= 65535:
+        _fatal("socks_listen port must be 1..65535.")
+    return host, port
+
+
+def is_loopback_host(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    # Hostnames (including "localhost") count as loopback only if every
+    # resolved address is loopback.
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC,
+                                   socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for _fam, _t, _p, _c, sockaddr in infos:
+        try:
+            if not ipaddress.ip_address(sockaddr[0]).is_loopback:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+# ---------------- crypto primitives ----------------
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305 as _C20P
     from cryptography.exceptions import InvalidTag as _InvalidTag
+    from cryptography.hazmat.primitives.asymmetric.x25519 import (
+        X25519PrivateKey as _XPriv, X25519PublicKey as _XPub)
+    from cryptography.hazmat.primitives import serialization as _ser
 
-    def aead_seal(sk, nonce, pt, aad):
-        return _C20P(sk).encrypt(nonce, pt, aad if aad else None)
+    def aead_seal(key, nonce, pt, aad):
+        return _C20P(bytes(key)).encrypt(nonce, pt, aad if aad else None)
 
-    def aead_open(sk, nonce, ct, aad):
+    def aead_open(key, nonce, ct, aad):
         try:
-            return _C20P(sk).decrypt(nonce, ct, aad if aad else None)
+            return _C20P(bytes(key)).decrypt(nonce, ct, aad if aad else None)
         except _InvalidTag:
             raise ValueError("bad tag")
 
-    AEAD_IMPL = "cryptography"
+    def x25519_exchange(priv32, pub32):
+        pub = bytearray(pub32)
+        pub[31] &= 0x7F  # mask u-coordinate top bit
+        try:
+            shared = _XPriv.from_private_bytes(bytes(priv32)).exchange(
+                _XPub.from_public_bytes(bytes(pub)))
+        except Exception:
+            raise ValueError("bad peer ephemeral")
+        if shared == b"\x00" * 32:
+            raise ValueError("low-order peer ephemeral")
+        return shared
+
+    def x25519_pub(priv32):
+        return _XPriv.from_private_bytes(bytes(priv32)).public_key().public_bytes(
+            _ser.Encoding.Raw, _ser.PublicFormat.Raw)
+
+    CRYPTO_IMPL = "cryptography"
 except ImportError:
     def _rotl(v, n):
         return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
@@ -149,7 +416,8 @@ except ImportError:
             _qr(w, 2, 6, 10, 14); _qr(w, 3, 7, 11, 15)
             _qr(w, 0, 5, 10, 15); _qr(w, 1, 6, 11, 12)
             _qr(w, 2, 7, 8, 13); _qr(w, 3, 4, 9, 14)
-        return struct.pack("<16I", *[((a + b) & 0xFFFFFFFF) for a, b in zip(st, w)])
+        return struct.pack("<16I", *[((a + b) & 0xFFFFFFFF)
+                                      for a, b in zip(st, w)])
 
     def _xor(key, nonce12, data, ctr=1):
         out = bytearray()
@@ -169,602 +437,2005 @@ except ImportError:
         acc = 0
         for i in range(0, len(msg), 16):
             blk = msg[i:i + 16]
-            acc = ((acc + (int.from_bytes(blk, "little") + (1 << (8 * len(blk))))) * r) % _P130
+            acc = ((acc + (int.from_bytes(blk, "little")
+                           + (1 << (8 * len(blk))))) * r) % _P130
         return ((acc + s) % (1 << 128)).to_bytes(16, "little")
 
     def _pad16(m):
         return m + (b"\x00" * (-len(m) % 16))
 
-    def aead_seal(sk, nonce, pt, aad):
-        ct = _xor(sk, nonce, pt, 1)
-        m = _pad16(aad) + _pad16(ct) + struct.pack("<Q", len(aad)) + struct.pack("<Q", len(ct))
-        return ct + _mac(m, _block(sk, nonce, 0)[:32])
+    def aead_seal(key, nonce, pt, aad):
+        ct = _xor(key, nonce, pt, 1)
+        m = (_pad16(aad) + _pad16(ct) + struct.pack("<Q", len(aad))
+             + struct.pack("<Q", len(ct)))
+        return ct + _mac(m, _block(key, nonce, 0)[:32])
 
-    def aead_open(sk, nonce, blob, aad):
+    def aead_open(key, nonce, blob, aad):
+        if len(blob) < 16:
+            raise ValueError("short")
         ct, tag = blob[:-16], blob[-16:]
-        m = _pad16(aad) + _pad16(ct) + struct.pack("<Q", len(aad)) + struct.pack("<Q", len(ct))
-        if not hmac.compare_digest(_mac(m, _block(sk, nonce, 0)[:32]), tag):
+        m = (_pad16(aad) + _pad16(ct) + struct.pack("<Q", len(aad))
+             + struct.pack("<Q", len(ct)))
+        if not hmac.compare_digest(_mac(m, _block(key, nonce, 0)[:32]), tag):
             raise ValueError("bad tag")
-        return _xor(sk, nonce, ct, 1)
+        return _xor(key, nonce, ct, 1)
 
-    AEAD_IMPL = "pure-python"
+    _P25519 = 2 ** 255 - 19
+    _A24 = 121665
 
+    def _clamp(k):
+        b = bytearray(k)
+        b[0] &= 248
+        b[31] &= 127
+        b[31] |= 64
+        return int.from_bytes(bytes(b), "little")
 
-_P25519 = 2 ** 255 - 19
-_A24 = 121665
-
-
-def _clamp(k):
-    b = bytearray(k)
-    b[0] &= 248
-    b[31] &= 127
-    b[31] |= 64
-    return int.from_bytes(bytes(b), "little")
-
-
-def x25519(priv32, pub32):
-    k = _clamp(priv32)
-    u = int.from_bytes(pub32, "little")
-    x1, x2, z2, x3, z3 = u, 1, 0, u, 1
-    swap = 0
-    for t in range(255, -1, -1):
-        kt = (k >> t) & 1
-        swap ^= kt
+    def _x25519_raw(priv32, pub32):
+        k = _clamp(priv32)
+        u = int.from_bytes(pub32, "little") & ((1 << 255) - 1)  # mask top bit
+        x1, x2, z2, x3, z3 = u, 1, 0, u, 1
+        swap = 0
+        for t in range(255, -1, -1):
+            kt = (k >> t) & 1
+            swap ^= kt
+            if swap:
+                x2, x3 = x3, x2
+                z2, z3 = z3, z2
+            swap = kt
+            A = (x2 + z2) % _P25519
+            AA = (A * A) % _P25519
+            B = (x2 - z2) % _P25519
+            BB = (B * B) % _P25519
+            E = (AA - BB) % _P25519
+            C = (x3 + z3) % _P25519
+            D = (x3 - z3) % _P25519
+            DA = (D * A) % _P25519
+            CB = (C * B) % _P25519
+            x3 = pow((DA + CB) % _P25519, 2, _P25519)
+            z3 = (x1 * pow((DA - CB) % _P25519, 2, _P25519)) % _P25519
+            x2 = (AA * BB) % _P25519
+            z2 = (E * ((AA + _A24 * E) % _P25519)) % _P25519
         if swap:
             x2, x3 = x3, x2
             z2, z3 = z3, z2
-        swap = kt
-        A = (x2 + z2) % _P25519
-        AA = (A * A) % _P25519
-        B = (x2 - z2) % _P25519
-        BB = (B * B) % _P25519
-        E = (AA - BB) % _P25519
-        C = (x3 + z3) % _P25519
-        D = (x3 - z3) % _P25519
-        DA = (D * A) % _P25519
-        CB = (C * B) % _P25519
-        x3 = pow((DA + CB) % _P25519, 2, _P25519)
-        z3 = (x1 * pow((DA - CB) % _P25519, 2, _P25519)) % _P25519
-        x2 = (AA * BB) % _P25519
-        z2 = (E * ((AA + _A24 * E) % _P25519)) % _P25519
-    if swap:
-        x2, x3 = x3, x2
-        z2, z3 = z3, z2
-    return ((x2 * pow(z2, _P25519 - 2, _P25519)) % _P25519).to_bytes(32, "little")
+        return ((x2 * pow(z2, _P25519 - 2, _P25519)) % _P25519).to_bytes(32, "little")
+
+    def x25519_exchange(priv32, pub32):
+        shared = _x25519_raw(priv32, pub32)
+        if shared == b"\x00" * 32:
+            raise ValueError("low-order peer ephemeral")
+        return shared
+
+    def x25519_pub(priv32):
+        return _x25519_raw(priv32, (9).to_bytes(32, "little"))
+
+    CRYPTO_IMPL = "pure-python"
 
 
-_XBASE = (9).to_bytes(32, "little")
+# ---------------- key schedule / wire helpers ----------------
+
+def hkdf_extract(salt, ikm):
+    return hmac.new(salt, ikm, hashlib.sha256).digest()
 
 
-def x25519_pub(priv32):
-    return x25519(priv32, _XBASE)
-
-
-def hkdf_sha256(ikm, salt, info, out_len=32):
-    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
-    out = b""
-    t = b""
+def hkdf_expand(prk, info, out_len):
+    out, t = b"", b""
     for i in range(1, (out_len + 31) // 32 + 1):
         t = hmac.new(prk, t + info + bytes((i,)), hashlib.sha256).digest()
         out += t
     return out[:out_len]
 
 
-def fs_key(shared):
-    return hkdf_sha256(shared, PSK, b"specter-v3")
+def hkdf(ikm, salt, info, out_len=32):
+    return hkdf_expand(hkdf_extract(salt, ikm), info, out_len)
 
 
-def hs_key(hs_nonce):
-    return hashlib.sha256(PSK + b"specter-v3-hs" + hs_nonce).digest()
+def build_hello(psk, transport, mode, client_random, nonce, eph_pub, ticket):
+    hello_c = (bytes((WIRE_VER, transport, mode)) + client_random + nonce
+               + eph_pub + ticket)
+    assert len(hello_c) == 79
+    tag = hmac.new(psk, b"specter-v4 client-hello" + hello_c,
+                   hashlib.sha256).digest()[:16]
+    return hello_c, tag
 
 
-def recvn(s, n):
+def verify_reply(psk, hello_c, sid, reply, tag_s):
+    """reply = ver|ephS|ticket'|earlyAccepted (58B). Returns (ephS, ticket, early)."""
+    if len(reply) != 58 or reply[0] != WIRE_VER:
+        raise ValueError("bad reply")
+    want = hmac.new(psk, b"specter-v4 server-hello" + hello_c + (sid or b"")
+                    + reply, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(want, tag_s):
+        raise ValueError("bad reply tag")
+    return reply[1:33], reply[33:57], reply[57]
+
+
+def derive_fs(psk, hello_c, eph_s, sid, shared):
+    th = hashlib.sha256(b"specter-v4" + hello_c + eph_s + (sid or b"")).digest()
+    prk = bytearray(hkdf_extract(th, bytes(shared) + psk))
+    keys = {
+        "th": th,
+        "c2s_key": bytearray(hkdf_expand(prk, b"c2s key", 32)),
+        "c2s_iv": bytearray(hkdf_expand(prk, b"c2s iv", 12)),
+        "s2c_key": bytearray(hkdf_expand(prk, b"s2c key", 32)),
+        "s2c_iv": bytearray(hkdf_expand(prk, b"s2c iv", 12)),
+    }
+    _zeroize(prk)
+    return keys
+
+
+def derive_early(psk, hello_c, nonce):
+    ehk = bytearray(hkdf(psk, nonce,
+                         b"specter-v4 early"
+                         + hashlib.sha256(hello_c).digest(), 32))
+    keys = {
+        "early_c2s_key": bytearray(hkdf_expand(ehk, b"early c2s key", 32)),
+        "early_c2s_iv": bytearray(hkdf_expand(ehk, b"early c2s iv", 12)),
+        "early_s2c_key": bytearray(hkdf_expand(ehk, b"early s2c key", 32)),
+        "early_s2c_iv": bytearray(hkdf_expand(ehk, b"early s2c iv", 12)),
+        "hello_key": bytearray(hkdf_expand(ehk, b"hello key", 32)),
+        "hello_iv": bytearray(hkdf_expand(ehk, b"hello iv", 12)),
+    }
+    _zeroize(ehk)
+    return keys
+
+
+def make_ad(transport, mode, direction, typ, seq, sid):
+    return (b"specter-v4" + bytes((WIRE_VER, transport, mode, direction, typ))
+            + struct.pack(">Q", seq) + (sid or b""))
+
+
+def make_nonce(iv, seq):
+    b = bytearray(iv)
+    s = struct.pack(">Q", seq)
+    for i in range(8):
+        b[4 + i] ^= s[i]
+    return bytes(b)
+
+
+class SplitMix:
+    def __init__(self, seed=None):
+        self.state = (struct.unpack(">Q", os.urandom(8))[0]
+                      if seed is None else seed) & 0xFFFFFFFFFFFFFFFF
+
+    def next(self):
+        self.state = (self.state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        z = self.state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return z ^ (z >> 31)
+
+    def below(self, n):
+        return self.next() % n if n > 1 else 0
+
+
+def bucket_pad_len(total, max_total, rng, full=False):
+    """Zero-pad length so total lands on a size step plus jitter."""
+    if full or total >= max_total:
+        return 0
+    step = 64 if total < 1024 else 128 if total < 4096 else 256
+    target = ((total + step - 1) // step) * step + rng.below(step)
+    if target <= total:
+        target = total + rng.below(step)
+    return max(0, min(target, max_total, total + MAX_PAD) - total)
+
+
+# Ticket cache: (server, port) -> 24B ticket issued by that server.
+_ticket_lock = threading.Lock()
+_tickets = {}
+
+
+def get_ticket():
+    with _ticket_lock:
+        return _tickets.get((CFG.server, CFG.port), b"\x00" * 24)
+
+
+def put_ticket(ticket):
+    if len(ticket) == 24 and ticket != b"\x00" * 24:
+        with _ticket_lock:
+            _tickets[(CFG.server, CFG.port)] = ticket
+
+
+# ---------------- server resolution ----------------
+
+_resolve_lock = threading.Lock()
+_resolve_cache = {}
+
+
+def resolve_server(socktype):
+    """Returns list of (family, sockaddr). Warns on local DNS resolution."""
+    host = CFG.server_ip or CFG.server
+    key = (host, CFG.port, socktype)
+    now = time.monotonic()
+    with _resolve_lock:
+        hit = _resolve_cache.get(key)
+        if hit and now - hit[0] < 300:
+            return hit[1]
+    is_ip = True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        is_ip = False
+    if not is_ip and not CFG.server_ip:
+        log("warn", "server hostname %r resolves via the local resolver "
+            "(leak/poison risk); prefer an IP literal or server_ip" % host)
+    infos = socket.getaddrinfo(host, CFG.port, socket.AF_UNSPEC, socktype)
+    out, seen = [], set()
+    for fam, _t, _p, _c, sockaddr in infos:
+        if (fam, sockaddr) not in seen:
+            seen.add((fam, sockaddr))
+            out.append((fam, sockaddr))
+    if not out:
+        raise OSError("cannot resolve server")
+    with _resolve_lock:
+        _resolve_cache[key] = (now, out)
+    return out
+
+
+def connect_tcp_server(timeout=10):
+    last = None
+    for fam, sockaddr in resolve_server(socket.SOCK_STREAM):
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(sockaddr)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return s
+        except OSError as e:
+            last = e
+            s.close()
+    raise last or OSError("connect failed")
+
+
+def connect_udp_server():
+    fam, sockaddr = resolve_server(socket.SOCK_DGRAM)[0]
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            s.setsockopt(socket.SOL_SOCKET, opt, 4 << 20)
+        except OSError:
+            pass
+    s.connect(sockaddr)
+    return s
+
+
+def recvn(sock, n):
     b = b""
     while len(b) < n:
-        ch = s.recv(n - len(b))
+        ch = sock.recv(n - len(b))
         if not ch:
             raise EOFError
         b += ch
     return b
 
 
-def seal_record(sk, data, total):
-    budget = total - 2 - 12 - 16
-    data = data[:budget - 2]
-    pt = struct.pack(">H", len(data)) + data + os.urandom(budget - 2 - len(data))
-    rnonce = os.urandom(12)
-    return struct.pack(">H", total - 2) + rnonce + aead_seal(sk, rnonce, pt, b"")
+def target_bytes(atyp, addr, port):
+    return bytes((atyp,)) + addr + port
 
 
-def read_record(sock, sk):
-    total = struct.unpack(">H", recvn(sock, 2))[0] + 2
-    if total not in TCP_CLASSES:
-        raise ValueError("bad class")
-    body = recvn(sock, total - 2)
-    pt = aead_open(sk, body[:12], body[12:], b"")
-    budget = total - 2 - 12 - 16
-    ln = struct.unpack(">H", pt[:2])[0]
-    if ln > budget - 2:
-        raise ValueError("bad len")
-    return pt[2:2 + ln]
+# ---------------- TCP single-stream session ----------------
 
+class TCPSession:
+    """One v4 single-mode (or ASSOCIATE-carrier) TCP session."""
 
-def tcp_handshake(atyp, addr, port):
-    """0-RTT: hs + first record (target, sk0) in one flight. Returns (upstream, sk)."""
-    magic = os.urandom(4)
-    nonce = os.urandom(16)
-    eph_priv = os.urandom(32)
-    eph_pub = x25519_pub(eph_priv)
-    tag = hmac.new(PSK, bytes((VERSION,)) + magic + nonce + eph_pub,
-                   hashlib.sha256).digest()[:16]
-    sk0 = hs_key(nonce)
-    upstream = socket.create_connection((SERVER, SPORT), timeout=10)
-    upstream.settimeout(15)
-    tgt = bytes((atyp,)) + addr + port
-    flight = (bytes((VERSION,)) + magic + nonce + eph_pub + tag
-              + seal_record(sk0, tgt, _pick_class(TCP_CLASSES)))
-    upstream.sendall(flight)
-    rep = recvn(upstream, 49)
-    if rep[0] != VERSION:
-        raise ValueError("bad version")
-    eph_s = rep[1:33]
-    tag_s = hmac.new(PSK, bytes((VERSION,)) + eph_s + eph_pub + nonce,
-                     hashlib.sha256).digest()[:16]
-    if not hmac.compare_digest(tag_s, rep[33:49]):
-        raise ValueError("bad reply tag")
-    sk = fs_key(x25519(eph_priv, eph_s))
-    upstream.settimeout(None)
-    return upstream, sk
+    def __init__(self, target):
+        """target: atyp+addr+port bytes, or b'' for ASSOCIATE carrier."""
+        self.target = target
+        self.sock = None
+        self.buf = bytearray()
+        self.send_lock = threading.Lock()
+        self.send_seq = 0
+        self.recv_seq = 0
+        self.keys = None
+        self.early_accepted = 0
+        self.status = None
+        from collections import deque
+        self.pending = deque()  # records read while waiting for STATUS
+        self.pending_bytes = 0
+        self.rng = SplitMix()
+        self.closed = False
+        self.last_activity = time.monotonic()
+        self.proof_sent = False
+        self.fin_sent = False
 
+    def _touch(self):
+        self.last_activity = time.monotonic()
 
-def relay_tcp(app, atyp, addr, port):
-    upstream = None
-    try:
-        upstream, sk = tcp_handshake(atyp, addr, port)
-        app.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+    def _read_exact(self, n, deadline=None):
+        while len(self.buf) < n:
+            now = time.monotonic()
+            idle_left = self.last_activity + CFG.idle_timeout - now
+            wait = idle_left
+            if deadline is not None:
+                wait = min(wait, deadline - now)
+            if wait <= 0:
+                raise socket.timeout("session idle/deadline exceeded")
+            # select() instead of a socket timeout so the sender thread's
+            # sendall is not governed by the reader's wait budget.
+            r, _w, _x = select.select([self.sock], [], [], wait)
+            if not r:
+                continue  # re-check activity/deadline; send may have run
+            ch = self.sock.recv(65536)
+            if not ch:
+                raise EOFError
+            self.buf += ch
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
 
-        def pump_down():
+    def _seal_record(self, key, iv, seq, typ, data, full=False):
+        if len(data) > MAX_TCP_DATA:
+            raise ValueError("record data too large")
+        pt = bytes((typ,)) + struct.pack(">H", len(data)) + data
+        total = 2 + len(pt) + 16
+        # Full records are never padded.
+        full = full or len(data) >= MAX_TCP_DATA
+        pt += b"\x00" * bucket_pad_len(total, MAX_TCP_TOTAL, self.rng, full)
+        ad = make_ad(TR_TCP, MODE_SINGLE, 0, 0, seq, b"")
+        ct = aead_seal(key, make_nonce(iv, seq), pt, ad)
+        return struct.pack(">H", len(ct)) + ct
+
+    def handshake(self):
+        nonce = os.urandom(16)
+        eph_priv = bytearray(os.urandom(32))
+        eph_pub = x25519_pub(eph_priv)
+        hello_c, tag = build_hello(CFG.psk, TR_TCP, MODE_SINGLE,
+                                   os.urandom(4), nonce, eph_pub, get_ticket())
+        early = derive_early(CFG.psk, hello_c, nonce)
+        try:
+            self.sock = connect_tcp_server(timeout=10)
+            self.sock.settimeout(15)
+            early_rec = self._seal_record(early["hello_key"],
+                                          early["hello_iv"],
+                                          0, REC_DATA, self.target)
+            self.sock.sendall(hello_c + tag + early_rec)
+            self._touch()
+            rep = self._read_exact(74,
+                                   deadline=time.monotonic() + 15)
+            eph_s, ticket, self.early_accepted = verify_reply(
+                CFG.psk, hello_c, b"", rep[:58], rep[58:74])
+            put_ticket(ticket)
+            shared = bytearray(x25519_exchange(eph_priv, eph_s))
             try:
-                while True:
-                    app.sendall(read_record(upstream, sk))
-            except (OSError, EOFError, ValueError):
+                self.keys = derive_fs(CFG.psk, hello_c, eph_s, b"", shared)
+            finally:
+                _zeroize(shared)
+        finally:
+            _zeroize(early)
+            _zeroize(eph_priv)
+        if not self.early_accepted:
+            # Early target was not acted on; resend under FS keys (seq 0).
+            # This FS record is also the FS proof.
+            self.send_record(REC_DATA, self.target)
+            self.proof_sent = True
+        else:
+            # FS proof immediately, even with no app data: an empty DATA
+            # record forwards zero bytes and lifts the early-data cap.
+            self.send_record(REC_DATA, b"")
+            self.proof_sent = True
+        self.sock.settimeout(CFG.idle_timeout)
+        self._touch()
+        return self
+
+    def wait_status(self, timeout=12):
+        deadline = time.monotonic() + timeout
+        while self.status is None:
+            typ, data = self.read_record(deadline=deadline)
+            if typ == REC_STATUS:
+                code = data[0] if data else 1
+                self.status = code if 0 <= code <= 6 else 1
+            else:
+                if (len(self.pending) >= APP_QUEUE_MAX_CHUNKS
+                        or self.pending_bytes + len(data)
+                        > APP_QUEUE_MAX_BYTES):
+                    raise ValueError("pre-STATUS buffering cap exceeded")
+                self.pending.append((typ, data))
+                self.pending_bytes += len(data)
+        return self.status
+
+    def send_record(self, typ, data, full=False):
+        with self.send_lock:
+            if self.closed:
+                raise OSError("session closed")
+            if self.fin_sent and typ == REC_DATA and data:
+                raise OSError("DATA after FIN")
+            wire = self._seal_record(self.keys["c2s_key"], self.keys["c2s_iv"],
+                                     self.send_seq, typ, data, full)
+            self.send_seq += 1
+            if typ == REC_FIN:
+                self.fin_sent = True
+            self.sock.sendall(wire)
+            if data or typ in (REC_FIN, REC_RST, REC_UDPDG):
+                self._touch()
+
+    def send_data(self, data):
+        """Coalesced burst: split into max records, one sendall."""
+        wires = []
+        with self.send_lock:
+            if self.closed:
+                raise OSError("session closed")
+            if self.fin_sent:
+                raise OSError("DATA after FIN")
+            off = 0
+            while off < len(data):
+                chunk = data[off:off + MAX_TCP_DATA]
+                wires.append(self._seal_record(
+                    self.keys["c2s_key"], self.keys["c2s_iv"], self.send_seq,
+                    REC_DATA, chunk, full=(len(chunk) == MAX_TCP_DATA)))
+                self.send_seq += 1
+                off += len(chunk)
+            self.sock.sendall(b"".join(wires))
+            if data:
+                self._touch()
+
+    def read_record(self, deadline=None):
+        if self.pending:
+            typ, data = self.pending.popleft()
+            self.pending_bytes -= len(data)
+            return typ, data
+        while True:
+            ln = struct.unpack(">H", self._read_exact(2, deadline))[0]
+            # ln = AEAD body: pt (3+dlen+pad) + 16B tag.
+            if ln < 3 + 16 or ln > MAX_TCP_PT + 16:
+                raise ValueError("bad record length")
+            ct = self._read_exact(ln, deadline)
+            ad = make_ad(TR_TCP, MODE_SINGLE, 1, 0, self.recv_seq, b"")
+            pt = aead_open(self.keys["s2c_key"],
+                           make_nonce(self.keys["s2c_iv"], self.recv_seq),
+                           ct, ad)
+            self.recv_seq += 1
+            if len(pt) < 3 or len(pt) > MAX_TCP_PT:
+                raise ValueError("bad record body")
+            typ = pt[0]
+            dlen = struct.unpack(">H", pt[1:3])[0]
+            if dlen > MAX_TCP_DATA or dlen > len(pt) - 3:
+                raise ValueError("bad dlen")
+            pad = pt[3 + dlen:]
+            if len(pad) > MAX_PAD or any(pad):
+                raise ValueError("bad record padding")
+            data = pt[3:3 + dlen]
+            if typ not in (REC_DATA, REC_FIN, REC_RST, REC_STATUS,
+                           REC_UDPDG):
+                raise ValueError("unknown record type")
+            if typ == REC_FIN and dlen:
+                raise ValueError("FIN with payload")
+            if typ == REC_RST and dlen > 1:
+                raise ValueError("RST payload too large")
+            if typ == REC_STATUS and dlen != 1:
+                raise ValueError("bad STATUS length")
+            if typ == REC_DATA and not data:
+                # Empty DATA is not activity and is never delivered; the
+                # idle deadline in _read_exact keeps running across it.
+                continue
+            self._touch()
+            return typ, data
+
+    def close(self):
+        self.closed = True
+        if self.keys is not None:
+            _zeroize(self.keys)
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
                 pass
-
-        t = threading.Thread(target=pump_down, daemon=True)
-        t.start()
-        try:
-            while True:
-                data = app.recv(1388)
-                if not data:
-                    break
-                off = 0
-                while off < len(data):
-                    total = _pick_class(TCP_CLASSES)
-                    budget = total - 2 - 12 - 16
-                    end = min(off + budget - 2, len(data))
-                    upstream.sendall(seal_record(sk, data[off:end], total))
-                    off = end
-        except OSError:
-            pass
-    except (OSError, EOFError, ValueError):
-        pass
-    finally:
-        try:
-            app.close()
-        except OSError:
-            pass
-        if upstream is not None:
             try:
-                upstream.close()
+                self.sock.close()
             except OSError:
                 pass
 
 
-def seal_dgram(sk, sid, rnonce, flags, seq, data, total):
-    budget = total - 25 - 16
-    data = data[:budget - 2]
-    pt = struct.pack(">H", len(data)) + data + os.urandom(budget - 2 - len(data))
-    ad = sid + bytes((flags,)) + struct.pack(">I", seq)
-    ct = aead_seal(sk, rnonce, pt, ad)
-    return sid + rnonce + bytes((flags,)) + struct.pack(">I", seq) + ct
+def relay_tcp(app, sess):
+    """Bidirectional relay with half-close propagation."""
+    # Idle is governed by session activity in either direction (see
+    # TCPSession.last_activity), not by the app socket alone: an
+    # upload-only or download-only transfer must not be cut.
+    app.settimeout(None)
+    done = {"up": threading.Event(), "down": threading.Event()}
 
-
-def parse_dgram(sk, sid, dg):
-    if not _valid_class(UDP_CLASSES, len(dg)) or dg[:8] != sid:
-        return None
-    try:
-        pt = aead_open(sk, dg[8:20], dg[25:], dg[:8] + dg[20:21] + dg[21:25])
-    except ValueError:
-        return None
-    budget = len(dg) - 25 - 16
-    ln = struct.unpack(">H", pt[:2])[0]
-    if ln > budget - 2:
-        return None
-    return struct.unpack(">I", dg[21:25])[0], pt[2:2 + ln]
-
-
-def _valid_class(classes, total):
-    return total in classes
-
-
-def udp_handshake(atyp, addr, port):
-    """Blocking hello + reply wait. Returns (us, sk, sid) or raises."""
-    us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    us.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-    us.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
-    us.settimeout(30)
-    us.connect((SERVER, SPORT))
-    magic = os.urandom(4)
-    hs_nonce = os.urandom(16)
-    eph_priv = os.urandom(32)
-    eph_pub = x25519_pub(eph_priv)
-    tag = hmac.new(PSK, bytes((VERSION,)) + magic + hs_nonce + eph_pub,
-                   hashlib.sha256).digest()[:16]
-    sk0 = hs_key(hs_nonce)
-    sid = os.urandom(8)
-    target = bytes((atyp,)) + addr + port
-    total = _pick_class(UDP_CLASSES)
-    budget = total - 82 - 16
-    hpt = target + os.urandom(budget - len(target))
-    had = sid + b"\x01" + struct.pack(">I", 0)
-    hct = aead_seal(sk0, hs_nonce[:12], hpt, had)
-    hello = (bytes((VERSION,)) + magic + hs_nonce + eph_pub + tag + sid
-             + struct.pack(">I", 0) + b"\x01" + hct)
-    start = time.monotonic()
-    us.settimeout(1)
-    while time.monotonic() - start < 8:
-        try:
-            us.sendall(hello)
-        except OSError:
-            raise ValueError("send failed")
-        try:
-            dg, _ = us.recvfrom(2048)
-        except socket.timeout:
-            continue
-        if not _valid_class(UDP_CLASSES, len(dg)) or dg[:8] != sid:
-            continue
-        eph_s, tag_s = dg[8:40], dg[40:56]
-        want = hmac.new(PSK, bytes((VERSION,)) + eph_s + eph_pub
-                        + hs_nonce + sid, hashlib.sha256).digest()[:16]
-        if not hmac.compare_digest(want, tag_s):
-            continue
-        sk = fs_key(x25519(eph_priv, eph_s))
-        us.settimeout(30)
-        return us, sk, sid
-    raise ValueError("no hello reply")
-
-
-def udp_leg(app, atyp, addr, port):
-    """Pinned UDP with true 0-RTT: sender starts under sk0 immediately."""
-    us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        us.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-        us.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
-        us.settimeout(30)
-        us.connect((SERVER, SPORT))
-    except OSError:
-        us.close()
-        return
-    magic = os.urandom(4)
-    hs_nonce = os.urandom(16)
-    eph_priv = os.urandom(32)
-    eph_pub = x25519_pub(eph_priv)
-    tag = hmac.new(PSK, bytes((VERSION,)) + magic + hs_nonce + eph_pub,
-                   hashlib.sha256).digest()[:16]
-    sk0 = hs_key(hs_nonce)
-    sid = os.urandom(8)
-    target = bytes((atyp,)) + addr + port
-    dead = threading.Event()
-    keys = {"sk": sk0, "early": True}
-
-    total = _pick_class(UDP_CLASSES)
-    budget = total - 82 - 16
-    hpt = target + os.urandom(budget - len(target))
-    had = sid + b"\x01" + struct.pack(">I", 0)
-    hct = aead_seal(sk0, hs_nonce[:12], hpt, had)
-    hello = (bytes((VERSION,)) + magic + hs_nonce + eph_pub + tag + sid
-             + struct.pack(">I", 0) + b"\x01" + hct)
-
-    def sender():
-        seq = 0
-        try:
-            while not dead.is_set():
+    def watchdog():
+        while not (done["up"].is_set() and done["down"].is_set()):
+            if time.monotonic() - sess.last_activity > CFG.idle_timeout:
+                sess.close()
                 try:
-                    data = app.recv(UDP_CHUNK)
+                    app.shutdown(socket.SHUT_RDWR)
                 except OSError:
-                    break
+                    pass
+                return
+            time.sleep(1.0)
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    def pump_up():
+        try:
+            while True:
+                data = app.recv(65536)
                 if not data:
+                    sess.send_record(REC_FIN, b"")
                     break
-                sk, early = keys["sk"], keys["early"]
-                fl = 0x02 if early else 0x00
-                off = 0
-                while off < len(data):
-                    t2 = _pick_class(UDP_CLASSES)
-                    b2 = t2 - 25 - 16
-                    end = min(off + b2 - 2, len(data))
-                    us.sendall(seal_dgram(sk, sid, os.urandom(12), fl, seq,
-                                          data[off:end], t2))
-                    seq += 1
-                    off = end
+                sess.send_data(data)
+        except (OSError, EOFError, ValueError):
+            try:
+                sess.send_record(REC_RST, b"")
+            except (OSError, ValueError):
+                pass
+            sess.close()
         finally:
-            dead.set()
+            done["up"].set()
 
-    def parse_both(dg):
-        # try FS key first, always fall back to hello key: replies race
-        # the flip on fast paths (server may still answer under sk0).
-        sk = keys["sk"]
-        r = parse_dgram(sk, sid, dg)
-        if r is None:
-            r = parse_dgram(sk0, sid, dg)
-        return r
-
-    try:
-        us.sendall(hello)
-        app.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
-        t = threading.Thread(target=sender, daemon=True)
-        t.start()
-        expect = 0
-        pending = {}
-        gap_since = None
-        # hello retransmit + reply wait (runs alongside sender/receiver)
-        start = time.monotonic()
-        us.settimeout(1)
-        reply_ok = False
-        while time.monotonic() - start < 8 and not reply_ok:
-            try:
-                dg, _ = us.recvfrom(2048)
-            except socket.timeout:
-                try:
-                    us.sendall(hello)
-                except OSError:
-                    return
-                continue
-            if not _valid_class(UDP_CLASSES, len(dg)) or dg[:8] != sid:
-                continue
-            # reply or early data?
-            eph_s, tag_s = dg[8:40], dg[40:56]
-            want = hmac.new(PSK, bytes((VERSION,)) + eph_s + eph_pub
-                            + hs_nonce + sid, hashlib.sha256).digest()[:16]
-            if len(dg) >= 56 and hmac.compare_digest(want, tag_s):
-                keys["sk"] = fs_key(x25519(eph_priv, eph_s))
-                keys["early"] = False
-                reply_ok = True
-                continue
-            parsed = parse_both(dg)
-            if parsed is None:
-                continue
-            seq, data = parsed
-            if seq < expect or seq in pending:
-                continue
-            if len(pending) < UDP_REORDER_MAX:
-                pending[seq] = data
-            drained = False
-            while expect in pending:
-                try:
-                    app.sendall(pending.pop(expect))
-                except OSError:
-                    dead.set()
-                    break
-                expect += 1
-                drained = True
-            if drained:
-                gap_since = None
-            elif pending:
-                if gap_since is None:
-                    gap_since = time.monotonic()
-                elif time.monotonic() - gap_since > UDP_GAP_WAIT:
-                    expect = min(pending)
-                    gap_since = None
-        if not reply_ok:
-            return
-        us.settimeout(30)
-        while not dead.is_set():
-            try:
-                dg, _ = us.recvfrom(2048)
-            except socket.timeout:
-                break
-            parsed = parse_both(dg)
-            if parsed is None:
-                continue
-            seq, data = parsed
-            if seq < expect or seq in pending:
-                continue
-            if len(pending) < UDP_REORDER_MAX:
-                pending[seq] = data
-            drained = False
-            while expect in pending:
-                try:
-                    app.sendall(pending.pop(expect))
-                except OSError:
-                    dead.set()
-                    break
-                expect += 1
-                drained = True
-            if drained:
-                gap_since = None
-            elif pending:
-                if gap_since is None:
-                    gap_since = time.monotonic()
-                elif time.monotonic() - gap_since > UDP_GAP_WAIT:
-                    expect = min(pending)
-                    gap_since = None
-    finally:
-        dead.set()
+    def pump_down():
         try:
-            us.close()
+            while True:
+                typ, data = sess.read_record()
+                if typ == REC_DATA:
+                    if data:  # empty DATA ignored, never spins
+                        app.sendall(data)
+                elif typ == REC_FIN:
+                    try:
+                        app.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    break
+                elif typ == REC_RST:
+                    sess.close()
+                    try:
+                        app.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    break
+                elif typ == REC_STATUS:
+                    if sess.status is None:
+                        code = data[0] if data else 1
+                        sess.status = code if 0 <= code <= 6 else 1
+                    if sess.status != 0:
+                        sess.close()
+                        try:
+                            app.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        break
+                # UDPDG on a CONNECT session: ignore
+        except (OSError, EOFError, ValueError):
+            try:
+                app.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        finally:
+            done["down"].set()
+
+    threading.Thread(target=pump_up, daemon=True).start()
+    threading.Thread(target=pump_down, daemon=True).start()
+    done["up"].wait()
+    done["down"].wait()
+    sess.close()
+
+
+# ---------------- UDP session (stream + datagram modes) ----------------
+
+class _Pkt:
+    __slots__ = ("seq", "typ", "data", "wire", "early", "sent_at",
+                 "first_sent", "retries", "deadline", "send_ts")
+
+    def __init__(self, seq, typ, data):
+        self.seq, self.typ, self.data = seq, typ, data
+        self.wire = None
+        self.early = False
+        self.sent_at = 0.0
+        self.first_sent = 0.0
+        self.retries = 0
+        self.deadline = 0.0
+        self.send_ts = None
+
+
+class UDPSession:
+    """Reliable ordered stream (MODE_UDP_STREAM) or datagram relay
+    (MODE_UDP_DGRAM). No gap-skip: holes are retransmitted or the
+    session dies with RST, never spliced."""
+
+    def __init__(self, mode, target, on_data=None, on_eof=None,
+                 on_dgram=None, on_rst=None):
+        self.mode = mode
+        self.target = target
+        self.on_data = on_data or (lambda b: None)
+        self.on_eof = on_eof or (lambda: None)
+        self.on_dgram = on_dgram or (lambda b: None)
+        self.on_rst = on_rst or (lambda: None)
+        self.sock = None
+        self.peer = None
+        self.sid = os.urandom(16)
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.dead = threading.Event()
+        self.reply_event = threading.Event()
+        self.status_event = threading.Event()
+        self.status = None
+        self.keys = None
+        self.early_accepted = 0
+        self.rng = SplitMix()
+        # sender state
+        self.out_buf = bytearray()
+        self.fin_pending = False
+        self.fin_sent = False
+        self.next_seq = 1
+        self.unacked = {}
+        self.unacked_bytes = 0
+        self.ack_counter = 0
+        self.dgram_seq = 1
+        self.early_sent_bytes = 0
+        self.early_sent_dgrams = 0
+        # receiver state
+        self.expect = 1
+        self.pending = {}
+        self.pending_bytes = 0
+        self.recv_fin = False
+        self.echo_ts = 0
+        self.ack_due_at = None
+        self.ack_count = 0
+        self.seen_dgram = set()
+        from collections import deque
+        self.seen_dgram_order = deque()
+        self.last_ctrl_seq = {}  # type -> highest control counter seen
+        self.fin_hole_since = None
+        self.overflow = False
+        self.last_dup_ack_at = 0.0
+        self.last_challenge_at = 0.0
+        self.status_requested_at = 0.0
+        self.cookie_sent_at = 0.0
+        self.pre_reply = []  # raw datagrams buffered until FS keys exist
+        self.pre_reply_bytes = 0
+        self.app_queued = None  # callable -> bytes queued toward the app
+        self.last_activity = time.monotonic()
+        self.retx_ts = set()  # send timestamps of retransmitted packets
+        self.assoc_tokens = 65536.0
+        self.assoc_token_at = time.monotonic()
+        # congestion / RTT
+        self.cwnd = 16384.0
+        self.ssthresh = float(UNACKED_MAX_BYTES)
+        self.peer_rwnd = 1024 * 1024
+        self.srtt = None
+        self.rttvar = None
+        self.rto = 1.0
+        self.last_ack_at = time.monotonic()
+        self.last_probe_at = 0.0
+        self.last_loss_at = 0.0
+        self.dup_acks = 0
+        self.last_ack_next = 1
+        self.last_echo = None
+        self.tokens = 65536.0
+        self.last_token_at = time.monotonic()
+        self.last_send_at = time.monotonic()
+        self.last_recv_at = time.monotonic()
+        self.early_recv_bytes = 0
+        self.early_recv_dgrams = 0
+        self.early_retired = False
+        self.reply_at = None
+        self.cookie = None  # (expiry, cookie bytes)
+        self.last_hello_at = 0.0
+        self.hello_started = None
+
+    # -- handshake --
+    def _hello_datagram(self):
+        # First hello seals under the hello key at seq 0. The cookie-retry
+        # hello has a different (shorter) plaintext, so it seals at seq 1:
+        # two different plaintexts never share a key+seq pair. Retransmits
+        # of either form are byte-identical (deterministic AEAD, same pt).
+        seq = 1 if self.cookie else 0
+        header = (self.hello_c + self.hello_tag + self.sid
+                  + bytes((DG_HELLO,)) + struct.pack(">Q", seq))
+        cookie_len = 36 if self.cookie else 0
+        pt_len = HELLO_TOTAL - len(header) - 16 - cookie_len
+        pt = (struct.pack(">H", len(self.target)) + self.target
+              + b"\x00" * (pt_len - 2 - len(self.target)))
+        ad = make_ad(TR_UDP, self.mode, 0, DG_HELLO, seq, self.sid)
+        ct = aead_seal(self.early["hello_key"],
+                       make_nonce(self.early["hello_iv"], seq), pt, ad)
+        dg = header + ct
+        if self.cookie:
+            dg += struct.pack(">I", self.cookie[0]) + self.cookie[1]
+        assert len(dg) == HELLO_TOTAL
+        return dg
+
+    def start(self):
+        fam, sockaddr = resolve_server(socket.SOCK_DGRAM)[0]
+        self.sock = socket.socket(fam, socket.SOCK_DGRAM)
+        for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET, opt, 4 << 20)
+            except OSError:
+                pass
+        self.peer = sockaddr
+        self.nonce = os.urandom(16)
+        self.eph_priv = bytearray(os.urandom(32))
+        eph_pub = x25519_pub(self.eph_priv)
+        self.hello_c, self.hello_tag = build_hello(
+            CFG.psk, TR_UDP, self.mode, os.urandom(4), self.nonce, eph_pub,
+            get_ticket())
+        self.early = derive_early(CFG.psk, self.hello_c, self.nonce)
+        self.hello_started = time.monotonic()
+        self.sock.settimeout(0.25)
+        threading.Thread(target=self._recv_loop, daemon=True).start()
+        threading.Thread(target=self._send_loop, daemon=True).start()
+        self._send_hello()
+        return self
+
+    def _send_hello(self):
+        try:
+            self.sock.sendto(self._hello_datagram(), self.peer)
         except OSError:
             pass
+        self.last_hello_at = time.monotonic()
+        self.last_send_at = self.last_hello_at
+        if self.cookie and not self.cookie_sent_at:
+            self.cookie_sent_at = self.last_hello_at
+
+    def wait_status(self, timeout=12):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.status_event.wait(0.1):
+                return self.status
+            if self.dead.is_set():
+                return self.status
+        return None
+
+    # -- sealing --
+    def _ack_fields(self):
+        sack = 0
+        for i in range(64):
+            if self.expect + 1 + i in self.pending:
+                sack |= 1 << i
+        queued = 0
+        if self.app_queued is not None:
+            try:
+                queued = self.app_queued()
+            except Exception:
+                queued = 0
+        rwnd = max(0, PENDING_MAX_BYTES - self.pending_bytes - queued)
+        return self.expect, sack, rwnd
+
+    def _next_ctrl_seq_locked(self, typ):
+        """Monotonic control counter shared by ACK/STATUS/RST/PATHRESP.
+        Caller must hold self.lock."""
+        seq = (typ << 56) | self.ack_counter
+        self.ack_counter += 1
+        return seq
+
+    def _seal(self, typ, seq, data, early=False, pad_to=None):
+        pt = struct.pack(">H", len(data)) + data
+        if pad_to:
+            pt += b"\x00" * max(0, pad_to - UDP_HDR - 16 - len(pt))
+        else:
+            total = UDP_HDR + len(pt) + 16
+            # Full-size datagrams are never padded.
+            full = len(data) >= MAX_UDP_STREAM + DATA_PREFIX
+            pt += b"\x00" * bucket_pad_len(total, UDP_MAX_TOTAL, self.rng,
+                                           full)
+        if early:
+            key, iv = self.early["early_c2s_key"], self.early["early_c2s_iv"]
+        else:
+            if self.keys is None:
+                raise ValueError("FS keys not established yet")
+            key, iv = self.keys["c2s_key"], self.keys["c2s_iv"]
+        ad = make_ad(TR_UDP, self.mode, 0, typ, seq, self.sid)
+        return (self.sid + bytes((typ,)) + struct.pack(">Q", seq)
+                + aead_seal(key, make_nonce(iv, seq), pt, ad))
+
+    def _send_raw(self, dg, addr=None):
+        try:
+            self.sock.sendto(dg, addr or self.peer)
+            self.last_send_at = time.monotonic()
+            return True
+        except OSError:
+            return False
+
+    def _send_ack_locked(self):
+        # ACKs are FS-only: early acceptance is DATA-only, and an early
+        # ACK proves nothing. Before the reply there is nothing to send.
+        if not self.keys:
+            self.ack_due_at = None
+            self.ack_count = 0
+            return
+        if self.mode != MODE_UDP_STREAM:
+            # keepalive / FS proof for datagram sessions
+            data = struct.pack(">QQII", 1, 0, PENDING_MAX_BYTES, 0)
+            seq = self._next_ctrl_seq_locked(DG_ACK)
+            self._send_raw(self._seal(DG_ACK, seq, data))
+            return
+        ack_next, sack, rwnd = self._ack_fields()
+        data = struct.pack(">QQII", ack_next, sack, rwnd, self.echo_ts)
+        seq = self._next_ctrl_seq_locked(DG_ACK)
+        self._send_raw(self._seal(DG_ACK, seq, data))
+        self.ack_due_at = None
+        self.ack_count = 0
+
+    def _send_status_request_locked(self):
+        """Ask the server to dial (early not accepted) / resend STATUS."""
+        if not self.keys:
+            return
+        seq = self._next_ctrl_seq_locked(DG_STATUS)
+        self._send_raw(self._seal(DG_STATUS, seq, b"\x00"))
+        self.status_requested_at = time.monotonic()
+
+    def _request_ack_locked(self, immediate):
+        if immediate:
+            self._send_ack_locked()
+        else:
+            self.ack_count += 1
+            if self.ack_count >= 2:
+                self._send_ack_locked()
+            elif self.ack_due_at is None:
+                self.ack_due_at = time.monotonic() + 0.025
+
+    # -- public sender API --
+    def queue_data(self, data):
+        with self.cond:
+            while (len(self.out_buf) + self.unacked_bytes
+                   >= UNACKED_MAX_BYTES and not self.dead.is_set()):
+                self.cond.wait(0.5)
+            if self.dead.is_set():
+                raise OSError("session dead")
+            self.out_buf += data
+            self.last_activity = time.monotonic()
+            self.cond.notify_all()
+
+    def queue_fin(self):
+        with self.cond:
+            self.fin_pending = True
+            self.last_activity = time.monotonic()
+            self.cond.notify_all()
+
+    def send_dgram(self, payload):
+        """payload = atyp+addr+port||datagram. Oversize/over-rate dropped
+        (datagram semantics); pacing is the configured UDP ceiling."""
+        if len(payload) > MAX_UDP_DATA or self.dead.is_set() or not self.keys:
+            return False
+        with self.lock:
+            now = time.monotonic()
+            rate = CFG.udp_mbps * 1e6 / 8.0
+            burst = min(65536.0, max(4096.0, rate * 0.01))
+            self.assoc_tokens = min(
+                burst, self.assoc_tokens
+                + (now - self.assoc_token_at) * rate)
+            self.assoc_token_at = now
+            cost = UDP_HDR + 2 + len(payload) + 16
+            if self.assoc_tokens < cost:
+                return False
+            self.assoc_tokens -= cost
+            seq = (DG_UDPDG << 56) | self.dgram_seq
+            self.dgram_seq += 1
+            dg = self._seal(DG_UDPDG, seq, payload)
+            self.last_activity = now
+        return self._send_raw(dg)
+
+    def close(self, send_rst=False):
+        if self.dead.is_set():
+            return
+        if send_rst and self.keys and self.sock is not None:
+            try:
+                with self.lock:
+                    seq = self._next_ctrl_seq_locked(DG_RST)
+                    dg = self._seal(DG_RST, seq, b"\x01")
+                self._send_raw(dg)
+            except Exception:
+                pass
+        self.dead.set()
+        with self.cond:
+            self.cond.notify_all()
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        if self.keys is not None:
+            _zeroize(self.keys)
+        if getattr(self, "early", None) is not None:
+            _zeroize(self.early)
+        if getattr(self, "eph_priv", None):
+            _zeroize(self.eph_priv)
+
+    # -- sender loop --
+    def _pacing_rate(self):
+        ceiling = CFG.udp_mbps * 1e6 / 8.0
+        if self.srtt:
+            return min(ceiling, self.cwnd / self.srtt)
+        return ceiling
+
+    def _take_tokens(self, cost, now):
+        rate = self._pacing_rate()
+        burst = min(65536.0, max(4096.0, rate * 0.01))
+        self.tokens = min(burst, self.tokens
+                          + (now - self.last_token_at) * rate)
+        self.last_token_at = now
+        if self.tokens >= cost:
+            self.tokens -= cost
+            return True
+        return False
+
+    def _packetize_locked(self, now):
+        while not self.dead.is_set():
+            if self.out_buf:
+                typ = DG_DATA
+            elif self.fin_pending and not self.fin_sent:
+                typ = DG_FIN
+            else:
+                return
+            if len(self.unacked) >= UNACKED_MAX_PKTS:
+                return
+            inflight = self.unacked_bytes
+            window = min(self.cwnd, float(self.peer_rwnd),
+                         float(UNACKED_MAX_BYTES))
+            room = int(window - inflight)
+            # rwnd=0 is respected for DATA; FIN may still go out so a
+            # half-close is not stuck behind a closed window.
+            if typ == DG_DATA and room <= 0:
+                return
+            if inflight > 0 and room < 256 and typ == DG_DATA:
+                return
+            early = self.keys is None
+            if early:
+                # Early acceptance is DATA-only; FIN waits for FS keys.
+                if typ != DG_DATA:
+                    return
+                if (self.early_sent_bytes >= EARLY_MAX_BYTES
+                        or self.early_sent_dgrams >= EARLY_MAX_DGRAMS
+                        or now - self.hello_started > EARLY_MAX_SEC):
+                    return  # buffered until FS keys arrive
+            chunk_len = 0
+            if typ == DG_DATA:
+                chunk_len = min(len(self.out_buf), MAX_UDP_STREAM, room)
+                if early:
+                    chunk_len = min(chunk_len,
+                                    EARLY_MAX_BYTES - self.early_sent_bytes)
+                if chunk_len <= 0:
+                    return
+            cost = UDP_HDR + 2 + DATA_PREFIX + chunk_len + 16
+            if not self._take_tokens(cost, now):
+                return
+            data = bytes(self.out_buf[:chunk_len])
+            del self.out_buf[:chunk_len]
+            pkt = _Pkt(self.next_seq, typ, data)
+            self.next_seq += 1
+            if typ == DG_FIN:
+                self.fin_sent = True
+            self.unacked[pkt.seq] = pkt
+            self.unacked_bytes += len(data) + DATA_PREFIX
+            self._transmit_locked(pkt, now, early)
+            self.cond.notify_all()
+
+    def _transmit_locked(self, pkt, now, early=None):
+        """First transmission of a packet: seal once and cache the wire
+        bytes. Every retransmission resends pkt.wire byte-identically;
+        re-sealing the same seq with a fresh prefix/padding under the
+        same key would reuse the AEAD nonce with different plaintext."""
+        if early is None:
+            early = self.keys is None
+        if pkt.wire is not None:
+            self._retransmit_locked(pkt, now)
+            return
+        ack_next, sack, rwnd = self._ack_fields()
+        send_ts = int(now * 1000) & 0xFFFFFFFF
+        data = (struct.pack(">IQQI", send_ts, ack_next, sack, rwnd)
+                + pkt.data)
+        pkt.wire = self._seal(pkt.typ, pkt.seq, data, early=early)
+        pkt.early = early
+        pkt.send_ts = send_ts
+        pkt.sent_at = now
+        if not pkt.first_sent:
+            pkt.first_sent = now
+            if early:
+                self.early_sent_bytes += len(pkt.data)
+                self.early_sent_dgrams += 1
+        pkt.deadline = now + self.rto * (2 ** min(pkt.retries, 4))
+        self._send_raw(pkt.wire)
+
+    def _retransmit_locked(self, pkt, now):
+        if pkt.wire is None:
+            return
+        if pkt.send_ts is not None:
+            # Karn: RTT samples echoing a retransmitted packet are
+            # ambiguous and must not be sampled.
+            self.retx_ts.add(pkt.send_ts)
+            if len(self.retx_ts) > 4096:
+                self.retx_ts.clear()
+        pkt.sent_at = now
+        pkt.deadline = now + self.rto * (2 ** min(pkt.retries, 4))
+        self._send_raw(pkt.wire)
+
+    def _loss_event_locked(self, now):
+        if now - self.last_loss_at < (self.srtt or 0.25):
+            return
+        self.last_loss_at = now
+        self.ssthresh = max(self.cwnd / 2.0, 16384.0)
+        self.cwnd = self.ssthresh
+
+    def _send_loop(self):
+        while not self.dead.is_set():
+            with self.cond:
+                now = time.monotonic()
+                # hello retransmit every 150ms until reply
+                if not self.reply_event.is_set():
+                    if now - self.hello_started > 8:
+                        self.dead.set()
+                        self.status_event.set()
+                        break
+                    if (self.cookie and self.cookie_sent_at
+                            and now - self.cookie_sent_at > 1.0):
+                        # Cookie hello went unanswered: the cookie may be
+                        # bogus (RETRY is unauthenticated). Drop it and
+                        # restart from a seq-0 hello.
+                        self.cookie = None
+                        self.cookie_sent_at = 0.0
+                        self._send_hello()
+                    elif now - self.last_hello_at >= 0.15:
+                        self._send_hello()
+                # STATUS lost/reordered: re-request periodically until it
+                # arrives (server resends on request).
+                if (self.keys and not self.status_event.is_set()
+                        and now - self.status_requested_at > 0.5):
+                    self._send_status_request_locked()
+                # Early keys retire 2s after the reply even if no FS
+                # datagram has arrived yet.
+                if (not self.early_retired and self.reply_at is not None
+                        and now - self.reply_at > 2):
+                    self.early_retired = True
+                    _zeroize(self.early)
+                if self.mode == MODE_UDP_STREAM:
+                    self._packetize_locked(now)
+                    # FIN with a hole older than 4*RTO: RST, never splice.
+                    if (self.fin_hole_since is not None
+                            and now - self.fin_hole_since > 4 * self.rto):
+                        log("warn", "udp FIN with hole older than 4*RTO, "
+                            "closing")
+                        self._send_rst_locked()
+                        self.dead.set()
+                        self.on_rst()
+                        break
+                    # retransmissions (byte-identical, paced)
+                    for pkt in list(self.unacked.values()):
+                        if pkt.wire is None:
+                            if self.keys is None:
+                                continue  # FS seal impossible pre-reply
+                            if self._take_tokens(len(pkt.data) + 64, now):
+                                self._transmit_locked(pkt, now, early=False)
+                        elif now >= pkt.deadline:
+                            if now - pkt.first_sent > 30:
+                                log("warn", "udp stream retry budget "
+                                    "exhausted, closing")
+                                self._send_rst_locked()
+                                self.dead.set()
+                                self.on_rst()
+                                break
+                            if not self._take_tokens(len(pkt.wire), now):
+                                continue
+                            pkt.retries += 1
+                            self._loss_event_locked(now)
+                            self._retransmit_locked(pkt, now)
+                    # tail-loss probe (byte-identical)
+                    if (self.unacked and self.srtt
+                            and now - self.last_ack_at > 2 * self.srtt
+                            and now - self.last_probe_at > self.srtt):
+                        oldest = self.unacked[min(self.unacked)]
+                        if oldest.wire is not None:
+                            self.last_probe_at = now
+                            self._retransmit_locked(oldest, now)
+                    if self.ack_due_at and now >= self.ack_due_at:
+                        self._send_ack_locked()
+                # both FINs exchanged and acked: session complete
+                if (self.mode == MODE_UDP_STREAM and self.recv_fin
+                        and self.fin_sent and not self.unacked
+                        and not self.out_buf):
+                    self.dead.set()
+                    break
+                # keepalive + idle. Activity in either direction (app
+                # data queued, authenticated data/datagrams received)
+                # resets idle; keepalive ACKs do not.
+                if (self.keys and now - self.last_send_at > 25
+                        and not self.dead.is_set()):
+                    self._send_ack_locked()
+                if (self.status_event.is_set()
+                        and now - self.last_activity > CFG.idle_timeout):
+                    self.dead.set()
+                    self.on_rst()
+                    break
+                self.cond.wait(0.005)
+
+    def _send_rst_locked(self):
+        if self.keys:
+            try:
+                seq = self._next_ctrl_seq_locked(DG_RST)
+                self._send_raw(self._seal(DG_RST, seq, b"\x01"))
+            except Exception:
+                pass
+
+    # -- receiver --
+    def _process_ack_locked(self, ack_next, sack, rwnd, echo_ts, now):
+        # Clamp to what has actually been sent: ackNext is the peer's
+        # next-expected seq, so it can be at most next_seq.
+        ack_next = max(1, min(ack_next, self.next_seq))
+        self.peer_rwnd = max(rwnd, 0)
+        acked = 0
+        sacked = set()
+        for i in range(64):
+            if sack & (1 << i) and ack_next + 1 + i < self.next_seq:
+                sacked.add(ack_next + 1 + i)
+        for seq in list(self.unacked):
+            if seq < ack_next or seq in sacked:
+                pkt = self.unacked.pop(seq)
+                self.unacked_bytes -= len(pkt.data) + DATA_PREFIX
+                acked += len(pkt.data) + DATA_PREFIX
+        if acked:
+            self.last_ack_at = now
+            self.dup_acks = 0
+            if self.cwnd < self.ssthresh:
+                self.cwnd = min(self.cwnd + acked, UNACKED_MAX_BYTES)
+            else:
+                self.cwnd = min(
+                    self.cwnd + float(MAX_UDP_STREAM) * acked / self.cwnd,
+                    UNACKED_MAX_BYTES)
+            self.cond.notify_all()
+        elif self.unacked and ack_next == self.last_ack_next and ack_next > 1:
+            self.dup_acks += 1
+            if self.dup_acks >= 3 and ack_next in self.unacked:
+                self.dup_acks = 0
+                self._loss_event_locked(now)
+                # Fast retransmit via the send loop (paced, identical).
+                self.unacked[ack_next].deadline = now
+                self.cond.notify_all()
+        self.last_ack_next = max(self.last_ack_next, ack_next)
+        # SACK hole fast retransmit: >=3 sacked above a hole
+        if sacked and self.unacked:
+            for seq in sorted(self.unacked):
+                above = sum(1 for s in sacked if s > seq)
+                if above >= 3:
+                    pkt = self.unacked[seq]
+                    if now - pkt.sent_at > (self.srtt or 0.25):
+                        self._loss_event_locked(now)
+                        pkt.deadline = now
+                        self.cond.notify_all()
+                    break
+        # RTT sample from echoed send timestamp (Karn: never sample a
+        # retransmitted packet's timestamp).
+        if echo_ts and echo_ts != self.last_echo \
+                and echo_ts not in self.retx_ts:
+            self.last_echo = echo_ts
+            diff = ((int(now * 1000) & 0xFFFFFFFF) - echo_ts) & 0xFFFFFFFF
+            if 0 < diff < 10000:
+                sample = diff / 1000.0
+                if self.srtt is None:
+                    self.srtt = sample
+                    self.rttvar = sample / 2
+                else:
+                    err = abs(self.srtt - sample)
+                    self.rttvar = 0.75 * self.rttvar + 0.25 * err
+                    self.srtt = 0.875 * self.srtt + 0.125 * sample
+                self.rto = min(3.0, max(0.25, self.srtt + 4 * self.rttvar))
+
+    def _dup_ack_locked(self, now):
+        # Duplicate/gap ACKs are rate-limited so a replay flood cannot
+        # turn this client into an ACK reflector.
+        if now - self.last_dup_ack_at >= 0.005:
+            self.last_dup_ack_at = now
+            self._send_ack_locked()
+        elif self.ack_due_at is None:
+            self.ack_due_at = now + 0.025
+
+    def _deliver_locked(self, seq, typ, data, now):
+        """Returns list of (typ, data) to deliver in order. DATA after
+        FIN is never delivered; receiver-queue overflow flags RST."""
+        out = []
+        if self.recv_fin or seq < self.expect or seq in self.pending:
+            self._dup_ack_locked(now)
+            return out
+        if seq > self.expect:
+            if (len(self.pending) >= PENDING_MAX_PKTS
+                    or self.pending_bytes + len(data)
+                    > PENDING_MAX_BYTES):
+                # Sender exceeded the advertised window: RST the session
+                # rather than buffering without bound.
+                self.overflow = True
+                return out
+            self.pending[seq] = (typ, data)
+            self.pending_bytes += len(data)
+            if typ == DG_FIN and self.fin_hole_since is None:
+                self.fin_hole_since = now
+            self._dup_ack_locked(now)  # gap: SACK promptly
+            return out
+        # in order
+        cur_typ, cur_data = typ, data
+        while True:
+            out.append((cur_typ, cur_data))
+            self.expect += 1
+            if cur_typ == DG_FIN:
+                self.recv_fin = True
+                self.fin_hole_since = None
+                # Anything buffered past FIN is discarded, never spliced
+                # into the stream after EOF.
+                self.pending.clear()
+                self.pending_bytes = 0
+                break
+            nxt = self.pending.pop(self.expect, None)
+            if nxt is None:
+                break
+            self.pending_bytes -= len(nxt[1])
+            cur_typ, cur_data = nxt
+        if not any(t == DG_FIN for t, _d in self.pending.values()):
+            self.fin_hole_since = None
+        self._request_ack_locked(immediate=(out[-1][0] == DG_FIN))
+        return out
+
+    def _handle_reply(self, dg):
+        """Returns True iff dg is a tag-verified hello reply. The reply
+        type byte equals DG_FIN, so callers distinguish by length (90 or
+        576 padded) plus this tag check; a FIN falls through on failure."""
+        if len(dg) not in (90, HELLO_TOTAL):
+            return False
+        if len(dg) == HELLO_TOTAL and any(dg[90:]):
+            return False
+        try:
+            eph_s, ticket, early_acc = verify_reply(
+                CFG.psk, self.hello_c, self.sid, dg[16:74], dg[74:90])
+        except ValueError:
+            return False
+        with self.lock:
+            if self.keys is not None:
+                return True  # verified retransmit; nothing to redo
+            try:
+                shared = bytearray(x25519_exchange(self.eph_priv, eph_s))
+            except ValueError:
+                return False
+            try:
+                self.keys = derive_fs(CFG.psk, self.hello_c, eph_s,
+                                      self.sid, shared)
+            finally:
+                _zeroize(shared)
+                _zeroize(self.eph_priv)
+            self.early_accepted = early_acc
+            self.reply_at = time.monotonic()
+            self.last_recv_at = self.reply_at
+            # Unacked early packets are re-sealed under FS keys (same seq,
+            # different key). first_sent is preserved: the retry budget
+            # ages from the original first transmission.
+            for pkt in self.unacked.values():
+                if pkt.early:
+                    pkt.wire = None
+                    pkt.retries = 0
+            # FS proof immediately, even with no app data, so the server
+            # lifts the early s2c cap instead of stalling the download.
+            self._send_ack_locked()
+            if not early_acc:
+                # Early target was not acted on; ask the server to dial.
+                self._send_status_request_locked()
+            self.cond.notify_all()
+        put_ticket(ticket)
+        self.reply_event.set()
+        log("debug", "udp reply early_accepted=%d" % early_acc)
+        return True
+
+    def _ctrl_fresh_locked(self, typ, seq):
+        """Monotonic control-seq freshness. Caller holds the lock; a
+        fresh seq is recorded, a replay/stale seq returns False."""
+        if seq >> 56 != typ:
+            return False
+        counter = seq & ((1 << 56) - 1)
+        if counter <= self.last_ctrl_seq.get(typ, -1):
+            return False
+        self.last_ctrl_seq[typ] = counter
+        return True
+
+    def _handle_retry(self, dg, addr, seq, now):
+        # RETRY is plaintext and unauthenticated: accept only from the
+        # pinned peer, only pre-reply, with exact shape and a sane
+        # expiry. It never moves the peer. A bogus cookie is detected
+        # by the cookie hello going unanswered (see _send_loop).
+        if addr != self.peer or self.reply_event.is_set():
+            return
+        if len(dg) != HELLO_TOTAL or seq != 0 or any(dg[61:]):
+            return
+        expiry = struct.unpack(">I", dg[25:29])[0]
+        wall = time.time()
+        if not wall < expiry <= wall + 600:
+            return
+        cookie = dg[29:61]
+        if cookie == b"\x00" * 32:
+            return
+        with self.lock:
+            if self.cookie == (expiry, cookie):
+                return
+            self.cookie = (expiry, cookie)
+            self.cookie_sent_at = 0.0
+        if now - self.last_hello_at > 0.05:
+            self._send_hello()
+
+    def _recv_loop(self):
+        while not self.dead.is_set():
+            try:
+                dg, addr = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            deliveries = self._handle_datagram(dg, addr, time.monotonic())
+            for dtyp, ddata in deliveries:
+                if dtyp == DG_DATA:
+                    if ddata:
+                        self.on_data(ddata)
+                elif dtyp == DG_FIN:
+                    self.on_eof()
+                elif dtyp == DG_UDPDG:
+                    self.on_dgram(ddata)
+
+    def _handle_datagram(self, dg, addr, now):
+        """Process one datagram; returns deliveries for the callbacks.
+        Source validation: the peer is pinned at start; the reply and
+        RETRY are accepted only from the pinned peer and never move it.
+        The peer moves only on a fresh, FS-verified datagram."""
+        if len(dg) < UDP_MIN_TOTAL or len(dg) > UDP_MAX_TOTAL:
+            return []
+        if dg[:16] != self.sid:
+            return []
+        # Hello reply is sid|ver(0x05)|... and DG_FIN is also 5. A reply
+        # is 90B (or 576B padded) with a valid tag; anything else with
+        # type byte 5 is a FIN and falls through to AEAD processing.
+        if dg[16] == WIRE_VER and len(dg) in (90, HELLO_TOTAL) \
+                and addr == self.peer:
+            if self._handle_reply(dg):
+                # Replay anything buffered before the reply (STATUS can
+                # arrive before it), now that FS keys exist.
+                with self.lock:
+                    buffered, self.pre_reply = self.pre_reply, []
+                    self.pre_reply_bytes = 0
+                deliveries = []
+                for bdg, baddr in buffered:
+                    deliveries += self._handle_datagram(bdg, baddr, now)
+                return deliveries
+        typ = dg[16]
+        seq = struct.unpack(">Q", dg[17:25])[0]
+        if typ == DG_RETRY:
+            self._handle_retry(dg, addr, seq, now)
+            return []
+        if typ not in (DG_DATA, DG_ACK, DG_FIN, DG_RST, DG_CHALLENGE,
+                       DG_UDPDG, DG_STATUS):
+            return []
+        if typ in (DG_DATA, DG_FIN) and self.mode != MODE_UDP_STREAM:
+            return []
+        if typ == DG_UDPDG and self.mode != MODE_UDP_DGRAM:
+            return []
+        if typ in (DG_ACK, DG_RST, DG_CHALLENGE, DG_STATUS, DG_UDPDG):
+            if seq >> 56 != typ:
+                return []
+        elif seq >> 56:
+            return []
+        # AEAD datagram: FS first, then early (DATA-only, pinned peer,
+        # bounded, retired on first FS datagram).
+        pt = None
+        used_early = False
+        ad = make_ad(TR_UDP, self.mode, 1, typ, seq, self.sid)
+        if self.keys is not None:
+            try:
+                pt = aead_open(self.keys["s2c_key"],
+                               make_nonce(self.keys["s2c_iv"], seq),
+                               dg[UDP_HDR:], ad)
+            except ValueError:
+                pt = None
+        if pt is None and typ == DG_DATA and addr == self.peer \
+                and not self.early_retired:
+            early_ok = (
+                self.early_recv_dgrams < EARLY_MAX_DGRAMS
+                and now - self.hello_started <= EARLY_MAX_SEC + 2
+                and (self.reply_at is None or now - self.reply_at <= 2))
+            if early_ok:
+                try:
+                    pt = aead_open(self.early["early_s2c_key"],
+                                   make_nonce(self.early["early_s2c_iv"],
+                                              seq),
+                                   dg[UDP_HDR:], ad)
+                    used_early = True
+                except ValueError:
+                    pt = None
+        if pt is None:
+            # FS datagram that beat the reply (STATUS above all): buffer
+            # it raw and replay once keys exist. Pinned peer only, capped.
+            if self.keys is None and addr == self.peer:
+                with self.lock:
+                    if (len(self.pre_reply) < PRE_REPLY_MAX_PKTS
+                            and self.pre_reply_bytes + len(dg)
+                            <= PRE_REPLY_MAX_BYTES):
+                        self.pre_reply.append((dg, addr))
+                        self.pre_reply_bytes += len(dg)
+            return []
+        if len(pt) < 2:
+            return []
+        dlen = struct.unpack(">H", pt[:2])[0]
+        if dlen > MAX_UDP_DATA or dlen > len(pt) - 2:
+            return []
+        pad = pt[2 + dlen:]
+        if len(pad) > MAX_PAD or any(pad):
+            return []
+        data = pt[2:2 + dlen]
+        if used_early:
+            stream_len = max(0, len(data) - DATA_PREFIX)
+            if self.early_recv_bytes + stream_len > EARLY_MAX_BYTES:
+                return []
+            self.early_recv_bytes += stream_len
+            self.early_recv_dgrams += 1
+        deliveries = []
+        with self.lock:
+            # Freshness decides both acceptance and peer migration: a
+            # replayed datagram from a new address changes nothing.
+            if typ in (DG_DATA, DG_FIN):
+                fresh = (seq >= self.expect and seq not in self.pending
+                         and not self.recv_fin)
+            elif typ == DG_UDPDG:
+                fresh = seq not in self.seen_dgram
+            else:
+                fresh = self._ctrl_fresh_locked(typ, seq)
+            if not fresh and addr != self.peer:
+                return []
+            if not used_early and self.keys is not None:
+                if not self.early_retired:
+                    self.early_retired = True
+                    _zeroize(self.early)
+                if fresh and addr != self.peer and typ != DG_CHALLENGE:
+                    self.peer = addr  # fresh FS datagram: peer migrated
+            self.last_recv_at = now
+            if typ in (DG_DATA, DG_FIN):
+                if len(data) < DATA_PREFIX:
+                    return []
+                if typ == DG_FIN and len(data) != DATA_PREFIX:
+                    return []
+                send_ts, ack_next, sack, rwnd = struct.unpack(
+                    ">IQQI", data[:DATA_PREFIX])
+                # Dedup before piggyback ACK: a duplicate's ack fields
+                # are stale and must not drive dupACK/fast-retransmit.
+                if fresh:
+                    self.echo_ts = send_ts
+                    self._process_ack_locked(ack_next, sack, rwnd, 0, now)
+                    if typ == DG_FIN or len(data) > DATA_PREFIX:
+                        self.last_activity = now
+                deliveries = self._deliver_locked(
+                    seq, typ, data[DATA_PREFIX:], now)
+                if self.overflow:
+                    self.overflow = False
+                    self._send_rst_locked()
+                    self.dead.set()
+                    self.on_rst()
+            elif typ == DG_ACK:
+                if fresh and len(data) == 24:
+                    ack_next, sack, rwnd, echo = struct.unpack(
+                        ">QQII", data[:24])
+                    self._process_ack_locked(ack_next, sack, rwnd,
+                                             echo, now)
+            elif typ == DG_STATUS:
+                if fresh and len(data) == 1:
+                    if not self.status_event.is_set():
+                        code = data[0]
+                        self.status = code if 0 <= code <= 6 else 1
+                        self.status_event.set()
+                    # FS proof after STATUS as well as after the reply.
+                    self._send_ack_locked()
+            elif typ == DG_RST:
+                if fresh and len(data) <= 1:
+                    if not self.status_event.is_set():
+                        code = data[0] if data else 1
+                        self.status = code if 0 <= code <= 6 else 1
+                        self.status_event.set()
+                    self.dead.set()
+                    self.on_rst()
+            elif typ == DG_CHALLENGE:
+                # Answered only from the pinned peer, rate-limited.
+                if (fresh and addr == self.peer and len(data) == 16
+                        and now - self.last_challenge_at >= 1.0):
+                    self.last_challenge_at = now
+                    pseq = self._next_ctrl_seq_locked(DG_PATHRESP)
+                    self._send_raw(self._seal(DG_PATHRESP, pseq, data),
+                                   addr=addr)
+            elif typ == DG_UDPDG:
+                if fresh:
+                    self.seen_dgram.add(seq)
+                    self.seen_dgram_order.append(seq)
+                    if len(self.seen_dgram_order) > 4096:
+                        self.seen_dgram.discard(
+                            self.seen_dgram_order.popleft())
+                    self.last_activity = now
+                    deliveries = [(typ, data)]
+        return deliveries
 
 
-def race_legs(atyp, addr, port):
-    """Run TCP + UDP handshakes concurrently; first verified win.
-    Returns ("tcp", upstream, sk, None) or ("udp", us, sk, sid)."""
-    out = {}
+# ---------------- SOCKS5 front end ----------------
+
+def socks_reply(app, rep, bnd_host="0.0.0.0", bnd_port=0):
+    try:
+        ip = ipaddress.ip_address(bnd_host)
+    except ValueError:
+        ip = ipaddress.ip_address("0.0.0.0")
+    if ip.version == 6:
+        app.sendall(b"\x05" + bytes((rep, 0, 4)) + ip.packed
+                    + struct.pack(">H", bnd_port))
+    else:
+        app.sendall(b"\x05" + bytes((rep, 0, 1)) + ip.packed
+                    + struct.pack(">H", bnd_port))
+
+
+def parse_addr_bytes(data, off=0):
+    """Parse atyp+addr+port at off. Returns (atyp, addr_bytes, port, next)."""
+    if off >= len(data):
+        raise ValueError("short addr")
+    atyp = data[off]
+    if atyp == 1:
+        addr, end = data[off + 1:off + 5], off + 5
+    elif atyp == 3:
+        if off + 1 >= len(data):
+            raise ValueError("short addr")
+        ln = data[off + 1]
+        addr, end = data[off + 1:off + 2 + ln], off + 2 + ln
+    elif atyp == 4:
+        addr, end = data[off + 1:off + 17], off + 17
+    else:
+        raise ValueError("bad atyp")
+    if len(data) < end + 2:
+        raise ValueError("short addr")
+    return atyp, addr, data[end:end + 2], end + 2
+
+
+def describe_target(atyp, addr, port):
+    p = struct.unpack(">H", port)[0]
+    if _log_level >= LOG_LEVELS["debug"]:
+        if atyp == 3:
+            host = addr[1:].decode("utf-8", "replace")
+        elif atyp in (1, 4):
+            host = str(ipaddress.ip_address(addr))
+        else:
+            host = "?"
+        return "%s:%d" % (host, p)
+    return "atyp=%d port=%d" % (atyp, p)  # redacted below debug
+
+
+class AppWriter:
+    """Queue-backed writer with byte/chunk caps and real backpressure:
+    data() blocks the UDP receiver when the queue is full instead of
+    dropping bytes (dropping would splice the stream). The queued byte
+    count also feeds the advertised rwnd, so the server slows down
+    before this queue fills."""
+
+    def __init__(self, app):
+        from collections import deque
+        self.app = app
+        self.q = deque()
+        self.queued = 0
+        self.cond = threading.Condition()
+        self.gate = threading.Event()  # opened once SOCKS reply is sent
+        self.aborted = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def open(self):
+        self.gate.set()
+
+    def abort(self):
+        self.aborted.set()
+        self.gate.set()
+        with self.cond:
+            self.cond.notify_all()
+
+    def queued_bytes(self):
+        with self.cond:
+            return self.queued
+
+    def _run(self):
+        self.gate.wait()
+        if self.aborted.is_set():
+            return
+        while True:
+            with self.cond:
+                while not self.q and not self.aborted.is_set():
+                    self.cond.wait(0.5)
+                if self.aborted.is_set():
+                    return
+                item = self.q.popleft()
+                if item is not None:
+                    self.queued -= len(item)
+                self.cond.notify_all()
+            if item is None:
+                try:
+                    self.app.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                return
+            try:
+                self.app.sendall(item)
+            except OSError:
+                self.abort()
+                return
+
+    def _put(self, item):
+        size = len(item) if item is not None else 0
+        with self.cond:
+            while not self.aborted.is_set() and (
+                    len(self.q) >= APP_QUEUE_MAX_CHUNKS
+                    or self.queued + size > APP_QUEUE_MAX_BYTES):
+                self.cond.wait(0.5)
+            if self.aborted.is_set():
+                return
+            self.q.append(item)
+            self.queued += size
+            self.cond.notify_all()
+
+    def data(self, b):
+        if b:
+            self._put(b)
+
+    def eof(self):
+        self._put(None)
+
+
+def relay_udp_stream(app, sess, writer, reader_started):
+    """Reader thread app->session; writer fed by session callbacks."""
+    app.settimeout(None)  # idle is session-activity based, either way
+    def reader():
+        try:
+            while not sess.dead.is_set():
+                data = app.recv(65536)
+                if not data:
+                    sess.queue_fin()
+                    break
+                sess.queue_data(data)
+        except OSError:
+            sess.close(send_rst=True)
+    if not reader_started:
+        threading.Thread(target=reader, daemon=True).start()
+    # wait until session dead and writer drained, or app gone
+    while not sess.dead.is_set():
+        if not writer.thread.is_alive():
+            break
+        time.sleep(0.1)
+    sess.close()
+
+
+def make_udp_stream(app, target):
+    writer = AppWriter(app)
+
+    def on_rst():
+        try:
+            app.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    sess = UDPSession(MODE_UDP_STREAM, target, on_data=writer.data,
+                      on_eof=writer.eof, on_rst=on_rst)
+    sess.app_queued = writer.queued_bytes
+    return sess, writer
+
+
+def connect_via(app, atyp, addr, port):
+    target = target_bytes(atyp, addr, port)
+    log("info", "connect %s" % describe_target(atyp, addr, port))
+    if CFG.transport == "tcp":
+        sess = TCPSession(target).handshake()
+        if CFG.early_reply:
+            socks_reply(app, 0)
+        else:
+            code = sess.wait_status()
+            socks_reply(app, code if code is not None else 1)
+            if code != 0:
+                sess.close()
+                return
+        relay_tcp(app, sess)
+        return
+    if CFG.transport == "udp":
+        sess, writer = make_udp_stream(app, target)
+        sess.start()
+        # pinned UDP: read app data early (bounded early flight), but the
+        # SOCKS reply still waits for STATUS unless early_reply.
+        reader_started = False
+        if not CFG.early_reply:
+            app.settimeout(None)
+            def early_reader():
+                try:
+                    while not sess.dead.is_set():
+                        data = app.recv(65536)
+                        if not data:
+                            sess.queue_fin()
+                            break
+                        sess.queue_data(data)
+                except OSError:
+                    sess.close(send_rst=True)
+            threading.Thread(target=early_reader, daemon=True).start()
+            reader_started = True
+            code = sess.wait_status()
+            socks_reply(app, code if code is not None else 1)
+            if code != 0:
+                writer.abort()
+                sess.close()
+                return
+            writer.open()
+        else:
+            socks_reply(app, 0)
+            writer.open()
+        relay_udp_stream(app, sess, writer, reader_started)
+        return
+    # auto: race TCP single vs UDP stream; first STATUS-ok wins.
+    if CFG.early_reply:
+        socks_reply(app, 0)
+    result = {}
     lock = threading.Lock()
+    done = threading.Event()
+
+    def claim(kind, obj):
+        with lock:
+            if "win" in result:
+                return False
+            result["win"] = (kind, obj)
+            done.set()
+            return True
 
     def tcp_try():
         try:
-            upstream, sk = tcp_handshake(atyp, addr, port)
-            with lock:
-                if "win" not in out:
-                    out["win"] = ("tcp", upstream, sk, None)
+            sess = TCPSession(target).handshake()
+            if not CFG.early_reply:
+                code = sess.wait_status()
+                if code != 0:
+                    sess.close()
                     return
-            try:
-                upstream.close()
-            except OSError:
-                pass
+            if not claim("tcp", sess):
+                sess.close()
         except (OSError, EOFError, ValueError):
             pass
 
     def udp_try():
         try:
-            us, sk, sid = udp_handshake(atyp, addr, port)
-            with lock:
-                if "win" not in out:
-                    out["win"] = ("udp", us, sk, sid)
+            sess, writer = make_udp_stream(app, target)
+            sess.start()
+            if not CFG.early_reply:
+                code = sess.wait_status()
+                if code != 0:
+                    writer.abort()
+                    sess.close()
                     return
-            try:
-                us.close()
-            except OSError:
-                pass
+            if not claim("udp", (sess, writer)):
+                writer.abort()
+                sess.close()
         except (OSError, EOFError, ValueError):
             pass
 
     threading.Thread(target=tcp_try, daemon=True).start()
     threading.Thread(target=udp_try, daemon=True).start()
-    start = time.monotonic()
-    while time.monotonic() - start < 12:
-        with lock:
-            if "win" in out:
-                return out["win"]
-        time.sleep(0.02)
-    return None
+    if not done.wait(13):
+        if not CFG.early_reply:
+            socks_reply(app, 6)
+        return
+    kind, obj = result["win"]
+    if not CFG.early_reply:
+        socks_reply(app, 0)
+    if kind == "tcp":
+        relay_tcp(app, obj)
+    else:
+        sess, writer = obj
+        writer.open()
+        relay_udp_stream(app, sess, writer, reader_started=False)
 
 
-def relay_tcp_conn(app, upstream, sk):
-    def pump_down():
-        try:
-            while True:
-                app.sendall(read_record(upstream, sk))
-        except (OSError, EOFError, ValueError):
-            pass
-
-    t = threading.Thread(target=pump_down, daemon=True)
-    t.start()
-    try:
-        while True:
-            data = app.recv(1388)
-            if not data:
-                break
-            off = 0
-            while off < len(data):
-                total = _pick_class(TCP_CLASSES)
-                budget = total - 2 - 12 - 16
-                end = min(off + budget - 2, len(data))
-                upstream.sendall(seal_record(sk, data[off:end], total))
-                off = end
-    except OSError:
-        pass
-
-
-def relay_udp_conn(app, us, sk, sid):
+def associate_via(app, peer_ip):
+    """UDP ASSOCIATE over single-mode UDPDG records (tcp) or a
+    udp-dgram session (udp). Auto races both carriers."""
+    log("info", "udp associate")
+    carriers = []
+    if CFG.transport in ("tcp", "auto"):
+        carriers.append("tcp")
+    if CFG.transport in ("udp", "auto"):
+        carriers.append("udp")
+    result = {}
+    lock = threading.Lock()
+    done = threading.Event()
+    # relay socket first so callbacks can send replies
+    listen_host, _ = parse_listen(CFG.socks_listen)
+    fam = socket.AF_INET6 if ":" in listen_host else socket.AF_INET
+    relay = socket.socket(fam, socket.SOCK_DGRAM)
+    relay.bind((listen_host, 0))
+    relay.settimeout(0.5)
+    bnd_host, bnd_port = relay.getsockname()[:2]
+    client_addr = [None]
     dead = threading.Event()
+    # Destination table: capped, expiring. Replies are forwarded only
+    # for destinations the client actually sent to.
+    dests = {}
+    dests_lock = threading.Lock()
 
-    def sender():
-        seq = 0
-        try:
-            while not dead.is_set():
-                try:
-                    data = app.recv(UDP_CHUNK)
-                except OSError:
-                    break
-                if not data:
-                    break
-                off = 0
-                while off < len(data):
-                    total = _pick_class(UDP_CLASSES)
-                    budget = total - 25 - 16
-                    end = min(off + budget - 2, len(data))
-                    us.sendall(seal_dgram(sk, sid, os.urandom(12), 0, seq,
-                                          data[off:end], total))
-                    seq += 1
-                    off = end
-        finally:
-            dead.set()
+    def note_dest(dest):
+        now = time.monotonic()
+        with dests_lock:
+            for k in [k for k, exp in dests.items() if exp <= now]:
+                del dests[k]
+            if dest not in dests and len(dests) >= DG_DEST_MAX:
+                return False
+            dests[dest] = now + DG_DEST_TTL
+            return True
 
-    def parse_one(dg):
-        if not _valid_class(UDP_CLASSES, len(dg)) or dg[:8] != sid:
-            return None
+    def dest_known(dest):
+        now = time.monotonic()
+        with dests_lock:
+            exp = dests.get(dest)
+            if exp is not None and exp > now:
+                dests[dest] = now + DG_DEST_TTL
+                return True
+            dests.pop(dest, None)
+            # A hostname destination's replies come back addressed by
+            # resolved IP, which cannot match the noted name exactly.
+            return any(k[:1] == b"\x03" and e > now
+                       for k, e in dests.items())
+
+    def on_dgram(payload):
+        # payload = atyp+addr+port||datagram -> SOCKS UDP header
+        if client_addr[0] is None:
+            return
         try:
-            pt = aead_open(sk, dg[8:20], dg[25:], dg[:8] + dg[20:21] + dg[21:25])
+            _a, _addr, _p, nxt = parse_addr_bytes(payload)
         except ValueError:
-            return None
-        budget = len(dg) - 25 - 16
-        ln = struct.unpack(">H", pt[:2])[0]
-        if ln > budget - 2:
-            return None
-        return struct.unpack(">I", dg[21:25])[0], pt[2:2 + ln]
-
-    try:
-        t = threading.Thread(target=sender, daemon=True)
-        t.start()
-        us.settimeout(30)
-        expect = 0
-        pending = {}
-        gap_since = None
-        while not dead.is_set():
-            try:
-                dg, _ = us.recvfrom(2048)
-            except socket.timeout:
-                break
-            parsed = parse_one(dg)
-            if parsed is None:
-                continue
-            seq, data = parsed
-            if seq < expect or seq in pending:
-                continue
-            if len(pending) < UDP_REORDER_MAX:
-                pending[seq] = data
-            drained = False
-            while expect in pending:
-                try:
-                    app.sendall(pending.pop(expect))
-                except OSError:
-                    dead.set()
-                    break
-                expect += 1
-                drained = True
-            if drained:
-                gap_since = None
-            elif pending:
-                if gap_since is None:
-                    gap_since = time.monotonic()
-                elif time.monotonic() - gap_since > UDP_GAP_WAIT:
-                    expect = min(pending)
-                    gap_since = None
-    finally:
-        dead.set()
+            return
+        if not dest_known(payload[:nxt]):
+            return
+        hdr = b"\x00\x00\x00" + payload[:nxt]
         try:
-            us.close()
+            relay.sendto(hdr + payload[nxt:], client_addr[0])
         except OSError:
             pass
 
+    def claim(kind, obj):
+        with lock:
+            if "win" in result:
+                return False
+            result["win"] = (kind, obj)
+            done.set()
+            return True
 
-def handle(app):
-    upstream = None
+    def tcp_try():
+        try:
+            sess = TCPSession(b"").handshake()
+            code = sess.wait_status()
+            if code != 0:
+                sess.close()
+                return
+            if not claim("tcp", sess):
+                sess.close()
+        except (OSError, EOFError, ValueError):
+            pass
+
+    def udp_try():
+        try:
+            sess = UDPSession(MODE_UDP_DGRAM, b"", on_dgram=on_dgram,
+                              on_rst=lambda: dead.set())
+            sess.start()
+            code = sess.wait_status()
+            if code != 0:
+                sess.close()
+                return
+            if not claim("udp", sess):
+                sess.close()
+        except (OSError, EOFError, ValueError):
+            pass
+
+    for kind in carriers:
+        threading.Thread(target=tcp_try if kind == "tcp" else udp_try,
+                         daemon=True).start()
+    if not done.wait(13):
+        socks_reply(app, 6)
+        relay.close()
+        return
+    kind, sess = result["win"]
+    socks_reply(app, 0, bnd_host, bnd_port)
+
+    def control_watch():
+        try:
+            app.settimeout(None)
+            while app.recv(4096):
+                pass
+        except OSError:
+            pass
+        dead.set()
+    threading.Thread(target=control_watch, daemon=True).start()
+
+    def tcp_down():
+        try:
+            while not dead.is_set():
+                typ, data = sess.read_record()
+                if typ == REC_UDPDG:
+                    on_dgram(data)
+                elif typ in (REC_FIN, REC_RST):
+                    break
+        except (OSError, EOFError, ValueError):
+            pass
+        dead.set()
+    if kind == "tcp":
+        threading.Thread(target=tcp_down, daemon=True).start()
+
+    # Per-association pacing at the UDP ceiling (TCP carrier included;
+    # the UDP carrier paces inside send_dgram).
+    pace = {"tokens": 65536.0, "at": time.monotonic()}
+
+    def pace_ok(cost):
+        now = time.monotonic()
+        rate = CFG.udp_mbps * 1e6 / 8.0
+        burst = min(65536.0, max(4096.0, rate * 0.01))
+        pace["tokens"] = min(burst, pace["tokens"]
+                             + (now - pace["at"]) * rate)
+        pace["at"] = now
+        if pace["tokens"] < cost:
+            return False
+        pace["tokens"] -= cost
+        return True
+
     try:
+        while not dead.is_set():
+            try:
+                dg, src = relay.recvfrom(65535)
+            except socket.timeout:
+                # Carrier death surfaces as association failure, never a
+                # silent blackhole.
+                if kind == "udp" and sess.dead.is_set():
+                    break
+                if kind == "tcp" and sess.closed:
+                    break
+                continue
+            except OSError:
+                break
+            if src[0] != peer_ip:
+                continue
+            if client_addr[0] is not None and src != client_addr[0]:
+                continue  # pinned to the first sender
+            if len(dg) < 4 or dg[2] != 0:  # RSV + FRAG must be 0
+                continue
+            payload = dg[3:]
+            try:
+                _a, _addr, _p, nxt = parse_addr_bytes(payload)
+            except ValueError:
+                continue
+            if not note_dest(payload[:nxt]):
+                continue  # destination table full
+            client_addr[0] = src
+            if kind == "tcp":
+                if len(payload) > MAX_TCP_DATA:
+                    continue  # oversize dropped, documented
+                if not pace_ok(len(payload) + 64):
+                    continue  # over-rate dropped (datagram semantics)
+                try:
+                    sess.send_record(REC_UDPDG, payload)
+                except (OSError, ValueError):
+                    break
+            else:
+                sess.send_dgram(payload)  # oversize/over-rate dropped
+    finally:
+        dead.set()
+        sess.close(send_rst=(kind == "udp"))
+        relay.close()
+
+
+def handle(app, peer):
+    try:
+        app.settimeout(10)  # SOCKS phase deadline
         if recvn(app, 1) != b"\x05":
             return
         nmethods = recvn(app, 1)[0]
-        methods = recvn(app, nmethods)
-        if b"\x00" not in methods:
-            app.sendall(b"\x05\xff")
-            return
-        app.sendall(b"\x05\x00")
-        req = recvn(app, 4)
-        ver, cmd, _, atyp = req
-        if ver != 5 or cmd != 1:
-            app.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+        methods = recvn(app, nmethods) if nmethods else b""
+        if CFG.socks_user:
+            if b"\x02" not in methods:
+                app.sendall(b"\x05\xff")
+                return
+            app.sendall(b"\x05\x02")
+            if recvn(app, 1) != b"\x01":
+                return
+            ulen = recvn(app, 1)[0]
+            user = recvn(app, ulen) if ulen else b""
+            plen = recvn(app, 1)[0]
+            pw = recvn(app, plen) if plen else b""
+            user_ok = hmac.compare_digest(user, CFG.socks_user.encode())
+            pass_ok = hmac.compare_digest(pw, CFG.socks_pass.encode())
+            ok = user_ok and pass_ok
+            app.sendall(b"\x01\x00" if ok else b"\x01\x01")
+            if not ok:
+                return
+        else:
+            if b"\x00" not in methods:
+                app.sendall(b"\x05\xff")
+                return
+            app.sendall(b"\x05\x00")
+        ver, cmd, _rsv, atyp = recvn(app, 4)
+        if ver != 5:
             return
         if atyp == 1:
             addr = recvn(app, 4)
@@ -774,48 +2445,80 @@ def handle(app):
         elif atyp == 4:
             addr = recvn(app, 16)
         else:
-            app.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+            socks_reply(app, 8)
             return
         port = recvn(app, 2)
-        if TRANSPORT == "udp":
-            udp_leg(app, atyp, addr, port)
-            return
-        if TRANSPORT == "auto":
-            w = race_legs(atyp, addr, port)
-            if w is None:
-                try:
-                    app.close()
-                except OSError:
-                    pass
-                return
-            app.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
-            if w[0] == "tcp":
-                relay_tcp_conn(app, w[1], w[2])
-            else:
-                relay_udp_conn(app, w[1], w[2], w[3])
-            return
-        relay_tcp(app, atyp, addr, port)
-    except (OSError, EOFError):
-        pass
+        app.settimeout(CFG.idle_timeout)
+        app.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if cmd == 1:
+            connect_via(app, atyp, addr, port)
+        elif cmd == 3:
+            associate_via(app, peer[0])
+        else:
+            socks_reply(app, 7)
+    except (OSError, EOFError, ValueError) as e:
+        log("debug", "socks handle ended: %r" % (e,))
     finally:
-        if TRANSPORT != "udp":
-            try:
-                app.close()
-            except OSError:
-                pass
+        try:
+            app.close()
+        except OSError:
+            pass
 
 
-def main():
-    srv = socket.socket()
+def main(argv=None):
+    global CFG
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if any(a in ("--version", "-version", "version") for a in argv):
+        print("specter-client %s (python, %s)" % (VERSION, CRYPTO_IMPL))
+        return 0
+    if any(a in ("--help", "-h", "help") for a in argv):
+        print("usage: client.py [config.json] [--version]")
+        return 0
+    CFG = load_config(argv)
+    host, port = parse_listen(CFG.socks_listen)
+    if not is_loopback_host(host) and not CFG.socks_user:
+        if not CFG.allow_insecure_bind:
+            _fatal("socks_listen %s is not loopback and no socks_user is "
+                   "set; set socks_user/socks_pass or allow_insecure_bind"
+                   % CFG.socks_listen)
+        log("warn", "SOCKS listening on non-loopback %s WITHOUT auth"
+            % CFG.socks_listen)
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    srv = socket.socket(fam, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 10867))
-    srv.listen(64)
-    print("specter v3 [%s] socks5 127.0.0.1:10867 -> %s:%d (%s)"
-          % (AEAD_IMPL, SERVER, SPORT, TRANSPORT), flush=True)
+    if fam == socket.AF_INET6:
+        try:
+            srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            pass
+    srv.bind((host, port))
+    srv.listen(128)
+    log("info", "specter %s [%s] socks5 %s:%d -> %s:%d (%s)"
+        % (VERSION, CRYPTO_IMPL, host, port, CFG.server, CFG.port,
+           CFG.transport))
+    sem = threading.BoundedSemaphore(256)
+    backoff = 0.005
     while True:
-        app, _ = srv.accept()
-        threading.Thread(target=handle, args=(app,), daemon=True).start()
+        try:
+            app, peer = srv.accept()
+            backoff = 0.005
+        except OSError as e:
+            log("warn", "accept error: %r" % (e,))
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 1.0)
+            continue
+        if not sem.acquire(blocking=False):
+            log("warn", "connection cap reached, dropping")
+            app.close()
+            continue
+
+        def run(app=app, peer=peer):
+            try:
+                handle(app, peer)
+            finally:
+                sem.release()
+        threading.Thread(target=run, daemon=True).start()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

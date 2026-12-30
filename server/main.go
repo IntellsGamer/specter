@@ -1,28 +1,34 @@
+// Specter server: X25519 forward secrecy, HKDF session keys, AEAD records.
+// Configuration is via environment variables; see env.example.
 package main
 
-// Specter server: X25519 forward secrecy + HKDF session keys + AEAD cells.
-// Env: SPECTER_PSK (64 hex, required, long-term salt/auth only).
-//      SPECTER_LISTEN (default ":43117", TCP+UDP). SPECTER_TRANSPORT=tcp -> TCP only.
-// NOT audited crypto.
-
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"flag"
 	"fmt"
-	"hash"
 	"io"
 	"log"
+	"math"
 	"net"
+	"net/netip"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -30,149 +36,158 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
+const version = "4.0.0"
+
 const (
-	version    = 0x03 // wire protocol version (NOT the app release)
-	muxVersion = 0x04 // same wire, muxed streams (needs muxOn)
-	maxConns   = 1024
-	dialTO     = 10 * time.Second
-	nonceTTL   = 10 * time.Minute
-	udpIdle    = 120 * time.Second
-	udpGap     = 100 * time.Millisecond
-
-	udpMaxPayload = 1200
-
-	// First N bytes per direction use smallest class (TTFB), then random.
-	earlyBytesThreshold = 4096
-	// First N bytes of UDP pump bypass pacing (interactive burst).
-	pacerBypassBytes = 64 * 1024
-	// DNS cache TTL for browsing fan-out to same domains.
-	dnsCacheTTL = 60 * time.Second
+	wireVer       = 0x05
+	transportTCP  = 0x01
+	transportUDP  = 0x02
+	modeMux       = 0x01
+	modeSingle    = 0x02
+	modeUDPStream = 0x03
+	modeUDPDgram  = 0x04
 )
 
-// appVersion is the release version. Bump this one place on release;
-// the wire version above only changes on protocol breaks.
-const appVersion = "v3.5.1"
-
-// Record size classes (totals on the wire). TCP records carry a 2-byte
-// length prefix; UDP sizes come from datagram boundaries.
-var tcpClasses = []int{320, 576, 1024, 1420}
-var udpClasses = []int{576, 1024, 1280}
-
-func pickClass(classes []int) int {
-	return classes[int(cryptoRand(1)[0])%len(classes)]
-}
-
-// cryptoRand doles CSPRNG bytes from 64KB slabs: one getrandom syscall per
-// ~64KB of nonce/pad/class output instead of 1-2 per record. Output is
-// identically distributed (slices of kernel CSPRNG output); only the
-// syscall pattern changes. This is the bulk-throughput ceiling lever:
-// records/s ≈ 1/(seal + read + write + getrandom).
-var randPoolMu sync.Mutex
-var randPoolBuf []byte
-var randPoolOff int
-
-func cryptoRand(n int) []byte {
-	randPoolMu.Lock()
-	defer randPoolMu.Unlock()
-	if len(randPoolBuf)-randPoolOff < n {
-		nb := make([]byte, 64<<10)
-		if _, err := rand.Read(nb); err != nil {
-			panic(err)
-		}
-		randPoolBuf = nb
-		randPoolOff = 0
-	}
-	out := make([]byte, n)
-	copy(out, randPoolBuf[randPoolOff:randPoolOff+n])
-	randPoolOff += n
-	return out
-}
-
-func pickClassLatency(classes []int, bytesSent int) int {
-	if bytesSent < earlyBytesThreshold {
-		return classes[0]
-	}
-	return pickClass(classes)
-}
-
-func tuneTCP(c net.Conn) {
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(30 * time.Second)
-	}
-}
-
-func validClass(classes []int, total int) bool {
-	for _, c := range classes {
-		if c == total {
-			return true
-		}
-	}
-	return false
-}
-
-// ---------- logging ----------
-// SPECTER_LOG=error|warn|info|debug (default warn). Unauthenticated probe
-// noise (scanners) is rate-limited at debug; anything that breaks a real
-// (handshake-verified) session logs at warn. No keys or PSK material ever
-// logged. Wire protocol untouched by all of this.
 const (
-	logError = 0
-	logWarn  = 1
-	logInfo  = 2
-	logDebug = 3
+	recData   = 0x01
+	recFIN    = 0x02
+	recRST    = 0x03
+	recStatus = 0x04
+	recUDPDG  = 0x05
 )
 
-var logLevel = parseLogLevel(os.Getenv("SPECTER_LOG"))
+const (
+	muxSYN     = 1
+	muxDATA    = 2
+	muxFIN     = 3
+	muxRST     = 4
+	muxSYNACK  = 5
+	muxSYNFAIL = 6
+	muxPING    = 7
+	muxPONG    = 8
+	muxWIN     = 9
+	muxUDPDG   = 10
+)
 
-func parseLogLevel(s string) int {
+const (
+	udpHELLO     = 1
+	udpRETRY     = 2
+	udpDATA      = 3
+	udpACK       = 4
+	udpFIN       = 5
+	udpRST       = 6
+	udpCHALLENGE = 7
+	udpPATHRESP  = 8
+	udpUDPDG     = 9
+	udpSTATUS    = 10
+)
+
+const (
+	statusOK          = 0
+	statusGeneral     = 1
+	statusNotAllowed  = 2
+	statusNetUnreach  = 3
+	statusHostUnreach = 4
+	statusRefused     = 5
+	statusTimeout     = 6
+)
+
+const (
+	dialTimeout      = 10 * time.Second
+	handshakeTimeout = 10 * time.Second
+	idleTimeout      = 180 * time.Second
+	muxInitWindow    = 1 << 20
+	muxMaxWindow     = 16 << 20
+	muxMaxCredit     = 32 << 20
+	muxMaxStreams    = 256
+	muxMaxPending    = 64
+	muxQueueCap      = 256 << 10
+	globalQueuedCap  = 64 << 20
+	globalStreamCap  = 4096
+	globalTargetCap  = 8192
+	globalDialCap    = 256
+	udpMaxDatagram   = 1280
+	udpHelloTotal    = 576
+	udpSessionCap    = 4096
+	udpPerIPCap      = 256
+	earlyMaxBytes    = 16 << 10
+	earlyMaxDgrams   = 64
+)
+
+// ---- configuration ----
+
+type config struct {
+	psks          [][]byte
+	listen        string
+	transport     string
+	muxOn         bool
+	logLevel      int
+	statsEvery    time.Duration
+	udpMbps       float64
+	udpGlobalMbps float64
+	blockPrivate  bool
+}
+
+var cfg config
+var ticketKey []byte
+var cookieKey []byte
+var listenPort int
+var listenIP netip.Addr
+var localAddrs []netip.Addr
+
+const (
+	logError = iota
+	logWarn
+	logInfo
+	logDebug
+)
+
+func parseLogLevel(s string) (int, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "debug":
-		return logDebug
-	case "info":
-		return logInfo
+	case "", "warn":
+		return logWarn, true
 	case "error":
-		return logError
-	default:
-		return logWarn
+		return logError, true
+	case "info":
+		return logInfo, true
+	case "debug":
+		return logDebug, true
 	}
+	return logWarn, false
 }
 
 func logf(level int, format string, args ...interface{}) {
-	if level <= logLevel {
+	if level <= cfg.logLevel {
 		log.Printf(format, args...)
 	}
 }
 
-// logRL is logf with per-category rate limiting for scanner-grade noise.
 var rlMu sync.Mutex
 var rlNext = map[string]time.Time{}
 var rlSupp = map[string]int{}
 
 func logRL(cat string, level int, every time.Duration, format string, args ...interface{}) {
-	if level > logLevel {
+	if level > cfg.logLevel {
 		return
 	}
 	now := time.Now()
 	rlMu.Lock()
-	if next, ok := rlNext[cat]; ok && now.Before(next) {
+	if now.Before(rlNext[cat]) {
 		rlSupp[cat]++
 		rlMu.Unlock()
 		return
 	}
-	rlNext[cat] = now.Add(every)
 	supp := rlSupp[cat]
 	rlSupp[cat] = 0
+	rlNext[cat] = now.Add(every)
 	rlMu.Unlock()
 	if supp > 0 {
-		log.Printf("[%s] (+%d similar suppressed) "+format, append([]interface{}{supp}, args...)...)
-		return
+		log.Printf(format+" (suppressed %d)", append(args, supp)...)
+	} else {
+		log.Printf(format, args...)
 	}
-	log.Printf("["+cat+"] "+format, args...)
 }
 
-// ---------- counters + periodic stats (SPECTER_LOG=info to see) ----------
 var statsMu sync.Mutex
 var stats = map[string]uint64{}
 
@@ -181,270 +196,871 @@ func statAdd(k string, n uint64) {
 	stats[k] += n
 	statsMu.Unlock()
 }
-
 func statInc(k string) { statAdd(k, 1) }
 
-var statsEvery = statsInterval()
-
-func statsInterval() time.Duration {
-	if v := os.Getenv("SPECTER_STATS_SEC"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 5 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	return 5 * time.Minute
-}
-
 func statReport() {
-	for range time.Tick(statsEvery) {
+	for {
+		time.Sleep(cfg.statsEvery)
 		statsMu.Lock()
-		snapshot := make(map[string]uint64, len(stats))
-		for k, v := range stats {
-			snapshot[k] = v
+		keys := make([]string, 0, len(stats))
+		for k := range stats {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%d", k, stats[k]))
 		}
 		statsMu.Unlock()
-		logf(logInfo, "stats tcp_accept=%d(drop=%d) tcp_hs_ok=%d tcp_hs_reject=%d tcp_dial_fail=%d tcp_dial_slow=%d mux_dial_fail=%d mux_dial_slow=%d udp_hello_ok=%d udp_hello_reject=%d udp_dial_fail=%d udp_dial_slow=%d udp_done=%d orphan_drained=%d orphan_expired=%d",
-			snapshot["tcp_accept"], snapshot["tcp_accept_drop"], snapshot["tcp_hs_ok"], snapshot["tcp_hs_reject"],
-			snapshot["tcp_dial_fail"], snapshot["tcp_dial_slow"], snapshot["mux_dial_fail"], snapshot["mux_dial_slow"],
-			snapshot["udp_hello_ok"],
-			snapshot["udp_hello_reject"], snapshot["udp_dial_fail"], snapshot["udp_dial_slow"],
-			snapshot["udp_done"], snapshot["orphan_drained"], snapshot["orphan_expired"])
+		logf(logInfo, "stats %s", strings.Join(parts, " "))
 	}
 }
 
-// dialTarget dials host:port with Happy-Eyeballs-style racing across all
-// resolved addresses (250ms stagger, first success wins, overall dialTO).
-// Failures and slow (>2s) dials log at warn — this is where user-visible
-// -1s and spikes come from. kind is "tcp"/"udp" (the specter leg; the
-// target dial itself is always TCP).
-func dialTarget(kind, host, port string) (net.Conn, error) {
-	start := time.Now()
-	target := net.JoinHostPort(host, port)
-	addrs := resolveHostList(host)
-	var t net.Conn
-	var err error
-	if len(addrs) < 2 {
-		t, err = net.DialTimeout("tcp", target, dialTO)
-	} else {
-		t, err = dialRace(addrs, port)
-	}
-	dt := time.Since(start)
-	if err != nil {
-		statInc(kind + "_dial_fail")
-		logf(logWarn, "%s target dial fail target=%s addrs=%d err=%v", kind, target, len(addrs), err)
-		return nil, err
-	}
-	if dt > 2*time.Second {
-		statInc(kind + "_dial_slow")
-		logf(logWarn, "%s target dial slow target=%s took=%s", kind, target, dt.Round(time.Millisecond))
-	}
-	return t, nil
+func envLower(name string) string {
+	return strings.ToLower(strings.TrimSpace(os.Getenv(name)))
 }
 
-// dialRace dials every address concurrently (RFC 8305-style 250ms stagger)
-// and returns the first success. Losers are cancelled and closed; no
-// goroutine or fd leaks: all sends land in the buffered channel, wg.Wait
-// bounds the cleanup, and only the winner escapes.
-func dialRace(addrs []string, port string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), dialTO)
-	defer cancel()
-	type outcome struct {
-		c   net.Conn
-		err error
-	}
-	out := make(chan outcome, len(addrs))
-	var wg sync.WaitGroup
-	for i, a := range addrs {
-		wg.Add(1)
-		go func(i int, a string) {
-			defer wg.Done()
-			if i > 0 {
-				t := time.NewTimer(time.Duration(i) * 250 * time.Millisecond)
-				defer t.Stop()
-				select {
-				case <-ctx.Done():
-					out <- outcome{err: ctx.Err()}
-					return
-				case <-t.C:
-				}
+func loadPSKs() [][]byte {
+	file := strings.TrimSpace(os.Getenv("SPECTER_PSK_FILE"))
+	env := strings.TrimSpace(os.Getenv("SPECTER_PSK"))
+	if file == "" {
+		if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
+			p := filepath.Join(dir, "specter-psk")
+			if _, err := os.Stat(p); err == nil {
+				file = p
 			}
-			d := net.Dialer{}
-			c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(a, port))
-			out <- outcome{c, err}
-		}(i, a)
-	}
-	var firstErr error
-	for range addrs {
-		select {
-		case o := <-out:
-			if o.err == nil {
-				cancel()
-				wg.Wait()
-				close(out)
-				for o2 := range out {
-					if o2.c != nil && o2.c != o.c {
-						o2.c.Close()
-					}
-				}
-				return o.c, nil
-			}
-			if firstErr == nil {
-				firstErr = o.err
-			}
-		case <-ctx.Done():
-			if firstErr == nil {
-				firstErr = ctx.Err()
-			}
-			cancel()
-			wg.Wait()
-			return nil, firstErr
 		}
 	}
-	if firstErr == nil {
-		firstErr = fmt.Errorf("no addresses")
+	var raw string
+	if file != "" && env != "" {
+		log.Fatalf("SPECTER_PSK_FILE and SPECTER_PSK are both set; set only one")
 	}
-	return nil, firstErr
+	if file != "" {
+		if fi, err := os.Stat(file); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			log.Printf("warn: PSK file %s is group/world accessible (mode %o)", file, fi.Mode().Perm())
+		}
+		f, err := os.Open(file)
+		if err != nil {
+			log.Fatalf("read PSK file: %v", err)
+		}
+		b, err := io.ReadAll(io.LimitReader(f, 16385))
+		f.Close()
+		if err != nil {
+			log.Fatalf("read PSK file: %v", err)
+		}
+		if len(b) > 16384 {
+			log.Fatalf("PSK file too large")
+		}
+		raw = strings.TrimSpace(string(b))
+	} else {
+		raw = env
+	}
+	if raw == "" {
+		log.Fatalf("SPECTER_PSK (64 hex chars) or SPECTER_PSK_FILE is required")
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 64 {
+		log.Fatalf("at most 64 PSKs may be configured")
+	}
+	var out [][]byte
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		b, err := hex.DecodeString(part)
+		if err != nil || len(b) != 32 {
+			log.Fatalf("each PSK must be 64 hex chars (32 bytes)")
+		}
+		out = append(out, b)
+	}
+	return out
 }
 
-// ---------- DNS cache (browsing opens many conns to same hosts) ----------
-// Stores up to 4 addresses per host so dialTarget can race them.
-var dnsCache = struct {
-	sync.Mutex
-	m map[string]cachedIPs
-}{m: map[string]cachedIPs{}}
+// parseMbps parses a Mbit/s rate, rejecting NaN and infinities so
+// pacing can never be silently disabled by a malformed value.
+func parseMbps(s string, lo, hi float64) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < lo || f > hi {
+		return 0, false
+	}
+	return f, true
+}
 
-type cachedIPs struct {
-	ips []string
+func parseConfig() config {
+	var c config
+	c.psks = loadPSKs()
+	c.listen = strings.TrimSpace(os.Getenv("SPECTER_LISTEN"))
+	if c.listen == "" {
+		c.listen = ":43117"
+	}
+	host, portStr, err := net.SplitHostPort(c.listen)
+	if err != nil {
+		log.Fatalf("SPECTER_LISTEN %q: %v", c.listen, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		log.Fatalf("SPECTER_LISTEN port must be 1-65535")
+	}
+	listenPort = port
+	if host != "" {
+		if a, err := netip.ParseAddr(host); err == nil {
+			listenIP = a.Unmap()
+		}
+	}
+	switch t := envLower("SPECTER_TRANSPORT"); t {
+	case "", "both":
+		c.transport = "both"
+	case "tcp", "udp":
+		c.transport = t
+	default:
+		log.Fatalf("SPECTER_TRANSPORT must be tcp, udp, or both (got %q)", t)
+	}
+	switch m := envLower("SPECTER_MUX"); m {
+	case "", "on":
+		c.muxOn = true
+	case "off":
+		c.muxOn = false
+	default:
+		log.Fatalf("SPECTER_MUX must be on or off (got %q)", m)
+	}
+	lvl, ok := parseLogLevel(os.Getenv("SPECTER_LOG"))
+	if !ok {
+		log.Fatalf("SPECTER_LOG must be error, warn, info, or debug")
+	}
+	c.logLevel = lvl
+	c.statsEvery = 300 * time.Second
+	if s := strings.TrimSpace(os.Getenv("SPECTER_STATS_SEC")); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 5 || n > 86400 {
+			log.Fatalf("SPECTER_STATS_SEC must be an integer 5-86400")
+		}
+		c.statsEvery = time.Duration(n) * time.Second
+	}
+	c.udpMbps = 400
+	if s := strings.TrimSpace(os.Getenv("SPECTER_UDP_MBPS")); s != "" {
+		f, ok := parseMbps(s, 1, 10000)
+		if !ok {
+			log.Fatalf("SPECTER_UDP_MBPS must be a number 1-10000 (Mbit/s)")
+		}
+		c.udpMbps = f
+	}
+	c.udpGlobalMbps = 1600
+	if s := strings.TrimSpace(os.Getenv("SPECTER_UDP_GLOBAL_MBPS")); s != "" {
+		f, ok := parseMbps(s, 0, 100000)
+		if !ok {
+			log.Fatalf("SPECTER_UDP_GLOBAL_MBPS must be a number 0-100000 (Mbit/s, 0=off)")
+		}
+		c.udpGlobalMbps = f
+	}
+	switch b := envLower("SPECTER_BLOCK_PRIVATE"); b {
+	case "", "on":
+		c.blockPrivate = true
+	case "off":
+		c.blockPrivate = false
+	default:
+		log.Fatalf("SPECTER_BLOCK_PRIVATE must be on or off (got %q)", b)
+	}
+	return c
+}
+
+// ---- rate limiting ----
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+type bucketMap struct {
+	mu       sync.Mutex
+	m        map[string]*bucket
+	overflow *bucket
+	burst    float64
+	refill   float64
+	cap      int
+}
+
+func newBucketMap(burst, refill float64, cap int) *bucketMap {
+	return &bucketMap{m: map[string]*bucket{}, burst: burst, refill: refill, cap: cap}
+}
+
+func (bm *bucketMap) allow(key string) bool {
+	now := time.Now()
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	b, ok := bm.m[key]
+	if !ok {
+		if len(bm.m) >= bm.cap {
+			// Overflow keys share one bucket. Existing buckets are never
+			// evicted, so key flooding cannot reset a victim's bucket.
+			if bm.overflow == nil {
+				bm.overflow = &bucket{tokens: bm.burst, last: now}
+			}
+			b = bm.overflow
+		} else {
+			b = &bucket{tokens: bm.burst, last: now}
+			bm.m[key] = b
+		}
+	}
+	b.tokens += now.Sub(b.last).Seconds() * bm.refill
+	if b.tokens > bm.burst {
+		b.tokens = bm.burst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+var handshakeBuckets = newBucketMap(240, 80, 10000)
+var dialBuckets = newBucketMap(300, 60, 10000)
+var dialGlobalBucket = newBucketMap(1500, 300, 1)
+var resendBuckets = newBucketMap(20, 5, 10000)
+
+func ipKey(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		b := ip.As16()
+		return hex.EncodeToString(b[:8]) + "/64"
+	}
+	return ip.String()
+}
+
+func remoteIP(addr net.Addr) netip.Addr {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if ip, ok := netip.AddrFromSlice(a.IP); ok {
+			return ip.Unmap()
+		}
+	case *net.UDPAddr:
+		if ip, ok := netip.AddrFromSlice(a.IP); ok {
+			return ip.Unmap()
+		}
+	}
+	return netip.Addr{}
+}
+
+// ---- global budgets ----
+
+var globalStreams atomic.Int64
+var globalQueued atomic.Int64
+var globalTargets atomic.Int64
+var globalDials atomic.Int64
+
+func reserveCounter(c *atomic.Int64, cap int64) bool {
+	for {
+		v := c.Load()
+		if v >= cap {
+			return false
+		}
+		if c.CompareAndSwap(v, v+1) {
+			return true
+		}
+	}
+}
+
+// ---- nonce replay cache (FIFO expiry) ----
+
+type nonceEntry struct {
+	key [32]byte
 	exp time.Time
 }
-
-const maxCachedIPs = 4
-
-// dnsFlight dedups concurrent resolutions of the same host (browsing
-// fan-out: 20 streams to a new domain must not fire 20 identical DNS
-// queries). First goroutine resolves, the rest wait on its result.
-type dnsCall struct {
-	done chan struct{}
-	ips  []string
+type nonceCacheT struct {
+	mu    sync.Mutex
+	m     map[[32]byte]time.Time
+	order []nonceEntry
 }
 
-var dnsFlightMu sync.Mutex
-var dnsFlight = map[string]*dnsCall{}
+var nonceCache = &nonceCacheT{m: map[[32]byte]time.Time{}}
 
-func resolveHostList(host string) []string {
-	if ip := net.ParseIP(host); ip != nil {
-		return []string{host}
-	}
+// checkAndRecord records nonce under nonce+identity (PSK fingerprint and
+// client IP), so one client's nonce cannot burn another's. Callers invoke
+// it only after hello authentication has succeeded.
+func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
+	h := sha256.New()
+	h.Write(nonce)
+	h.Write(identity)
+	var k [32]byte
+	copy(k[:], h.Sum(nil))
 	now := time.Now()
-	dnsCache.Lock()
-	if e, ok := dnsCache.m[host]; ok && now.Before(e.exp) {
-		ips := e.ips
-		dnsCache.Unlock()
-		return ips
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	for len(nc.order) > 0 && !nc.order[0].exp.After(now) {
+		e := nc.order[0]
+		nc.order = nc.order[1:]
+		if exp, ok := nc.m[e.key]; ok && !exp.After(now) {
+			delete(nc.m, e.key)
+		}
 	}
-	dnsCache.Unlock()
-	dnsFlightMu.Lock()
-	if c, ok := dnsFlight[host]; ok {
-		dnsFlightMu.Unlock()
-		<-c.done
-		return c.ips
+	if _, seen := nc.m[k]; seen {
+		return false
 	}
-	c := &dnsCall{done: make(chan struct{})}
-	dnsFlight[host] = c
-	dnsFlightMu.Unlock()
-	ips := lookupHostList(host)
-	c.ips = ips
-	dnsCache.Lock()
-	dnsCache.m[host] = cachedIPs{ips: ips, exp: time.Now().Add(dnsCacheTTL)}
-	if len(dnsCache.m) > 10000 {
-		sweepDNSLocked(time.Now())
+	if len(nc.m) >= 262144 {
+		statInc("nonce_cache_full")
+		return false
 	}
-	dnsCache.Unlock()
-	dnsFlightMu.Lock()
-	delete(dnsFlight, host)
-	close(c.done)
-	dnsFlightMu.Unlock()
-	return ips
+	exp := now.Add(130 * time.Second)
+	nc.m[k] = exp
+	nc.order = append(nc.order, nonceEntry{k, exp})
+	return true
 }
 
-func sweepDNSLocked(now time.Time) {
-	for k, v := range dnsCache.m {
-		if now.After(v.exp) {
-			delete(dnsCache.m, k)
-		}
+// ---- address encoding ----
+
+func parseAddr(buf []byte) (string, int, int, bool) {
+	if len(buf) < 1 {
+		return "", 0, 0, false
 	}
+	switch buf[0] {
+	case 1:
+		if len(buf) < 7 {
+			return "", 0, 0, false
+		}
+		return netip.AddrFrom4([4]byte(buf[1:5])).String(), int(binary.BigEndian.Uint16(buf[5:7])), 7, true
+	case 3:
+		if len(buf) < 2 {
+			return "", 0, 0, false
+		}
+		n := int(buf[1])
+		if n == 0 || len(buf) < 2+n+2 {
+			return "", 0, 0, false
+		}
+		return string(buf[2 : 2+n]), int(binary.BigEndian.Uint16(buf[2+n : 4+n])), 4 + n, true
+	case 4:
+		if len(buf) < 19 {
+			return "", 0, 0, false
+		}
+		return netip.AddrFrom16([16]byte(buf[1:17])).String(), int(binary.BigEndian.Uint16(buf[17:19])), 19, true
+	}
+	return "", 0, 0, false
 }
 
-func lookupHostList(host string) []string {
-	// Resolve outside locks (may block). Never pass nil ctx here: net's
-	// lookup path dereferences it and panics (crashed v3.2.0 on domains).
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil || len(addrs) == 0 {
-		return []string{host} // fallback: let the dialer report the error
+func encodeAddr(ip netip.Addr, port int) []byte {
+	ip = ip.Unmap()
+	if ip.Is4() {
+		b := make([]byte, 7)
+		b[0] = 1
+		a := ip.As4()
+		copy(b[1:5], a[:])
+		binary.BigEndian.PutUint16(b[5:7], uint16(port))
+		return b
 	}
-	ips := make([]string, 0, maxCachedIPs)
-	// IPv4 first: preserves legacy single-dial behavior for the common
-	// case (first dial usually wins instantly, backups only stagger in
-	// when it fails). The race, not the order, handles the rest.
-	for _, a := range addrs {
-		if len(ips) >= maxCachedIPs {
-			break
-		}
-		if a.IP.To4() != nil {
-			ips = append(ips, a.IP.String())
-		}
-	}
-	for _, a := range addrs {
-		if len(ips) >= maxCachedIPs {
-			break
-		}
-		if a.IP.To4() == nil {
-			ips = append(ips, a.IP.String())
-		}
-	}
-	return ips
-}
-
-var psk = mustPSK()
-
-func mustPSK() []byte {
-	b, err := hex.DecodeString(os.Getenv("SPECTER_PSK"))
-	if err != nil || len(b) != 32 {
-		log.Fatal("SPECTER_PSK must be 64 hex chars")
-	}
+	b := make([]byte, 19)
+	b[0] = 4
+	a := ip.As16()
+	copy(b[1:17], a[:])
+	binary.BigEndian.PutUint16(b[17:19], uint16(port))
 	return b
 }
 
-func listenAddr() string {
-	if v := os.Getenv("SPECTER_LISTEN"); v != "" {
-		return v
+func validHostname(h string) bool {
+	if len(h) == 0 || len(h) > 253 {
+		return false
 	}
-	return "0.0.0.0:43117"
+	for _, label := range strings.Split(strings.TrimSuffix(h, "."), ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-// fsKey derives the per-connection AEAD key. PSK is salt/auth only.
-func fsKey(shared []byte) []byte {
-	r := hkdf.New(func() hash.Hash { return sha256.New() }, shared, psk, []byte("specter-v3"))
-	out := make([]byte, 32)
+// ---- private-range blocking ----
+
+var blockedPrefixes []netip.Prefix
+
+func initBlockedPrefixes() {
+	blockedPrefixes = nil
+	for _, s := range []string{
+		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24",
+		"198.51.100.0/24", "203.0.113.0/24", "198.18.0.0/15", "240.0.0.0/4",
+		"2001:db8::/32", "64:ff9b::/96", "2002::/16", "2001::/32",
+		"64:ff9b:1::/48", "::/96", "2001:20::/28", "2001:2::/48",
+	} {
+		blockedPrefixes = append(blockedPrefixes, netip.MustParsePrefix(s))
+	}
+}
+
+func isBlockedIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, p := range blockedPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOwnAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if listenIP.IsValid() && ip == listenIP {
+		return true
+	}
+	for _, a := range localAddrs {
+		if ip == a.Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+func isOwnListenAddr(ip netip.Addr, port int) bool {
+	return port == listenPort && isOwnAddr(ip)
+}
+
+// isOwnBlocked reports whether dialing ip:port would reach this host.
+// The listen address is always blocked; with private blocking on, every
+// own interface address is blocked on all ports.
+func isOwnBlocked(ip netip.Addr, port int) bool {
+	return isOwnListenAddr(ip, port) || (cfg.blockPrivate && isOwnAddr(ip))
+}
+
+var errBlocked = errors.New("blocked destination")
+var errRateLimited = errors.New("rate limited")
+
+func classifyDialErr(err error) byte {
+	if errors.Is(err, errBlocked) {
+		return statusNotAllowed
+	}
+	if errors.Is(err, errRateLimited) {
+		return statusGeneral
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return statusTimeout
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return statusRefused
+	}
+	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
+		return statusHostUnreach
+	}
+	var de *net.DNSError
+	if errors.As(err, &de) {
+		return statusHostUnreach
+	}
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "connection refused"):
+		return statusRefused
+	case strings.Contains(s, "i/o timeout"), strings.Contains(s, "deadline"):
+		return statusTimeout
+	case strings.Contains(s, "no such host"), strings.Contains(s, "server misbehaving"):
+		return statusHostUnreach
+	case strings.Contains(s, "network is unreachable"):
+		return statusNetUnreach
+	case strings.Contains(s, "no route to host"):
+		return statusHostUnreach
+	}
+	return statusGeneral
+}
+
+// ---- DNS cache + resolution ----
+
+type dnsEntry struct {
+	ips []netip.Addr
+	exp time.Time
+}
+type dnsCall struct {
+	done chan struct{}
+	ips  []netip.Addr
+	err  error
+}
+
+var dnsMu sync.Mutex
+var dnsCache = map[string]dnsEntry{}
+var dnsOrder []string
+var dnsFlight = map[string]*dnsCall{}
+
+func resolveHost(host string) ([]netip.Addr, error) {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{a.Unmap()}, nil
+	}
+	if !validHostname(host) {
+		return nil, &net.DNSError{Err: "invalid hostname", Name: host, IsNotFound: true}
+	}
+	key := strings.ToLower(host)
+	now := time.Now()
+	dnsMu.Lock()
+	if e, ok := dnsCache[key]; ok && e.exp.After(now) {
+		ips := e.ips
+		dnsMu.Unlock()
+		return ips, nil
+	}
+	if call, ok := dnsFlight[key]; ok {
+		dnsMu.Unlock()
+		<-call.done
+		return call.ips, call.err
+	}
+	if len(dnsFlight) >= 1024 {
+		dnsMu.Unlock()
+		return nil, errors.New("too many concurrent DNS lookups")
+	}
+	call := &dnsCall{done: make(chan struct{})}
+	dnsFlight[key] = call
+	dnsMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	cancel()
+	var ips []netip.Addr
+	if err == nil {
+		seen := map[netip.Addr]bool{}
+		for _, ia := range addrs {
+			if ip, ok := netip.AddrFromSlice(ia.IP); ok {
+				ip = ip.Unmap()
+				if !seen[ip] {
+					seen[ip] = true
+					ips = append(ips, ip)
+				}
+			}
+		}
+		if len(ips) == 0 {
+			err = &net.DNSError{Err: "no addresses", Name: host, IsNotFound: true}
+		}
+	}
+	sort.SliceStable(ips, func(i, j int) bool { return ips[i].Is4() && !ips[j].Is4() })
+	if len(ips) > 4 {
+		ips = ips[:4]
+	}
+
+	dnsMu.Lock()
+	delete(dnsFlight, key)
+	if err == nil {
+		if _, exists := dnsCache[key]; !exists {
+			for len(dnsCache) >= 10000 && len(dnsOrder) > 0 {
+				old := dnsOrder[0]
+				dnsOrder = dnsOrder[1:]
+				delete(dnsCache, old)
+			}
+			dnsOrder = append(dnsOrder, key)
+		}
+		dnsCache[key] = dnsEntry{ips: ips, exp: now.Add(60 * time.Second)}
+	}
+	call.ips, call.err = ips, err
+	close(call.done)
+	dnsMu.Unlock()
+	return ips, err
+}
+
+func filterDialIPs(ips []netip.Addr, port int) []netip.Addr {
+	var out []netip.Addr
+	for _, ip := range ips {
+		if isOwnBlocked(ip, port) {
+			continue
+		}
+		if cfg.blockPrivate && isBlockedIP(ip) {
+			continue
+		}
+		out = append(out, ip)
+	}
+	return out
+}
+
+var dialPerIPMu sync.Mutex
+var dialPerIP = map[string]int{}
+
+func dialAcquire(ip netip.Addr) (func(), bool) {
+	if !reserveCounter(&globalDials, globalDialCap) {
+		return nil, false
+	}
+	key := ipKey(ip)
+	dialPerIPMu.Lock()
+	if dialPerIP[key] >= 32 {
+		dialPerIPMu.Unlock()
+		globalDials.Add(-1)
+		return nil, false
+	}
+	dialPerIP[key]++
+	dialPerIPMu.Unlock()
+	return func() {
+		globalDials.Add(-1)
+		dialPerIPMu.Lock()
+		dialPerIP[key]--
+		if dialPerIP[key] <= 0 {
+			delete(dialPerIP, key)
+		}
+		dialPerIPMu.Unlock()
+	}, true
+}
+
+func checkDialRate(clientIP netip.Addr) bool {
+	return dialBuckets.allow(ipKey(clientIP)) && dialGlobalBucket.allow("global")
+}
+
+func dialTarget(kind string, clientIP netip.Addr, host string, port int) (net.Conn, error) {
+	if !checkDialRate(clientIP) {
+		statInc("dial_rate_limited")
+		return nil, errRateLimited
+	}
+	release, ok := dialAcquire(clientIP)
+	if !ok {
+		statInc("dial_rate_limited")
+		return nil, errRateLimited
+	}
+	defer release()
+	start := time.Now()
+	ips, err := resolveHost(host)
+	if err != nil {
+		statInc("dial_fail")
+		logRL("dialfail", logWarn, 10*time.Second, "dial fail kind=%s class=dns dur=%s", kind, time.Since(start).Round(time.Millisecond))
+		logRL("dialfail-debug", logDebug, 10*time.Second, "dial fail kind=%s target=%s:%d err=%v", kind, host, port, err)
+		return nil, err
+	}
+	filtered := filterDialIPs(ips, port)
+	if len(filtered) == 0 {
+		statInc("dial_blocked")
+		logRL("dialblocked-debug", logDebug, 10*time.Second, "dial blocked kind=%s target=%s:%d", kind, host, port)
+		return nil, errBlocked
+	}
+	conn, err := dialRace(filtered, port)
+	dur := time.Since(start)
+	if err != nil {
+		statInc("dial_fail")
+		logRL("dialfail", logWarn, 10*time.Second, "dial fail kind=%s addrs=%d class=%d dur=%s", kind, len(filtered), classifyDialErr(err), dur.Round(time.Millisecond))
+		logRL("dialfail-debug", logDebug, 10*time.Second, "dial fail kind=%s target=%s:%d err=%v", kind, host, port, err)
+		return nil, err
+	}
+	if dur > 2*time.Second {
+		statInc("dial_slow")
+		logRL("dialslow", logWarn, 10*time.Second, "dial slow kind=%s dur=%s", kind, dur.Round(time.Millisecond))
+		logRL("dialslow-debug", logDebug, 10*time.Second, "dial slow kind=%s target=%s:%d dur=%s", kind, host, port, dur.Round(time.Millisecond))
+	}
+	return conn, nil
+}
+
+func dialRace(ips []netip.Addr, port int) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	dialer := &net.Dialer{
+		Timeout: dialTimeout,
+		Control: func(network, address string, c syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				return err
+			}
+			if isOwnBlocked(ip, port) {
+				return errBlocked
+			}
+			if cfg.blockPrivate && isBlockedIP(ip) {
+				return errBlocked
+			}
+			return nil
+		},
+	}
+	results := make(chan result, len(ips))
+	var launched atomic.Int64
+	launch := func(ip netip.Addr) {
+		launched.Add(1)
+		go func() {
+			conn, err := dialer.Dial("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+			results <- result{conn, err}
+		}()
+	}
+	launch(ips[0])
+	next := 1
+	var lastErr error
+	finished := 0
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case r := <-results:
+			finished++
+			if r.err == nil {
+				go func(remaining int) {
+					for i := 0; i < remaining; i++ {
+						rr := <-results
+						if rr.conn != nil {
+							rr.conn.Close()
+						}
+					}
+				}(int(launched.Load()) - finished)
+				return r.conn, nil
+			}
+			lastErr = r.err
+			if finished >= len(ips) {
+				return nil, lastErr
+			}
+			if next < len(ips) {
+				launch(ips[next])
+				next++
+			}
+		case <-ticker.C:
+			if next < len(ips) {
+				launch(ips[next])
+				next++
+			}
+		}
+	}
+}
+
+// ---- crypto ----
+
+func hmacSHA256(key []byte, parts ...[]byte) []byte {
+	h := hmac.New(sha256.New, key)
+	for _, p := range parts {
+		h.Write(p)
+	}
+	return h.Sum(nil)
+}
+
+func hkdfExpand(prk []byte, label string, n int) []byte {
+	r := hkdf.Expand(sha256.New, prk, []byte(label))
+	out := make([]byte, n)
 	if _, err := io.ReadFull(r, out); err != nil {
 		panic(err)
 	}
 	return out
 }
 
-// hsKey protects the UDP hello only (server eph pubkey not yet known).
-func hsKey(hsNonce []byte) []byte {
-	h := sha256.New()
-	h.Write(psk)
-	h.Write([]byte("specter-v3-hs"))
-	h.Write(hsNonce)
-	return h.Sum(nil)
+type dirKeys struct {
+	aead cipher.AEAD
+	iv   [12]byte
+	raw  []byte
+}
+
+func makeDirKeys(key, iv []byte) dirKeys {
+	a, err := chacha20poly1305.New(key)
+	if err != nil {
+		panic(err)
+	}
+	var d dirKeys
+	d.aead = a
+	copy(d.iv[:], iv)
+	d.raw = append([]byte{}, key...)
+	return d
+}
+
+func (d *dirKeys) zeroize() {
+	clear(d.raw)
+	clear(d.iv[:])
+	d.aead = nil
+}
+
+type sessionKeys struct {
+	c2s, s2c           dirKeys
+	earlyC2S, earlyS2C dirKeys
+	hello              dirKeys
+	transport, mode    byte
+	sid                []byte // nil for TCP, 16 bytes for UDP
+}
+
+func (sk *sessionKeys) zeroizeAll() {
+	sk.c2s.zeroize()
+	sk.s2c.zeroize()
+	sk.earlyC2S.zeroize()
+	sk.earlyS2C.zeroize()
+	sk.hello.zeroize()
+}
+
+func deriveKeys(psk, helloC, ephS, sid, shared []byte) *sessionKeys {
+	th := sha256.New()
+	th.Write([]byte("specter-v4"))
+	th.Write(helloC)
+	th.Write(ephS)
+	th.Write(sid)
+	ikm := append(append([]byte{}, shared...), psk...)
+	prk := hkdf.Extract(sha256.New, ikm, th.Sum(nil))
+	clear(ikm)
+	sk := &sessionKeys{
+		transport: helloC[1],
+		mode:      helloC[2],
+		sid:       sid,
+		c2s:       makeDirKeys(hkdfExpand(prk, "c2s key", 32), hkdfExpand(prk, "c2s iv", 12)),
+		s2c:       makeDirKeys(hkdfExpand(prk, "s2c key", 32), hkdfExpand(prk, "s2c iv", 12)),
+	}
+	nonce := helloC[7:23]
+	hh := sha256.Sum256(helloC)
+	info := append([]byte("specter-v4 early"), hh[:]...)
+	eprk := hkdf.Extract(sha256.New, psk, nonce)
+	// Bind the early secret to the hello transcript via an extra expand step.
+	earlyPRK := hkdfExpand(eprk, string(info), 32)
+	sk.earlyC2S = makeDirKeys(hkdfExpand(earlyPRK, "early c2s key", 32), hkdfExpand(earlyPRK, "early c2s iv", 12))
+	sk.earlyS2C = makeDirKeys(hkdfExpand(earlyPRK, "early s2c key", 32), hkdfExpand(earlyPRK, "early s2c iv", 12))
+	sk.hello = makeDirKeys(hkdfExpand(earlyPRK, "hello key", 32), hkdfExpand(earlyPRK, "hello iv", 12))
+	clear(prk)
+	clear(eprk)
+	clear(earlyPRK)
+	return sk
+}
+
+// earlyKeysOnly derives just the early/hello keys (needed before ephS exists
+// for opening the UDP hello target / TCP early record).
+func deriveEarlyKeys(psk, helloC []byte) (earlyC2S, earlyS2C, hello dirKeys) {
+	nonce := helloC[7:23]
+	hh := sha256.Sum256(helloC)
+	info := append([]byte("specter-v4 early"), hh[:]...)
+	eprk := hkdf.Extract(sha256.New, psk, nonce)
+	earlyPRK := hkdfExpand(eprk, string(info), 32)
+	earlyC2S = makeDirKeys(hkdfExpand(earlyPRK, "early c2s key", 32), hkdfExpand(earlyPRK, "early c2s iv", 12))
+	earlyS2C = makeDirKeys(hkdfExpand(earlyPRK, "early s2c key", 32), hkdfExpand(earlyPRK, "early s2c iv", 12))
+	hello = makeDirKeys(hkdfExpand(earlyPRK, "hello key", 32), hkdfExpand(earlyPRK, "hello iv", 12))
+	clear(eprk)
+	clear(earlyPRK)
+	return
+}
+
+func (sk *sessionKeys) ad(dir, typ byte, seq uint64) []byte {
+	ad := make([]byte, 0, 10+1+1+1+1+1+8+len(sk.sid))
+	ad = append(ad, "specter-v4"...)
+	ad = append(ad, wireVer, sk.transport, sk.mode, dir, typ)
+	var sb [8]byte
+	binary.BigEndian.PutUint64(sb[:], seq)
+	ad = append(ad, sb[:]...)
+	ad = append(ad, sk.sid...)
+	return ad
+}
+
+// nonceFor: IV XOR seq, where seq is the wire seq field as-is. UDP control
+// datagrams (ACK/STATUS/CHALLENGE/PATHRESP/RST/UDPDG) encode their seq as
+// (type<<56)|counter so nonces never repeat across types under one key;
+// DATA/FIN share the plain data seq space (FIN consumes a seq).
+func nonceFor(d *dirKeys, seq uint64) []byte {
+	var nonce [12]byte
+	copy(nonce[:], d.iv[:])
+	var sb [8]byte
+	binary.BigEndian.PutUint64(sb[:], seq)
+	for i := 0; i < 8; i++ {
+		nonce[4+i] ^= sb[i]
+	}
+	return nonce[:]
+}
+
+func sealWith(sk *sessionKeys, d *dirKeys, dir, typ byte, seq uint64, pt []byte) []byte {
+	return d.aead.Seal(nil, nonceFor(d, seq), pt, sk.ad(dir, typ, seq))
+}
+
+func openWith(sk *sessionKeys, d *dirKeys, dir, typ byte, seq uint64, ct []byte) ([]byte, error) {
+	if d.aead == nil {
+		return nil, errors.New("key retired")
+	}
+	return d.aead.Open(nil, nonceFor(d, seq), ct, sk.ad(dir, typ, seq))
 }
 
 func genEphemeral() (priv, pub []byte) {
-	priv = cryptoRand(32)
+	priv = make([]byte, 32)
+	if _, err := rand.Read(priv); err != nil {
+		panic(err)
+	}
 	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
 	if err != nil {
 		panic(err)
@@ -452,1537 +1068,3795 @@ func genEphemeral() (priv, pub []byte) {
 	return priv, pub
 }
 
-// ---------- replay cache ----------
-
-var nonceCache = struct {
-	sync.Mutex
-	m map[string]time.Time
-}{m: map[string]time.Time{}}
-
-// nonceSeen reports true if seen (caller must still handle UDP hello resend).
-func nonceSeen(nonce []byte) bool {
-	k := string(nonce)
-	now := time.Now()
-	nonceCache.Lock()
-	defer nonceCache.Unlock()
-	if exp, ok := nonceCache.m[k]; ok && now.Before(exp) {
-		return true
-	}
-	nonceCache.m[k] = now.Add(nonceTTL)
-	if len(nonceCache.m) > 200000 {
-		for kk, exp := range nonceCache.m {
-			if now.After(exp) {
-				delete(nonceCache.m, kk)
-			}
-		}
-	}
-	return false
-}
-
-func nonceSweeper() {
-	for range time.Tick(time.Minute) {
-		now := time.Now()
-		nonceCache.Lock()
-		for k, exp := range nonceCache.m {
-			if now.After(exp) {
-				delete(nonceCache.m, k)
-			}
-		}
-		nonceCache.Unlock()
-	}
-}
-
-// ---------- TCP records (variable size class + 2B length prefix) ----------
-
-// sealRecord encrypts up to budget-2 bytes into a total-sized record:
-// len u16 (total-2) || rnonce(12) || AEAD(pt=[dlen u16][data][pad]).
-func sealRecord(sk, data []byte, total int) []byte {
-	budget := total - 2 - 12 - 16
-	if len(data) > budget-2 {
-		data = data[:budget-2]
-	}
-	pt := make([]byte, budget)
-	binary.BigEndian.PutUint16(pt[:2], uint16(len(data)))
-	copy(pt[2:], data)
-	copy(pt[2+len(data):], cryptoRand(budget-2-len(data)))
-	a, _ := chacha20poly1305.New(sk)
-	rnonce := cryptoRand(12)
-	out := make([]byte, 0, total)
-	var hdr [2]byte
-	binary.BigEndian.PutUint16(hdr[:], uint16(total-2))
-	out = append(out, hdr[:]...)
-	out = append(out, rnonce...)
-	out = append(out, a.Seal(nil, rnonce, pt, nil)...)
-	return out
-}
-
-func sealRecordFast(aead interface {
-	Seal(dst, nonce, plaintext, additionalData []byte) []byte
-}, data []byte, total int) []byte {
-	budget := total - 2 - 12 - 16
-	if len(data) > budget-2 {
-		data = data[:budget-2]
-	}
-	padLen := budget - 2 - len(data)
-	tmp := cryptoRand(12 + padLen)
-	pt := make([]byte, budget)
-	binary.BigEndian.PutUint16(pt[:2], uint16(len(data)))
-	copy(pt[2:], data)
-	copy(pt[2+len(data):], tmp[12:])
-	out := make([]byte, 0, total)
-	var hdr [2]byte
-	binary.BigEndian.PutUint16(hdr[:], uint16(total-2))
-	out = append(out, hdr[:]...)
-	out = append(out, tmp[:12]...)
-	out = append(out, aead.Seal(nil, tmp[:12], pt, nil)...)
-	return out
-}
-
-// openRecordBody decrypts a record body (nonce+AEAD) of known total.
-func openRecordBody(sk, body []byte, total int) ([]byte, error) {
-	budget := total - 2 - 12 - 16
-	if len(body) != total-2 || budget < 2 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	a, _ := chacha20poly1305.New(sk)
-	pt, err := a.Open(nil, body[:12], body[12:], nil)
+func x25519Shared(priv, pub []byte) ([]byte, bool) {
+	shared, err := curve25519.X25519(priv, pub)
 	if err != nil {
-		return nil, err
+		return nil, false
 	}
-	ln := int(binary.BigEndian.Uint16(pt[:2]))
-	if ln < 0 || 2+ln > len(pt) {
-		return nil, io.ErrUnexpectedEOF
+	var acc byte
+	for _, b := range shared {
+		acc |= b
 	}
-	return pt[2 : 2+ln], nil
+	if acc == 0 {
+		return nil, false
+	}
+	return shared, true
 }
 
-// readRecord reads one length-prefixed record, enforcing size classes.
-func readRecord(r io.Reader, sk []byte) ([]byte, error) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
+// matchPSK trial-verifies the hello tag against every configured PSK
+// without early exit. Returns the matched PSK or nil.
+func matchPSK(helloC, tag []byte) []byte {
+	var matched []byte
+	for _, psk := range cfg.psks {
+		expect := hmacSHA256(psk, []byte("specter-v4 client-hello"), helloC)[:16]
+		if subtle.ConstantTimeCompare(expect, tag) == 1 {
+			matched = psk
+		}
 	}
-	total := int(binary.BigEndian.Uint16(hdr[:])) + 2
-	if !validClass(tcpClasses, total) {
-		return nil, io.ErrUnexpectedEOF
-	}
-	body := make([]byte, total-2)
-	if _, err := io.ReadFull(r, body); err != nil {
-		return nil, err
-	}
-	return openRecordBody(sk, body, total)
+	return matched
 }
 
-func readRecordFast(r io.Reader, aead interface {
-	Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error)
-}) ([]byte, error) {
+func pskFingerprint(psk []byte) []byte {
+	h := sha256.Sum256(psk)
+	return h[:8]
+}
 
+func ipBytes(ip netip.Addr) []byte {
+	ip = ip.Unmap()
+	b := ip.AsSlice()
+	return b
+}
+
+// Tickets are bound to the PSK, client IP, and mode they were issued for.
+func makeTicket(psk []byte, clientIP netip.Addr, mode byte) []byte {
+	t := make([]byte, 24)
+	binary.BigEndian.PutUint32(t[0:4], uint32(time.Now().Unix()))
+	mac := hmacSHA256(ticketKey, []byte("ticket"), t[0:4], pskFingerprint(psk), ipBytes(clientIP), []byte{mode})
+	copy(t[4:20], mac[:16])
+	return t
+}
+
+func validTicket(ticket, psk []byte, clientIP netip.Addr, mode byte) bool {
+	if len(ticket) != 24 {
+		return false
+	}
+	issued := int64(binary.BigEndian.Uint32(ticket[0:4]))
+	now := time.Now().Unix()
+	if issued > now+5 || now-issued > 120 {
+		return false
+	}
+	mac := hmacSHA256(ticketKey, []byte("ticket"), ticket[0:4], pskFingerprint(psk), ipBytes(clientIP), []byte{mode})
+	return subtle.ConstantTimeCompare(mac[:16], ticket[4:20]) == 1
+}
+
+func targetHash(target []byte) []byte {
+	h := sha256.Sum256(target)
+	return h[:16]
+}
+
+// Cookies are bound to the client address, hello nonce/ephemeral, sid,
+// mode, and target, so a cookie cannot be replayed for another target.
+func makeCookie(clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, mode byte, target []byte) (expiry uint32, cookie []byte) {
+	expiry = uint32(time.Now().Add(60 * time.Second).Unix())
+	var eb [4]byte
+	binary.BigEndian.PutUint32(eb[:], expiry)
+	var pb [2]byte
+	binary.BigEndian.PutUint16(pb[:], uint16(clientPort))
+	cookie = hmacSHA256(cookieKey, []byte("cookie"), ipBytes(clientIP), pb[:], nonce, ephC, sid, []byte{mode}, targetHash(target), eb[:])
+	return expiry, cookie
+}
+
+func validCookie(clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, mode byte, target []byte, expiry uint32, cookie []byte) bool {
+	if int64(expiry) < time.Now().Unix() {
+		return false
+	}
+	var eb [4]byte
+	binary.BigEndian.PutUint32(eb[:], expiry)
+	var pb [2]byte
+	binary.BigEndian.PutUint16(pb[:], uint16(clientPort))
+	expect := hmacSHA256(cookieKey, []byte("cookie"), ipBytes(clientIP), pb[:], nonce, ephC, sid, []byte{mode}, targetHash(target), eb[:])
+	return subtle.ConstantTimeCompare(expect, cookie) == 1
+}
+
+type helloInfo struct {
+	helloC []byte
+	psk    []byte
+	nonce  []byte
+	ephC   []byte
+	ticket []byte
+}
+
+func parseHello(hello []byte) (*helloInfo, bool) {
+	if len(hello) != 95 {
+		return nil, false
+	}
+	helloC := hello[:79]
+	if helloC[0] != wireVer {
+		return nil, false
+	}
+	transport, mode := helloC[1], helloC[2]
+	valid := (transport == transportTCP && (mode == modeMux || mode == modeSingle)) ||
+		(transport == transportUDP && (mode == modeUDPStream || mode == modeUDPDgram))
+	if !valid {
+		return nil, false
+	}
+	psk := matchPSK(helloC, hello[79:95])
+	if psk == nil {
+		return nil, false
+	}
+	return &helloInfo{
+		helloC: append([]byte{}, helloC...),
+		psk:    psk,
+		nonce:  helloC[7:23],
+		ephC:   helloC[23:55],
+		ticket: helloC[55:79],
+	}, true
+}
+
+func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted bool) []byte {
+	reply := make([]byte, 0, 74)
+	reply = append(reply, wireVer)
+	reply = append(reply, ephS...)
+	reply = append(reply, makeTicket(psk, clientIP, helloC[2])...)
+	if earlyAccepted {
+		reply = append(reply, 1)
+	} else {
+		reply = append(reply, 0)
+	}
+	tag := hmacSHA256(psk, []byte("specter-v4 server-hello"), helloC, sid, reply)[:16]
+	reply = append(reply, tag...)
+	return reply
+}
+
+// ---- TCP record layer ----
+
+type splitmix struct{ state uint64 }
+
+func (s *splitmix) next() uint64 {
+	s.state += 0x9e3779b97f4a7c15
+	z := s.state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+func bucketPad(total int, full bool, rng *splitmix) int {
+	if full {
+		return 0
+	}
+	step := 256
+	if total < 1024 {
+		step = 64
+	} else if total < 4096 {
+		step = 128
+	}
+	pad := (step - total%step) % step
+	pad += int(rng.next() % uint64(step))
+	return pad
+}
+
+// maxBucketPad is the worst-case padding bucketPad can add for a record
+// whose unpadded wire length is total. Writers budget with it so a batch
+// never exceeds its byte cap once padding is applied.
+func maxBucketPad(total int, full bool) int {
+	if full {
+		return 0
+	}
+	step := 256
+	if total < 1024 {
+		step = 64
+	} else if total < 4096 {
+		step = 128
+	}
+	return 2*step - 2
+}
+
+var bufPool = sync.Pool{New: func() interface{} {
+	b := make([]byte, 0, 64<<10)
+	return &b
+}}
+
+func getBuf() *[]byte { return bufPool.Get().(*[]byte) }
+func putBuf(b *[]byte) {
+	clear((*b)[:cap(*b)])
+	*b = (*b)[:0]
+	bufPool.Put(b)
+}
+
+// recordWriter seals records with a per-direction counter. Not safe for
+// concurrent use; callers serialize (mutex or single writer goroutine).
+type recordWriter struct {
+	sk      *sessionKeys
+	keys    *dirKeys
+	seq     uint64
+	rng     splitmix
+	maxData int
+}
+
+func newRecordWriter(sk *sessionKeys, keys *dirKeys, maxData int) *recordWriter {
+	var seed [8]byte
+	rand.Read(seed[:])
+	return &recordWriter{sk: sk, keys: keys, maxData: maxData, rng: splitmix{state: binary.BigEndian.Uint64(seed[:])}}
+}
+
+// appendRecord seals one record onto dst.
+func (w *recordWriter) appendRecord(dst []byte, typ byte, data []byte) []byte {
+	if w.keys.aead == nil || len(data) > w.maxData {
+		statInc("record_oversize_drop")
+		return dst
+	}
+	full := len(data) >= w.maxData
+	total := 2 + 16 + 3 + len(data)
+	pad := bucketPad(total, full, &w.rng)
+	ptLen := 3 + len(data) + pad
+	dst = append(dst, byte((ptLen+16)>>8), byte(ptLen+16))
+	start := len(dst)
+	dst = append(dst, make([]byte, ptLen+16)...)
+	pt := dst[start : start+ptLen]
+	pt[0] = typ
+	binary.BigEndian.PutUint16(pt[1:3], uint16(len(data)))
+	copy(pt[3:], data)
+	// Pad bytes are already zero.
+	ct := w.keys.aead.Seal(pt[:0], nonceFor(w.keys, w.seq), pt, w.sk.ad(1, 0, w.seq))
+	_ = ct
+	w.seq++
+	return dst
+}
+
+type recordReader struct {
+	br      *bufio.Reader
+	sk      *sessionKeys
+	keys    *dirKeys
+	seq     uint64
+	maxData int
+	buf     []byte
+}
+
+func newRecordReader(br *bufio.Reader, sk *sessionKeys, keys *dirKeys, maxData int) *recordReader {
+	return &recordReader{br: br, sk: sk, keys: keys, maxData: maxData}
+}
+
+var errBadRecord = errors.New("bad record")
+
+// read returns type and data (valid until next read).
+func (r *recordReader) read() (byte, []byte, error) {
+	if r.keys.aead == nil {
+		return 0, nil, errBadRecord
+	}
 	var hdr [2]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
+	if _, err := io.ReadFull(r.br, hdr[:]); err != nil {
+		return 0, nil, err
 	}
-	total := int(binary.BigEndian.Uint16(hdr[:])) + 2
-	if !validClass(tcpClasses, total) {
-		return nil, io.ErrUnexpectedEOF
+	bodyLen := int(binary.BigEndian.Uint16(hdr[:]))
+	maxBody := 16 + 3 + r.maxData + 512
+	if bodyLen < 16+3 || bodyLen > maxBody {
+		return 0, nil, errBadRecord
 	}
-	body := make([]byte, total-2)
-	if _, err := io.ReadFull(r, body); err != nil {
-		return nil, err
+	if cap(r.buf) < bodyLen {
+		r.buf = make([]byte, bodyLen)
 	}
-	budget := total - 2 - 12 - 16
-	if len(body) != total-2 || budget < 2 {
-		return nil, io.ErrUnexpectedEOF
+	body := r.buf[:bodyLen]
+	if _, err := io.ReadFull(r.br, body); err != nil {
+		return 0, nil, err
 	}
-	pt, err := aead.Open(nil, body[:12], body[12:], nil)
+	pt, err := r.keys.aead.Open(body[:0], nonceFor(r.keys, r.seq), body, r.sk.ad(0, 0, r.seq))
 	if err != nil {
-		return nil, err
+		return 0, nil, errBadRecord
 	}
-	ln := int(binary.BigEndian.Uint16(pt[:2]))
-	if ln < 0 || 2+ln > len(pt) {
-		return nil, io.ErrUnexpectedEOF
+	if len(pt) < 3 {
+		return 0, nil, errBadRecord
 	}
-	return pt[2 : 2+ln], nil
-}
-
-func parseAddr(buf []byte) (host string, rest []byte, ok bool) {
-	if len(buf) < 1 {
-		return "", nil, false
+	dlen := int(binary.BigEndian.Uint16(pt[1:3]))
+	if dlen > r.maxData || 3+dlen > len(pt) {
+		return 0, nil, errBadRecord
 	}
-	switch buf[0] {
-	case 0x01:
-		if len(buf) < 5 {
-			return "", nil, false
+	pad := pt[3+dlen:]
+	if len(pad) > 512 || (dlen == r.maxData && len(pad) != 0) {
+		return 0, nil, errBadRecord
+	}
+	for _, b := range pad {
+		if b != 0 {
+			return 0, nil, errBadRecord
 		}
-		return net.IP(buf[1:5]).String(), buf[5:], true
-	case 0x03:
-		if len(buf) < 2 || len(buf) < 2+int(buf[1]) {
-			return "", nil, false
-		}
-		return string(buf[2 : 2+int(buf[1])]), buf[2+int(buf[1]):], true
-	case 0x04:
-		if len(buf) < 17 {
-			return "", nil, false
-		}
-		return net.IP(buf[1:17]).String(), buf[17:], true
 	}
-	return "", nil, false
+	r.seq++
+	return pt[0], pt[3 : 3+dlen], nil
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+func tuneTCP(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		tc.SetNoDelay(true)
 	}
-	var b [8]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
-}
-
-// Deadline discipline (load-bearing): no pump uses SHORT read deadlines,
-// so a reader's deadline is never at risk — but if short deadlines are ever
-// reintroduced, every WRITER on a shared conn must use SetWriteDeadline
-// (write-only). A single SetDeadline (both directions) from a sibling pump
-// would clobber a short read deadline and hang that reader. Audit any new
-// conn sharing against this rule.
-
-// muxOn gates 0x04 sessions. SPECTER_MUX=off enforces legacy-only;
-// anything else (incl. unset) enables mux. No guard.sh change needed.
-var muxOn = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("SPECTER_MUX")))
-	return v != "off"
-}()
-
-// ---------- mux frames (0x04 TCP sessions, one frame per record) ----------
-// header: sid u32be | flags u8 | dlen u16be. Trunk is a single ordered TCP
-// stream so frames never reorder; no per-stream sequence numbers needed.
-const (
-	muxFrameHdr = 7
-	muxSYN      = 0x01 // client->server open, data = target atyp+addr+port
-	muxDATA     = 0x02
-	muxFIN      = 0x04
-	muxRST      = 0x08
-	muxSYNACK   = 0x10 // server->client open-ok
-	muxSYNFAIL  = 0x20 // server->client open-failed
-	muxPING     = 0x40 // trunk control (sid 0), data = 8B nanotime
-	muxPONG     = 0x80 // trunk control (sid 0), echoes PING payload
-
-	muxMaxStreams = 256
-	muxBufCap     = 8 << 20 // global queued-bytes backpressure threshold
-
-	// Per-stream credit flow control: senders start with muxInitWin
-	// bytes and every receiver grants muxWinQuantum per 64KB consumed.
-	// A sender that never saw a WIN stays unlimited, so old peers (which
-	// never send WINs) behave exactly as before — no interop flag needed.
-	muxInitWin    = 1 << 20
-	muxWinQuantum = 64 << 10
-)
-
-func muxEncode(sid uint32, flags byte, data []byte) []byte {
-	f := make([]byte, muxFrameHdr+len(data))
-	binary.BigEndian.PutUint32(f[0:4], sid)
-	f[4] = flags
-	binary.BigEndian.PutUint16(f[5:7], uint16(len(data)))
-	copy(f[7:], data)
-	return f
-}
-
-func muxDecode(frame []byte) (sid uint32, flags byte, data []byte, ok bool) {
-	if len(frame) < muxFrameHdr {
-		return 0, 0, nil, false
-	}
-	ln := int(binary.BigEndian.Uint16(frame[5:7]))
-	if ln < 0 || muxFrameHdr+ln != len(frame) {
-		return 0, 0, nil, false
-	}
-	return binary.BigEndian.Uint32(frame[0:4]), frame[4], frame[7 : 7+ln], true
 }
 
 func closeWrite(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
+		tc.CloseWrite()
 		return
 	}
-	_ = c.Close()
+	c.Close()
 }
 
-// checkHandshake verifies tag over ver||magic||nonce||ephC for either
-// wire version. Version POLICY is enforced by the caller after HMAC so
-// every rejection (bad tag, mux-off, unknown ver) looks identical: silent.
-func checkHandshake(hs []byte) (nonce, ephC []byte, ok bool) {
-	if len(hs) != 69 || (hs[0] != version && hs[0] != muxVersion) {
-		return nil, nil, false
-	}
-	m := hmac.New(sha256.New, psk)
-	m.Write(hs[:53])
-	if !hmac.Equal(m.Sum(nil)[:16], hs[53:69]) {
-		return nil, nil, false
-	}
-	return append([]byte(nil), hs[5:21]...), append([]byte(nil), hs[21:53]...), true
-}
-
-func serverReply(ver byte, ephS, ephC, nonce []byte) []byte {
-	m := hmac.New(sha256.New, psk)
-	m.Write([]byte{ver})
-	m.Write(ephS)
-	m.Write(ephC)
-	m.Write(nonce)
-	out := make([]byte, 0, 49)
-	out = append(out, ver)
-	out = append(out, ephS...)
-	out = append(out, m.Sum(nil)[:16]...)
-	return out
-}
-
-func handleTCP(c net.Conn, sem chan struct{}) {
-	defer c.Close()
-	defer func() { <-sem }()
-	tuneTCP(c)
-	statInc("tcp_accept")
-	remote := c.RemoteAddr().String()
-	hs := make([]byte, 69)
-	if _, err := io.ReadFull(c, hs); err != nil {
-		logRL("tcp-hs", logDebug, 5*time.Second, "hs read fail remote=%s err=%v", remote, err)
-		statInc("tcp_hs_reject")
-		return
-	}
-	nonce, ephC, ok := checkHandshake(hs)
-	if !ok {
-		logRL("tcp-hs", logDebug, 5*time.Second, "hs reject (bad ver/tag) remote=%s", remote)
-		statInc("tcp_hs_reject")
-		return
-	}
-	if nonceSeen(nonce) {
-		logRL("tcp-hs", logDebug, 5*time.Second, "hs replay remote=%s", remote)
-		statInc("tcp_hs_reject")
-		return
-	}
-	ver := hs[0]
-	if ver == muxVersion && !muxOn {
-		logRL("tcp-hs", logDebug, 5*time.Second, "mux refused (disabled) remote=%s", remote)
-		return // silent close, same as bad tag; client auto-falls-back
-	}
-	ephSPriv, ephSPub := genEphemeral()
-	shared, err := curve25519.X25519(ephSPriv, ephC)
-	if err != nil {
-		return
-	}
-	sk := fsKey(shared)
-	sk0 := hsKey(nonce)
-	aead, _ := chacha20poly1305.New(sk)
-	aead0, _ := chacha20poly1305.New(sk0)
-	c.SetDeadline(time.Now().Add(15 * time.Second))
-	if _, err := c.Write(serverReply(ver, ephSPub, ephC, nonce)); err != nil {
-		logRL("tcp-hs", logDebug, 5*time.Second, "hs reply write fail remote=%s err=%v", remote, err)
-		return
-	}
-	if ver == muxVersion {
-		logf(logDebug, "mux trunk from %s", remote)
-		handleMux(c, aead)
-		return
-	}
-	// first record carries the target under the hello key (0-RTT: the
-	// client sends hs+target together before seeing our reply)
-	tgt, err := readRecordFast(c, aead0)
-	if err != nil {
-		logf(logDebug, "tcp target record fail remote=%s err=%v", remote, err)
-		return
-	}
-	host, rest, ok := parseAddr(tgt)
-	if !ok || len(rest) < 2 {
-		logf(logDebug, "tcp bad target remote=%s", remote)
-		return
-	}
-	t, err := dialTarget("tcp", host, itoa(int(binary.BigEndian.Uint16(rest[:2]))))
-	if err != nil {
-		return
-	}
-	statInc("tcp_hs_ok")
-	defer t.Close()
-	tuneTCP(t)
-	c.SetDeadline(time.Time{})
-	done := make(chan struct{}, 2)
-	go func() {
-		defer func() { done <- struct{}{} }()
-		for {
-			d, err := readRecordFast(c, aead)
-			if err != nil {
-				return
+// readBurst reads once (blocking) then drains already-buffered bytes.
+func readBurst(br *bufio.Reader, buf []byte) (int, error) {
+	n, err := br.Read(buf)
+	if n > 0 {
+		for n < len(buf) && br.Buffered() > 0 {
+			m, _ := br.Read(buf[n:])
+			if m == 0 {
+				break
 			}
-			t.SetWriteDeadline(time.Now().Add(3 * time.Minute))
-			if _, err := t.Write(d); err != nil {
+			n += m
+		}
+		return n, nil
+	}
+	return 0, err
+}
+
+// ---- UDP ASSOCIATE NAT table ----
+
+type natDest struct {
+	conn         *net.UDPConn
+	ip           netip.Addr
+	port         int
+	lastUse      atomic.Int64
+	pending      [][]byte
+	pendingBytes int
+	wq           chan []byte
+	done         chan struct{}
+	doneOnce     sync.Once
+	ready        bool
+	dead         bool
+}
+
+func (d *natDest) stop() {
+	d.doneOnce.Do(func() { close(d.done) })
+}
+
+type natTable struct {
+	mu         sync.Mutex
+	dests      map[string]*natDest
+	closed     bool
+	send       func(addrEncoded, payload []byte) bool
+	clientIP   netip.Addr
+	maxPayload int
+	inBucket   *tokenBucket
+	outBucket  *tokenBucket
+}
+
+func newNATTable(clientIP netip.Addr, maxPayload int, send func([]byte, []byte) bool) *natTable {
+	rate := cfg.udpMbps * 1e6 / 8
+	burst := rate * 0.010
+	if burst > 64<<10 {
+		burst = 64 << 10
+	}
+	if burst < 8192 {
+		burst = 8192
+	}
+	mk := func() *tokenBucket {
+		return &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst}
+	}
+	return &natTable{
+		dests: map[string]*natDest{}, send: send, clientIP: clientIP,
+		maxPayload: maxPayload, inBucket: mk(), outBucket: mk(),
+	}
+}
+
+func (nt *natTable) handle(data []byte) {
+	host, port, consumed, ok := parseAddr(data)
+	if !ok || port < 1 || port > 65535 {
+		return
+	}
+	payload := data[consumed:]
+	if len(payload) == 0 || len(payload) > nt.maxPayload {
+		statInc("assoc_oversize_drop")
+		return
+	}
+	if !nt.inBucket.tryTake(len(payload)) {
+		statInc("assoc_pacing_drop")
+		return
+	}
+	key := string(data[:consumed])
+	nt.mu.Lock()
+	if nt.closed {
+		nt.mu.Unlock()
+		return
+	}
+	d, exists := nt.dests[key]
+	if !exists {
+		if len(nt.dests) >= 64 {
+			nt.mu.Unlock()
+			statInc("assoc_dest_cap_drop")
+			return
+		}
+		if !reserveCounter(&globalTargets, globalTargetCap) {
+			nt.mu.Unlock()
+			statInc("assoc_dest_cap_drop")
+			return
+		}
+		d = &natDest{
+			pending:      [][]byte{append([]byte{}, payload...)},
+			pendingBytes: len(payload),
+			wq:           make(chan []byte, 32),
+			done:         make(chan struct{}),
+		}
+		d.lastUse.Store(time.Now().Unix())
+		nt.dests[key] = d
+		nt.mu.Unlock()
+		go nt.createDest(key, d, host, port)
+		return
+	}
+	d.lastUse.Store(time.Now().Unix())
+	if d.dead {
+		nt.mu.Unlock()
+		return
+	}
+	if !d.ready {
+		if len(d.pending) < 8 && d.pendingBytes+len(payload) <= 32<<10 {
+			d.pending = append(d.pending, append([]byte{}, payload...))
+			d.pendingBytes += len(payload)
+		} else {
+			statInc("assoc_pending_drop")
+		}
+		nt.mu.Unlock()
+		return
+	}
+	wq := d.wq
+	nt.mu.Unlock()
+	select {
+	case wq <- append([]byte{}, payload...):
+	default:
+		statInc("assoc_write_queue_drop")
+	}
+}
+
+// writeDest drains a destination's write queue off the caller's read loop,
+// with a write deadline so a full socket buffer cannot stall other work.
+func (nt *natTable) writeDest(d *natDest) {
+	for {
+		select {
+		case payload := <-d.wq:
+			d.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if _, err := d.conn.Write(payload); err != nil {
+				statInc("assoc_write_error")
+			}
+		case <-d.done:
+			return
+		}
+	}
+}
+
+func (nt *natTable) createDest(key string, d *natDest, host string, port int) {
+	if !checkDialRate(nt.clientIP) {
+		statInc("dial_rate_limited")
+		nt.removeDest(key, d)
+		return
+	}
+	release, ok := dialAcquire(nt.clientIP)
+	if !ok {
+		nt.removeDest(key, d)
+		return
+	}
+	defer release()
+	ips, err := resolveHost(host)
+	if err != nil {
+		nt.removeDest(key, d)
+		return
+	}
+	filtered := filterDialIPs(ips, port)
+	if len(filtered) == 0 {
+		statInc("dial_blocked")
+		nt.removeDest(key, d)
+		return
+	}
+	ip := filtered[0]
+	udpAddr := &net.UDPAddr{IP: ip.AsSlice(), Port: port}
+	conn, err := net.DialUDP("udp", nil, udpAddr)
+	if err != nil {
+		nt.removeDest(key, d)
+		return
+	}
+	nt.mu.Lock()
+	if nt.closed || d.dead {
+		nt.mu.Unlock()
+		conn.Close()
+		return
+	}
+	d.conn = conn
+	d.ip = ip
+	d.port = port
+	d.ready = true
+	pending := d.pending
+	d.pending = nil
+	d.pendingBytes = 0
+	nt.mu.Unlock()
+	go nt.writeDest(d)
+	for _, p := range pending {
+		select {
+		case d.wq <- p:
+		default:
+			statInc("assoc_write_queue_drop")
+		}
+	}
+	go nt.pumpDest(key, d)
+}
+
+func (nt *natTable) pumpDest(key string, d *natDest) {
+	buf := make([]byte, 16<<10)
+	for {
+		d.conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+		n, err := d.conn.Read(buf)
+		if err != nil {
+			// Idle expiry: keep the destination while either direction
+			// has been active within the window.
+			if time.Now().Unix()-d.lastUse.Load() < 120 {
+				select {
+				case <-d.done:
+					return
+				case <-time.After(100 * time.Millisecond):
+					continue
+				}
+			}
+			nt.removeDest(key, d)
+			return
+		}
+		d.lastUse.Store(time.Now().Unix())
+		payload := buf[:n]
+		if len(payload) > nt.maxPayload {
+			statInc("assoc_oversize_drop")
+			continue
+		}
+		if !nt.outBucket.tryTake(len(payload)) {
+			statInc("assoc_pacing_drop")
+			continue
+		}
+		nt.send(encodeAddr(d.ip, d.port), payload)
+	}
+}
+
+func (nt *natTable) removeDest(key string, d *natDest) {
+	nt.mu.Lock()
+	if nt.dests[key] == d {
+		delete(nt.dests, key)
+		globalTargets.Add(-1)
+	}
+	d.dead = true
+	conn := d.conn
+	nt.mu.Unlock()
+	d.stop()
+	if conn != nil {
+		conn.Close()
+	}
+}
+
+func (nt *natTable) close() {
+	nt.mu.Lock()
+	nt.closed = true
+	var dests []*natDest
+	for _, d := range nt.dests {
+		d.dead = true
+		dests = append(dests, d)
+		globalTargets.Add(-1)
+	}
+	nt.dests = map[string]*natDest{}
+	nt.mu.Unlock()
+	for _, d := range dests {
+		d.stop()
+		if d.conn != nil {
+			d.conn.Close()
+		}
+	}
+}
+
+// ---- mux ----
+
+const muxRecordMaxData = 8192
+const muxFrameMaxData = muxRecordMaxData - 8
+
+func muxEncode(sid uint32, typ, flags byte, data []byte) []byte {
+	f := make([]byte, 8+len(data))
+	binary.BigEndian.PutUint32(f[0:4], sid)
+	f[4] = typ
+	f[5] = flags
+	binary.BigEndian.PutUint16(f[6:8], uint16(len(data)))
+	copy(f[8:], data)
+	return f
+}
+
+type inboundQueue struct {
+	mu     sync.Mutex
+	notify chan struct{}
+	chunks [][]byte
+	bytes  int
+	fin    bool
+	closed bool
+	cap    int
+}
+
+func newInboundQueue(capBytes int) *inboundQueue {
+	return &inboundQueue{notify: make(chan struct{}, 1), cap: capBytes}
+}
+
+func (q *inboundQueue) signal() {
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+const queueChunkCap = 4096
+
+// push returns false on overflow/closed; caller RSTs the stream. Tiny
+// chunks coalesce into the tail chunk so chunk count stays bounded by
+// bytes, and a hard chunk cap applies regardless.
+func (q *inboundQueue) push(data []byte, fin bool) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.fin {
+		return false
+	}
+	if len(data) > 0 {
+		if q.bytes+len(data) > q.cap {
+			return false
+		}
+		if len(q.chunks) >= queueChunkCap {
+			return false
+		}
+		if globalQueued.Add(int64(len(data))) > globalQueuedCap {
+			globalQueued.Add(-int64(len(data)))
+			statInc("global_queued_cap_drop")
+			return false
+		}
+		if n := len(q.chunks); n > 0 && len(q.chunks[n-1]) < 8192 &&
+			len(q.chunks[n-1])+len(data) <= 8192 {
+			q.chunks[n-1] = append(q.chunks[n-1], data...)
+		} else {
+			q.chunks = append(q.chunks, data)
+		}
+		q.bytes += len(data)
+	}
+	if fin {
+		q.fin = true
+	}
+	q.signal()
+	return true
+}
+
+func (q *inboundQueue) popWait(dead <-chan struct{}) ([]byte, bool, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.chunks) > 0 {
+			chunk := q.chunks[0]
+			q.chunks = q.chunks[1:]
+			q.bytes -= len(chunk)
+			globalQueued.Add(-int64(len(chunk)))
+			q.mu.Unlock()
+			return chunk, false, true
+		}
+		if q.fin {
+			q.mu.Unlock()
+			return nil, true, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return nil, false, false
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.notify:
+		case <-dead:
+			return nil, false, false
+		}
+	}
+}
+
+func (q *inboundQueue) empty() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.chunks) == 0
+}
+
+func (q *inboundQueue) chunkCount() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.chunks)
+}
+
+func (q *inboundQueue) drain() {
+	q.mu.Lock()
+	if q.bytes > 0 {
+		globalQueued.Add(-int64(q.bytes))
+	}
+	q.chunks = nil
+	q.bytes = 0
+	q.closed = true
+	q.mu.Unlock()
+	q.signal()
+}
+
+type credit struct {
+	mu      sync.Mutex
+	changed chan struct{}
+	val     int64
+}
+
+func newCredit(init int64) *credit {
+	return &credit{changed: make(chan struct{}), val: init}
+}
+
+func (c *credit) add(n int64) {
+	c.mu.Lock()
+	c.val += n
+	if c.val > muxMaxCredit {
+		c.val = muxMaxCredit
+	}
+	close(c.changed)
+	c.changed = make(chan struct{})
+	c.mu.Unlock()
+}
+
+// reserveUpTo blocks until credit is available, then deducts and returns
+// the amount granted (<= max). Returns 0 if dead.
+func (c *credit) reserveUpTo(max int, dead, trunkDead <-chan struct{}) int {
+	for {
+		c.mu.Lock()
+		if c.val > 0 {
+			n := int64(max)
+			if c.val < n {
+				n = c.val
+			}
+			c.val -= n
+			c.mu.Unlock()
+			return int(n)
+		}
+		ch := c.changed
+		c.mu.Unlock()
+		select {
+		case <-ch:
+		case <-dead:
+			return 0
+		case <-trunkDead:
+			return 0
+		}
+	}
+}
+
+type outItem struct {
+	frame  []byte
+	data   int // payload bytes counted against queue cap / global queued
+	synack bool
+	onSent func()
+}
+
+type outQueue struct {
+	mu     sync.Mutex
+	items  []outItem
+	bytes  int
+	space  chan struct{}
+	closed bool
+}
+
+func newOutQueue() *outQueue {
+	return &outQueue{space: make(chan struct{}, 1)}
+}
+
+func (q *outQueue) signalSpace() {
+	select {
+	case q.space <- struct{}{}:
+	default:
+	}
+}
+
+// enqueue blocks while the queue is at cap (data items only; FIN passes
+// with data=0 and bypasses the cap but keeps tail order).
+func (q *outQueue) enqueue(item outItem, dead, trunkDead <-chan struct{}) bool {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return false
+		}
+		if item.data == 0 || (q.bytes+item.data <= muxQueueCap && len(q.items) < queueChunkCap) {
+			if item.data > 0 && globalQueued.Add(int64(item.data)) > globalQueuedCap {
+				globalQueued.Add(-int64(item.data))
+				q.mu.Unlock()
+				statInc("global_queued_cap_drop")
+				return false
+			}
+			q.items = append(q.items, item)
+			q.bytes += item.data
+			q.mu.Unlock()
+			return true
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.space:
+		case <-dead:
+			return false
+		case <-trunkDead:
+			return false
+		}
+	}
+}
+
+func (q *outQueue) tryPop() (outItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return outItem{}, false
+	}
+	item := q.items[0]
+	q.items = q.items[1:]
+	q.bytes -= item.data
+	if item.data > 0 {
+		globalQueued.Add(-int64(item.data))
+	}
+	q.signalSpace()
+	return item, true
+}
+
+func (q *outQueue) peek() (outItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return outItem{}, false
+	}
+	return q.items[0], true
+}
+
+func (q *outQueue) isClosed() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed
+}
+
+func (q *outQueue) isEmpty() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items) == 0
+}
+
+func (q *outQueue) drain() {
+	q.mu.Lock()
+	if q.bytes > 0 {
+		globalQueued.Add(-int64(q.bytes))
+	}
+	q.items = nil
+	q.bytes = 0
+	q.closed = true
+	q.mu.Unlock()
+	q.signalSpace()
+}
+
+type muxWriter struct {
+	trunk         *muxTrunk
+	mu            sync.Mutex
+	control       [][]byte
+	winPending    map[uint32]uint32
+	queues        map[uint32]*outQueue
+	order         []uint32
+	rr            int
+	deficits      map[uint32]int
+	synackPending map[uint32]bool
+	closed        bool
+	wake          chan struct{}
+	rec           *recordWriter
+}
+
+// frameWireLen is the worst-case on-wire length of one mux frame record,
+// including header, tag, and maximum padding.
+func frameWireLen(frame []byte) int {
+	total := 2 + 16 + 3 + len(frame)
+	return total + maxBucketPad(total, len(frame) >= muxRecordMaxData)
+}
+
+func (w *muxWriter) signal() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// enqueueControl: droppable frames (PING/PONG) may be dropped when full;
+// anything else overflowing means the peer is not reading: kill the trunk.
+func (w *muxWriter) enqueueControl(frame []byte, droppable bool) bool {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return false
+	}
+	if len(w.control) >= 128 {
+		w.mu.Unlock()
+		if droppable {
+			return false
+		}
+		statInc("mux_control_overflow")
+		// Async: callers may hold stream/trunk cleanup locks that
+		// kill() needs to re-enter.
+		go w.trunk.kill()
+		return false
+	}
+	w.control = append(w.control, frame)
+	w.mu.Unlock()
+	w.signal()
+	return true
+}
+
+func (w *muxWriter) enqueueWin(sid uint32, creditBytes uint32) {
+	w.mu.Lock()
+	if _, ok := w.queues[sid]; ok {
+		if uint64(w.winPending[sid])+uint64(creditBytes) > 0xffffffff {
+			w.winPending[sid] = 0xffffffff
+		} else {
+			w.winPending[sid] += creditBytes
+		}
+	}
+	w.mu.Unlock()
+	w.signal()
+}
+
+// register adds a stream queue to the writer. Registering a closed queue
+// (stream killed before publication finished) is a no-op, and a sid can
+// appear in the DRR order at most once.
+func (w *muxWriter) register(sid uint32, q *outQueue) bool {
+	if q.isClosed() {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || q.isClosed() {
+		return false
+	}
+	if _, exists := w.queues[sid]; !exists {
+		w.order = append(w.order, sid)
+	}
+	w.queues[sid] = q
+	if head, ok := q.peek(); ok && head.synack {
+		w.synackPending[sid] = true
+	}
+	return true
+}
+
+// unregister removes a stream queue, identity-guarded so a stale
+// cleanup cannot remove a reused sid's new incarnation.
+func (w *muxWriter) unregister(sid uint32, q *outQueue) {
+	w.mu.Lock()
+	if w.queues[sid] != q {
+		w.mu.Unlock()
+		return
+	}
+	delete(w.queues, sid)
+	delete(w.winPending, sid)
+	delete(w.deficits, sid)
+	delete(w.synackPending, sid)
+	kept := w.order[:0]
+	for _, id := range w.order {
+		if id != sid {
+			kept = append(kept, id)
+		}
+	}
+	w.order = kept
+	if w.rr >= len(w.order) {
+		w.rr = 0
+	}
+	w.mu.Unlock()
+}
+
+func (w *muxWriter) close() {
+	w.mu.Lock()
+	w.closed = true
+	w.control = nil
+	w.winPending = map[uint32]uint32{}
+	w.queues = map[uint32]*outQueue{}
+	w.order = nil
+	w.deficits = map[uint32]int{}
+	w.synackPending = map[uint32]bool{}
+	w.mu.Unlock()
+	w.signal()
+}
+
+const (
+	writerBatchCap     = 64 << 10
+	writerControlShare = 16 << 10
+	writerWinShare     = 4 << 10
+	drrQuantum         = 8192
+)
+
+// gather collects one writer batch: bounded control share, bounded WIN
+// share, then deficit-round-robin stream data. The batch never exceeds
+// writerBatchCap including worst-case record padding. Leftover control
+// or WIN frames fill the batch only after stream data had its share, so
+// control floods cannot starve data. WIN frames for a stream whose
+// SYNACK has not been written yet are held until after that SYNACK.
+func (w *muxWriter) gather() []outItem {
+	var frames []outItem
+	total := 0
+	takeControl := func(share int) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		used := 0
+		n := 0
+		for _, f := range w.control {
+			wl := frameWireLen(f)
+			if total+wl > writerBatchCap || (n > 0 && used+wl > share) {
+				break
+			}
+			frames = append(frames, outItem{frame: f})
+			total += wl
+			used += wl
+			n++
+		}
+		w.control = append([][]byte{}, w.control[n:]...)
+	}
+	takeWins := func(share int) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		used := 0
+		for sid, c := range w.winPending {
+			if _, ok := w.queues[sid]; !ok {
+				delete(w.winPending, sid)
+				continue
+			}
+			if w.synackPending[sid] {
+				continue
+			}
+			var d [4]byte
+			binary.BigEndian.PutUint32(d[:], c)
+			frame := muxEncode(sid, muxWIN, 0, d[:])
+			wl := frameWireLen(frame)
+			if total+wl > writerBatchCap || used+wl > share {
+				continue
+			}
+			frames = append(frames, outItem{frame: frame})
+			total += wl
+			used += wl
+			delete(w.winPending, sid)
+		}
+	}
+	takeControl(writerControlShare)
+	takeWins(writerWinShare)
+	// Deficit round-robin over stream queues with a persistent cursor.
+	for total < writerBatchCap {
+		w.mu.Lock()
+		order := append([]uint32{}, w.order...)
+		start := w.rr
+		w.mu.Unlock()
+		if len(order) == 0 {
+			break
+		}
+		if start >= len(order) {
+			start = 0
+		}
+		progress := false
+		for i := 0; i < len(order) && total < writerBatchCap; i++ {
+			idx := (start + i) % len(order)
+			sid := order[idx]
+			w.mu.Lock()
+			q := w.queues[sid]
+			if q != nil {
+				w.deficits[sid] += drrQuantum
+				if w.deficits[sid] > 4*drrQuantum {
+					w.deficits[sid] = 4 * drrQuantum
+				}
+			}
+			w.mu.Unlock()
+			if q == nil {
+				continue
+			}
+			for total < writerBatchCap {
+				head, ok := q.peek()
+				if !ok {
+					w.mu.Lock()
+					w.deficits[sid] = 0
+					w.mu.Unlock()
+					break
+				}
+				wl := frameWireLen(head.frame)
+				w.mu.Lock()
+				deficit := w.deficits[sid]
+				w.mu.Unlock()
+				if deficit <= 0 {
+					break
+				}
+				if total+wl > writerBatchCap && len(frames) > 0 {
+					break
+				}
+				item, ok := q.tryPop()
+				if !ok {
+					break
+				}
+				frames = append(frames, item)
+				total += wl
+				progress = true
+				w.mu.Lock()
+				w.deficits[sid] -= wl
+				if item.synack {
+					delete(w.synackPending, sid)
+				}
+				w.rr = idx + 1
+				w.mu.Unlock()
+			}
+		}
+		if !progress {
+			break
+		}
+	}
+	// Fill any remaining batch space with leftover control/WIN frames.
+	takeWins(writerBatchCap)
+	takeControl(writerBatchCap)
+	return frames
+}
+
+func (w *muxWriter) run() {
+	buf := getBuf()
+	defer putBuf(buf)
+	for {
+		frames := w.gather()
+		if len(frames) == 0 {
+			select {
+			case <-w.wake:
+				continue
+			case <-w.trunk.dead:
 				return
 			}
 		}
-	}()
-	go func() {
-		defer func() { done <- struct{}{} }()
-		buf := make([]byte, 1388)
-		sent := 0
-		var recs, payload int64
-		defer func() {
-			logf(logDebug, "tcp down recs=%d payload=%d", recs, payload)
-		}()
-		for {
-			t.SetDeadline(time.Now().Add(3 * time.Minute))
-			n, err := t.Read(buf)
-			if err != nil || n == 0 {
-				return
+		*buf = (*buf)[:0]
+		for _, f := range frames {
+			*buf = w.rec.appendRecord(*buf, recData, f.frame)
+		}
+		w.trunk.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		if _, err := w.trunk.conn.Write(*buf); err != nil {
+			w.trunk.kill()
+			return
+		}
+		for _, f := range frames {
+			if f.onSent != nil {
+				f.onSent()
 			}
-			c.SetWriteDeadline(time.Now().Add(3 * time.Minute))
+		}
+	}
+}
+
+type muxStream struct {
+	id           uint32
+	trunk        *muxTrunk
+	target       net.Conn
+	inQ          *inboundQueue
+	outQ         *outQueue
+	cred         *credit
+	dead         chan struct{}
+	once         sync.Once
+	lastActivity atomic.Int64
+
+	mu            sync.Mutex
+	sendFIN       bool
+	recvFIN       bool
+	targetWin     int64
+	grantPending  int64
+	receivedSince int64
+	lastAutotune  time.Time
+	grantTimer    *time.Timer
+}
+
+func (s *muxStream) touch() {
+	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+// muxPending is a SYN whose dial has not resolved. Its state transitions
+// exactly once, under trunk.mu: pending -> transferred (stream published,
+// accounting ownership moves to the stream) or pending -> dropped
+// (queue drained, globalStreams refunded here). A drop request that
+// arrives after transfer kills the live stream instead of being lost.
+type muxPending struct {
+	id        uint32
+	inQ       *inboundQueue
+	dead      chan struct{}
+	state     int // 0 pending, 1 transferred, 2 dropped; guarded by trunk.mu
+	stream    *muxStream
+	winCredit int64 // WIN credit received before publication; trunk.mu
+}
+
+const (
+	pendingOpen = iota
+	pendingTransferred
+	pendingDropped
+)
+
+type muxTrunk struct {
+	conn     net.Conn
+	br       *bufio.Reader
+	sk       *sessionKeys
+	writer   *muxWriter
+	clientIP netip.Addr
+	nat      *natTable
+
+	mu          sync.Mutex
+	streams     map[uint32]*muxStream
+	pending     map[uint32]*muxPending
+	deadFlag    bool
+	rstWinStart time.Time
+	rstWinCount int
+
+	dead     chan struct{}
+	deadOnce sync.Once
+}
+
+func (t *muxTrunk) kill() {
+	t.deadOnce.Do(func() {
+		t.mu.Lock()
+		t.deadFlag = true
+		streams := make([]*muxStream, 0, len(t.streams))
+		for _, s := range t.streams {
+			streams = append(streams, s)
+		}
+		pend := make([]*muxPending, 0, len(t.pending))
+		for _, p := range t.pending {
+			pend = append(pend, p)
+		}
+		t.streams = map[uint32]*muxStream{}
+		t.pending = map[uint32]*muxPending{}
+		t.mu.Unlock()
+		close(t.dead)
+		t.conn.Close()
+		t.writer.close()
+		for _, s := range streams {
+			t.killStream(s, false)
+		}
+		for _, p := range pend {
+			t.dropPending(p, false)
+		}
+		if t.nat != nil {
+			t.nat.close()
+		}
+		// FS keys are retired with the trunk.
+		t.sk.c2s.zeroize()
+		t.sk.s2c.zeroize()
+		statInc("mux_trunk_dead")
+	})
+}
+
+func (t *muxTrunk) killStream(s *muxStream, sendRST bool) {
+	t.mu.Lock()
+	if t.streams[s.id] == s {
+		delete(t.streams, s.id)
+	}
+	t.mu.Unlock()
+	s.once.Do(func() {
+		close(s.dead)
+		s.mu.Lock()
+		if s.grantTimer != nil {
+			s.grantTimer.Stop()
+			s.grantTimer = nil
+		}
+		s.grantPending = 0
+		s.mu.Unlock()
+		s.inQ.drain()
+		t.writer.unregister(s.id, s.outQ)
+		s.outQ.drain()
+		if s.target != nil {
+			s.target.Close()
+			globalTargets.Add(-1)
+		}
+		globalStreams.Add(-1)
+		if sendRST {
+			t.writer.enqueueControl(muxEncode(s.id, muxRST, 0, nil), false)
+		}
+	})
+}
+
+// dropPending terminates a pending SYN. If the dial already transferred
+// it to a live stream, the stream is killed instead; accounting is
+// refunded exactly once on exactly one of the two paths.
+func (t *muxTrunk) dropPending(p *muxPending, sendRST bool) {
+	t.mu.Lock()
+	if t.pending[p.id] == p {
+		delete(t.pending, p.id)
+	}
+	switch p.state {
+	case pendingTransferred:
+		s := p.stream
+		t.mu.Unlock()
+		if s != nil {
+			t.killStream(s, sendRST)
+		}
+		return
+	case pendingDropped:
+		t.mu.Unlock()
+		return
+	}
+	p.state = pendingDropped
+	t.mu.Unlock()
+	close(p.dead)
+	p.inQ.drain()
+	globalStreams.Add(-1)
+	if sendRST {
+		t.sendRST(p.id)
+	}
+}
+
+func (t *muxTrunk) rstAllowed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	if now.Sub(t.rstWinStart) > time.Second {
+		t.rstWinStart = now
+		t.rstWinCount = 0
+	}
+	t.rstWinCount++
+	return t.rstWinCount <= 100
+}
+
+func (t *muxTrunk) sendRST(sid uint32) {
+	if t.rstAllowed() {
+		t.writer.enqueueControl(muxEncode(sid, muxRST, 0, nil), false)
+	}
+}
+
+func (s *muxStream) maybeGrant(force bool) {
+	select {
+	case <-s.dead:
+		return
+	default:
+	}
+	s.mu.Lock()
+	if s.grantPending == 0 {
+		s.mu.Unlock()
+		return
+	}
+	if !force && s.grantPending < 64<<10 {
+		if s.grantTimer == nil {
+			s.grantTimer = time.AfterFunc(5*time.Millisecond, func() {
+				s.mu.Lock()
+				s.grantTimer = nil
+				s.mu.Unlock()
+				s.maybeGrant(true)
+			})
+		}
+		s.mu.Unlock()
+		return
+	}
+	// Autotune: queue drained while sender was pushing hard.
+	if s.inQ.empty() && s.receivedSince >= s.targetWin/2 &&
+		time.Since(s.lastAutotune) > 100*time.Millisecond &&
+		s.targetWin < muxMaxWindow && globalQueued.Load() < globalQueuedCap/2 {
+		growth := s.targetWin
+		if s.targetWin+growth > muxMaxWindow {
+			growth = muxMaxWindow - s.targetWin
+		}
+		s.targetWin += growth
+		s.grantPending += growth
+		s.receivedSince = 0
+		s.lastAutotune = time.Now()
+		s.inQ.mu.Lock()
+		s.inQ.cap = int(s.targetWin) + (16 << 10)
+		s.inQ.mu.Unlock()
+	}
+	grant := s.grantPending
+	s.grantPending = 0
+	s.mu.Unlock()
+	for grant > 0 {
+		n := grant
+		if n > 0xffffffff {
+			n = 0xffffffff
+		}
+		s.trunk.writer.enqueueWin(s.id, uint32(n))
+		grant -= n
+	}
+}
+
+func (s *muxStream) checkComplete() {
+	s.mu.Lock()
+	done := s.sendFIN && s.recvFIN
+	s.mu.Unlock()
+	// Never tear down with a FIN (or data) still queued for the writer.
+	if done && s.inQ.empty() && s.outQ.isEmpty() {
+		s.trunk.killStream(s, false)
+	}
+}
+
+func (s *muxStream) inboundPump() {
+	for {
+		chunk, fin, ok := s.inQ.popWait(s.dead)
+		if !ok {
+			return
+		}
+		if fin {
+			s.mu.Lock()
+			s.recvFIN = true
+			s.mu.Unlock()
+			closeWrite(s.target)
+			s.maybeGrant(true)
+			s.checkComplete()
+			return
+		}
+		s.target.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		if _, err := s.target.Write(chunk); err != nil {
+			s.trunk.killStream(s, true)
+			return
+		}
+		s.touch()
+		s.mu.Lock()
+		s.grantPending += int64(len(chunk))
+		s.receivedSince += int64(len(chunk))
+		s.mu.Unlock()
+		s.maybeGrant(s.inQ.empty())
+	}
+}
+
+func (s *muxStream) targetPump() {
+	br := bufio.NewReaderSize(s.target, 64<<10)
+	buf := make([]byte, 64<<10)
+	for {
+		// Idle is measured from activity in either direction, so an
+		// upload-only stream is not killed by a quiet download side.
+		deadline := time.Unix(0, s.lastActivity.Load()).Add(idleTimeout)
+		if min := time.Now().Add(time.Second); deadline.Before(min) {
+			deadline = min
+		}
+		s.target.SetReadDeadline(deadline)
+		n, err := readBurst(br, buf)
+		if n > 0 {
+			s.touch()
 			off := 0
 			for off < n {
-				total := pickClassLatency(tcpClasses, sent)
-				end := off + total - 2 - 12 - 16 - 2
+				want := n - off
+				if want > muxFrameMaxData {
+					want = muxFrameMaxData
+				}
+				grant := s.cred.reserveUpTo(want, s.dead, s.trunk.dead)
+				if grant == 0 {
+					return
+				}
+				frame := muxEncode(s.id, muxDATA, 0, buf[off:off+grant])
+				if !s.outQ.enqueue(outItem{frame: frame, data: grant}, s.dead, s.trunk.dead) {
+					s.trunk.killStream(s, true)
+					return
+				}
+				s.trunk.writer.signal()
+				off += grant
+			}
+		}
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() &&
+				time.Since(time.Unix(0, s.lastActivity.Load())) < idleTimeout {
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				frame := muxEncode(s.id, muxFIN, 0, nil)
+				if s.outQ.enqueue(outItem{frame: frame, data: 0, onSent: s.checkComplete}, s.dead, s.trunk.dead) {
+					s.trunk.writer.signal()
+					s.mu.Lock()
+					s.sendFIN = true
+					s.mu.Unlock()
+					s.checkComplete()
+				}
+			} else {
+				select {
+				case <-s.dead:
+				default:
+					s.trunk.killStream(s, true)
+				}
+			}
+			return
+		}
+	}
+}
+
+func (s *muxStream) watchdog() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.dead:
+			return
+		case <-ticker.C:
+			last := time.Unix(0, s.lastActivity.Load())
+			if time.Since(last) > idleTimeout {
+				s.trunk.killStream(s, true)
+				return
+			}
+		}
+	}
+}
+
+func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
+	target, err := dialTarget("mux", t.clientIP, host, port)
+	if err != nil {
+		t.dropPending(p, false)
+		select {
+		case <-t.dead:
+		default:
+			t.writer.enqueueControl(muxEncode(p.id, muxSYNFAIL, 0, []byte{classifyDialErr(err)}), false)
+		}
+		return
+	}
+	if !reserveCounter(&globalTargets, globalTargetCap) {
+		target.Close()
+		t.dropPending(p, false)
+		t.writer.enqueueControl(muxEncode(p.id, muxSYNFAIL, 0, []byte{statusGeneral}), false)
+		return
+	}
+	s := &muxStream{
+		id: p.id, trunk: t, target: target, inQ: p.inQ,
+		outQ: newOutQueue(), cred: newCredit(muxInitWindow),
+		dead: make(chan struct{}), targetWin: muxInitWindow,
+		lastAutotune: time.Now(),
+	}
+	s.touch()
+	// SYNACK heads the stream outbound queue, so DATA/FIN for this sid
+	// can never overtake it; WIN frames are held by the writer until
+	// the SYNACK has been gathered.
+	var win [4]byte
+	binary.BigEndian.PutUint32(win[:], muxInitWindow)
+	s.outQ.enqueue(outItem{frame: muxEncode(s.id, muxSYNACK, 0, win[:]), synack: true}, s.dead, t.dead)
+	// Publication is atomic with trunk death and pending drop: all
+	// three take trunk.mu, and the pending state moves exactly once.
+	t.mu.Lock()
+	if t.deadFlag || t.pending[p.id] != p || p.state != pendingOpen {
+		t.mu.Unlock()
+		target.Close()
+		globalTargets.Add(-1)
+		s.outQ.drain()
+		t.dropPending(p, false)
+		return
+	}
+	p.state = pendingTransferred
+	p.stream = s
+	s.cred.val += p.winCredit
+	if s.cred.val > muxMaxCredit {
+		s.cred.val = muxMaxCredit
+	}
+	delete(t.pending, p.id)
+	t.streams[p.id] = s
+	close(p.dead)
+	t.mu.Unlock()
+	tuneTCP(target)
+	if !t.writer.register(s.id, s.outQ) {
+		t.killStream(s, false)
+		return
+	}
+	t.writer.signal()
+	go s.watchdog()
+	go s.inboundPump()
+	go s.targetPump()
+	statInc("mux_stream_open")
+}
+
+func (t *muxTrunk) handleSYN(sid uint32, data []byte) {
+	host, port, consumed, ok := parseAddr(data)
+	if !ok || consumed != len(data) || port < 1 || port > 65535 {
+		t.sendRST(sid)
+		return
+	}
+	t.mu.Lock()
+	if t.deadFlag {
+		t.mu.Unlock()
+		return
+	}
+	if s, exists := t.streams[sid]; exists {
+		t.mu.Unlock()
+		t.killStream(s, true)
+		return
+	}
+	if p, exists := t.pending[sid]; exists {
+		t.mu.Unlock()
+		t.dropPending(p, true)
+		return
+	}
+	if len(t.streams)+len(t.pending) >= muxMaxStreams || len(t.pending) >= muxMaxPending {
+		t.mu.Unlock()
+		t.writer.enqueueControl(muxEncode(sid, muxSYNFAIL, 0, []byte{statusGeneral}), false)
+		statInc("mux_stream_cap_drop")
+		return
+	}
+	if !reserveCounter(&globalStreams, globalStreamCap) {
+		t.mu.Unlock()
+		t.writer.enqueueControl(muxEncode(sid, muxSYNFAIL, 0, []byte{statusGeneral}), false)
+		return
+	}
+	p := &muxPending{id: sid, inQ: newInboundQueue(muxInitWindow), dead: make(chan struct{})}
+	t.pending[sid] = p
+	t.mu.Unlock()
+	go t.dialPending(p, host, port)
+}
+
+func (t *muxTrunk) lookup(sid uint32) (*muxStream, *muxPending) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.streams[sid], t.pending[sid]
+}
+
+func (t *muxTrunk) run() {
+	go t.writer.run()
+	rr := newRecordReader(t.br, t.sk, &t.sk.c2s, muxRecordMaxData)
+	// First meaningful record is due within the handshake window; empty
+	// DATA frames do not refresh the idle deadline.
+	deadline := time.Now().Add(handshakeTimeout)
+	emptyWinStart := time.Now()
+	emptyCount := 0
+	for {
+		t.conn.SetReadDeadline(deadline)
+		typ, data, err := rr.read()
+		if err != nil {
+			t.kill()
+			return
+		}
+		if typ != recData || len(data) < 8 {
+			t.kill()
+			return
+		}
+		sid := binary.BigEndian.Uint32(data[0:4])
+		ftyp, flags := data[4], data[5]
+		dlen := int(binary.BigEndian.Uint16(data[6:8]))
+		if 8+dlen != len(data) {
+			t.kill()
+			return
+		}
+		payload := data[8:]
+		if !(ftyp == muxDATA && len(payload) == 0 && flags == 0) {
+			deadline = time.Now().Add(idleTimeout)
+		} else {
+			if time.Since(emptyWinStart) > time.Second {
+				emptyWinStart = time.Now()
+				emptyCount = 0
+			}
+			emptyCount++
+			if emptyCount > 1000 {
+				statInc("mux_empty_data_flood")
+				t.kill()
+				return
+			}
+		}
+		if flags&^1 != 0 || (flags != 0 && ftyp != muxDATA) {
+			if sid == 0 {
+				t.kill()
+				return
+			}
+			if s, p := t.lookup(sid); s != nil {
+				t.killStream(s, true)
+			} else if p != nil {
+				t.dropPending(p, true)
+			} else {
+				t.sendRST(sid)
+			}
+			continue
+		}
+		switch ftyp {
+		case muxSYN:
+			if sid == 0 || flags != 0 {
+				t.kill()
+				return
+			}
+			t.handleSYN(sid, payload)
+		case muxDATA:
+			if sid == 0 {
+				t.kill()
+				return
+			}
+			s, p := t.lookup(sid)
+			fin := flags&1 != 0
+			if len(payload) > muxFrameMaxData {
+				if s != nil {
+					t.killStream(s, true)
+				} else if p != nil {
+					t.dropPending(p, true)
+				}
+				continue
+			}
+			if s != nil {
+				s.touch()
+				s.mu.Lock()
+				recvFIN := s.recvFIN
+				s.mu.Unlock()
+				if recvFIN {
+					t.killStream(s, true)
+					continue
+				}
+				if len(payload) == 0 && !fin {
+					continue
+				}
+				chunk := append([]byte{}, payload...)
+				if !s.inQ.push(chunk, fin) {
+					t.killStream(s, true)
+					continue
+				}
+				if fin {
+					s.mu.Lock()
+					s.recvFIN = true
+					s.mu.Unlock()
+				}
+			} else if p != nil {
+				if p.inQ.chunkCount() >= 1024 {
+					t.dropPending(p, true)
+					continue
+				}
+				if len(payload) == 0 && !fin {
+					continue
+				}
+				chunk := append([]byte{}, payload...)
+				if !p.inQ.push(chunk, fin) {
+					t.dropPending(p, true)
+				}
+			} else {
+				t.sendRST(sid)
+			}
+		case muxFIN:
+			if sid == 0 {
+				t.kill()
+				return
+			}
+			s, p := t.lookup(sid)
+			if len(payload) != 0 {
+				if s != nil {
+					t.killStream(s, true)
+				} else if p != nil {
+					t.dropPending(p, true)
+				}
+				continue
+			}
+			if s != nil {
+				s.touch()
+				s.mu.Lock()
+				already := s.recvFIN
+				s.recvFIN = true
+				s.mu.Unlock()
+				if !already {
+					s.inQ.push(nil, true)
+				}
+			} else if p != nil {
+				p.inQ.push(nil, true)
+			} else {
+				t.sendRST(sid)
+			}
+		case muxRST:
+			if sid == 0 {
+				t.kill()
+				return
+			}
+			s, p := t.lookup(sid)
+			if s != nil {
+				t.killStream(s, false)
+			} else if p != nil {
+				t.dropPending(p, false)
+			}
+		case muxWIN:
+			if sid == 0 || len(payload) != 4 {
+				continue
+			}
+			creditBytes := int64(binary.BigEndian.Uint32(payload))
+			t.mu.Lock()
+			if s := t.streams[sid]; s != nil {
+				t.mu.Unlock()
+				s.touch()
+				s.cred.add(creditBytes)
+			} else if p := t.pending[sid]; p != nil {
+				p.winCredit += creditBytes
+				if p.winCredit > muxMaxCredit {
+					p.winCredit = muxMaxCredit
+				}
+				t.mu.Unlock()
+			} else {
+				t.mu.Unlock()
+			}
+		case muxPING:
+			if sid != 0 {
+				t.kill()
+				return
+			}
+			if len(payload) == 8 {
+				t.writer.enqueueControl(muxEncode(0, muxPONG, 0, payload), true)
+			}
+		case muxPONG:
+			// Client keepalive reply; length-checked, otherwise ignored.
+			if sid != 0 || len(payload) != 8 {
+				continue
+			}
+		case muxUDPDG:
+			if sid != 0 {
+				t.kill()
+				return
+			}
+			if len(payload) > muxFrameMaxData {
+				statInc("assoc_oversize_drop")
+				continue
+			}
+			t.nat.handle(append([]byte{}, payload...))
+		default:
+			// SYNACK/SYNFAIL/unknown from a client is a protocol violation.
+			t.kill()
+			return
+		}
+	}
+}
+
+// ---- single-stream TCP ----
+
+type singleSession struct {
+	conn     net.Conn
+	br       *bufio.Reader
+	sk       *sessionKeys
+	clientIP netip.Addr
+	target   net.Conn
+	nat      *natTable
+
+	wmu  sync.Mutex
+	wrec *recordWriter
+
+	closeOnce    sync.Once
+	done         chan struct{}
+	clientFIN    atomic.Bool
+	targetFIN    atomic.Bool
+	lastActivity atomic.Int64
+}
+
+func (s *singleSession) touch() {
+	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+func (s *singleSession) sendRecord(typ byte, data []byte) bool {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	buf := getBuf()
+	defer putBuf(buf)
+	*buf = s.wrec.appendRecord((*buf)[:0], typ, data)
+	s.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	_, err := s.conn.Write(*buf)
+	if err != nil {
+		s.closeAll()
+		return false
+	}
+	return true
+}
+
+func (s *singleSession) closeAll() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+		s.conn.Close()
+		if s.target != nil {
+			s.target.Close()
+			globalTargets.Add(-1)
+		}
+		if s.nat != nil {
+			s.nat.close()
+		}
+		globalStreams.Add(-1)
+		s.sk.c2s.zeroize()
+		s.sk.s2c.zeroize()
+		s.sk.earlyC2S.zeroize()
+		s.sk.earlyS2C.zeroize()
+		s.sk.hello.zeroize()
+	})
+}
+
+func (s *singleSession) maybeComplete() {
+	if s.clientFIN.Load() && (s.target == nil || s.targetFIN.Load()) {
+		s.closeAll()
+	}
+}
+
+func (s *singleSession) targetPump() {
+	br := bufio.NewReaderSize(s.target, 64<<10)
+	buf := make([]byte, 64<<10)
+	for {
+		deadline := time.Unix(0, s.lastActivity.Load()).Add(idleTimeout)
+		if min := time.Now().Add(time.Second); deadline.Before(min) {
+			deadline = min
+		}
+		s.target.SetReadDeadline(deadline)
+		n, err := readBurst(br, buf)
+		if n > 0 {
+			s.touch()
+			off := 0
+			for off < n {
+				end := off + 16384
 				if end > n {
 					end = n
 				}
-				if _, err := c.Write(sealRecordFast(aead, buf[off:end], total)); err != nil {
+				if !s.sendRecord(recData, buf[off:end]) {
 					return
 				}
-				sent += end - off
-				recs++
-				payload += int64(end - off)
 				off = end
 			}
 		}
-	}()
-	<-done
-}
-
-// muxDbgRecs/muxDbgBytes count mux DATA records+payload (debug only).
-var muxDbgRecs, muxDbgBytes int64
-
-// ---------- mux dispatcher (0x04 TCP sessions) ----------
-
-type muxServerStream struct {
-	id      uint32
-	target  net.Conn
-	q       chan []byte // trunk -> target payloads; nil chunk = FIN
-	dead    chan struct{}
-	sendWin int64       // remaining send credit (atomic; gated by gotWin)
-	gotWin  atomic.Bool // peer sent a WIN: flow control engaged
-}
-
-// waitWindow blocks until n bytes of send credit exist. Peers that never
-// sent a WIN stay unlimited (pre-flow-control behavior). Trunk is TCP so
-// granted WINs always arrive unless everything is dying anyway.
-func waitWindow(win *int64, gotWin *atomic.Bool, n int, dead <-chan struct{}) bool {
-	if !gotWin.Load() {
-		return true
-	}
-	for {
-		if atomic.LoadInt64(win) >= int64(n) {
-			return true
-		}
-		select {
-		case <-dead:
-			return false
-		case <-time.After(2 * time.Millisecond):
-		}
-	}
-}
-
-// winSid builds a WINDOW_UPDATE payload crediting one quantum to sid.
-// Sent as sid-0/flags-0 frame; harmless to peers that predate flow control.
-func winSid(sid uint32) []byte {
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], sid)
-	return b[:]
-}
-
-// muxPending holds frames that arrived before their stream's async dial
-// finished (SYNs must not block the read loop, so dials run in background
-// and early DATA parks here, flushed in order on insert).
-type muxPending struct {
-	chunks [][]byte
-	bytes  int
-}
-
-const muxPendBytesCap = 1 << 20
-
-// handleMux takes over a verified 0x04 connection (sem released by caller
-// on return). One TCP trunk carries many streams; frames arrive in order.
-func handleMux(c net.Conn, aead cipher.AEAD) {
-	defer c.Close()
-	c.SetDeadline(time.Time{})
-	tuneTCP(c)
-	var mu sync.Mutex
-	streams := map[uint32]*muxServerStream{}
-	pending := map[uint32]*muxPending{}
-	var wmu sync.Mutex
-	var sentBytes int
-	var buffered int64
-	remote := c.RemoteAddr().String()
-
-	// sendFrame writes one frame in one class-sized record.
-	sendFrame := func(sid uint32, flags byte, data []byte) error {
-		wmu.Lock()
-		defer wmu.Unlock()
-		total := pickClassLatency(tcpClasses, sentBytes)
-		sentBytes += len(data)
-		_, err := c.Write(sealRecordFast(aead, muxEncode(sid, flags, data), total))
-		return err
-	}
-	// writeData chunks an arbitrary payload into DATA frames.
-	writeData := func(sid uint32, data []byte) error {
-		for len(data) > 0 {
-			wmu.Lock()
-			total := pickClassLatency(tcpClasses, sentBytes)
-			n := total - 2 - 12 - 16 - 2 - muxFrameHdr
-			if n > len(data) {
-				n = len(data)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() &&
+				time.Since(time.Unix(0, s.lastActivity.Load())) < idleTimeout {
+				continue
 			}
-			rec := sealRecordFast(aead, muxEncode(sid, muxDATA, data[:n]), total)
-			sentBytes += n
-			_, err := c.Write(rec)
-			wmu.Unlock()
-			if err != nil {
-				return err
+			if errors.Is(err, io.EOF) {
+				// FIN is on the wire before completion can close the
+				// connection, even if the client FIN races it.
+				s.sendRecord(recFIN, nil)
+				s.targetFIN.Store(true)
+				s.maybeComplete()
+			} else {
+				select {
+				case <-s.done:
+				default:
+					s.sendRecord(recRST, nil)
+					s.closeAll()
+				}
 			}
-			atomic.AddInt64(&muxDbgRecs, 1)
-			atomic.AddInt64(&muxDbgBytes, int64(n))
-			data = data[n:]
-		}
-		return nil
-	}
-	killStream := func(sid uint32) {
-		mu.Lock()
-		st, ok := streams[sid]
-		if ok {
-			delete(streams, sid)
-		}
-		mu.Unlock()
-		if ok {
-			close(st.dead)
-			st.target.Close()
-		}
-	}
-	// creditWin applies one quantum of send credit from a WINDOW_UPDATE.
-	// Unknown sids (stale/duplicate) are ignored.
-	creditWin := func(sid uint32) {
-		mu.Lock()
-		st, ok := streams[sid]
-		mu.Unlock()
-		if ok {
-			st.gotWin.Store(true)
-			atomic.AddInt64(&st.sendWin, muxWinQuantum)
-		}
-	}
-	// feed enqueues one chunk (nil = FIN marker) to a live stream.
-	// count=false when moving already-counted parked bytes.
-	feed := func(st *muxServerStream, chunk []byte, count bool) {
-		if chunk != nil && count {
-			atomic.AddInt64(&buffered, int64(len(chunk)))
-		}
-		select {
-		case st.q <- chunk:
-		case <-st.dead:
-			if chunk != nil && count {
-				atomic.AddInt64(&buffered, -int64(len(chunk)))
-			}
-		}
-	}
-	// park stashes a pre-insert frame for a dialing stream.
-	// Returns false when there is nothing to park into (caller RSTs).
-	park := func(sid uint32, chunk []byte) bool {
-		mu.Lock()
-		defer mu.Unlock()
-		p, ok := pending[sid]
-		if !ok {
-			return false
-		}
-		if chunk != nil {
-			if p.bytes+len(chunk) > muxPendBytesCap {
-				return false
-			}
-			p.bytes += len(chunk)
-			atomic.AddInt64(&buffered, int64(len(chunk)))
-		}
-		p.chunks = append(p.chunks, chunk)
-		return true
-	}
-	dropPending := func(sid uint32) {
-		mu.Lock()
-		if p, ok := pending[sid]; ok {
-			delete(pending, sid)
-			atomic.AddInt64(&buffered, -int64(p.bytes))
-		}
-		mu.Unlock()
-	}
-	openStream := func(sid uint32, tgt []byte) {
-		mu.Lock()
-		_, dupStream := streams[sid]
-		_, dupPend := pending[sid]
-		full := len(streams)+len(pending) >= muxMaxStreams
-		if !dupStream && !dupPend && !full {
-			pending[sid] = &muxPending{}
-		}
-		mu.Unlock()
-		switch {
-		case dupStream || dupPend:
-			return // dup SYN: ignore (client never resends)
-		case full:
-			logRL("mux", logWarn, 10*time.Second, "stream cap %d, refusing sid=%d from %s", muxMaxStreams, sid, remote)
-			_ = sendFrame(sid, muxSYNFAIL, nil)
 			return
 		}
-		// Dial off-loop: the read loop must never block on dial latency
-		// or N parallel SYNs serialize into N sequential dials.
-		go func() {
-			host, rest, ok := parseAddr(tgt)
-			var t net.Conn
-			var err error
-			if ok && len(rest) == 2 {
-				t, err = dialTarget("mux", host, itoa(int(binary.BigEndian.Uint16(rest[:2]))))
-			} else {
-				err = fmt.Errorf("bad target")
-			}
-			// Single critical section: pop pending AND insert the stream
-			// atomically, so a racing DATA frame always finds exactly one
-			// of the two and never draws a bogus RST.
-			mu.Lock()
-			p, still := pending[sid]
-			if still {
-				delete(pending, sid)
-			}
-			var st *muxServerStream
-			var dup bool
-			if still && err == nil {
-				if _, dup = streams[sid]; !dup {
-					st = &muxServerStream{id: sid, target: t, q: make(chan []byte, 256), dead: make(chan struct{}), sendWin: muxInitWin}
-					streams[sid] = st
-				}
-			}
-			mu.Unlock()
-			if !still {
-				if t != nil {
-					t.Close()
-				}
-				return // RST raced us; peer already gone
-			}
-			if err != nil || dup {
-				atomic.AddInt64(&buffered, -int64(p.bytes))
-				if t != nil {
-					t.Close()
-				}
-				if err != nil && !dup {
-					_ = sendFrame(sid, muxSYNFAIL, nil)
-				}
-				return
-			}
-			tuneTCP(t)
-			if serr := sendFrame(sid, muxSYNACK, nil); serr != nil {
-				killStream(sid)
-				atomic.AddInt64(&buffered, -int64(p.bytes))
-				return
-			}
-			for _, ch := range p.chunks {
-				feed(st, ch, false) // already counted at park time
-			}
-			done := make(chan struct{}, 2)
-			winAcc := 0
-			go func() { // trunk -> target
-				defer func() { done <- struct{}{} }()
-				for {
-					select {
-					case chunk := <-st.q:
-						if chunk == nil {
-							closeWrite(t)
-							return
-						}
-						atomic.AddInt64(&buffered, -int64(len(chunk)))
-						t.SetWriteDeadline(time.Now().Add(3 * time.Minute))
-						if _, err := t.Write(chunk); err != nil {
-							return
-						}
-						// Grant the sender more credit as we consume.
-						winAcc += len(chunk)
-						if winAcc >= muxWinQuantum {
-							winAcc -= muxWinQuantum
-							_ = sendFrame(0, 0, winSid(sid))
-						}
-					case <-st.dead:
-						return
-					}
-				}
-			}()
-			go func() { // target -> trunk
-				defer func() { done <- struct{}{} }()
-				buf := make([]byte, 1388)
-				for {
-					t.SetDeadline(time.Now().Add(3 * time.Minute))
-					n, err := t.Read(buf)
-					if err != nil || n == 0 {
-						return
-					}
-					if !waitWindow(&st.sendWin, &st.gotWin, n, st.dead) {
-						return
-					}
-					if err := writeData(sid, buf[:n]); err != nil {
-						return
-					}
-					atomic.AddInt64(&st.sendWin, -int64(n))
-				}
-			}()
-			go func() { // reaper: both directions done -> teardown
-				<-done
-				<-done
-				killStream(sid)
-			}()
-		}()
-	}
-
-	for {
-		// Global backpressure: pause reading while queued bytes are high.
-		// Pumps always drain, so this cannot deadlock.
-		for atomic.LoadInt64(&buffered) > muxBufCap {
-			time.Sleep(5 * time.Millisecond)
-		}
-		c.SetDeadline(time.Now().Add(3 * time.Minute))
-		d, err := readRecordFast(c, aead)
-		if err != nil {
-			logf(logDebug, "mux trunk end remote=%s err=%v", remote, err)
-			break
-		}
-		sid, flags, data, ok := muxDecode(d)
-		if !ok {
-			logf(logDebug, "mux bad frame remote=%s", remote)
-			continue
-		}
-		if sid == 0 {
-			// Trunk control, never a stream.
-			switch {
-			case flags&muxPING != 0 && len(data) == 8:
-				_ = sendFrame(0, muxPONG, append([]byte(nil), data...))
-			case flags == 0 && len(data) == 4:
-				creditWin(binary.BigEndian.Uint32(data))
-			default:
-				logf(logDebug, "mux control ignored flags=%02x remote=%s", flags, remote)
-			}
-			continue
-		}
-		switch {
-		case flags&muxSYN != 0:
-			openStream(sid, data)
-		case flags&(muxFIN|muxRST) != 0:
-			mu.Lock()
-			st, known := streams[sid]
-			_, pend := pending[sid]
-			mu.Unlock()
-			if known {
-				if len(data) > 0 {
-					feed(st, data, true)
-				}
-				if flags&muxFIN != 0 {
-					// Ordered trunk: all DATA precedes this FIN.
-					feed(st, nil, false)
-				}
-				if flags&muxRST != 0 {
-					killStream(sid)
-				}
-			} else if pend {
-				if len(data) > 0 && !park(sid, data) {
-					dropPending(sid)
-					_ = sendFrame(sid, muxRST, nil)
-				} else {
-					if flags&muxFIN != 0 {
-						park(sid, nil)
-					}
-					if flags&muxRST != 0 {
-						dropPending(sid)
-					}
-				}
-			}
-		default: // DATA (possibly with stray bits)
-			mu.Lock()
-			st, known := streams[sid]
-			_, pend := pending[sid]
-			mu.Unlock()
-			if known {
-				feed(st, data, true)
-				continue
-			}
-			if pend {
-				if !park(sid, data) {
-					dropPending(sid)
-					_ = sendFrame(sid, muxRST, nil)
-				}
-				continue
-			}
-			_ = sendFrame(sid, muxRST, nil)
-		}
-	}
-	// Trunk dead: reset everything so clients retrunk on demand.
-	mu.Lock()
-	ids := make([]uint32, 0, len(streams))
-	for id := range streams {
-		ids = append(ids, id)
-	}
-	mu.Unlock()
-	for _, id := range ids {
-		killStream(id)
-	}
-	logf(logDebug, "mux trunk stats recs=%d payload=%d",
-		atomic.LoadInt64(&muxDbgRecs), atomic.LoadInt64(&muxDbgBytes))
-	if len(ids) > 0 {
-		logf(logWarn, "mux trunk dead remote=%s reset=%d streams", remote, len(ids))
 	}
 }
 
-// ---------- UDP ----------
-
-// Datagram flag bits. 0x01/0x02 predate ACKs; 0x04 marks ACK-capable
-// clients, 0x08 marks server ACK datagrams (only sent when the session
-// advertised 0x04, so old clients never see them).
-const (
-	udpFlagHello  = 0x01
-	udpFlagEarly  = 0x02
-	udpFlagAckCap = 0x04
-	udpFlagAck    = 0x08
-)
-
-type udpSession struct {
-	target    net.Conn
-	sendSeq   uint32
-	expect    uint32
-	pending   map[uint32][]byte
-	gapSince  time.Time
-	last      time.Time
-	sk        []byte // FS data key
-	sk0       []byte // hello/early key (PSK-derived)
-	aeadFS    cipher.AEAD
-	aead0     cipher.AEAD
-	peerReady bool   // client proved FS key (first sk datagram seen)
-	ackOK     bool   // client advertised ACK support (flag 0x04)
-	rxCount   uint64 // data datagrams received (ACK every 2nd + on gap)
-	ephS      []byte
-	ephC      []byte
-	hsNonce   []byte
-	sid       []byte
-	peer      *net.UDPAddr
-	sentBytes int
-	mu        sync.Mutex
-}
-
-var (
-	udpMu       sync.Mutex
-	udpSessions = map[string]*udpSession{}
-	// O(1) sid -> session index (roaming-safe). udpSessions stays as owner map.
-	udpBySID = map[string]*udpSession{}
-)
-
-// Orphan early-data: datagrams arriving before their hello finished its
-// TCP dial (hello always loses the race — dial takes ms, packets take µs).
-// Old code slept 5x20ms here: every fresh connection paid +20ms jitter and
-// anything with dial >100ms lost its first data forever (no UDP retransmit
-// => hung connection). Instead park them with zero sleep and flush on
-// session insert. Bounded: 64/sid, 4096 sids, 2s expiry.
-type orphanPkt struct {
-	pkt  []byte
-	addr *net.UDPAddr
-	at   time.Time
-}
-
-var orphanMu sync.Mutex
-var orphans = map[string][]orphanPkt{}
-
-const (
-	orphanMaxPerSid = 64
-	orphanMaxSids   = 4096
-	orphanTTL       = 2 * time.Second
-)
-
-func stashOrphan(sid, pkt []byte, addr *net.UDPAddr) {
-	orphanMu.Lock()
-	defer orphanMu.Unlock()
-	k := string(sid)
-	if len(orphans) >= orphanMaxSids && orphans[k] == nil {
-		now := time.Now()
-		for kk, vv := range orphans {
-			if len(vv) == 0 || now.Sub(vv[0].at) > orphanTTL {
-				delete(orphans, kk)
-			}
-		}
-		if len(orphans) >= orphanMaxSids {
-			return // shed under flood
-		}
-	}
-	if len(orphans[k]) >= orphanMaxPerSid {
+func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool) {
+	if !reserveCounter(&globalStreams, globalStreamCap) {
+		c.Close()
 		return
 	}
-	orphans[k] = append(orphans[k], orphanPkt{pkt: pkt, addr: addr, at: time.Now()})
-}
-
-// drainOrphans delivers parked early-data now that the session exists.
-// Must be called after the session is visible in udpBySID.
-func drainOrphans(s *udpSession) {
-	orphanMu.Lock()
-	list := orphans[string(s.sid)]
-	delete(orphans, string(s.sid))
-	orphanMu.Unlock()
-	if len(list) > 0 {
-		statAdd("orphan_drained", uint64(len(list)))
-		logf(logDebug, "orphan drain sid=%x n=%d", s.sid, len(list))
+	s := &singleSession{
+		conn: c, br: br, sk: sk, clientIP: clientIP,
+		wrec: newRecordWriter(sk, &sk.s2c, 16384),
+		done: make(chan struct{}),
 	}
-	for _, o := range list {
-		if openDeliver(s, o.pkt) {
-			s.mu.Lock()
-			s.peer = o.addr
-			s.mu.Unlock()
+	s.nat = newNATTable(clientIP, 16384-19, func(addrEncoded, payload []byte) bool {
+		data := append(append([]byte{}, addrEncoded...), payload...)
+		return s.sendRecord(recUDPDG, data)
+	})
+	s.touch()
+	defer s.closeAll()
+
+	// Early record (hello key, seq 0) always sent by the client.
+	c.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	earlyReader := newRecordReader(br, sk, &sk.hello, 16384)
+	typ, earlyData, err := earlyReader.read()
+	if err != nil || typ != recData {
+		statInc("tcp_hs_reject")
+		return
+	}
+	// Early/hello keys retire once the early record is consumed.
+	sk.earlyC2S.zeroize()
+	sk.earlyS2C.zeroize()
+	sk.hello.zeroize()
+	var targetData []byte
+	if earlyAccepted {
+		targetData = append([]byte{}, earlyData...)
+	} else {
+		// Wait for the FS target record.
+		fsReader := newRecordReader(br, sk, &sk.c2s, 16384)
+		typ, data, err := fsReader.read()
+		if err != nil || typ != recData {
+			statInc("tcp_hs_reject")
+			return
 		}
+		targetData = append([]byte{}, data...)
+		// Continue with this reader (counter advanced).
+		s.runRelay(fsReader, targetData)
+		return
 	}
+	fsReader := newRecordReader(br, sk, &sk.c2s, 16384)
+	s.runRelay(fsReader, targetData)
 }
 
-func sweepOrphans() {
-	now := time.Now()
-	var expired uint64
-	orphanMu.Lock()
-	for k, vv := range orphans {
-		if len(vv) == 0 || now.Sub(vv[0].at) > orphanTTL {
-			delete(orphans, k)
-			expired += uint64(len(vv))
+func (s *singleSession) runRelay(rr *recordReader, targetData []byte) {
+	if len(targetData) > 0 {
+		host, port, consumed, ok := parseAddr(targetData)
+		if !ok || consumed != len(targetData) || port < 1 || port > 65535 {
+			s.sendRecord(recStatus, []byte{statusGeneral})
+			return
 		}
+		target, err := dialTarget("single", s.clientIP, host, port)
+		if err != nil {
+			s.sendRecord(recStatus, []byte{classifyDialErr(err)})
+			return
+		}
+		if !reserveCounter(&globalTargets, globalTargetCap) {
+			target.Close()
+			s.sendRecord(recStatus, []byte{statusGeneral})
+			return
+		}
+		s.target = target
+		tuneTCP(target)
 	}
-	orphanMu.Unlock()
-	if expired > 0 {
-		statAdd("orphan_expired", expired)
-		logf(logDebug, "orphan sweep expired=%d", expired)
+	if !s.sendRecord(recStatus, []byte{statusOK}) {
+		return
 	}
-}
-
-func udpReaper() {
-	for range time.Tick(30 * time.Second) {
-		now := time.Now()
-		udpMu.Lock()
-		for k, s := range udpSessions {
-			s.mu.Lock()
-			idle := now.Sub(s.last) > udpIdle
-			s.mu.Unlock()
-			if idle {
-				s.target.Close()
-				delete(udpSessions, k)
-				delete(udpBySID, string(s.sid))
-				statInc("udp_done")
+	statInc("single_open")
+	s.touch()
+	if s.target != nil {
+		go s.targetPump()
+	}
+	deadline := time.Now().Add(idleTimeout)
+	for {
+		s.conn.SetReadDeadline(deadline)
+		typ, data, err := rr.read()
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() &&
+				time.Since(time.Unix(0, s.lastActivity.Load())) < idleTimeout {
+				deadline = time.Unix(0, s.lastActivity.Load()).Add(idleTimeout)
+				continue
 			}
+			s.closeAll()
+			return
 		}
-		udpMu.Unlock()
-		sweepOrphans()
-	}
-}
-
-func lookupSession(sid []byte) (*udpSession, string) {
-	k := string(sid)
-	udpMu.Lock()
-	defer udpMu.Unlock()
-	if s, ok := udpBySID[k]; ok {
-		// find owner key for pump cleanup compatibility
-		for ok2, v := range udpSessions {
-			if v == s {
-				return v, ok2
+		if !(typ == recData && len(data) == 0) {
+			deadline = time.Now().Add(idleTimeout)
+			s.touch()
+		}
+		switch typ {
+		case recData:
+			if len(data) == 0 {
+				continue
 			}
+			if s.clientFIN.Load() || s.target == nil {
+				s.sendRecord(recRST, nil)
+				s.closeAll()
+				return
+			}
+			s.target.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if _, err := s.target.Write(data); err != nil {
+				s.sendRecord(recRST, nil)
+				s.closeAll()
+				return
+			}
+		case recFIN:
+			if len(data) != 0 {
+				s.closeAll()
+				return
+			}
+			s.clientFIN.Store(true)
+			if s.target != nil {
+				closeWrite(s.target)
+			}
+			s.maybeComplete()
+			select {
+			case <-s.done:
+				return
+			default:
+			}
+		case recRST:
+			s.closeAll()
+			return
+		case recUDPDG:
+			if len(data) > 16384 {
+				statInc("assoc_oversize_drop")
+				continue
+			}
+			s.nat.handle(append([]byte{}, data...))
+		default:
+			s.closeAll()
+			return
 		}
-		return s, k
 	}
-	return nil, ""
 }
 
-func lookupSessionFast(sid []byte) *udpSession {
-	udpMu.Lock()
-	s := udpBySID[string(sid)]
-	udpMu.Unlock()
-	return s
+// ---- TCP handshake ----
+
+func handleTCP(c net.Conn, releaseUnauth func()) {
+	clientIP := remoteIP(c.RemoteAddr())
+	acceptTime := time.Now()
+	tuneTCP(c)
+	br := bufio.NewReaderSize(c, 64<<10)
+	c.SetReadDeadline(acceptTime.Add(handshakeTimeout))
+	if first, err := br.Peek(1); err != nil || first[0] != wireVer {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
+	hello := make([]byte, 95)
+	if _, err := io.ReadFull(br, hello); err != nil {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
+	hi, ok := parseHello(hello)
+	if !ok || hi.helloC[1] != transportTCP {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
+	if hi.helloC[2] == modeMux && !cfg.muxOn {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
+	releaseUnauth()
+	priv, ephS := genEphemeral()
+	shared, ok := x25519Shared(priv, hi.ephC)
+	clear(priv)
+	if !ok {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
+	// The nonce is recorded only after hello authentication and X25519
+	// succeed. TCP itself proves return routability, so a fresh nonce is
+	// sufficient for early dial in single mode; a replayed nonce gets an
+	// FS session with no early dial, and the client resends the target
+	// under FS keys. Mux has no early data and does not burn the nonce.
+	earlyAccepted := false
+	if hi.helloC[2] == modeSingle {
+		identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
+		earlyAccepted = nonceCache.checkAndRecord(hi.nonce, identity)
+	}
+	sk := deriveKeys(hi.psk, hi.helloC, ephS, nil, shared)
+	clear(shared)
+	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted)
+	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	if _, err := c.Write(reply); err != nil {
+		sk.c2s.zeroize()
+		sk.s2c.zeroize()
+		sk.earlyC2S.zeroize()
+		sk.earlyS2C.zeroize()
+		sk.hello.zeroize()
+		c.Close()
+		return
+	}
+	statInc("tcp_hs_ok")
+	if hi.helloC[2] == modeMux {
+		trunk := &muxTrunk{
+			conn: c, br: br, sk: sk, clientIP: clientIP,
+			streams: map[uint32]*muxStream{},
+			pending: map[uint32]*muxPending{},
+			dead:    make(chan struct{}),
+		}
+		trunk.writer = &muxWriter{
+			trunk: trunk, winPending: map[uint32]uint32{},
+			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
+			deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
+			rec: newRecordWriter(sk, &sk.s2c, muxRecordMaxData),
+		}
+		trunk.nat = newNATTable(clientIP, muxFrameMaxData-19, func(addrEncoded, payload []byte) bool {
+			data := append(append([]byte{}, addrEncoded...), payload...)
+			return trunk.writer.enqueueControl(muxEncode(0, muxUDPDG, 0, data), true)
+		})
+		// Early keys are not used on mux trunks.
+		sk.earlyC2S.zeroize()
+		sk.earlyS2C.zeroize()
+		sk.hello.zeroize()
+		trunk.run()
+		return
+	}
+	handleSingle(c, br, sk, clientIP, earlyAccepted)
 }
 
-func openDgram(sk, sid []byte, pkt []byte) (flags byte, seq uint32, data []byte, ok bool) {
-	// total must be a valid class; pt budget = total-25-16, data ≤ budget-2
-	if !validClass(udpClasses, len(pkt)) || len(pkt) < 8+12+1+4+2+16 {
-		return 0, 0, nil, false
-	}
-	if string(pkt[:8]) != string(sid) {
-		return 0, 0, nil, false
-	}
-	rnonce := pkt[8:20]
-	flags = pkt[20]
-	seq = binary.BigEndian.Uint32(pkt[21:25])
-	ct := pkt[25:]
-	a, _ := chacha20poly1305.New(sk)
-	ad := make([]byte, 0, 13)
-	ad = append(ad, sid...)
-	ad = append(ad, flags)
-	ad = append(ad, pkt[21:25]...)
-	pt, err := a.Open(nil, rnonce, ct, ad)
-	if err != nil {
-		return 0, 0, nil, false
-	}
-	if len(pt) < 2 {
-		return 0, 0, nil, false
-	}
-	ln := int(binary.BigEndian.Uint16(pt[:2]))
-	budget := len(pkt) - 25 - 16
-	if ln < 0 || 2+ln > budget || 2+ln > len(pt) {
-		return 0, 0, nil, false
-	}
-	return flags, seq, pt[2 : 2+ln], true
-}
+// ---- UDP ----
 
-func openDgramFast(aead interface {
-	Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error)
-}, sid []byte, pkt []byte) (flags byte, seq uint32, data []byte, ok bool) {
-	if !validClass(udpClasses, len(pkt)) || len(pkt) < 8+12+1+4+2+16 {
-		return 0, 0, nil, false
-	}
-	if string(pkt[:8]) != string(sid) {
-		return 0, 0, nil, false
-	}
-	flags = pkt[20]
-	seq = binary.BigEndian.Uint32(pkt[21:25])
-	ad := make([]byte, 0, 13)
-	ad = append(ad, sid...)
-	ad = append(ad, flags)
-	ad = append(ad, pkt[21:25]...)
-	pt, err := aead.Open(nil, pkt[8:20], pkt[25:], ad)
-	if err != nil {
-		return 0, 0, nil, false
-	}
-	if len(pt) < 2 {
-		return 0, 0, nil, false
-	}
-	ln := int(binary.BigEndian.Uint16(pt[:2]))
-	budget := len(pkt) - 25 - 16
-	if ln < 0 || 2+ln > budget || 2+ln > len(pt) {
-		return 0, 0, nil, false
-	}
-	return flags, seq, pt[2 : 2+ln], true
-}
+// Stream bytes per DATA datagram. Clients reject larger chunks, so
+// this is a wire constant, not merely the datagram-size budget.
+const udpDataMax = 1200
 
-// pacer smooths UDP bursts (token bucket) so big responses don't
-// overflow socket buffers and collapse into mass loss.
-type pacer struct {
+type tokenBucket struct {
 	mu     sync.Mutex
-	rate   float64
 	tokens float64
 	last   time.Time
+	rate   float64 // bytes per second
+	burst  float64
 }
 
-// udpMbps reads SPECTER_UDP_MBPS (default 100). Raise on fast paths,
-// lower on thin/lossy ones. Throughput can never exceed what the path
-// and the client's reorder buffer sustain. First 64KB per session bypass
-// pacing (interactive burst), so browsing TTFB isn't throttled.
-func udpMbps() float64 {
-	if v := os.Getenv("SPECTER_UDP_MBPS"); v != "" {
-		var f float64
-		if _, err := fmt.Sscanf(v, "%f", &f); err == nil && f >= 1 && f <= 10000 {
-			return f
-		}
+func (tb *tokenBucket) tryTake(n int) bool {
+	if tb == nil || tb.rate <= 0 {
+		return true
 	}
-	return 100
-}
-
-func newPacer(bps float64) *pacer {
-	return &pacer{rate: bps, tokens: 65536, last: time.Now()}
-}
-
-func (p *pacer) wait(n int) {
-	p.mu.Lock()
 	now := time.Now()
-	p.tokens += now.Sub(p.last).Seconds() * p.rate
-	if p.tokens > 256*1024 {
-		p.tokens = 256 * 1024
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	tb.tokens += now.Sub(tb.last).Seconds() * tb.rate
+	if tb.tokens > tb.burst {
+		tb.tokens = tb.burst
 	}
-	p.last = now
-	need := float64(n)
-	if p.tokens >= need {
-		p.tokens -= need
-		p.mu.Unlock()
-		return
-	}
-	deficit := need - p.tokens
-	p.tokens = 0
-	p.mu.Unlock()
-	time.Sleep(time.Duration(deficit / p.rate * float64(time.Second)))
-	p.mu.Lock()
-	p.last = time.Now()
-	p.mu.Unlock()
-}
-
-func udpPump(conn *net.UDPConn, key string, addr *net.UDPAddr, sid, sk []byte, s *udpSession) {
-	buf := make([]byte, udpMaxPayload)
-	pacer := newPacer(udpMbps() * (1 << 20)) // smooths bursts past socket buffers
-	aeadFS, _ := chacha20poly1305.New(sk)
-	s.mu.Lock()
-	aead0, _ := chacha20poly1305.New(s.sk0)
-	s.mu.Unlock()
-	for {
-		s.target.SetDeadline(time.Now().Add(3 * time.Minute))
-		n, err := s.target.Read(buf)
-		if err != nil || n == 0 {
-			logf(logDebug, "udp pump end sid=%x err=%v", sid, err)
-			break
-		}
-		s.mu.Lock()
-		seq := s.sendSeq
-		s.sendSeq++
-		s.last = time.Now()
-		useEarly := !s.peerReady
-		sent := s.sentBytes
-		// capture current peer (roaming-safe)
-		peer := s.peer
-		if peer == nil {
-			peer = addr
-		}
-		s.mu.Unlock()
-		aead := aeadFS
-		var fl byte
-		if useEarly {
-			// early replies share sk0 path until client proves FS key
-			aead = aead0
-		}
-		total := pickClassLatency(udpClasses, sent)
-		budget := total - 25 - 16
-		off := 0
-		for off < n {
-			end := off + budget - 2
-			if end > n {
-				end = n
-			}
-			ptLen := end - off
-			padLen := budget - 2 - ptLen
-			tmp := cryptoRand(12 + padLen)
-			pt := make([]byte, budget)
-			binary.BigEndian.PutUint16(pt[:2], uint16(ptLen))
-			copy(pt[2:], buf[off:end])
-			copy(pt[2+ptLen:], tmp[12:])
-			ad := append(append(append([]byte(nil), sid...), fl), uint32be(seq)...)
-			ct := aead.Seal(nil, tmp[:12], pt, ad)
-			out := make([]byte, 0, total)
-			out = append(out, sid...)
-			out = append(out, tmp[:12]...)
-			out = append(out, fl)
-			out = append(out, uint32be(seq)...)
-			out = append(out, ct...)
-			conn.WriteToUDP(out, peer)
-			// Interactive bypass: first 64KB bursts straight through.
-			s.mu.Lock()
-			bypass := s.sentBytes < pacerBypassBytes
-			s.sentBytes += len(out)
-			s.mu.Unlock()
-			if !bypass {
-				pacer.wait(len(out))
-			}
-			seq++
-			s.mu.Lock()
-			s.sendSeq = seq
-			s.mu.Unlock()
-			off = end
-		}
-	}
-	udpMu.Lock()
-	if cur, ok := udpSessions[key]; ok && cur == s {
-		delete(udpSessions, key)
-		delete(udpBySID, string(s.sid))
-		statInc("udp_done")
-	}
-	udpMu.Unlock()
-}
-
-func uint32be(v uint32) []byte {
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], v)
-	return b[:]
-}
-
-func deliverUDP(s *udpSession, seq uint32, data []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.last = time.Now()
-	if seq < s.expect {
-		return
-	}
-	write := func(d []byte) bool {
-		s.target.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		_, err := s.target.Write(d)
-		if err != nil {
-			logf(logDebug, "udp deliver write fail sid=%x err=%v", s.sid, err)
-			return false
-		}
-		return true
-	}
-	if seq == s.expect {
-		if !write(data) {
-			return
-		}
-		s.expect++
-		for {
-			d, ok := s.pending[s.expect]
-			if !ok {
-				break
-			}
-			delete(s.pending, s.expect)
-			if !write(d) {
-				return
-			}
-			s.expect++
-		}
-		s.gapSince = time.Time{}
-		return
-	}
-	if len(s.pending) < 64 {
-		if _, dup := s.pending[seq]; !dup {
-			s.pending[seq] = data
-		}
-	}
-	if s.gapSince.IsZero() {
-		s.gapSince = time.Now()
-	} else if time.Since(s.gapSince) > udpGap {
-		min := seq
-		for k := range s.pending {
-			if k < min {
-				min = k
-			}
-		}
-		for s.expect < min {
-			s.expect++
-		}
-		for {
-			d, ok := s.pending[s.expect]
-			if !ok {
-				break
-			}
-			delete(s.pending, s.expect)
-			if !write(d) {
-				return
-			}
-			s.expect++
-		}
-		s.gapSince = time.Time{}
-	}
-}
-
-// helloReply builds a class-sized server hello response.
-func helloReply(sid, ephS, ephC, nonce []byte, total int) []byte {
-	m := hmac.New(sha256.New, psk)
-	m.Write([]byte{version})
-	m.Write(ephS)
-	m.Write(ephC)
-	m.Write(nonce)
-	m.Write(sid)
-	out := make([]byte, 0, total)
-	out = append(out, sid...)
-	out = append(out, ephS...)
-	out = append(out, m.Sum(nil)[:16]...)
-	pad := cryptoRand(total - len(out))
-	return append(out, pad...)
-}
-
-func handleUDP(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
-	if !validClass(udpClasses, len(pkt)) {
-		logRL("udp", logDebug, 5*time.Second, "bad size %d from %s", len(pkt), addr)
-		return
-	}
-	// Data for known session: O(1) lookup, no linear scan, no sleep.
-	// Unknown sid + non-hello: 0-RTT early data that beat its hello here
-	// (hello is still TCP-dialing). Park it; drainOrphans flushes on insert.
-	if len(pkt) >= 8 {
-		if s := lookupSessionFast(pkt[:8]); s != nil {
-			if openDeliver(s, pkt) {
-				s.mu.Lock()
-				s.peer = addr
-				s.mu.Unlock()
-				maybeAck(conn, s)
-				return
-			}
-			if pkt[0] == version {
-				s.mu.Lock()
-				sid, ephS, ephC, hsNonce := s.sid, s.ephS, s.ephC, s.hsNonce
-				s.mu.Unlock()
-				logf(logDebug, "udp hello retry from %s, resending reply", addr)
-				conn.WriteToUDP(helloReply(sid, ephS, ephC, hsNonce, udpClasses[0]), addr)
-			} else {
-				logRL("udp-data", logDebug, 5*time.Second, "open fail from %s", addr)
-			}
-			return
-		}
-		if pkt[0] != version {
-			stashOrphan(pkt[:8], pkt, addr)
-			return
-		}
-	}
-	// hello: ver(1) magic(4) nonceC(16) ephC(32) tag(16) sid(8) seq(4)
-	//   flags(1) AEAD[pt = atyp+addr+port+pad, nonce=nonceC[:12]]
-	if pkt[0] != version {
-		return
-	}
-	total := len(pkt)
-	budget := total - 82 - 16 // header 82, tag 16
-	if budget < 2 {
-		return
-	}
-	hsNonce := append([]byte(nil), pkt[5:21]...)
-	ephC := append([]byte(nil), pkt[21:53]...)
-	m := hmac.New(sha256.New, psk)
-	m.Write(pkt[:53])
-	if !hmac.Equal(m.Sum(nil)[:16], pkt[53:69]) {
-		// Not a hello (bad tag). Could be data whose random sid starts
-		// with the version byte (1/256) — orphan it instead of dropping.
-		logRL("udp-hello", logDebug, 5*time.Second, "hello tag mismatch from %s", addr)
-		stashOrphan(pkt[:8], pkt, addr)
-		statInc("udp_hello_reject")
-		return
-	}
-	sid := append([]byte(nil), pkt[69:77]...)
-	seq := binary.BigEndian.Uint32(pkt[77:81])
-	flags := pkt[81]
-	if flags&1 == 0 {
-		return
-	}
-	if s := lookupSessionFast(sid); s != nil {
-		// hello retransmit (client missed our reply): resend it
-		logf(logDebug, "udp hello retry from %s, resending reply", addr)
-		conn.WriteToUDP(helloReply(s.sid, s.ephS, s.ephC, s.hsNonce, udpClasses[0]), addr)
-		return
-	}
-	if nonceSeen(hsNonce) {
-		logRL("udp-hello", logDebug, 5*time.Second, "hello dup from %s", addr)
-		return
-	}
-	sk0 := hsKey(hsNonce)
-	a, _ := chacha20poly1305.New(sk0)
-	ad := append(append(append([]byte(nil), sid...), flags), pkt[77:81]...)
-	pt, err := a.Open(nil, hsNonce[:12], pkt[82:], ad)
-	if err != nil || len(pt) != budget {
-		logRL("udp-hello", logDebug, 5*time.Second, "hello open fail from %s err=%v", addr, err)
-		statInc("udp_hello_reject")
-		return
-	}
-	host, rest, ok := parseAddr(pt)
-	if !ok || len(rest) < 2 {
-		logRL("udp-hello", logDebug, 5*time.Second, "hello bad target from %s", addr)
-		statInc("udp_hello_reject")
-		return
-	}
-	_ = seq
-	t, err := dialTarget("udp", host, itoa(int(binary.BigEndian.Uint16(rest[:2]))))
-	if err != nil {
-		return
-	}
-	statInc("udp_hello_ok")
-	tuneTCP(t)
-	ephSPriv, ephSPub := genEphemeral()
-	shared, err := curve25519.X25519(ephSPriv, ephC)
-	if err != nil {
-		t.Close()
-		return
-	}
-	sk := fsKey(shared)
-	aeadFS, _ := chacha20poly1305.New(sk)
-	aead0, _ := chacha20poly1305.New(sk0)
-	key := addr.String() + "|" + string(sid)
-	udpMu.Lock()
-	if old, dup := udpSessions[key]; dup {
-		old.target.Close()
-		delete(udpBySID, string(old.sid))
-	}
-	s := &udpSession{target: t, pending: map[uint32][]byte{}, last: time.Now(),
-		sk: append([]byte(nil), sk...), sk0: append([]byte(nil), sk0...),
-		aeadFS: aeadFS, aead0: aead0, ackOK: flags&udpFlagAckCap != 0,
-		ephS: ephSPub, ephC: ephC, hsNonce: hsNonce, sid: sid, peer: addr}
-	udpSessions[key] = s
-	udpBySID[string(sid)] = s
-	udpMu.Unlock()
-	drainOrphans(s)
-	conn.WriteToUDP(helloReply(sid, ephSPub, ephC, hsNonce, udpClasses[0]), addr)
-	go udpPump(conn, key, addr, sid, s.sk, s)
-}
-
-// openDeliver opens one data datagram (FS key, or hello key for early
-// traffic) and delivers it.
-func openDeliver(s *udpSession, pkt []byte) bool {
-	s.mu.Lock()
-	aeadFS, aead0 := s.aeadFS, s.aead0
-	// fallback to byte keys if session predates AEAD fields (shouldn't happen)
-	var sk, sk0 []byte
-	if aeadFS == nil {
-		sk = s.sk
-	}
-	if aead0 == nil {
-		sk0 = s.sk0
-	}
-	s.mu.Unlock()
-	if aeadFS != nil {
-		if flags, seq, data, ok := openDgramFast(aeadFS, pkt[:8], pkt); ok {
-			_ = flags
-			s.mu.Lock()
-			s.peerReady = true
-			if flags&udpFlagAckCap != 0 {
-				s.ackOK = true
-			}
-			s.rxCount++
-			s.mu.Unlock()
-			deliverUDP(s, seq, data)
-			return true
-		}
-		if aead0 != nil {
-			if flags, seq, data, ok := openDgramFast(aead0, pkt[:8], pkt); ok {
-				_ = flags
-				s.mu.Lock()
-				if flags&udpFlagAckCap != 0 {
-					s.ackOK = true
-				}
-				s.rxCount++
-				s.mu.Unlock()
-				deliverUDP(s, seq, data)
-				return true
-			}
-			return false
-		}
-	}
-	// legacy fallback (no cached AEAD)
-	if flags, seq, data, ok := openDgram(sk, pkt[:8], pkt); ok {
-		_ = flags
-		s.mu.Lock()
-		s.peerReady = true
-		s.mu.Unlock()
-		deliverUDP(s, seq, data)
-		return true
-	}
-	if sk0 == nil {
+	tb.last = now
+	if tb.tokens < float64(n) {
 		return false
 	}
-	if flags, seq, data, ok := openDgram(sk0, pkt[:8], pkt); ok {
-		_ = flags
-		deliverUDP(s, seq, data)
+	tb.tokens -= float64(n)
+	return true
+}
+
+var udpGlobalBucket *tokenBucket
+
+// udpControlBucket bounds aggregate server control datagrams (ACK,
+// STATUS, RST, CHALLENGE) so reflection-style floods stay capped even
+// across sessions.
+var udpControlBucket = &tokenBucket{
+	tokens: 256 << 10, last: time.Now(), rate: 4 << 20, burst: 256 << 10,
+}
+
+type udpEvent struct {
+	pkt  []byte
+	addr *net.UDPAddr
+}
+
+type udpPkt struct {
+	seq       uint64
+	data      []byte // stream bytes (nil for FIN)
+	fin       bool
+	wire      []byte
+	sentAt    time.Time
+	firstSent time.Time
+	retries   int
+	early     bool
+}
+
+type deliverItem struct {
+	data []byte
+	fin  bool
+}
+
+type dialResult struct {
+	conn net.Conn
+	err  error
+}
+
+type udpSession struct {
+	sid      []byte
+	sidKey   string
+	sk       *sessionKeys
+	mode     byte
+	clientIP netip.Addr
+	peer     *net.UDPAddr
+	conn     *net.UDPConn
+
+	helloNonce []byte
+	ephC       []byte
+	replyDgram []byte
+	helloMu    sync.Mutex
+	lastResend time.Time
+	resendCnt  int
+
+	inbox        chan udpEvent
+	targetChunks chan []byte
+	targetDone   chan error
+	natReplies   chan []byte
+	dialResults  chan dialResult
+	rstCh        chan byte
+	done         chan struct{}
+	closeOnce    sync.Once
+	onClose      func(*udpSession)
+
+	validated    bool
+	fsProven     bool
+	fsProvenAtom atomic.Bool
+	helloTime    time.Time
+	lastSeen     time.Time
+	lastActivity atomic.Int64
+
+	target       net.Conn
+	targetWriter chan deliverItem
+	dialed       bool
+	dialing      bool
+	statusCode   int // -1 unknown
+	earlyTarget  []byte
+	earlyAccept  bool // early DATA may be delivered (ticket + fresh nonce)
+	canDialEarly bool // dial + early s2c allowed (fresh + ticket/cookie)
+	cookieValid  bool
+	nat          *natTable
+
+	// sender state (actor-owned)
+	nextSeq       uint64
+	ctrlSeq       uint64
+	sendBuf       []byte
+	heldChunk     []byte
+	heldEOF       bool
+	finQueued     bool
+	finSent       bool
+	unacked       map[uint64]*udpPkt
+	inflight      int
+	cwnd          float64
+	ssthresh      float64
+	srtt          time.Duration
+	rttvar        time.Duration
+	rto           time.Duration
+	dupAcks       int
+	lastAckNext   uint64
+	lossMark      uint64
+	peerRwnd      uint32
+	pacerTokens   float64
+	pacerLast     time.Time
+	fastRetxSeq   uint64
+	fastRetxAt    time.Time
+	lastCtrlSeq   map[byte]uint64
+	dupAckLast    time.Time
+	statusRepLast time.Time
+
+	// receiver state (actor-owned)
+	expect       uint64
+	pending      map[uint64][]byte
+	pendingBytes int
+	pendingFIN   map[uint64]bool
+	recvFINSeq   uint64
+	recvFIN      bool
+	finArrivedAt time.Time
+	deliverQueue []deliverItem
+	deliverBytes int
+	ackCount     int
+	ackDeadline  time.Time
+	lastEchoTs   uint32
+	maxSeen      uint64
+	dgramSeen    map[uint64]bool
+	dgramMaxSeq  uint64
+
+	earlyBytesIn, earlyDgramsIn   int
+	earlyBytesOut, earlyDgramsOut int
+	bytesRecv, bytesSent          atomic.Int64
+
+	candidateAddr   *net.UDPAddr
+	candidateNonce  []byte
+	candidateExpiry time.Time
+	lastChallenge   time.Time
+	challengeTries  int
+}
+
+// sendRaw writes one datagram, enforcing the amplification cap until
+// the peer is validated (FS proof or valid cookie): total bytes sent
+// never exceed 3x authenticated bytes received. Every send type goes
+// through here. Returns false when the cap drops the datagram.
+func (s *udpSession) sendRaw(wire []byte, addr *net.UDPAddr) bool {
+	if len(wire) == 0 {
+		return false
+	}
+	if addr == nil {
+		addr = s.peer
+	}
+	if !s.validated && s.bytesSent.Load()+int64(len(wire)) > 3*s.bytesRecv.Load() {
+		statInc("udp_amplification_drop")
+		return false
+	}
+	s.bytesSent.Add(int64(len(wire)))
+	if _, err := s.conn.WriteToUDP(wire, addr); err != nil {
+		return false
+	}
+	return true
+}
+
+// sendControl sends a control datagram under the global control bucket.
+func (s *udpSession) sendControl(wire []byte, addr *net.UDPAddr) bool {
+	if !udpControlBucket.tryTake(len(wire)) {
+		statInc("udp_control_bucket_drop")
+		return false
+	}
+	return s.sendRaw(wire, addr)
+}
+
+// sealDatagram builds a full datagram. ptData is the inner data (after dlen).
+func (s *udpSession) sealDatagram(keys *dirKeys, typ byte, seq uint64, ptData []byte) []byte {
+	if keys.aead == nil {
+		return nil
+	}
+	total := 25 + 16 + 2 + len(ptData)
+	pad := 0
+	if total < udpMaxDatagram {
+		pad = (64 - total%64) % 64
+	}
+	if total+pad > udpMaxDatagram {
+		pad = udpMaxDatagram - total
+	}
+	pt := make([]byte, 2+len(ptData)+pad)
+	binary.BigEndian.PutUint16(pt[0:2], uint16(len(ptData)))
+	copy(pt[2:], ptData)
+	wire := make([]byte, 0, total+pad)
+	wire = append(wire, s.sid...)
+	wire = append(wire, typ)
+	var sb [8]byte
+	binary.BigEndian.PutUint64(sb[:], seq)
+	wire = append(wire, sb[:]...)
+	wire = keys.aead.Seal(wire, nonceFor(keys, seq), pt, s.sk.ad(1, typ, seq))
+	return wire
+}
+
+func (s *udpSession) ackFields() (ackNext, sack uint64, rwnd uint32) {
+	ackNext = s.expect
+	for i := uint64(0); i < 64; i++ {
+		seq := s.expect + 1 + i
+		if _, ok := s.pending[seq]; ok || s.pendingFIN[seq] {
+			sack |= 1 << i
+		}
+	}
+	used := s.pendingBytes + s.deliverBytes
+	if used < 512<<10 {
+		rwnd = uint32((512 << 10) - used)
+	}
+	return ackNext, sack, rwnd
+}
+
+func (s *udpSession) dataPrefix() []byte {
+	ackNext, sack, rwnd := s.ackFields()
+	p := make([]byte, 24)
+	binary.BigEndian.PutUint32(p[0:4], uint32(time.Now().UnixMilli()))
+	binary.BigEndian.PutUint64(p[4:12], ackNext)
+	binary.BigEndian.PutUint64(p[12:20], sack)
+	binary.BigEndian.PutUint32(p[20:24], rwnd)
+	return p
+}
+
+// nextCtrlSeq returns the wire seq for a control datagram: (type<<56)|counter.
+func (s *udpSession) nextCtrlSeq(typ byte) uint64 {
+	s.ctrlSeq++
+	return uint64(typ)<<56 | s.ctrlSeq
+}
+
+func (s *udpSession) sendACK() {
+	ackNext, sack, rwnd := s.ackFields()
+	d := make([]byte, 24)
+	binary.BigEndian.PutUint64(d[0:8], ackNext)
+	binary.BigEndian.PutUint64(d[8:16], sack)
+	binary.BigEndian.PutUint32(d[16:20], rwnd)
+	binary.BigEndian.PutUint32(d[20:24], s.lastEchoTs)
+	if s.sendControl(s.sealDatagram(&s.sk.s2c, udpACK, s.nextCtrlSeq(udpACK), d), s.peer) {
+		s.ackCount = 0
+		s.ackDeadline = time.Time{}
+	} else if s.ackDeadline.IsZero() {
+		s.ackDeadline = time.Now().Add(25 * time.Millisecond)
+	}
+}
+
+func (s *udpSession) sendStatus(code byte) {
+	s.sendControl(s.sealDatagram(&s.sk.s2c, udpSTATUS, s.nextCtrlSeq(udpSTATUS), []byte{code}), s.peer)
+}
+
+func (s *udpSession) sendRST(code byte) {
+	s.sendControl(s.sealDatagram(&s.sk.s2c, udpRST, s.nextCtrlSeq(udpRST), []byte{code}), s.peer)
+}
+
+func (s *udpSession) close() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+		if s.target != nil {
+			s.target.Close()
+			globalTargets.Add(-1)
+		}
+		if s.nat != nil {
+			s.nat.close()
+		}
+		globalStreams.Add(-1)
+		if s.onClose != nil {
+			s.onClose(s)
+		}
+		s.sk.c2s.zeroize()
+		s.sk.s2c.zeroize()
+		s.sk.earlyC2S.zeroize()
+		s.sk.earlyS2C.zeroize()
+		s.sk.hello.zeroize()
+		statInc("udp_session_close")
+	})
+}
+
+func (s *udpSession) startDial(host string, port int) {
+	if s.dialing || s.dialed {
+		return
+	}
+	s.dialing = true
+	go func() {
+		conn, err := dialTarget("udp", s.clientIP, host, port)
+		select {
+		case s.dialResults <- dialResult{conn, err}:
+		case <-s.done:
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}()
+}
+
+func (s *udpSession) onDialResult(r dialResult) {
+	s.dialing = false
+	if r.err != nil {
+		s.statusCode = int(classifyDialErr(r.err))
+		s.sendStatus(byte(s.statusCode))
+		return
+	}
+	if !reserveCounter(&globalTargets, globalTargetCap) {
+		r.conn.Close()
+		s.statusCode = statusGeneral
+		s.sendStatus(statusGeneral)
+		return
+	}
+	select {
+	case <-s.done:
+		r.conn.Close()
+		globalTargets.Add(-1)
+		return
+	default:
+	}
+	s.target = r.conn
+	s.dialed = true
+	s.statusCode = statusOK
+	tuneTCP(r.conn)
+	s.targetWriter = make(chan deliverItem, 64)
+	go s.targetWritePump()
+	go s.targetReadPump()
+	// Queued deliveries flush non-blockingly from tick, in order.
+	s.sendStatus(statusOK)
+	statInc("udp_stream_open")
+}
+
+func (s *udpSession) targetWritePump() {
+	for {
+		select {
+		case item := <-s.targetWriter:
+			if len(item.data) > 0 {
+				s.target.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				if _, err := s.target.Write(item.data); err != nil {
+					// RST is allocated and sent by the actor goroutine.
+					select {
+					case s.rstCh <- statusGeneral:
+					case <-s.done:
+					}
+					return
+				}
+			}
+			if item.fin {
+				closeWrite(s.target)
+			}
+		case <-s.done:
+			return
+		}
+	}
+}
+
+func (s *udpSession) targetReadPump() {
+	br := bufio.NewReaderSize(s.target, 64<<10)
+	buf := make([]byte, 64<<10)
+	for {
+		deadline := time.Unix(0, s.lastActivity.Load()).Add(idleTimeout)
+		if min := time.Now().Add(time.Second); deadline.Before(min) {
+			deadline = min
+		}
+		s.target.SetReadDeadline(deadline)
+		n, err := readBurst(br, buf)
+		if n > 0 {
+			s.lastActivity.Store(time.Now().UnixNano())
+			chunk := append([]byte{}, buf[:n]...)
+			select {
+			case s.targetChunks <- chunk:
+			case <-s.done:
+				return
+			}
+		}
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() &&
+				time.Since(time.Unix(0, s.lastActivity.Load())) < idleTimeout {
+				continue
+			}
+			select {
+			case s.targetDone <- err:
+			case <-s.done:
+			}
+			return
+		}
+	}
+}
+
+const udpDeliverCap = 2 << 20
+
+// deliver queues stream bytes for the target in order. The queue is
+// capped; overflow RSTs the session rather than growing without bound
+// or dropping bytes mid-stream.
+func (s *udpSession) deliver(data []byte, fin bool) {
+	if s.deliverBytes+len(data) > udpDeliverCap || len(s.deliverQueue) >= queueChunkCap {
+		statInc("udp_deliver_overflow")
+		s.sendRST(statusGeneral)
+		s.close()
+		return
+	}
+	item := deliverItem{data: data, fin: fin}
+	if s.targetWriter != nil && len(s.deliverQueue) == 0 {
+		select {
+		case s.targetWriter <- item:
+			return
+		default:
+		}
+	}
+	s.deliverQueue = append(s.deliverQueue, item)
+	s.deliverBytes += len(data)
+}
+
+// onDataSeq handles an in-order-or-parked DATA/FIN seq. Returns true if an
+// immediate ACK should be sent.
+func (s *udpSession) onDataSeq(seq uint64, data []byte, fin bool) bool {
+	if seq > s.maxSeen {
+		s.maxSeen = seq
+	}
+	if s.recvFIN && seq > s.recvFINSeq {
+		// DATA after FIN is never delivered.
+		statInc("udp_data_after_fin")
 		return true
 	}
-	return false
+	if seq < s.expect {
+		return true // duplicate: immediate ACK
+	}
+	if seq == s.expect {
+		s.expect++
+		if fin {
+			s.recvFIN = true
+			s.recvFINSeq = seq
+			s.deliver(nil, true)
+			// Anything parked beyond the FIN is discarded.
+			for pseq, chunk := range s.pending {
+				if pseq > seq {
+					s.pendingBytes -= len(chunk)
+					delete(s.pending, pseq)
+				}
+			}
+			for pseq := range s.pendingFIN {
+				if pseq > seq {
+					delete(s.pendingFIN, pseq)
+				}
+			}
+			return true
+		} else if len(data) > 0 {
+			s.deliver(data, false)
+		}
+		// Drain parked contiguous seqs, stopping at FIN.
+		for !s.recvFIN {
+			if chunk, ok := s.pending[s.expect]; ok {
+				delete(s.pending, s.expect)
+				s.pendingBytes -= len(chunk)
+				s.expect++
+				s.deliver(chunk, false)
+				continue
+			}
+			if s.pendingFIN[s.expect] {
+				delete(s.pendingFIN, s.expect)
+				s.recvFIN = true
+				s.recvFINSeq = s.expect
+				s.expect++
+				s.deliver(nil, true)
+				continue
+			}
+			break
+		}
+		return fin
+	}
+	// Future seq: park it (never splice over the hole).
+	if fin {
+		if !s.pendingFIN[seq] {
+			if len(s.pending)+len(s.pendingFIN) >= 256 {
+				return true
+			}
+			s.pendingFIN[seq] = true
+			if s.finArrivedAt.IsZero() {
+				s.finArrivedAt = time.Now()
+			}
+		}
+		return true
+	}
+	if _, exists := s.pending[seq]; exists {
+		return true
+	}
+	if len(s.pending) >= 256 || s.pendingBytes+len(data) > 512<<10 {
+		statInc("udp_pending_drop")
+		return true
+	}
+	s.pending[seq] = data
+	s.pendingBytes += len(data)
+	return true // gap: immediate ACK with SACK
 }
 
-// maybeAck sends a selective ACK (cumulative + 32-bit SACK) for sessions
-// that advertised ACK support. Delayed-ACK policy: every 2nd datagram, or
-// immediately when a gap is visible (fast signal for the missing seq, like
-// TCP duplicate ACKs). Best-effort: loss of an ACK is harmless, the next
-// one supersedes it. Smallest size class; never sent to old clients.
-func maybeAck(conn *net.UDPConn, s *udpSession) {
-	s.mu.Lock()
-	if !s.ackOK {
-		s.mu.Unlock()
-		return
+func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
+	if ackNext > s.nextSeq {
+		ackNext = s.nextSeq
 	}
-	c := s.rxCount
-	gap := len(s.pending) > 0
-	if c%2 == 1 && !gap {
-		s.mu.Unlock()
-		return
+	if ackNext < s.lastAckNext {
+		return // stale ACK must not move rwnd or sender state
 	}
-	cumul := s.expect - 1
-	var mask uint32
-	for i := 0; i < 32; i++ {
-		if _, ok := s.pending[cumul+1+uint32(i)]; ok {
-			mask |= 1 << uint(i)
+	s.peerRwnd = rwnd
+	now := time.Now()
+	// Karn's rule: an RTT sample is usable only when the packet it
+	// acknowledges was never retransmitted.
+	karnOK := false
+	if ackNext > s.lastAckNext && ackNext >= 1 {
+		if pkt, ok := s.unacked[ackNext-1]; ok && pkt.retries == 0 {
+			karnOK = true
 		}
 	}
-	aead := s.aeadFS
-	if !s.peerReady {
-		aead = s.aead0
+	ackedBytes := 0
+	for seq, pkt := range s.unacked {
+		acked := seq < ackNext
+		if !acked && seq > ackNext && seq <= ackNext+64 {
+			acked = sack&(1<<(seq-ackNext-1)) != 0
+		}
+		if acked {
+			ackedBytes += len(pkt.data)
+			s.inflight -= len(pkt.data)
+			if s.inflight < 0 {
+				s.inflight = 0
+			}
+			delete(s.unacked, seq)
+		}
 	}
-	if aead == nil {
-		s.mu.Unlock()
-		return
+	if ackNext > s.lastAckNext {
+		s.lastAckNext = ackNext
+		s.dupAcks = 0
+		if echoTs != 0 && karnOK {
+			rttMs := int32(uint32(now.UnixMilli()) - echoTs)
+			if rttMs >= 0 && rttMs < 30000 {
+				sample := time.Duration(rttMs) * time.Millisecond
+				if s.srtt == 0 {
+					s.srtt = sample
+					s.rttvar = sample / 2
+				} else {
+					diff := s.srtt - sample
+					if diff < 0 {
+						diff = -diff
+					}
+					s.rttvar = s.rttvar*3/4 + diff/4
+					s.srtt = s.srtt*7/8 + sample/8
+				}
+				s.rto = s.srtt + 4*s.rttvar
+				if s.rto < 250*time.Millisecond {
+					s.rto = 250 * time.Millisecond
+				}
+				if s.rto > 3*time.Second {
+					s.rto = 3 * time.Second
+				}
+			}
+		}
+		if ackedBytes > 0 {
+			if s.cwnd < s.ssthresh {
+				s.cwnd += float64(ackedBytes)
+			} else {
+				s.cwnd += float64(udpDataMax) * float64(ackedBytes) / s.cwnd
+			}
+		}
+	} else if ackNext == s.lastAckNext && s.unacked[ackNext] != nil && sack != 0 {
+		s.dupAcks++
+		// Fast retransmit on 3 dup ACKs or a SACK hole with >=3 later pkts.
+		hole := ackNext
+		later := 0
+		for i := uint64(0); i < 64; i++ {
+			if sack&(1<<i) != 0 {
+				later++
+			}
+		}
+		if (s.dupAcks >= 3 || later >= 3) && hole >= 1 {
+			if pkt, ok := s.unacked[hole]; ok && now.Sub(pkt.sentAt) > s.rto/2 &&
+				!(s.fastRetxSeq == hole && now.Sub(s.fastRetxAt) < s.rto) {
+				s.fastRetxSeq = hole
+				s.fastRetxAt = now
+				s.retransmit(pkt)
+				s.onLoss(false)
+				s.dupAcks = 0
+			}
+		}
 	}
-	sid := append([]byte(nil), s.sid...)
-	peer := s.peer
-	s.mu.Unlock()
-	if peer == nil {
-		return
-	}
-	total := udpClasses[0]
-	budget := total - 25 - 16
-	tmp := cryptoRand(12 + budget - 2 - 8)
-	pt := make([]byte, budget)
-	binary.BigEndian.PutUint16(pt[:2], 8)
-	binary.BigEndian.PutUint32(pt[2:6], cumul)
-	binary.BigEndian.PutUint32(pt[6:10], mask)
-	copy(pt[10:], tmp[12:])
-	ad := append(append(append([]byte(nil), sid...), udpFlagAck), uint32be(cumul)...)
-	ct := aead.Seal(nil, tmp[:12], pt, ad)
-	out := make([]byte, 0, total)
-	out = append(out, sid...)
-	out = append(out, tmp[:12]...)
-	out = append(out, udpFlagAck)
-	out = append(out, uint32be(cumul)...)
-	out = append(out, ct...)
-	conn.WriteToUDP(out, peer)
 }
 
-func udpLoop(uconn *net.UDPConn) {
-	buf := make([]byte, 2048)
+func (s *udpSession) onLoss(rtoLoss bool) {
+	if s.lastAckNext <= s.lossMark {
+		return
+	}
+	s.lossMark = s.nextSeq
+	s.ssthresh = s.cwnd / 2
+	if s.ssthresh < 16<<10 {
+		s.ssthresh = 16 << 10
+	}
+	if rtoLoss {
+		s.cwnd = 16 << 10
+	} else {
+		s.cwnd = s.ssthresh
+	}
+}
+
+func (s *udpSession) retransmit(pkt *udpPkt) {
+	if !udpGlobalBucket.tryTake(len(pkt.wire)) {
+		return
+	}
+	if !s.sendRaw(pkt.wire, s.peer) {
+		return
+	}
+	pkt.sentAt = time.Now()
+	pkt.retries++
+	statInc("udp_retransmit")
+}
+
+func (s *udpSession) pacerRate() float64 {
+	ceiling := cfg.udpMbps * 1e6 / 8
+	if s.srtt > 0 {
+		rate := s.cwnd / s.srtt.Seconds()
+		if rate < ceiling {
+			return rate
+		}
+	}
+	return ceiling
+}
+
+func (s *udpSession) trySend() {
+	now := time.Now()
+	rate := s.pacerRate()
+	burst := rate * 0.010
+	if burst > 64<<10 {
+		burst = 64 << 10
+	}
+	if burst < udpMaxDatagram {
+		burst = udpMaxDatagram
+	}
+	s.pacerTokens += now.Sub(s.pacerLast).Seconds() * rate
+	if s.pacerTokens > burst {
+		s.pacerTokens = burst
+	}
+	s.pacerLast = now
+
+	for len(s.sendBuf) > 0 || (s.finQueued && !s.finSent) {
+		if len(s.unacked) >= 1024 {
+			return
+		}
+		chunkLen := len(s.sendBuf)
+		fin := false
+		if chunkLen == 0 {
+			fin = true
+		} else if chunkLen > udpDataMax {
+			chunkLen = udpDataMax
+		}
+		// The advertised rwnd is a hard cap, including rwnd=0.
+		window := int(s.cwnd)
+		if int(s.peerRwnd) < window {
+			window = int(s.peerRwnd)
+		}
+		if chunkLen > 0 && s.inflight >= window {
+			return
+		}
+		if chunkLen > window-s.inflight && window > s.inflight {
+			chunkLen = window - s.inflight
+		}
+		wireLen := 25 + 16 + 2 + 24 + chunkLen
+		if s.pacerTokens < float64(wireLen) {
+			return
+		}
+		if !s.validated && s.bytesSent.Load()+int64(wireLen) > 3*s.bytesRecv.Load() {
+			return // amplification cap; queued until validated
+		}
+		early := !s.fsProven
+		if early {
+			// Early s2c only when the hello was accepted for early
+			// dial (fresh nonce plus ticket or cookie).
+			if !s.canDialEarly || s.earlyDgramsOut >= earlyMaxDgrams ||
+				s.earlyBytesOut+chunkLen > earlyMaxBytes ||
+				now.Sub(s.helloTime) > 3*time.Second {
+				return // pause until FS proof
+			}
+		}
+		if !udpGlobalBucket.tryTake(wireLen) {
+			return
+		}
+		s.pacerTokens -= float64(wireLen)
+		data := append([]byte{}, s.sendBuf[:chunkLen]...)
+		s.sendBuf = s.sendBuf[chunkLen:]
+		ptData := append(s.dataPrefix(), data...)
+		seq := s.nextSeq
+		s.nextSeq++
+		keys := &s.sk.s2c
+		if early {
+			keys = &s.sk.earlyS2C
+			s.earlyBytesOut += chunkLen
+			s.earlyDgramsOut++
+		}
+		typ := byte(udpDATA)
+		if fin {
+			typ = udpFIN
+			s.finSent = true
+		}
+		wire := s.sealDatagram(keys, typ, seq, ptData)
+		s.unacked[seq] = &udpPkt{seq: seq, data: data, fin: fin, wire: wire, sentAt: now, firstSent: now, early: early}
+		s.inflight += chunkLen
+		s.sendRaw(wire, s.peer)
+	}
+}
+
+func (s *udpSession) proveFS() {
+	if s.fsProven {
+		return
+	}
+	s.fsProven = true
+	s.fsProvenAtom.Store(true)
+	s.validated = true
+	s.sk.earlyC2S.zeroize()
+	s.sk.earlyS2C.zeroize()
+	s.sk.hello.zeroize()
+	// Re-seal still-unacked early packets under the FS key and resend,
+	// in seq order. Early FIN is not accepted by clients, so an early
+	// FIN is always re-sent here under FS keys.
+	var seqs []uint64
+	for seq, pkt := range s.unacked {
+		if pkt.early {
+			seqs = append(seqs, seq)
+		}
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	for _, seq := range seqs {
+		pkt := s.unacked[seq]
+		ptData := append(s.dataPrefix(), pkt.data...)
+		typ := byte(udpDATA)
+		if pkt.fin {
+			typ = udpFIN
+		}
+		pkt.wire = s.sealDatagram(&s.sk.s2c, typ, pkt.seq, ptData)
+		pkt.early = false
+		pkt.sentAt = time.Now()
+		pkt.retries++
+		if udpGlobalBucket.tryTake(len(pkt.wire)) {
+			s.sendRaw(pkt.wire, s.peer)
+		}
+	}
+	statInc("udp_fs_proven")
+}
+
+// openDatagram tries FS keys first, then early keys when still allowed.
+// Returns ptData and whether it was early.
+func (s *udpSession) openDatagram(typ byte, seq uint64, ct []byte) ([]byte, bool, bool) {
+	if pt, err := openWith(s.sk, &s.sk.c2s, 0, typ, seq, ct); err == nil {
+		return pt, false, true
+	}
+	if !s.fsProven && s.sk.earlyC2S.aead != nil {
+		if pt, err := openWith(s.sk, &s.sk.earlyC2S, 0, typ, seq, ct); err == nil {
+			return pt, true, true
+		}
+	}
+	return nil, false, false
+}
+
+func parsePtData(pt []byte) ([]byte, bool) {
+	if len(pt) < 2 {
+		return nil, false
+	}
+	dlen := int(binary.BigEndian.Uint16(pt[0:2]))
+	if 2+dlen > len(pt) {
+		return nil, false
+	}
+	for _, b := range pt[2+dlen:] {
+		if b != 0 {
+			return nil, false
+		}
+	}
+	return pt[2 : 2+dlen], true
+}
+
+// ctrlFresh reports whether a control counter is strictly newer than
+// any seen for its type. Counters may start at 0. With record set, a
+// fresh counter is remembered.
+func (s *udpSession) ctrlFresh(typ byte, counter uint64, record bool) bool {
+	if last, ok := s.lastCtrlSeq[typ]; ok && counter <= last {
+		return false
+	}
+	if record {
+		s.lastCtrlSeq[typ] = counter
+	}
+	return true
+}
+
+func (s *udpSession) handleDatagram(ev udpEvent) {
+	pkt := ev.pkt
+	if len(pkt) < 25+16+2 || len(pkt) > udpMaxDatagram {
+		return
+	}
+	if !bytes.Equal(pkt[:16], s.sid) {
+		return
+	}
+	typ := pkt[16]
+	seq := binary.BigEndian.Uint64(pkt[17:25])
+	ct := pkt[25:]
+
+	samePeer := ev.addr.IP.Equal(s.peer.IP) && ev.addr.Port == s.peer.Port
+	if !samePeer {
+		s.handleMigration(ev, typ, seq, ct)
+		return
+	}
+
+	pt, early, ok := s.openDatagram(typ, seq, ct)
+	if !ok {
+		statInc("udp_bad_datagram")
+		return
+	}
+	data, ok := parsePtData(pt)
+	if !ok {
+		return
+	}
+	// Activity and amplification credit count authenticated bytes only.
+	if early {
+		// Early acceptance is DATA-only, only when the hello was
+		// accepted for early delivery, within byte/datagram/time bounds.
+		if typ != udpDATA || !s.earlyAccept || time.Since(s.helloTime) > 3*time.Second ||
+			s.earlyDgramsIn >= earlyMaxDgrams || s.earlyBytesIn+len(data) > earlyMaxBytes {
+			statInc("udp_early_drop")
+			return
+		}
+		s.earlyDgramsIn++
+		s.earlyBytesIn += len(data)
+	} else {
+		s.proveFS()
+	}
+	s.lastSeen = time.Now()
+	s.lastActivity.Store(time.Now().UnixNano())
+	s.bytesRecv.Add(int64(len(pkt)))
+
+	// Control datagrams carry (type<<56)|counter seqs and must be
+	// strictly fresh per type; replays are dropped.
+	switch typ {
+	case udpACK, udpSTATUS, udpRST, udpCHALLENGE, udpPATHRESP:
+		if seq>>56 != uint64(typ) {
+			statInc("udp_bad_datagram")
+			return
+		}
+		counter := seq & ((1 << 56) - 1)
+		if !s.ctrlFresh(typ, counter, true) {
+			statInc("udp_control_replay_drop")
+			return
+		}
+	}
+
+	switch typ {
+	case udpDATA, udpFIN:
+		if s.mode != modeUDPStream {
+			return
+		}
+		if len(data) < 24 || (typ == udpFIN && len(data) != 24) {
+			return
+		}
+		// Dedup before processing the piggyback ACK, so a replayed
+		// datagram cannot move sender state. Duplicate ACK replies
+		// are rate-limited.
+		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] {
+			if time.Since(s.dupAckLast) >= 10*time.Millisecond {
+				s.dupAckLast = time.Now()
+				s.sendACK()
+			}
+			return
+		}
+		sendTs := binary.BigEndian.Uint32(data[0:4])
+		ackNext := binary.BigEndian.Uint64(data[4:12])
+		sack := binary.BigEndian.Uint64(data[12:20])
+		rwnd := binary.BigEndian.Uint32(data[20:24])
+		s.lastEchoTs = sendTs
+		s.onAck(ackNext, sack, rwnd, 0)
+		streamBytes := append([]byte{}, data[24:]...)
+		immediate := s.onDataSeq(seq, streamBytes, typ == udpFIN)
+		s.ackCount++
+		if immediate || s.ackCount >= 2 {
+			s.sendACK()
+		} else if s.ackDeadline.IsZero() {
+			s.ackDeadline = time.Now().Add(25 * time.Millisecond)
+		}
+		s.trySend()
+	case udpACK:
+		if len(data) != 24 {
+			return
+		}
+		ackNext := binary.BigEndian.Uint64(data[0:8])
+		sack := binary.BigEndian.Uint64(data[8:16])
+		rwnd := binary.BigEndian.Uint32(data[16:20])
+		echoTs := binary.BigEndian.Uint32(data[20:24])
+		s.onAck(ackNext, sack, rwnd, echoTs)
+		s.trySend()
+	case udpSTATUS:
+		// Client STATUS request: data is a single zero byte (a target
+		// address is also accepted). Dial if early dial was not
+		// accepted, and (re)send the dial result, rate-limited.
+		resend := func(code byte) {
+			if time.Since(s.statusRepLast) >= 50*time.Millisecond {
+				s.statusRepLast = time.Now()
+				s.sendStatus(code)
+			}
+		}
+		if s.mode == modeUDPDgram {
+			resend(statusOK)
+			return
+		}
+		if s.dialed {
+			resend(statusOK)
+			return
+		}
+		if s.dialing {
+			return
+		}
+		if s.statusCode >= 0 {
+			resend(byte(s.statusCode))
+			return
+		}
+		target := s.earlyTarget
+		if len(data) > 1 {
+			target = data
+		}
+		if len(target) == 0 {
+			s.statusCode = statusOK
+			resend(statusOK)
+			return
+		}
+		host, port, consumed, ok := parseAddr(target)
+		if ok && consumed == len(target) && port >= 1 && port <= 65535 {
+			s.startDial(host, port)
+		} else {
+			s.statusCode = statusGeneral
+			resend(statusGeneral)
+		}
+	case udpUDPDG:
+		if s.mode != modeUDPDgram {
+			return
+		}
+		if seq>>56 != uint64(udpUDPDG) {
+			return
+		}
+		if s.dgramSeen[seq] || (s.dgramMaxSeq > 1024 && seq <= s.dgramMaxSeq-1024) {
+			return
+		}
+		s.dgramSeen[seq] = true
+		if seq > s.dgramMaxSeq {
+			s.dgramMaxSeq = seq
+			if len(s.dgramSeen) > 2048 {
+				for k := range s.dgramSeen {
+					if k+1024 < seq {
+						delete(s.dgramSeen, k)
+					}
+				}
+			}
+		}
+		s.nat.handle(append([]byte{}, data...))
+	case udpRST:
+		if len(data) > 1 {
+			return
+		}
+		s.close()
+	case udpPATHRESP:
+		// Only meaningful from a candidate address; ignore from peer.
+	default:
+		statInc("udp_bad_datagram")
+	}
+}
+
+func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byte) {
+	// Only FS-key datagrams can trigger a challenge; replayed early or
+	// duplicate datagrams buy nothing.
+	pt, err := openWith(s.sk, &s.sk.c2s, 0, typ, seq, ct)
+	if err != nil {
+		return
+	}
+	data, ok := parsePtData(pt)
+	if !ok {
+		return
+	}
+	if typ == udpPATHRESP {
+		if seq>>56 != uint64(udpPATHRESP) || len(data) != 16 {
+			return
+		}
+		counter := seq & ((1 << 56) - 1)
+		if !s.ctrlFresh(udpPATHRESP, counter, false) {
+			return
+		}
+		if s.candidateAddr != nil && ev.addr.IP.Equal(s.candidateAddr.IP) &&
+			ev.addr.Port == s.candidateAddr.Port &&
+			time.Now().Before(s.candidateExpiry) &&
+			subtle.ConstantTimeCompare(data, s.candidateNonce) == 1 {
+			s.lastCtrlSeq[udpPATHRESP] = counter
+			s.peer = ev.addr
+			s.clientIP = remoteIP(ev.addr)
+			s.candidateAddr = nil
+			s.candidateNonce = nil
+			s.challengeTries = 0
+			s.cwnd = 16 << 10
+			s.ssthresh = 1 << 30
+			s.srtt = 0
+			s.rttvar = 0
+			s.rto = time.Second
+			s.validated = true
+			s.lastSeen = time.Now()
+			s.lastActivity.Store(time.Now().UnixNano())
+			s.bytesRecv.Add(int64(len(ev.pkt)))
+			s.proveFS()
+			s.sendACK()
+			statInc("udp_peer_migrated")
+		}
+		return
+	}
+	// Freshness applies to every type: data seq must not be a replay,
+	// control counters must advance.
+	switch typ {
+	case udpDATA, udpFIN:
+		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] {
+			return
+		}
+	case udpACK, udpSTATUS, udpRST, udpUDPDG:
+		if seq>>56 != uint64(typ) || !s.ctrlFresh(typ, seq&((1<<56)-1), false) {
+			return
+		}
+	default:
+		return
+	}
+	now := time.Now()
+	sameCandidate := s.candidateAddr != nil &&
+		ev.addr.IP.Equal(s.candidateAddr.IP) && ev.addr.Port == s.candidateAddr.Port
+	if s.candidateAddr != nil && now.Before(s.candidateExpiry) && !sameCandidate {
+		// An existing candidate is not clobbered by another address.
+		return
+	}
+	if now.Sub(s.lastChallenge) < time.Second {
+		return
+	}
+	if sameCandidate && s.challengeTries >= 3 {
+		return
+	}
+	nonce := s.candidateNonce
+	if !sameCandidate || nonce == nil {
+		nonce = make([]byte, 16)
+		rand.Read(nonce)
+		s.candidateAddr = ev.addr
+		s.candidateNonce = nonce
+		s.challengeTries = 0
+	}
+	s.candidateExpiry = now.Add(10 * time.Second)
+	s.lastChallenge = now
+	s.challengeTries++
+	wire := s.sealDatagram(&s.sk.s2c, udpCHALLENGE, s.nextCtrlSeq(udpCHALLENGE), nonce)
+	// The candidate address is unproven: never answer with more bytes
+	// than the datagram that triggered the challenge.
+	if len(wire) > len(ev.pkt) {
+		return
+	}
+	s.bytesRecv.Add(int64(len(ev.pkt)))
+	if s.sendControl(wire, ev.addr) {
+		statInc("udp_challenge_sent")
+	}
+}
+
+func (s *udpSession) tick() {
+	now := time.Now()
+	if !s.fsProven && now.Sub(s.helloTime) > 5*time.Second {
+		statInc("udp_no_fs_proof")
+		s.close()
+		return
+	}
+	if now.Sub(s.lastSeen) > 120*time.Second &&
+		now.Sub(time.Unix(0, s.lastActivity.Load())) > 120*time.Second {
+		s.close()
+		return
+	}
+	if !s.ackDeadline.IsZero() && now.After(s.ackDeadline) {
+		s.sendACK()
+	}
+	// Retransmission timers; oldest unacked past budget kills the stream
+	// rather than splicing over the hole.
+	var oldest *udpPkt
+	for _, pkt := range s.unacked {
+		if oldest == nil || pkt.seq < oldest.seq {
+			oldest = pkt
+		}
+	}
+	if oldest != nil {
+		// Retry budget is measured from first transmission;
+		// retransmits do not reset it.
+		if now.Sub(oldest.firstSent) > 30*time.Second && oldest.retries > 0 {
+			s.sendRST(statusTimeout)
+			s.close()
+			return
+		}
+		rto := s.rto
+		for i := 0; i < oldest.retries && i < 4; i++ {
+			rto *= 2
+		}
+		if now.Sub(oldest.sentAt) > rto {
+			s.retransmit(oldest)
+			s.onLoss(true)
+		} else if s.srtt > 0 && now.Sub(oldest.sentAt) > 2*s.srtt && oldest.retries == 0 &&
+			len(s.unacked) == 1 {
+			// Tail-loss probe.
+			s.retransmit(oldest)
+		}
+	}
+	// FIN arrived but the hole never filled.
+	if len(s.pendingFIN) > 0 && !s.finArrivedAt.IsZero() &&
+		now.Sub(s.finArrivedAt) > 4*s.rto {
+		s.sendRST(statusTimeout)
+		s.close()
+		return
+	}
+	// Flush deliver queue into the target writer when it drains.
+	if s.targetWriter != nil && len(s.deliverQueue) > 0 {
+		remaining := s.deliverQueue[:0]
+		for _, item := range s.deliverQueue {
+			select {
+			case s.targetWriter <- item:
+				s.deliverBytes -= len(item.data)
+			default:
+				remaining = append(remaining, item)
+			}
+		}
+		s.deliverQueue = remaining
+	}
+	s.trySend()
+}
+
+func (s *udpSession) run() {
+	defer s.close()
+	// Early dial only for a fresh nonce with a valid ticket or cookie.
+	// A replayed hello establishes the FS session with no dial and no
+	// early send; the dial then happens on the FS STATUS request.
+	if s.mode == modeUDPStream && len(s.earlyTarget) > 0 && s.canDialEarly {
+		if host, port, consumed, ok := parseAddr(s.earlyTarget); ok && consumed == len(s.earlyTarget) && port >= 1 && port <= 65535 {
+			s.startDial(host, port)
+		} else {
+			s.statusCode = statusGeneral
+			s.sendStatus(statusGeneral)
+		}
+	}
+	if s.mode == modeUDPDgram {
+		s.statusCode = statusOK
+		s.sendStatus(statusOK)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		n, addr, err := uconn.ReadFromUDP(buf)
+		// Accept target chunks only while sender buffer has room.
+		var chunkCh chan []byte
+		if s.heldChunk == nil && len(s.sendBuf)+s.inflight < 2<<20 {
+			chunkCh = s.targetChunks
+		}
+		select {
+		case ev := <-s.inbox:
+			s.handleDatagram(ev)
+		case chunk := <-chunkCh:
+			s.sendBuf = append(s.sendBuf, chunk...)
+			s.trySend()
+		case err := <-s.targetDone:
+			if errors.Is(err, io.EOF) {
+				s.finQueued = true
+			} else {
+				select {
+				case <-s.done:
+					return
+				default:
+					s.sendRST(statusGeneral)
+					return
+				}
+			}
+			s.trySend()
+		case data := <-s.natReplies:
+			wire := s.sealDatagram(&s.sk.s2c, udpUDPDG, s.nextCtrlSeq(udpUDPDG), data)
+			if len(wire) <= udpMaxDatagram && udpGlobalBucket.tryTake(len(wire)) {
+				s.sendRaw(wire, s.peer)
+			}
+		case r := <-s.dialResults:
+			s.onDialResult(r)
+		case code := <-s.rstCh:
+			s.sendRST(code)
+			return
+		case <-ticker.C:
+			s.tick()
+		case <-s.done:
+			return
+		}
+	}
+}
+
+// ---- UDP session registry + hello handling ----
+
+var udpMu sync.Mutex
+var udpSessions = map[string]*udpSession{}
+var udpPerIP = map[string]int{}
+
+func udpSessionClose(s *udpSession) {
+	udpMu.Lock()
+	if udpSessions[s.sidKey] == s {
+		delete(udpSessions, s.sidKey)
+		key := ipKey(s.clientIP)
+		udpPerIP[key]--
+		if udpPerIP[key] <= 0 {
+			delete(udpPerIP, key)
+		}
+	}
+	udpMu.Unlock()
+}
+
+func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
+	clientIP := remoteIP(addr)
+	if !handshakeBuckets.allow(ipKey(clientIP)) {
+		statInc("udp_hello_rate_limited")
+		return
+	}
+	if len(pkt) != udpHelloTotal {
+		return
+	}
+	hi, ok := parseHello(pkt[:95])
+	if !ok || hi.helloC[1] != transportUDP {
+		statInc("udp_hello_reject")
+		return
+	}
+	sid := pkt[95:111]
+	helloSeq := binary.BigEndian.Uint64(pkt[112:120])
+	if pkt[111] != udpHELLO || helloSeq > 1 {
+		statInc("udp_hello_reject")
+		return
+	}
+	sidKey := string(sid)
+
+	udpMu.Lock()
+	existing := udpSessions[sidKey]
+	udpMu.Unlock()
+	if existing != nil {
+		if bytes.Equal(existing.helloNonce, hi.nonce) && bytes.Equal(existing.ephC, hi.ephC) {
+			existing.bytesRecv.Add(int64(len(pkt)))
+			existing.helloMu.Lock()
+			ampOK := existing.fsProvenAtom.Load() || existing.cookieValid ||
+				existing.bytesSent.Load()+udpHelloTotal <= 3*existing.bytesRecv.Load()
+			if ampOK && existing.resendCnt < 10 && time.Since(existing.lastResend) >= 100*time.Millisecond &&
+				resendBuckets.allow(ipKey(clientIP)) {
+				existing.resendCnt++
+				existing.lastResend = time.Now()
+				if _, err := conn.WriteToUDP(existing.replyDgram, addr); err == nil {
+					existing.bytesSent.Add(udpHelloTotal)
+				}
+				statInc("udp_hello_resend")
+			}
+			existing.helloMu.Unlock()
+		} else {
+			statInc("udp_sid_collision")
+		}
+		return
+	}
+
+	// Open the hello target first: the cookie is bound to mode and
+	// target, and the nonce is recorded only after AEAD validation.
+	// The first hello seals at seq 0; a cookie-retry hello seals the
+	// shorter plaintext at seq 1 with expiry|cookie appended, total
+	// staying 576.
+	mode := hi.helloC[2]
+	earlyC2S, earlyS2C, helloKeys := deriveEarlyKeys(hi.psk, hi.helloC)
+	earlyC2S.zeroize()
+	earlyS2C.zeroize()
+	shell := &sessionKeys{transport: transportUDP, mode: mode, sid: append([]byte{}, sid...)}
+	ct := pkt[120:udpHelloTotal]
+	if helloSeq == 1 {
+		ct = pkt[120 : udpHelloTotal-36]
+	}
+	pt, err := openWith(shell, &helloKeys, 0, udpHELLO, helloSeq, ct)
+	helloKeys.zeroize()
+	if err != nil {
+		statInc("udp_hello_reject")
+		return
+	}
+	targetData, ok := parsePtData(pt)
+	if !ok {
+		statInc("udp_hello_reject")
+		return
+	}
+	targetData = append([]byte{}, targetData...)
+
+	ticketValid := validTicket(hi.ticket, hi.psk, clientIP, mode)
+	cookieValid := false
+	if helloSeq == 1 {
+		expiry := binary.BigEndian.Uint32(pkt[udpHelloTotal-36 : udpHelloTotal-32])
+		cookieValid = validCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData, expiry, pkt[udpHelloTotal-32:])
+	}
+	if !ticketValid && !cookieValid {
+		if helloSeq == 1 {
+			// A cookie that does not validate buys nothing; the
+			// client drops it and retries with a fresh hello.
+			statInc("udp_hello_reject")
+			return
+		}
+		// Stateless RETRY: no state, no dial, no nonce burn.
+		expiry, cookie := makeCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
+		retry := make([]byte, udpHelloTotal)
+		copy(retry[0:16], sid)
+		retry[16] = udpRETRY
+		binary.BigEndian.PutUint32(retry[25:29], expiry)
+		copy(retry[29:61], cookie)
+		conn.WriteToUDP(retry, addr)
+		statInc("udp_retry_sent")
+		return
+	}
+
+	priv, ephS := genEphemeral()
+	shared, ok := x25519Shared(priv, hi.ephC)
+	clear(priv)
+	if !ok {
+		statInc("udp_hello_reject")
+		return
+	}
+	identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
+	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
+	earlyAccepted := ticketValid && freshNonce
+	canDialEarly := freshNonce && (ticketValid || cookieValid)
+	sk := deriveKeys(hi.psk, hi.helloC, ephS, append([]byte{}, sid...), shared)
+	clear(shared)
+
+	if !reserveCounter(&globalStreams, globalStreamCap) {
+		sk.zeroizeAll()
+		statInc("udp_session_cap_drop")
+		return
+	}
+	udpMu.Lock()
+	if udpSessions[sidKey] != nil {
+		udpMu.Unlock()
+		globalStreams.Add(-1)
+		sk.zeroizeAll()
+		statInc("udp_sid_collision")
+		return
+	}
+	if len(udpSessions) >= udpSessionCap || udpPerIP[ipKey(clientIP)] >= udpPerIPCap {
+		udpMu.Unlock()
+		globalStreams.Add(-1)
+		sk.zeroizeAll()
+		statInc("udp_session_cap_drop")
+		return
+	}
+	udpPerIP[ipKey(clientIP)]++
+
+	reply := buildReply(hi.psk, hi.helloC, sid, ephS, clientIP, earlyAccepted)
+	// Reply datagram is sid || 74B reply, zero-padded to 576.
+	replyDgram := make([]byte, udpHelloTotal)
+	copy(replyDgram[0:16], sid)
+	copy(replyDgram[16:16+len(reply)], reply)
+
+	s := &udpSession{
+		sid: append([]byte{}, sid...), sidKey: sidKey, sk: sk,
+		mode: mode, clientIP: clientIP, peer: addr, conn: conn,
+		helloNonce: append([]byte{}, hi.nonce...), ephC: append([]byte{}, hi.ephC...),
+		replyDgram:   replyDgram,
+		inbox:        make(chan udpEvent, 256),
+		targetChunks: make(chan []byte, 8),
+		targetDone:   make(chan error, 1),
+		natReplies:   make(chan []byte, 64),
+		dialResults:  make(chan dialResult, 1),
+		rstCh:        make(chan byte, 1),
+		done:         make(chan struct{}),
+		onClose:      udpSessionClose,
+		// A valid cookie proves routability; a ticket alone does
+		// not lift the amplification cap until FS proof.
+		validated:    cookieValid,
+		helloTime:    time.Now(),
+		lastSeen:     time.Now(),
+		statusCode:   -1,
+		earlyTarget:  targetData,
+		earlyAccept:  earlyAccepted,
+		canDialEarly: canDialEarly,
+		cookieValid:  cookieValid,
+		nextSeq:      1,
+		unacked:      map[uint64]*udpPkt{},
+		cwnd:         16 << 10,
+		ssthresh:     1 << 30,
+		rto:          time.Second,
+		peerRwnd:     256 << 10,
+		pacerLast:    time.Now(),
+		expect:       1,
+		pending:      map[uint64][]byte{},
+		pendingFIN:   map[uint64]bool{},
+		dgramSeen:    map[uint64]bool{},
+		lastCtrlSeq:  map[byte]uint64{},
+	}
+	s.bytesRecv.Store(int64(len(pkt)))
+	s.lastActivity.Store(time.Now().UnixNano())
+	s.nat = newNATTable(clientIP, udpMaxDatagram-25-16-2-19, func(addrEncoded, payload []byte) bool {
+		data := append(append([]byte{}, addrEncoded...), payload...)
+		select {
+		case s.natReplies <- data:
+			return true
+		default:
+			return false
+		}
+	})
+	udpSessions[sidKey] = s
+	udpMu.Unlock()
+
+	conn.WriteToUDP(replyDgram, addr)
+	s.bytesSent.Add(int64(len(replyDgram)))
+	statInc("udp_hello_ok")
+	go s.run()
+}
+
+func udpWorker(queue chan udpEvent, helloQueue chan udpEvent) {
+	for ev := range queue {
+		if len(ev.pkt) >= 16 {
+			udpMu.Lock()
+			s := udpSessions[string(ev.pkt[:16])]
+			udpMu.Unlock()
+			if s != nil {
+				select {
+				case s.inbox <- ev:
+				default:
+					statInc("udp_inbox_drop")
+				}
+				continue
+			}
+		}
+		statInc("udp_unknown_sid_drop")
+	}
+}
+
+func udpHelloWorker(conn *net.UDPConn, queue chan udpEvent) {
+	for ev := range queue {
+		handleUDPHello(conn, ev.addr, ev.pkt)
+	}
+}
+
+func udpLoop(conn *net.UDPConn) {
+	queue := make(chan udpEvent, 4096)
+	helloQueue := make(chan udpEvent, 128)
+	// One dispatcher: parallel workers scramble datagram order into
+	// session inboxes, and control counters then arrive out of order
+	// and are dropped as replays. Routing is a map lookup plus a
+	// non-blocking send, cheap enough for a single goroutine.
+	go udpWorker(queue, helloQueue)
+	for i := 0; i < 32; i++ {
+		go udpHelloWorker(conn, helloQueue)
+	}
+	buf := make([]byte, 2048)
+	backoff := 5 * time.Millisecond
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			logRL("udpread", logWarn, 10*time.Second, "udp read error: %v", err)
+			time.Sleep(backoff)
+			if backoff < time.Second {
+				backoff *= 2
+			}
 			continue
 		}
-		// Per-packet goroutine preserves concurrency under browsing fan-out
-		// (5-20 parallel sessions). Inline handling would head-of-line block
-		// the single loop on TCP Write to origin. O(1) lookup keeps it cheap.
-		pkt := append([]byte(nil), buf[:n]...)
-		go handleUDP(uconn, addr, pkt)
+		backoff = 5 * time.Millisecond
+		if n > udpMaxDatagram {
+			statInc("udp_oversize_drop")
+			continue
+		}
+		pkt := append([]byte{}, buf[:n]...)
+		ev := udpEvent{pkt: pkt, addr: addr}
+		isHello := n == udpHelloTotal &&
+			pkt[0] == wireVer && pkt[1] == transportUDP &&
+			(pkt[2] == modeUDPStream || pkt[2] == modeUDPDgram)
+		if isHello {
+			select {
+			case helloQueue <- ev:
+			default:
+				statInc("udp_hello_queue_drop")
+			}
+		} else {
+			select {
+			case queue <- ev:
+			default:
+				statInc("udp_queue_drop")
+			}
+		}
 	}
 }
 
+// ---- main ----
+
 func main() {
-	mode := os.Getenv("SPECTER_TRANSPORT") // tcp | udp | both (default both)
-	if mode != "tcp" && mode != "udp" && mode != "" && mode != "both" {
-		logf(logWarn, "unknown SPECTER_TRANSPORT=%q, serving tcp+udp", mode)
+	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected arguments: %q\n", flag.Args())
+		flag.Usage()
+		os.Exit(2)
 	}
-	listen := listenAddr()
-	muxStr := "on"
-	if !muxOn {
-		muxStr = "off"
+	if *showVersion {
+		fmt.Println("specter-server", version)
+		return
 	}
-	log.Printf("specter-server %s listen=%s mode=%s mux=%s log=%s", appVersion, listen, mode, muxStr, os.Getenv("SPECTER_LOG"))
-	var ln net.Listener
-	if mode != "udp" {
-		var err error
-		ln, err = net.Listen("tcp", listen)
-		if err != nil {
-			panic(err)
+	log.SetFlags(log.LstdFlags)
+	cfg = parseConfig()
+	initBlockedPrefixes()
+	ticketKey = make([]byte, 32)
+	cookieKey = make([]byte, 32)
+	if _, err := rand.Read(ticketKey); err != nil {
+		log.Fatalf("rand: %v", err)
+	}
+	if _, err := rand.Read(cookieKey); err != nil {
+		log.Fatalf("rand: %v", err)
+	}
+	if ifaces, err := net.InterfaceAddrs(); err == nil {
+		for _, ia := range ifaces {
+			if ipnet, ok := ia.(*net.IPNet); ok {
+				if ip, ok := netip.AddrFromSlice(ipnet.IP); ok {
+					localAddrs = append(localAddrs, ip.Unmap())
+				}
+			}
 		}
 	}
-	if mode != "tcp" {
-		uaddr, err := net.ResolveUDPAddr("udp", listen)
+	if cfg.udpGlobalMbps > 0 {
+		rate := cfg.udpGlobalMbps * 1e6 / 8
+		burst := rate * 0.010
+		if burst < 64<<10 {
+			burst = 64 << 10
+		}
+		udpGlobalBucket = &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst}
+	}
+	if !cfg.blockPrivate {
+		log.Printf("warn: SPECTER_BLOCK_PRIVATE=off: clients can reach private/LAN addresses through this server")
+	}
+	logf(logInfo, "specter-server %s starting transport=%s mux=%v block_private=%v psks=%d",
+		version, cfg.transport, cfg.muxOn, cfg.blockPrivate, len(cfg.psks))
+	go statReport()
+
+	if cfg.transport == "udp" || cfg.transport == "both" {
+		uaddr, err := net.ResolveUDPAddr("udp", cfg.listen)
 		if err != nil {
-			panic(err)
+			log.Fatalf("resolve listen: %v", err)
 		}
 		uconn, err := net.ListenUDP("udp", uaddr)
 		if err != nil {
-			panic(err)
+			log.Fatalf("udp listen %s: %v", cfg.listen, err)
 		}
 		_ = uconn.SetReadBuffer(4 << 20)
 		_ = uconn.SetWriteBuffer(4 << 20)
+		logf(logInfo, "udp listening on %s", uconn.LocalAddr())
 		go udpLoop(uconn)
 	}
-	go nonceSweeper()
-	go udpReaper()
-	go statReport()
-	if ln == nil {
-		select {} // UDP-only mode: just wait
+	if cfg.transport == "udp" {
+		select {}
 	}
-	sem := make(chan struct{}, maxConns)
+	ln, err := net.Listen("tcp", cfg.listen)
+	if err != nil {
+		log.Fatalf("tcp listen %s: %v", cfg.listen, err)
+	}
+	logf(logInfo, "tcp listening on %s", ln.Addr())
+
+	totalSem := make(chan struct{}, 1024)
+	unauthSem := make(chan struct{}, 256)
+	var unauthMu sync.Mutex
+	unauthPerIP := map[string]int{}
+	backoff := 5 * time.Millisecond
 	for {
 		c, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			logRL("accept", logWarn, 10*time.Second, "accept error: %v", err)
+			time.Sleep(backoff)
+			if backoff < time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = 5 * time.Millisecond
+		clientIP := remoteIP(c.RemoteAddr())
+		if !handshakeBuckets.allow(ipKey(clientIP)) {
+			statInc("tcp_hs_rate_limited")
+			c.Close()
 			continue
 		}
 		select {
-		case sem <- struct{}{}:
-			go handleTCP(c, sem)
+		case totalSem <- struct{}{}:
 		default:
-			logRL("tcp-conn", logWarn, 10*time.Second, "at maxConns=%d, dropping %s", maxConns, c.RemoteAddr())
-			statInc("tcp_accept_drop")
+			statInc("tcp_conn_cap_drop")
 			c.Close()
+			continue
 		}
+		select {
+		case unauthSem <- struct{}{}:
+		default:
+			<-totalSem
+			statInc("tcp_unauth_cap_drop")
+			c.Close()
+			continue
+		}
+		key := ipKey(clientIP)
+		unauthMu.Lock()
+		if unauthPerIP[key] >= 32 {
+			unauthMu.Unlock()
+			<-unauthSem
+			<-totalSem
+			statInc("tcp_unauth_cap_drop")
+			c.Close()
+			continue
+		}
+		unauthPerIP[key]++
+		unauthMu.Unlock()
+
+		var releaseOnce sync.Once
+		releaseUnauth := func() {
+			releaseOnce.Do(func() {
+				<-unauthSem
+				unauthMu.Lock()
+				unauthPerIP[key]--
+				if unauthPerIP[key] <= 0 {
+					delete(unauthPerIP, key)
+				}
+				unauthMu.Unlock()
+			})
+		}
+		statInc("tcp_accept")
+		go func() {
+			defer func() { <-totalSem }()
+			defer releaseUnauth()
+			handleTCP(c, releaseUnauth)
+		}()
 	}
 }

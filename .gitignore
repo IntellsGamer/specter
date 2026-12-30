@@ -4,3 +4,6 @@ specter-client
 __pycache__/
 *.pyc
 client/config.json
+config.json
+client-go/config.json
+server/config.json
