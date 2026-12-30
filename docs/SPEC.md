@@ -303,12 +303,12 @@ proven. The server acts on an early target (dials it) and sends early
 server-to-client data only when both conditions hold:
 
 1. the hello nonce is fresh: it has not been seen before; and
-2. the client presents a valid ticket or a valid RETRY cookie, or the
-   transport is TCP (where a fresh nonce alone suffices).
+2. the client presents a valid ticket, or (UDP only) a valid RETRY
+   cookie.
 
 `earlyAccepted` in the server reply reports whether early DATA will
-be delivered: on TCP it is set when the nonce is fresh; on UDP it is
-set only when the nonce is fresh and a valid ticket was presented. A
+be delivered: it is set only when the nonce is fresh and a valid
+ticket was presented, on either transport. A
 valid cookie permits early dialing and early server-to-client data
 but does not set `earlyAccepted`; the client re-sends its early DATA
 under FS keys. When neither condition set holds, the early target and
@@ -319,25 +319,23 @@ request (Section 9.5); on TCP single mode the client re-sends the
 target as the first FS DATA record (Section 6.3). There is no
 STATUS-request message on TCP.
 
-Replay protection is exactly as strong as the nonce cache
-(Section 5.3, below), and no stronger. Within the cache window
-(130 seconds from first sight, same server boot), a replayed hello
-never re-dials a target and early data is never re-delivered: on TCP
-the replayed nonce is not fresh, so `earlyAccepted` is 0 and the
-early record is not acted on; on UDP the same holds when the
-original hello was recorded. After the cache entry expires, or after
-a server restart empties the cache, a captured TCP hello plus its
-early record is indistinguishable from a fresh one and will early-dial
-again, bounded by the early-data caps of Section 5.4; the attacker
-still cannot read or inject FS traffic without the ephemeral private
-key. On UDP, a captured hello whose nonce was never recorded (for
-example it was only ever answered with RETRY) can be combined with a
-cookie the attacker obtains for its own address: the cookie proves
-the presenter's return routability, not the hello's freshness, so
-such a presentation early-dials within the same bounds. Tickets do
-not survive restart (per-boot key), so ticket-gated early acceptance
-does not replay across restarts; cookie- and TCP-gated acceptance
-can, as described.
+Early acceptance on both transports requires a fresh nonce and a
+valid ticket (Section 5.3). Within the nonce-cache window (130
+seconds from first sight, same server boot), a replayed hello never
+re-dials a target and early data is never re-delivered:
+`earlyAccepted` is 0 and the early record is not acted on. After the
+cache entry expires, the ticket in a captured hello has also expired
+(120-second validity, shorter than the cache window), and tickets do
+not survive a server restart (per-boot key), so a captured TCP hello
+cannot early-dial again; it establishes an FS session only, and the
+attacker cannot read or inject FS traffic without the ephemeral
+private key. One bounded exception remains on UDP: a captured hello
+whose nonce was never recorded (for example it was only ever answered
+with RETRY) can be combined with a cookie the attacker obtains for
+its own address. The cookie proves the presenter's return
+routability, not the hello's freshness, so such a presentation
+early-dials, bounded by the early-data caps of Section 5.4, and
+`earlyAccepted` stays 0 so early data is not delivered.
 
 Early acceptance covers DATA only. Early ACK, STATUS, UDPDG, and RST
 messages are not acted on.
@@ -997,9 +995,9 @@ explicitly.
 - Associated data binds version, transport, mode, direction, type,
   sequence number, and session id to every ciphertext.
 - Early data has no forward secrecy and is bounded as specified in
-  Section 5.4. Replay protection is bounded by the nonce-cache
-  window as specified in Section 5.3; it is not absolute across
-  cache expiry or server restart.
+  Section 5.4. Replay protection rests on the nonce cache plus
+  ticket expiry as specified in Section 5.3, with the one bounded
+  UDP cookie exception stated there.
 - Zeroization covers raw key material the implementation holds
   (ephemeral private keys, shared secret, derived key and IV bytes).
   AEAD cipher state derived from those keys is not wiped and lives

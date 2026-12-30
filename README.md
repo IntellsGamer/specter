@@ -149,26 +149,24 @@ early keys derived from the PSK and the hello.
 Early keys have no forward secrecy, so they are bounded hard:
 
 - Dialed/sent early only when the hello nonce is **fresh** (never seen)
-  **and** the client presents a valid server-issued **ticket** or
-  **RETRY cookie** (on TCP, a fresh nonce alone is enough, since the
-  connection itself proves return routability). Tickets are presented in
-  the hello, refreshed in every reply, valid 120 s, and bound to the
-  client address and mode; cookies are likewise bound to address, mode
-  and target. Within the server's nonce-cache window (130 s, same
-  boot), a **replayed** hello never re-dials the target and early
-  data is never re-delivered: the session is established under
-  forward-secret keys and dialing waits for the client to re-send
-  under FS keys. Be precise about the bound, though: after the cache
-  entry expires or the server restarts, a captured TCP hello plus
-  early record looks fresh again and will early-dial once more
-  (bounded by the caps below; the attacker still cannot read or
-  inject FS traffic). On UDP, a captured hello that was only ever
-  answered with RETRY can be presented with a cookie the attacker
-  gets for its own address and will early-dial the same way. Tickets
-  do not replay across restarts (per-boot key). A cold UDP
-  client with no ticket pays one extra RTT for the cookie exchange
-  once, then steady-state 0-RTT. Early acceptance covers data only —
-  early ACK/status/datagram/reset frames are not acted on.
+  **and** the client presents a valid server-issued **ticket** (on UDP,
+  a **RETRY cookie** also allows the early dial, without early-data
+  delivery). Tickets are presented in the hello, refreshed in every
+  reply, valid 120 s, and bound to the client address and mode;
+  cookies are likewise bound to address, mode and target. A
+  **replayed** hello never re-dials the target and early data is never
+  re-delivered: within the nonce-cache window (130 s) the nonce is not
+  fresh, and after it the captured ticket has expired (120 s validity,
+  per-boot key, so restarts invalidate it too). The session is
+  established under forward-secret keys and dialing waits for the
+  client to re-send under FS keys. One bounded exception: on UDP, a
+  captured hello that was only ever answered with RETRY can be
+  presented with a cookie the attacker gets for its own address and
+  will early-dial (caps below; no early data delivered, and the
+  attacker still cannot read or inject FS traffic). A cold client
+  with no ticket pays one extra RTT once, then steady-state 0-RTT.
+  Early acceptance covers data only — early ACK/status/datagram/reset
+  frames are not acted on.
 - Caps: at most 16 KiB / 64 datagrams / 3 s of early data each direction,
   then the sender pauses until forward-secret keys are proven. No FS
   proof within 5 s of the hello kills the session, so an attacker dropping

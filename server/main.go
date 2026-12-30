@@ -3242,20 +3242,22 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		return
 	}
 	// The nonce is recorded only after hello authentication and X25519
-	// succeed. TCP itself proves return routability, so a fresh nonce is
-	// sufficient for early dial in single mode; a replayed nonce gets an
-	// FS session with no early dial, and the client resends the target
-	// under FS keys. Mux has no early data; its earlyAccepted flag
-	// reports nonce freshness the same way.
+	// succeed. Early dial in single mode requires a fresh nonce and a
+	// valid ticket: a captured hello replayed after the nonce cache
+	// expires (or a restart) carries no ticket the attacker can mint,
+	// so it cannot re-dial or re-deliver early data. Without early
+	// acceptance the client resends the target under FS keys. Mux has
+	// no early data; its flag reports the same condition.
 	identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
-	earlyAccepted := nonceCache.checkAndRecord(hi.nonce, identity)
+	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
+	earlyAccepted := freshNonce && validTicket(hi.ticket, hi.psk, clientIP, hi.helloC[2])
 	// The reply below must carry the freshness flag, so the record
 	// precedes early-record AEAD verification and FS proof. If either
 	// fails, releaseNonce rolls the record back (once, and only if this
 	// session recorded it) so a captured hello cannot burn the nonce.
 	released := false
 	releaseNonce := func() {
-		if earlyAccepted && !released {
+		if freshNonce && !released {
 			released = true
 			nonceCache.unrecord(hi.nonce, identity)
 		}
