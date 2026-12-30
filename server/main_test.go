@@ -702,6 +702,29 @@ func TestBucketMapEvictsFullOnly(t *testing.T) {
 	if bm2.allow("victim") {
 		t.Fatal("victim bucket must stay drained")
 	}
+	// One sweep evicts every full bucket it scans, so a burst of new
+	// keys after idle slots exist gets individual buckets instead of
+	// sharing the overflow one freed slot per sweep.
+	bm3 := newBucketMap(10, 10, 21)
+	for i := 0; i < 20; i++ {
+		bm3.m["idle-"+string(rune('a'+i))] = &bucket{tokens: 10, last: now}
+	}
+	bm3.m["victim"] = &bucket{tokens: 0, last: now}
+	for i := 0; i < 20; i++ {
+		key := "new-" + string(rune('a'+i))
+		if !bm3.allow(key) {
+			t.Fatalf("newcomer %s must be allowed", key)
+		}
+		if _, ok := bm3.m[key]; !ok {
+			t.Fatalf("newcomer %s must have its own bucket, not the overflow", key)
+		}
+	}
+	if _, ok := bm3.m["victim"]; !ok {
+		t.Fatal("drained bucket must survive the sweep")
+	}
+	if bm3.overflow != nil {
+		t.Fatal("overflow bucket must not be used when idle slots were freed")
+	}
 }
 
 func TestNonceOrderCompaction(t *testing.T) {

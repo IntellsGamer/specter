@@ -1510,6 +1510,8 @@ type muxTrunk struct {
 
 	queued         atomic.Int64
 	control        chan []byte
+	controlMu      sync.Mutex // serializes reserve check + enqueue
+	rstPending     map[uint32]bool
 	wake           chan struct{}
 	dead           atomic.Bool
 	killOne        sync.Once
@@ -1568,24 +1570,78 @@ const (
 // sendControl queues a control frame, reporting whether it was queued.
 // Overflow never kills the trunk: PING/PONG/UDPDG are droppable, and a
 // dropped essential frame fails only its own operation (the caller
-// checks the result where it matters, e.g. SYN).
+// checks the result where it matters, e.g. SYN). Droppable frames may
+// fill only controlDGMaxFill slots; the reserve check and the enqueue
+// are atomic under controlMu so concurrent senders cannot all pass the
+// check at 95/96 and consume the essential reserve.
 func (t *muxTrunk) sendControl(frame []byte) bool {
 	if t.dead.Load() {
 		return false
 	}
-	if len(frame) >= muxFrameHdr && frame[4] == muxUDPDG && len(t.control) >= controlDGMaxFill {
+	droppable := len(frame) >= muxFrameHdr &&
+		(frame[4] == muxUDPDG || frame[4] == muxPING || frame[4] == muxPONG)
+	t.controlMu.Lock()
+	if droppable && len(t.control) >= controlDGMaxFill {
+		t.controlMu.Unlock()
 		return false
 	}
 	select {
 	case t.control <- frame:
+		t.controlMu.Unlock()
 		t.wakeWriter()
 		return true
 	default:
-		if len(frame) < muxFrameHdr || (frame[4] != muxPING && frame[4] != muxPONG && frame[4] != muxUDPDG) {
+		t.controlMu.Unlock()
+		if !droppable {
 			logf(logWarn, "mux control queue full, dropping frame")
 		}
 		return false
 	}
+}
+
+// rstPendingCap bounds RSTs waiting for control-queue space. Beyond it
+// the trunk is torn down instead of silently leaving server streams
+// lingering with no reset ever sent.
+const rstPendingCap = 8192
+
+// sendRST queues a stream reset, or parks it in rstPending for the
+// writer to emit as soon as queue space frees. A dropped RST is never
+// silently forgotten.
+func (t *muxTrunk) sendRST(sid uint32) {
+	if t.dead.Load() {
+		return
+	}
+	if t.sendControl(muxFrame(sid, muxRST, 0, nil)) {
+		return
+	}
+	t.controlMu.Lock()
+	if t.rstPending == nil {
+		t.rstPending = map[uint32]bool{}
+	}
+	if len(t.rstPending) >= rstPendingCap && !t.rstPending[sid] {
+		t.controlMu.Unlock()
+		logf(logWarn, "mux RST backlog overflow, killing trunk")
+		t.kill()
+		return
+	}
+	t.rstPending[sid] = true
+	t.controlMu.Unlock()
+	t.wakeWriter()
+}
+
+// takePendingRSTs drains parked RSTs for the writer loop.
+func (t *muxTrunk) takePendingRSTs() [][]byte {
+	t.controlMu.Lock()
+	defer t.controlMu.Unlock()
+	if len(t.rstPending) == 0 {
+		return nil
+	}
+	frames := make([][]byte, 0, len(t.rstPending))
+	for sid := range t.rstPending {
+		frames = append(frames, muxFrame(sid, muxRST, 0, nil))
+	}
+	t.rstPending = map[uint32]bool{}
+	return frames
 }
 
 func (t *muxTrunk) sendWIN(sid uint32, credit uint32) {
@@ -1617,6 +1673,9 @@ func (t *muxTrunk) kill() {
 		t.winMu.Lock()
 		t.winPending = map[uint32]uint64{}
 		t.winMu.Unlock()
+		t.controlMu.Lock()
+		t.rstPending = nil
+		t.controlMu.Unlock()
 		for _, s := range streams {
 			s.killLocal(1)
 		}
@@ -1657,7 +1716,7 @@ func (t *muxTrunk) killStream(s *muxStream, sendRST bool) {
 	t.removeStream(s)
 	wasLive := s.killLocal(1)
 	if sendRST && wasLive && !t.dead.Load() {
-		t.sendControl(muxFrame(s.id, muxRST, 0, nil))
+		t.sendRST(s.id)
 	}
 }
 
@@ -1715,6 +1774,11 @@ func (t *muxTrunk) writerLoop() {
 			if len(frame) < muxFrameHdr || frame[4] != muxPING {
 				t.lastActivity.Store(time.Now().UnixNano())
 			}
+		}
+		// Parked RSTs (control queue was full when they were issued)
+		// go first so resets are not starved by datagram floods.
+		if rsts := t.takePendingRSTs(); len(rsts) > 0 {
+			pendingControl = append(rsts, pendingControl...)
 		}
 		// Control frames, bounded share; leftovers stay queued.
 		for {
@@ -2071,7 +2135,7 @@ func (t *muxTrunk) readLoop() {
 				if s != nil {
 					t.killStream(s, true)
 				} else {
-					t.sendControl(muxFrame(sid, muxRST, 0, nil))
+					t.sendRST(sid)
 				}
 			}
 			continue
@@ -2122,7 +2186,7 @@ func (t *muxTrunk) readLoop() {
 			t.mu.Unlock()
 			if s == nil {
 				if (ftyp == muxDATA || ftyp == muxFIN) && t.rstAllowed() {
-					t.sendControl(muxFrame(sid, muxRST, 0, nil))
+					t.sendRST(sid)
 				}
 				continue
 			}
@@ -2192,7 +2256,7 @@ func (t *muxTrunk) readLoop() {
 				if s != nil {
 					t.killStream(s, true)
 				} else {
-					t.sendControl(muxFrame(sid, muxRST, 0, nil))
+					t.sendRST(sid)
 				}
 			}
 		}
@@ -3707,39 +3771,100 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 	hello := buildHelloDatagram(h, sid, mode, target, nil)
 	deadline := time.Now().Add(statusTimeout)
 	var cookie []byte
+	var cookieSince time.Time
 	cookieTries := 0   // cookie-hello writes since the cookie was accepted
 	retryAccepted := 0 // total RETRY cookies accepted this handshake
 	var lastHelloWrite time.Time
+	nextHelloWrite := time.Now()
 	earlySent := false
 	earlyAccepted := false
 	// Datagrams that arrive before the reply (STATUS, early DATA)
 	// cannot be opened until FS keys exist; buffer and replay them.
 	var preReply [][]byte
 	buf := make([]byte, 2048)
+	// process handles one handshake datagram, reporting whether it was
+	// the verified reply. RETRY handling is deliberately cheap and
+	// never sleeps: hello-write pacing lives in the write schedule,
+	// not in the read path, so a flood of spoofed exact-format RETRYs
+	// queued ahead of the real reply is drained at line speed instead
+	// of one datagram per pacing interval.
+	process := func(dg []byte) bool {
+		// RETRY: sid || type=2 || seq0 || expiry u32 || cookie32 || pad.
+		// Exact format only, and bound how many cookies one handshake
+		// will accept: a spoofed RETRY must not kill or amplify the
+		// handshake. A different cookie may replace the current one
+		// only after it has had a fair chance (NAT rebind: the server
+		// answers the new source address with a fresh RETRY).
+		if c, ok := parseRetry(dg, sid); ok {
+			accept := retryAccepted < 16 && (cookie == nil ||
+				(!bytes.Equal(c, cookie) && cookieTries >= 2 &&
+					time.Since(cookieSince) > 500*time.Millisecond))
+			if accept {
+				cookie = c
+				cookieSince = time.Now()
+				cookieTries = 0
+				retryAccepted++
+				hello = buildHelloDatagram(h, sid, mode, target, cookie)
+				// Cookie hello goes out promptly, still paced at
+				// least 100ms after the previous hello write.
+				if t := lastHelloWrite.Add(100 * time.Millisecond); t.Before(nextHelloWrite) {
+					nextHelloWrite = t
+				}
+			}
+			return false
+		}
+		if len(dg) < 17 || !bytes.Equal(dg[:16], sid) {
+			return false
+		}
+		// Reply: sid || reply58 || tag16, total 90 or zero-padded 576.
+		// A FIN datagram shares byte 16 with the reply version, so a
+		// failed tag check falls through to pre-reply buffering.
+		if dg[16] == wireVer && (len(dg) == 90 || len(dg) == 576) {
+			zeroPad := true
+			for _, b := range dg[90:] {
+				if b != 0 {
+					zeroPad = false
+					break
+				}
+			}
+			if zeroPad {
+				if accepted, err := h.verifyReply(dg[16:16+74], sid); err == nil {
+					earlyAccepted = accepted
+					return true
+				}
+			}
+		}
+		if len(preReply) < 64 && len(dg) <= udpMaxTotal {
+			preReply = append(preReply, append([]byte(nil), dg...))
+		}
+		return false
+	}
+handshake:
 	for {
 		if time.Now().After(deadline) {
 			_ = conn.Close()
 			return nil, errors.New("udp handshake timeout (UDP blocked?)")
 		}
-		// Pace hello writes: a flood of bogus RETRY datagrams must not
-		// turn into a flood of 576-byte hellos.
-		if wait := 100*time.Millisecond - time.Since(lastHelloWrite); wait > 0 && !lastHelloWrite.IsZero() {
-			time.Sleep(wait)
-		}
-		if _, err := conn.Write(hello); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		lastHelloWrite = time.Now()
-		if cookie != nil {
-			cookieTries++
-			if cookieTries > 8 {
-				// The cookie hello is getting no reply (bogus cookie,
-				// or the server dropped it): fall back to the seq-0
-				// hello and allow a fresh RETRY to be accepted.
-				cookie = nil
-				cookieTries = 0
-				hello = buildHelloDatagram(h, sid, mode, target, nil)
+		if !time.Now().Before(nextHelloWrite) {
+			// Pace hello writes: a flood of bogus RETRY datagrams
+			// must not turn into a flood of 576-byte hellos.
+			if _, err := conn.Write(hello); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			lastHelloWrite = time.Now()
+			nextHelloWrite = lastHelloWrite.Add(250 * time.Millisecond)
+			if cookie != nil {
+				cookieTries++
+				if cookieTries > 8 {
+					// The cookie hello is getting no reply (bogus
+					// cookie, or the server dropped it): fall back
+					// to the seq-0 hello and allow a fresh RETRY
+					// to be accepted.
+					cookie = nil
+					cookieTries = 0
+					hello = buildHelloDatagram(h, sid, mode, target, nil)
+				}
 			}
 		}
 		if !earlySent && len(earlyData) > 0 && mode == modeUDPStream {
@@ -3774,7 +3899,13 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 				dgCount++
 			}
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		// Wait for the next datagram or the next scheduled hello
+		// write, whichever comes first.
+		readBy := nextHelloWrite
+		if deadline.Before(readBy) {
+			readBy = deadline
+		}
+		_ = conn.SetReadDeadline(readBy)
 		n, err := conn.Read(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -3783,44 +3914,27 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 			_ = conn.Close()
 			return nil, err
 		}
-		dg := buf[:n]
-		// RETRY: sid || type=2 || seq0 || expiry u32 || cookie32 || pad.
-		// Exact format only, never overwrite a cookie already in use,
-		// and bound how many cookies one handshake will accept: a
-		// spoofed RETRY must not kill or amplify the handshake.
-		if c, ok := parseRetry(dg, sid); ok {
-			if cookie == nil && retryAccepted < 4 {
-				cookie = c
-				cookieTries = 0
-				retryAccepted++
-				hello = buildHelloDatagram(h, sid, mode, target, cookie)
-			}
-			continue
+		if process(buf[:n]) {
+			break handshake
 		}
-		if len(dg) < 17 || !bytes.Equal(dg[:16], sid) {
-			continue
-		}
-		// Reply: sid || reply58 || tag16, total 90 or zero-padded 576.
-		// A FIN datagram shares byte 16 with the reply version, so a
-		// failed tag check falls through to pre-reply buffering.
-		if dg[16] == wireVer && (len(dg) == 90 || len(dg) == 576) {
-			zeroPad := true
-			for _, b := range dg[90:] {
-				if b != 0 {
-					zeroPad = false
+		// Drain whatever else is already queued (bounded burst) so
+		// spoofed RETRYs ahead of the reply cannot meter it out one
+		// pacing interval at a time. The bound keeps a continuous
+		// flood from starving hello retransmits and the deadline.
+		burstEnd := time.Now().Add(50 * time.Millisecond)
+		for time.Now().Before(burstEnd) {
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
+			n, err := conn.Read(buf)
+			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
 					break
 				}
+				_ = conn.Close()
+				return nil, err
 			}
-			if zeroPad {
-				accepted, err := h.verifyReply(dg[16:16+74], sid)
-				if err == nil {
-					earlyAccepted = accepted
-					break
-				}
+			if process(buf[:n]) {
+				break handshake
 			}
-		}
-		if len(preReply) < 64 && len(dg) <= udpMaxTotal {
-			preReply = append(preReply, append([]byte(nil), dg...))
 		}
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -4054,16 +4168,12 @@ func (a *dgAssoc) run() {
 		// Pin the full IP:port of the first forwarded datagram.
 		// Datagrams from any other source (including the same IP on
 		// another port) are ignored, so replies cannot be hijacked
-		// by overwriting the return address.
+		// by overwriting the return address. The pin is taken only
+		// after a datagram is successfully forwarded: an oversized
+		// or paced-out datagram from a wrong port must not pin the
+		// association and lock out the legitimate source.
 		if pinned != nil && (pinned.Port != src.Port || !pinned.IP.Equal(src.IP)) {
 			continue
-		}
-		if pinned == nil {
-			a.mu.Lock()
-			if a.clientAddr == nil {
-				a.clientAddr = src
-			}
-			a.mu.Unlock()
 		}
 		// Per-association pacing at the UDP ceiling, all carriers.
 		if a.outBucket != nil && !a.outBucket.allow(len(payload)) {
@@ -4077,6 +4187,14 @@ func (a *dgAssoc) run() {
 				a.carrierDead()
 				return
 			}
+			continue
+		}
+		if pinned == nil {
+			a.mu.Lock()
+			if a.clientAddr == nil {
+				a.clientAddr = src
+			}
+			a.mu.Unlock()
 		}
 	}
 }

@@ -418,9 +418,12 @@ func (bm *bucketMap) allow(key string) bool {
 // evictFull frees slots held by buckets that have refilled to full.
 // A full bucket is indistinguishable from a fresh one, so evicting it
 // resets nothing; a bucket still below full is never evicted, so key
-// flooding cannot reset a victim's allowance. The scan is bounded and
-// rate-limited so a flood of new keys cannot turn it into a hot loop.
-// Caller holds bm.mu.
+// flooding cannot reset a victim's allowance. Every full bucket found
+// in the scan is evicted, not just enough to admit one key: freeing a
+// single slot per rate-limited sweep would leave a burst of legitimate
+// new keys sharing the overflow bucket long after idle slots exist.
+// The scan is bounded and rate-limited so a flood of new keys cannot
+// turn it into a hot loop. Caller holds bm.mu.
 func (bm *bucketMap) evictFull(now time.Time) {
 	if now.Sub(bm.lastSweep) < 50*time.Millisecond {
 		return
@@ -428,9 +431,6 @@ func (bm *bucketMap) evictFull(now time.Time) {
 	bm.lastSweep = now
 	scanned := 0
 	for key, b := range bm.m {
-		if len(bm.m) < bm.cap {
-			return
-		}
 		scanned++
 		if scanned > 1024 {
 			return

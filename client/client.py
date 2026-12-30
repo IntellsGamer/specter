@@ -2251,19 +2251,43 @@ def relay_udp_stream(app, sess, writer, reader_started):
 
 def make_udp_stream(app, target):
     writer = AppWriter(app)
+    # The app socket is touched only once this session is the
+    # selected/established carrier. A leg that loses an auto race, or
+    # fails before STATUS, must not shut the app down from under the
+    # winning carrier (or under the SOCKS error reply). An RST seen
+    # before arming is latched: arming afterwards aborts immediately,
+    # so an established session still discards instead of draining.
+    rst_lock = threading.Lock()
+    rst_state = {"armed": False, "seen": False}
+
+    def abort_app():
+        try:
+            app.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def on_rst():
         # RST discards queued data in both directions; it is an abort,
         # not a clean EOF after draining the queue.
         writer.abort()
-        try:
-            app.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        with rst_lock:
+            rst_state["seen"] = True
+            armed = rst_state["armed"]
+        if armed:
+            abort_app()
+
+    def arm_rst():
+        with rst_lock:
+            rst_state["armed"] = True
+            seen = rst_state["seen"]
+        if seen:
+            writer.abort()
+            abort_app()
+
     sess = UDPSession(MODE_UDP_STREAM, target, on_data=writer.data,
                       on_eof=writer.eof, on_rst=on_rst)
     sess.app_queued = writer.queued_bytes
-    return sess, writer
+    return sess, writer, arm_rst
 
 
 def connect_via(app, atyp, addr, port):
@@ -2282,7 +2306,7 @@ def connect_via(app, atyp, addr, port):
         relay_tcp(app, sess)
         return
     if CFG.transport == "udp":
-        sess, writer = make_udp_stream(app, target)
+        sess, writer, arm_rst = make_udp_stream(app, target)
         sess.start()
         # pinned UDP: read app data early (bounded early flight), but the
         # SOCKS reply still waits for STATUS unless early_reply.
@@ -2307,9 +2331,11 @@ def connect_via(app, atyp, addr, port):
                 writer.abort()
                 sess.close()
                 return
+            arm_rst()
             writer.open()
         else:
             socks_reply(app, 0)
+            arm_rst()
             writer.open()
         relay_udp_stream(app, sess, writer, reader_started)
         return
@@ -2343,7 +2369,7 @@ def connect_via(app, atyp, addr, port):
 
     def udp_try():
         try:
-            sess, writer = make_udp_stream(app, target)
+            sess, writer, arm_rst = make_udp_stream(app, target)
             sess.start()
             if not CFG.early_reply:
                 code = sess.wait_status()
@@ -2351,7 +2377,7 @@ def connect_via(app, atyp, addr, port):
                     writer.abort()
                     sess.close()
                     return
-            if not claim("udp", (sess, writer)):
+            if not claim("udp", (sess, writer, arm_rst)):
                 writer.abort()
                 sess.close()
         except (OSError, EOFError, ValueError):
@@ -2369,7 +2395,8 @@ def connect_via(app, atyp, addr, port):
     if kind == "tcp":
         relay_tcp(app, obj)
     else:
-        sess, writer = obj
+        sess, writer, arm_rst = obj
+        arm_rst()
         writer.open()
         relay_udp_stream(app, sess, writer, reader_started=False)
 

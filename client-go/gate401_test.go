@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"sync"
 	"testing"
 	"time"
 )
@@ -91,5 +92,83 @@ func TestPoolCreatingReservesSlots(t *testing.T) {
 	// create a fifth trunk.
 	if _, _, wait := getTrunkOnce(nil, false); !wait {
 		t.Fatal("expected wait when creation slots exhausted")
+	}
+}
+
+func TestSendControlReserveConcurrent(t *testing.T) {
+	trunk := &muxTrunk{control: make(chan []byte, controlQueueCap), wake: make(chan struct{}, 1)}
+	// Pre-fill to one below the droppable limit, then race many
+	// droppable senders: exactly one may take the last droppable
+	// slot, and the essential reserve must survive intact.
+	dg := muxFrame(0, muxUDPDG, 0, []byte{1})
+	for i := 0; i < controlDGMaxFill-1; i++ {
+		trunk.control <- dg
+	}
+	const senders = 64
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	queued := 0
+	start := make(chan struct{})
+	for i := 0; i < senders; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			var f []byte
+			switch i % 3 {
+			case 0:
+				f = muxFrame(0, muxUDPDG, 0, []byte{1})
+			case 1:
+				f = muxFrame(0, muxPING, 0, make([]byte, 8))
+			default:
+				f = muxFrame(0, muxPONG, 0, make([]byte, 8))
+			}
+			if trunk.sendControl(f) {
+				mu.Lock()
+				queued++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if queued != 1 {
+		t.Fatalf("droppable senders queued %d frames past reserve, want 1", queued)
+	}
+	if got := len(trunk.control); got != controlDGMaxFill {
+		t.Fatalf("queue len %d, want %d", got, controlDGMaxFill)
+	}
+	// The full essential reserve is still available for SYN/RST.
+	for i := 0; i < controlQueueCap-controlDGMaxFill; i++ {
+		if !trunk.sendControl(muxFrame(uint32(i+1), muxSYN, 0, nil)) {
+			t.Fatalf("essential frame %d dropped despite reserve", i)
+		}
+	}
+}
+
+func TestSendRSTParkedWhenQueueFull(t *testing.T) {
+	trunk := &muxTrunk{control: make(chan []byte, controlQueueCap), wake: make(chan struct{}, 1)}
+	for len(trunk.control) < controlQueueCap {
+		trunk.control <- muxFrame(0, muxUDPDG, 0, []byte{1})
+	}
+	trunk.sendRST(42)
+	trunk.sendRST(42) // duplicate parks once
+	trunk.sendRST(43)
+	frames := trunk.takePendingRSTs()
+	if len(frames) != 2 {
+		t.Fatalf("parked RSTs = %d, want 2", len(frames))
+	}
+	seen := map[uint32]bool{}
+	for _, f := range frames {
+		if f[4] != muxRST {
+			t.Fatalf("parked frame type %d, want RST", f[4])
+		}
+		seen[binary.BigEndian.Uint32(f[0:4])] = true
+	}
+	if !seen[42] || !seen[43] {
+		t.Fatalf("parked RST sids %v, want 42 and 43", seen)
+	}
+	if again := trunk.takePendingRSTs(); len(again) != 0 {
+		t.Fatalf("RST backlog not drained: %d frames", len(again))
 	}
 }
