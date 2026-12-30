@@ -578,7 +578,10 @@ pending dials. A clean FIN/FIN termination does not emit RST.
 
 ### 7.5 Keepalive
 
-The client sends PING only when the trunk has been idle for
+Immediately after the reply, the client sends one PING as its
+forward-secret proof record (Section 5.4), so an idle trunk is not
+killed by the proof deadline before its first stream. After that,
+the client sends PING only when the trunk has been idle for
 25 seconds (no record in either direction), with 8 bytes of
 timestamp data; the server replies PONG echoing the data. PING or
 PONG with a non-zero sid or a data length other than 8 is a protocol

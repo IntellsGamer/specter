@@ -369,7 +369,7 @@ func TestWriterBatchCapAndSynackOrder(t *testing.T) {
 	trunk.writer = w
 	// Control flood: 100 large UDPDG frames.
 	for i := 0; i < 100; i++ {
-		w.control = append(w.control, muxEncode(0, muxUDPDG, 0, make([]byte, 8000)))
+		w.control = append(w.control, controlFrame{frame: muxEncode(0, muxUDPDG, 0, make([]byte, 8000)), droppable: true})
 	}
 	// Stream 7: SYNACK head, then data; WIN pending for it.
 	q := newOutQueue()
@@ -672,5 +672,218 @@ func TestDeliverCountsWriterChannelBytes(t *testing.T) {
 	_, _, rwnd := s.ackFields()
 	if rwnd != (512<<10)-5 {
 		t.Fatalf("rwnd %d must reflect writer-channel bytes", rwnd)
+	}
+}
+
+func TestBucketMapEvictsFullOnly(t *testing.T) {
+	bm := newBucketMap(10, 10, 3)
+	now := time.Now()
+	// Two buckets refilled to full (idle), one still drained.
+	bm.m["idle-a"] = &bucket{tokens: 9, last: now.Add(-time.Second)}
+	bm.m["idle-b"] = &bucket{tokens: 0, last: now.Add(-2 * time.Second)}
+	bm.m["victim"] = &bucket{tokens: 0, last: now}
+	if !bm.allow("newcomer") {
+		t.Fatal("newcomer must get a slot freed by a full bucket")
+	}
+	if _, ok := bm.m["victim"]; !ok {
+		t.Fatal("drained bucket must never be evicted")
+	}
+	if _, ok := bm.m["newcomer"]; !ok {
+		t.Fatal("newcomer must have its own bucket, not the overflow")
+	}
+	// With no full bucket to evict, new keys share the overflow and
+	// the drained victim keeps its (empty) allowance.
+	bm2 := newBucketMap(10, 10, 1)
+	bm2.m["victim"] = &bucket{tokens: 0, last: time.Now()}
+	bm2.allow("spoof")
+	if _, ok := bm2.m["spoof"]; ok {
+		t.Fatal("spoofed key must not displace a drained bucket")
+	}
+	if bm2.allow("victim") {
+		t.Fatal("victim bucket must stay drained")
+	}
+}
+
+func TestNonceOrderCompaction(t *testing.T) {
+	nc := &nonceCacheT{m: map[[32]byte]time.Time{}}
+	n := make([]byte, 16)
+	for i := 0; i < 5000; i++ {
+		n[0] = byte(i)
+		n[1] = byte(i >> 8)
+		if !nc.checkAndRecord(n, []byte("client")) {
+			t.Fatalf("record %d failed", i)
+		}
+		nc.unrecord(n, []byte("client"))
+	}
+	if len(nc.m) != 0 {
+		t.Fatalf("map should be empty, has %d", len(nc.m))
+	}
+	if len(nc.order) > 2048 {
+		t.Fatalf("order grew unbounded under record/rollback cycles: %d", len(nc.order))
+	}
+	// A live record survives compaction and still rejects replays.
+	n[0], n[1] = 0xaa, 0xbb
+	if !nc.checkAndRecord(n, []byte("client")) {
+		t.Fatal("record after compaction failed")
+	}
+	for i := 0; i < 5000; i++ {
+		m := make([]byte, 16)
+		m[0] = byte(i)
+		m[1] = byte(i >> 8)
+		nc.checkAndRecord(m, []byte("other"))
+		nc.unrecord(m, []byte("other"))
+	}
+	if nc.checkAndRecord(n, []byte("client")) {
+		t.Fatal("live record must still reject replay after compaction")
+	}
+}
+
+func TestControlQueueDroppableCannotBlockEssential(t *testing.T) {
+	trunk := &muxTrunk{dead: make(chan struct{})}
+	w := &muxWriter{trunk: trunk, wake: make(chan struct{}, 1)}
+	// Flood with droppable NAT datagrams.
+	for i := 0; i < 500; i++ {
+		w.enqueueControl([]byte{1, 2, 3}, true)
+	}
+	if len(w.control) > controlDroppableCap {
+		t.Fatalf("droppable frames exceeded their cap: %d", len(w.control))
+	}
+	// Essential frames still enqueue, evicting droppable ones.
+	for i := 0; i < controlQueueCap; i++ {
+		if !w.enqueueControl([]byte{9}, false) {
+			t.Fatalf("essential frame %d blocked by droppable flood", i)
+		}
+	}
+	for _, cf := range w.control {
+		if cf.droppable {
+			t.Fatal("droppable frames should have been evicted for essential ones")
+		}
+	}
+	select {
+	case <-trunk.dead:
+		t.Fatal("trunk must not be killed by droppable flood")
+	default:
+	}
+}
+
+// sealClientDatagram builds a client-to-server FS datagram for tests.
+func sealClientDatagram(s *udpSession, typ byte, seq uint64, data []byte) []byte {
+	pt := make([]byte, 2+len(data))
+	binary.BigEndian.PutUint16(pt[0:2], uint16(len(data)))
+	copy(pt[2:], data)
+	wire := append([]byte{}, s.sid...)
+	wire = append(wire, typ)
+	var sb [8]byte
+	binary.BigEndian.PutUint64(sb[:], seq)
+	wire = append(wire, sb[:]...)
+	return s.sk.c2s.aead.Seal(wire, nonceFor(&s.sk.c2s, seq), pt, s.sk.ad(0, typ, seq))
+}
+
+func testUDPSession(t *testing.T) (*udpSession, *net.UDPConn) {
+	t.Helper()
+	psk := make([]byte, 32)
+	helloC := make([]byte, 79)
+	helloC[0], helloC[1], helloC[2] = wireVer, transportUDP, modeUDPStream
+	_, ephS := genEphemeral()
+	sid := make([]byte, 16)
+	sk := deriveKeys(psk, helloC, ephS, sid, make([]byte, 32))
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Skipf("udp listen unavailable: %v", err)
+	}
+	s := &udpSession{
+		sk: sk, sid: sid, conn: conn, mode: modeUDPStream,
+		peer:        &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 9},
+		done:        make(chan struct{}),
+		expect:      1,
+		pending:     map[uint64][]byte{},
+		pendingFIN:  map[uint64]bool{},
+		dgramSeen:   map[uint64]bool{},
+		lastCtrlSeq: map[byte]uint64{},
+		unacked:     map[uint64]*udpPkt{},
+		helloTime:   time.Now(),
+		lastSeen:    time.Now(),
+		cwnd:        16 << 10,
+		peerRwnd:    256 << 10,
+		pacerLast:   time.Now(),
+		clientIP:    netip.MustParseAddr("127.0.0.1"),
+		countedIP:   netip.MustParseAddr("127.0.0.1"),
+	}
+	return s, conn
+}
+
+func TestReplayedDataNoCreditOrLiveness(t *testing.T) {
+	s, conn := testUDPSession(t)
+	defer conn.Close()
+	data := make([]byte, 24+5)
+	copy(data[24:], "hello")
+	pkt := sealClientDatagram(s, udpDATA, 1, data)
+	ev := udpEvent{pkt: pkt, addr: s.peer}
+	s.handleDatagram(ev)
+	credited := s.bytesRecv.Load()
+	if credited != int64(len(pkt)) {
+		t.Fatalf("accepted datagram must credit bytesRecv, got %d", credited)
+	}
+	past := time.Now().Add(-time.Hour)
+	s.lastSeen = past
+	s.handleDatagram(ev)
+	s.handleDatagram(ev)
+	if s.bytesRecv.Load() != credited {
+		t.Fatalf("replayed datagram inflated bytesRecv: %d -> %d", credited, s.bytesRecv.Load())
+	}
+	if !s.lastSeen.Equal(past) {
+		t.Fatal("replayed datagram refreshed liveness")
+	}
+}
+
+func TestMigrationDestCapAndNATUpdate(t *testing.T) {
+	s, conn := testUDPSession(t)
+	defer conn.Close()
+	newIP := netip.MustParseAddr("127.0.0.2")
+	s.nat = newNATTable(s.clientIP, 1024, func([]byte, []byte) bool { return true })
+	nonce := make([]byte, 16)
+	s.candidateNonce = nonce
+	s.candidateExpiry = time.Now().Add(time.Minute)
+	s.candidateAddr = &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: 10}
+
+	udpMu.Lock()
+	saved := udpPerIP[ipKey(newIP)]
+	udpPerIP[ipKey(newIP)] = udpPerIPCap
+	udpMu.Unlock()
+	defer func() {
+		udpMu.Lock()
+		if saved == 0 {
+			delete(udpPerIP, ipKey(newIP))
+		} else {
+			udpPerIP[ipKey(newIP)] = saved
+		}
+		udpMu.Unlock()
+	}()
+
+	seq := uint64(udpPATHRESP)<<56 | 1
+	ev := udpEvent{pkt: sealClientDatagram(s, udpPATHRESP, seq, nonce), addr: s.candidateAddr}
+	s.handleMigration(ev, udpPATHRESP, seq, ev.pkt[25:])
+	if s.clientIP != netip.MustParseAddr("127.0.0.1") {
+		t.Fatal("migration to a capped destination must be rejected")
+	}
+
+	udpMu.Lock()
+	udpPerIP[ipKey(newIP)] = udpPerIPCap - 1
+	udpMu.Unlock()
+	s.handleMigration(ev, udpPATHRESP, seq, ev.pkt[25:])
+	if s.clientIP != newIP || s.countedIP != newIP {
+		t.Fatalf("migration below cap must move charge, clientIP=%v countedIP=%v", s.clientIP, s.countedIP)
+	}
+	s.nat.mu.Lock()
+	natIP := s.nat.clientIP
+	s.nat.mu.Unlock()
+	if natIP != newIP {
+		t.Fatalf("NAT clientIP stale after migration: %v", natIP)
+	}
+	udpMu.Lock()
+	got := udpPerIP[ipKey(newIP)]
+	udpMu.Unlock()
+	if got != udpPerIPCap {
+		t.Fatalf("destination charge = %d, want %d", got, udpPerIPCap)
 	}
 }

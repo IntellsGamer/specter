@@ -1125,6 +1125,7 @@ class UDPSession:
         self.early_retired = False
         self.reply_at = None
         self.cookie = None  # (expiry, cookie bytes)
+        self.cookie_deadline = 0.0  # absolute fallback time, first RETRY
         self.last_hello_at = 0.0
         self.hello_started = None
 
@@ -1482,13 +1483,16 @@ class UDPSession:
                         self.dead.set()
                         self.status_event.set()
                         break
-                    if (self.cookie and self.cookie_sent_at
-                            and now - self.cookie_sent_at > 1.0):
-                        # Cookie hello went unanswered: the cookie may be
-                        # bogus (RETRY is unauthenticated). Drop it and
-                        # restart from a seq-0 hello.
+                    if (self.cookie and self.cookie_deadline
+                            and now >= self.cookie_deadline):
+                        # Cookie hello went unanswered by the absolute
+                        # deadline anchored at the first RETRY: the
+                        # cookie may be bogus (RETRY is unauthenticated).
+                        # Drop it and restart from a seq-0 hello. Later
+                        # RETRYs never extend this deadline.
                         self.cookie = None
                         self.cookie_sent_at = 0.0
+                        self.cookie_deadline = 0.0
                         self._send_hello()
                     elif now - self.last_hello_at >= 0.15:
                         self._send_hello()
@@ -1782,10 +1786,15 @@ class UDPSession:
         if cookie == b"\x00" * 32:
             return
         with self.lock:
-            if self.cookie == (expiry, cookie):
+            if self.cookie is not None:
+                # First cookie wins. RETRY is unauthenticated, so a
+                # stream of distinct bogus cookies must not replace
+                # the cookie in flight or reset its fallback timer;
+                # that would starve the handshake until it times out.
                 return
             self.cookie = (expiry, cookie)
             self.cookie_sent_at = 0.0
+            self.cookie_deadline = now + 1.0
         if now - self.last_hello_at > 0.05:
             self._send_hello()
 
@@ -1813,6 +1822,11 @@ class UDPSession:
         Datagrams from any other address are dropped, fresh FS or not;
         if the server address changes, the session fails and a new
         hello is made to the new address instead of migrating."""
+        if self.dead.is_set():
+            # Nothing is delivered after RST or session death, including
+            # datagrams buffered before the reply and replayed after an
+            # RST in the same buffer.
+            return []
         if len(dg) < UDP_MIN_TOTAL or len(dg) > UDP_MAX_TOTAL:
             return []
         if dg[:16] != self.sid:
@@ -1968,8 +1982,10 @@ class UDPSession:
             elif typ == DG_RST:
                 if fresh:
                     if not self.status_event.is_set():
+                        # RST before STATUS is a failed connect, never
+                        # success, whatever reason byte it carries.
                         code = data[0] if data else 1
-                        self.status = code if 0 <= code <= 6 else 1
+                        self.status = code if 1 <= code <= 6 else 1
                         self.status_event.set()
                     self.dead.set()
                     self.on_rst()
@@ -2061,6 +2077,7 @@ class AppWriter:
         self.done = threading.Event()
         self.eof_queued = False
         self.put_waiters = 0
+        self.producers = 0  # data() calls in flight, incl. not yet queued
         self.sent_bytes = 0
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -2069,9 +2086,13 @@ class AppWriter:
         self.gate.set()
 
     def abort(self):
+        """Discard queued data and stop. Used on RST: queued bytes are
+        not drained as a clean EOF."""
         self.aborted.set()
         self.gate.set()
         with self.cond:
+            self.q.clear()
+            self.queued = 0
             self.cond.notify_all()
 
     def queued_bytes(self):
@@ -2092,10 +2113,11 @@ class AppWriter:
                     item = self.q.popleft()
                     if item is not None:
                         self.queued -= len(item)
-                    elif self.q or self.put_waiters:
-                        # Data is still arriving ahead of the EOF
-                        # marker (a producer blocked on a full queue, or
-                        # a late chunk): keep the marker last.
+                    elif self.q or self.put_waiters or self.producers:
+                        # Data is still arriving ahead of the EOF marker
+                        # (a producer blocked on a full queue, or one
+                        # in flight that has not queued yet): keep the
+                        # marker last until every producer has landed.
                         self.q.append(None)
                         self.cond.notify_all()
                         self.cond.wait(0.05)
@@ -2143,14 +2165,26 @@ class AppWriter:
             self.cond.notify_all()
 
     def data(self, b):
-        if b:
+        if not b:
+            return
+        # Register before queueing so finish()/EOF can account for a
+        # producer that is in flight but not yet visible in the queue.
+        with self.cond:
+            self.producers += 1
+        try:
             self._put(b)
+        finally:
+            with self.cond:
+                self.producers -= 1
+                self.cond.notify_all()
 
     def finish(self):
         """Queue EOF behind everything already queued. Never blocks:
-        the marker bypasses the queue caps."""
+        the marker bypasses the queue caps. The writer emits EOF only
+        after in-flight producers land. No-op after abort."""
         with self.cond:
-            if not self.eof_queued and not self.done.is_set():
+            if (not self.eof_queued and not self.done.is_set()
+                    and not self.aborted.is_set()):
                 self.eof_queued = True
                 self.q.append(None)
                 self.cond.notify_all()
@@ -2219,9 +2253,13 @@ def make_udp_stream(app, target):
     writer = AppWriter(app)
 
     def on_rst():
-        # Drain queued bytes, then EOF. Shutting the app socket down
-        # here would discard whatever the writer has not sent yet.
-        writer.finish()
+        # RST discards queued data in both directions; it is an abort,
+        # not a clean EOF after draining the queue.
+        writer.abort()
+        try:
+            app.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
     sess = UDPSession(MODE_UDP_STREAM, target, on_data=writer.data,
                       on_eof=writer.eof, on_rst=on_rst)
     sess.app_queued = writer.queued_bytes

@@ -1172,9 +1172,8 @@ func establishSingle(target []byte) (*singleConn, error) {
 		_ = c.Close()
 		return nil, err
 	}
-	if until := time.Now().Add(2 * time.Second); until.After(s.earlyUntil) {
-		s.earlyUntil = until
-	}
+	// Early acceptance is bounded strictly by hello+3s (earlyUntil set
+	// at construction); a slow reply does not extend it.
 	if earlyAccepted {
 		// FS proof right after the reply: an empty DATA record under
 		// FS keys, so a download-only session is not held at the
@@ -1557,21 +1556,35 @@ func (t *muxTrunk) wakeWriter() {
 	}
 }
 
-// sendControl queues a control frame. PING/PONG are droppable; anything
-// else overflowing the queue means the peer is not reading: kill trunk.
-func (t *muxTrunk) sendControl(frame []byte) {
+// controlQueueCap bounds queued control frames. Datagram frames may
+// use only part of it, reserving the rest for essential frames (SYN,
+// RST) so an ASSOCIATE flood on a stalled trunk cannot starve or kill
+// stream setup.
+const (
+	controlQueueCap  = 128
+	controlDGMaxFill = 96
+)
+
+// sendControl queues a control frame, reporting whether it was queued.
+// Overflow never kills the trunk: PING/PONG/UDPDG are droppable, and a
+// dropped essential frame fails only its own operation (the caller
+// checks the result where it matters, e.g. SYN).
+func (t *muxTrunk) sendControl(frame []byte) bool {
 	if t.dead.Load() {
-		return
+		return false
+	}
+	if len(frame) >= muxFrameHdr && frame[4] == muxUDPDG && len(t.control) >= controlDGMaxFill {
+		return false
 	}
 	select {
 	case t.control <- frame:
 		t.wakeWriter()
+		return true
 	default:
-		if len(frame) >= muxFrameHdr && (frame[4] == muxPING || frame[4] == muxPONG) {
-			return
+		if len(frame) < muxFrameHdr || (frame[4] != muxPING && frame[4] != muxPONG && frame[4] != muxUDPDG) {
+			logf(logWarn, "mux control queue full, dropping frame")
 		}
-		logf(logWarn, "mux control queue full, killing trunk")
-		t.kill()
+		return false
 	}
 }
 
@@ -2293,7 +2306,7 @@ func createTrunk() (*muxTrunk, error) {
 		conn: c, br: br, ks: h.ks,
 		streams:    map[uint32]*muxStream{},
 		nextID:     binary.BigEndian.Uint32(idb[:]) | 1,
-		control:    make(chan []byte, 128),
+		control:    make(chan []byte, controlQueueCap),
 		wake:       make(chan struct{}, 1),
 		winPending: map[uint32]uint64{},
 		dgSinks:    map[dgSink]bool{},
@@ -2305,11 +2318,22 @@ func createTrunk() (*muxTrunk, error) {
 	go t.writerLoop()
 	go t.readLoop()
 	go t.keepaliveLoop()
+	// FS proof immediately after the reply: the server kills a mux
+	// trunk with no FS record within 5s of the hello, and a trunk
+	// created for ASSOCIATE may otherwise sit idle past that.
+	var pingData [8]byte
+	binary.BigEndian.PutUint64(pingData[:], uint64(time.Now().UnixNano()))
+	t.sendControl(muxFrame(0, muxPING, 0, pingData[:]))
 	return t, nil
 }
 
 var poolMu sync.Mutex
 var pool []*muxTrunk
+
+// poolCreating counts trunk creations in flight. A slot is reserved
+// under poolMu before the handshake starts, so concurrent cold opens
+// cannot each create a trunk past the configured cap.
+var poolCreating int
 
 var (
 	errTrunkFull = errors.New("mux stream cap reached")
@@ -2323,8 +2347,24 @@ func getTrunk() (*muxTrunk, error) {
 // getTrunkExcluding picks the least-loaded live trunk not in exclude,
 // lazily creating a new one when all live trunks are busy (or forceNew
 // is set) and the pool is below the configured cap. poolMu is never
-// held across the handshake.
+// held across the handshake; a creation slot is reserved under it
+// first, and callers that find every slot taken by in-flight creations
+// wait briefly and re-evaluate instead of overshooting the cap.
 func getTrunkExcluding(exclude map[*muxTrunk]bool, forceNew bool) (*muxTrunk, error) {
+	waitDeadline := time.Now().Add(statusTimeout)
+	for {
+		t, err, wait := getTrunkOnce(exclude, forceNew)
+		if !wait {
+			return t, err
+		}
+		if time.Now().After(waitDeadline) {
+			return nil, errTrunkFull
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func getTrunkOnce(exclude map[*muxTrunk]bool, forceNew bool) (*muxTrunk, error, bool) {
 	poolMu.Lock()
 	live := pool[:0]
 	for _, t := range pool {
@@ -2352,34 +2392,45 @@ func getTrunkExcluding(exclude map[*muxTrunk]bool, forceNew bool) (*muxTrunk, er
 	if considered == 0 {
 		allBusy = true
 	}
-	wantNew := forceNew || best == nil || (allBusy && len(pool) < cfg.MuxTrunks) ||
-		(best.streamCount() >= muxMaxStreams && len(pool) < cfg.MuxTrunks)
+	slots := len(pool) + poolCreating
+	wantNew := forceNew || best == nil || (allBusy && slots < cfg.MuxTrunks) ||
+		(best.streamCount() >= muxMaxStreams && slots < cfg.MuxTrunks)
 	if !wantNew {
 		poolMu.Unlock()
 		if best.streamCount() >= muxMaxStreams {
-			return nil, errTrunkFull
+			return nil, errTrunkFull, false
 		}
-		return best, nil
+		return best, nil, false
 	}
-	if len(pool) >= cfg.MuxTrunks {
+	if slots >= cfg.MuxTrunks {
+		creating := poolCreating
 		poolMu.Unlock()
 		if best != nil && best.streamCount() < muxMaxStreams {
-			return best, nil
+			return best, nil, false
 		}
-		return nil, errTrunkFull
+		if creating > 0 {
+			// Every slot is an in-flight creation; wait for one to
+			// land (or fail) rather than exceeding the cap.
+			return nil, nil, true
+		}
+		return nil, errTrunkFull, false
 	}
+	poolCreating++
 	poolMu.Unlock()
 	t, err := createTrunk()
+	poolMu.Lock()
+	poolCreating--
+	if err == nil {
+		pool = append(pool, t)
+	}
+	poolMu.Unlock()
 	if err != nil {
 		if best != nil && !best.dead.Load() && best.streamCount() < muxMaxStreams {
-			return best, nil
+			return best, nil, false
 		}
-		return nil, err
+		return nil, err, false
 	}
-	poolMu.Lock()
-	pool = append(pool, t)
-	poolMu.Unlock()
-	return t, nil
+	return t, nil, false
 }
 
 func (t *muxTrunk) openStream(target []byte, wait bool) (*muxStream, error) {
@@ -2412,7 +2463,12 @@ func (t *muxTrunk) openStream(target []byte, wait bool) (*muxStream, error) {
 	t.streams[id] = s
 	t.order = append(t.order, id)
 	t.mu.Unlock()
-	t.sendControl(muxFrame(id, muxSYN, 0, target))
+	if !t.sendControl(muxFrame(id, muxSYN, 0, target)) {
+		// SYN could not be queued: fail only this open (the caller
+		// retries on another trunk), never the whole trunk.
+		t.killStream(s, false)
+		return nil, errTrunkFull
+	}
 	if t.dead.Load() {
 		t.killStream(s, false)
 		return nil, errTrunkDead
@@ -3580,6 +3636,31 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	return out
 }
 
+// parseRetry validates a RETRY datagram exactly as the server sends
+// it: 576 bytes, sid match, type 2, zero seq, plausible expiry, zero
+// padding. It returns the expiry||cookie bytes to append to the hello.
+func parseRetry(dg, sid []byte) ([]byte, bool) {
+	if len(dg) != 576 || !bytes.Equal(dg[:16], sid) || dg[16] != udpRetry {
+		return nil, false
+	}
+	for _, b := range dg[17:25] {
+		if b != 0 {
+			return nil, false
+		}
+	}
+	for _, b := range dg[61:] {
+		if b != 0 {
+			return nil, false
+		}
+	}
+	expiry := int64(binary.BigEndian.Uint32(dg[25:29]))
+	now := time.Now().Unix()
+	if expiry < now || expiry > now+120 {
+		return nil, false
+	}
+	return append([]byte(nil), dg[25:61]...), true
+}
+
 // establishUDP runs hello/RETRY/reply, sends bounded early data when given,
 // then waits for STATUS in both modes.
 func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
@@ -3626,6 +3707,9 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 	hello := buildHelloDatagram(h, sid, mode, target, nil)
 	deadline := time.Now().Add(statusTimeout)
 	var cookie []byte
+	cookieTries := 0   // cookie-hello writes since the cookie was accepted
+	retryAccepted := 0 // total RETRY cookies accepted this handshake
+	var lastHelloWrite time.Time
 	earlySent := false
 	earlyAccepted := false
 	// Datagrams that arrive before the reply (STATUS, early DATA)
@@ -3637,9 +3721,26 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 			_ = conn.Close()
 			return nil, errors.New("udp handshake timeout (UDP blocked?)")
 		}
+		// Pace hello writes: a flood of bogus RETRY datagrams must not
+		// turn into a flood of 576-byte hellos.
+		if wait := 100*time.Millisecond - time.Since(lastHelloWrite); wait > 0 && !lastHelloWrite.IsZero() {
+			time.Sleep(wait)
+		}
 		if _, err := conn.Write(hello); err != nil {
 			_ = conn.Close()
 			return nil, err
+		}
+		lastHelloWrite = time.Now()
+		if cookie != nil {
+			cookieTries++
+			if cookieTries > 8 {
+				// The cookie hello is getting no reply (bogus cookie,
+				// or the server dropped it): fall back to the seq-0
+				// hello and allow a fresh RETRY to be accepted.
+				cookie = nil
+				cookieTries = 0
+				hello = buildHelloDatagram(h, sid, mode, target, nil)
+			}
 		}
 		if !earlySent && len(earlyData) > 0 && mode == modeUDPStream {
 			earlySent = true
@@ -3683,14 +3784,17 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 			return nil, err
 		}
 		dg := buf[:n]
-		// RETRY: sid || type=2 || seq0 || expiry u32 || cookie32 || pad
-		if len(dg) >= 16+1+8+4+32 && bytes.Equal(dg[:16], sid) && dg[16] == udpRetry {
-			expiry := binary.BigEndian.Uint32(dg[25:29])
-			if int64(expiry) < time.Now().Unix() {
-				continue
+		// RETRY: sid || type=2 || seq0 || expiry u32 || cookie32 || pad.
+		// Exact format only, never overwrite a cookie already in use,
+		// and bound how many cookies one handshake will accept: a
+		// spoofed RETRY must not kill or amplify the handshake.
+		if c, ok := parseRetry(dg, sid); ok {
+			if cookie == nil && retryAccepted < 4 {
+				cookie = c
+				cookieTries = 0
+				retryAccepted++
+				hello = buildHelloDatagram(h, sid, mode, target, cookie)
 			}
-			cookie = append([]byte(nil), dg[25:25+4+32]...)
-			hello = buildHelloDatagram(h, sid, mode, target, cookie)
 			continue
 		}
 		if len(dg) < 17 || !bytes.Equal(dg[:16], sid) {
@@ -3721,9 +3825,8 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	u.flipped = true
-	if until := time.Now().Add(2 * time.Second); until.After(u.earlyUntil) {
-		u.earlyUntil = until
-	}
+	// Early acceptance stays bounded by hello+3s (earlyUntil set at
+	// construction); a slow reply does not extend it.
 	u.lastRecv = time.Now()
 	// Re-seal unacked early packets under FS keys; sender retransmits
 	// them. First-sent age is kept for the retry budget.
@@ -3942,11 +4045,25 @@ func (a *dgAssoc) run() {
 			continue
 		}
 		a.mu.Lock()
-		a.clientAddr = src
 		send, note := a.send, a.noteDest
+		pinned := a.clientAddr
 		a.mu.Unlock()
 		if send == nil {
 			continue
+		}
+		// Pin the full IP:port of the first forwarded datagram.
+		// Datagrams from any other source (including the same IP on
+		// another port) are ignored, so replies cannot be hijacked
+		// by overwriting the return address.
+		if pinned != nil && (pinned.Port != src.Port || !pinned.IP.Equal(src.IP)) {
+			continue
+		}
+		if pinned == nil {
+			a.mu.Lock()
+			if a.clientAddr == nil {
+				a.clientAddr = src
+			}
+			a.mu.Unlock()
 		}
 		// Per-association pacing at the UDP ceiling, all carriers.
 		if a.outBucket != nil && !a.outBucket.allow(len(payload)) {

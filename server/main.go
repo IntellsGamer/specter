@@ -369,12 +369,13 @@ type bucket struct {
 }
 
 type bucketMap struct {
-	mu       sync.Mutex
-	m        map[string]*bucket
-	overflow *bucket
-	burst    float64
-	refill   float64
-	cap      int
+	mu        sync.Mutex
+	m         map[string]*bucket
+	overflow  *bucket
+	burst     float64
+	refill    float64
+	cap       int
+	lastSweep time.Time
 }
 
 func newBucketMap(burst, refill float64, cap int) *bucketMap {
@@ -388,8 +389,11 @@ func (bm *bucketMap) allow(key string) bool {
 	b, ok := bm.m[key]
 	if !ok {
 		if len(bm.m) >= bm.cap {
-			// Overflow keys share one bucket. Existing buckets are never
-			// evicted, so key flooding cannot reset a victim's bucket.
+			bm.evictFull(now)
+		}
+		if len(bm.m) >= bm.cap {
+			// Overflow keys share one bucket until a sweep frees a
+			// slot, so key flooding cannot reset a victim's bucket.
 			if bm.overflow == nil {
 				bm.overflow = &bucket{tokens: bm.burst, last: now}
 			}
@@ -409,6 +413,32 @@ func (bm *bucketMap) allow(key string) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// evictFull frees slots held by buckets that have refilled to full.
+// A full bucket is indistinguishable from a fresh one, so evicting it
+// resets nothing; a bucket still below full is never evicted, so key
+// flooding cannot reset a victim's allowance. The scan is bounded and
+// rate-limited so a flood of new keys cannot turn it into a hot loop.
+// Caller holds bm.mu.
+func (bm *bucketMap) evictFull(now time.Time) {
+	if now.Sub(bm.lastSweep) < 50*time.Millisecond {
+		return
+	}
+	bm.lastSweep = now
+	scanned := 0
+	for key, b := range bm.m {
+		if len(bm.m) < bm.cap {
+			return
+		}
+		scanned++
+		if scanned > 1024 {
+			return
+		}
+		if b.tokens+now.Sub(b.last).Seconds()*bm.refill >= bm.burst {
+			delete(bm.m, key)
+		}
+	}
 }
 
 var handshakeBuckets = newBucketMap(240, 80, 10000)
@@ -502,6 +532,9 @@ func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 	if _, seen := nc.m[k]; seen {
 		return false
 	}
+	if len(nc.order) > 2*len(nc.m)+1024 {
+		nc.compactLocked()
+	}
 	if len(nc.m) >= 262144 {
 		statInc("nonce_cache_full")
 		return false
@@ -512,12 +545,35 @@ func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 	return true
 }
 
+// compactLocked drops order entries whose map record is gone (rolled
+// back) or superseded by a re-record, keeping order proportional to
+// the live map. Caller holds nc.mu.
+func (nc *nonceCacheT) compactLocked() {
+	kept := nc.order[:0]
+	for _, e := range nc.order {
+		if exp, ok := nc.m[e.key]; ok && exp.Equal(e.exp) {
+			kept = append(kept, e)
+		}
+	}
+	// Clear the tail so dropped entries do not pin the backing array.
+	for i := len(kept); i < len(nc.order); i++ {
+		nc.order[i] = nonceEntry{}
+	}
+	nc.order = kept
+}
+
 // unrecord rolls back a checkAndRecord from a session that was then
-// rejected. The stale order entry is harmless: expiry only deletes a map
-// entry whose expiry has passed, so a later re-record survives it.
+// rejected. The stale order entry is harmless for expiry (only a map
+// entry whose expiry has passed is deleted, so a later re-record
+// survives it), but replay-and-abort cycles would grow order without
+// bound inside the cache window, so it is compacted once stale
+// entries dominate.
 func (nc *nonceCacheT) unrecord(nonce, identity []byte) {
 	nc.mu.Lock()
 	delete(nc.m, nonceKey(nonce, identity))
+	if len(nc.order) > 2*len(nc.m)+1024 {
+		nc.compactLocked()
+	}
 	nc.mu.Unlock()
 }
 
@@ -1473,6 +1529,14 @@ func newNATTable(clientIP netip.Addr, maxPayload int, send func([]byte, []byte) 
 	}
 }
 
+// setClientIP moves dial-rate and dial-admission charging to a new
+// client address (peer migration).
+func (nt *natTable) setClientIP(ip netip.Addr) {
+	nt.mu.Lock()
+	nt.clientIP = ip
+	nt.mu.Unlock()
+}
+
 func (nt *natTable) handle(data []byte) {
 	host, port, consumed, ok := parseAddr(data)
 	if !ok || port < 1 || port > 65535 {
@@ -1558,12 +1622,15 @@ func (nt *natTable) writeDest(d *natDest) {
 }
 
 func (nt *natTable) createDest(key string, d *natDest, host string, port int) {
-	if !checkDialRate(nt.clientIP) {
+	nt.mu.Lock()
+	clientIP := nt.clientIP
+	nt.mu.Unlock()
+	if !checkDialRate(clientIP) {
 		statInc("dial_rate_limited")
 		nt.removeDest(key, d)
 		return
 	}
-	release, ok := dialAcquire(nt.clientIP)
+	release, ok := dialAcquire(clientIP)
 	if !ok {
 		nt.removeDest(key, d)
 		return
@@ -1959,10 +2026,15 @@ func (q *outQueue) drain() {
 	q.signalSpace()
 }
 
+type controlFrame struct {
+	frame     []byte
+	droppable bool
+}
+
 type muxWriter struct {
 	trunk         *muxTrunk
 	mu            sync.Mutex
-	control       [][]byte
+	control       []controlFrame
 	winPending    map[uint32]uint32
 	queues        map[uint32]*outQueue
 	order         []uint32
@@ -1988,26 +2060,59 @@ func (w *muxWriter) signal() {
 	}
 }
 
-// enqueueControl: droppable frames (PING/PONG) may be dropped when full;
-// anything else overflowing means the peer is not reading: kill the trunk.
+const (
+	controlQueueCap     = 128
+	controlDroppableCap = 64
+)
+
+// enqueueControl: droppable frames (PING/PONG, NAT datagrams) are capped
+// at half the queue and evicted oldest-first to make room, so they can
+// never block essential control (RST/SYNFAIL). Essential frames
+// overflowing a queue with nothing droppable left means the peer is
+// not reading: kill the trunk.
 func (w *muxWriter) enqueueControl(frame []byte, droppable bool) bool {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
 		return false
 	}
-	if len(w.control) >= 128 {
-		w.mu.Unlock()
-		if droppable {
+	if droppable {
+		n := 0
+		for _, cf := range w.control {
+			if cf.droppable {
+				n++
+			}
+		}
+		if n >= controlDroppableCap || len(w.control) >= controlQueueCap {
+			w.mu.Unlock()
+			statInc("mux_control_droppable_drop")
 			return false
 		}
-		statInc("mux_control_overflow")
-		// Async: callers may hold stream/trunk cleanup locks that
-		// kill() needs to re-enter.
-		go w.trunk.kill()
-		return false
+	} else {
+		for len(w.control) >= controlQueueCap {
+			idx := -1
+			for i, cf := range w.control {
+				if cf.droppable {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				break
+			}
+			w.control = append(w.control[:idx], w.control[idx+1:]...)
+			statInc("mux_control_droppable_evict")
+		}
+		if len(w.control) >= controlQueueCap {
+			w.mu.Unlock()
+			statInc("mux_control_overflow")
+			// Async: callers may hold stream/trunk cleanup locks that
+			// kill() needs to re-enter.
+			go w.trunk.kill()
+			return false
+		}
 	}
-	w.control = append(w.control, frame)
+	w.control = append(w.control, controlFrame{frame: frame, droppable: droppable})
 	w.mu.Unlock()
 	w.signal()
 	return true
@@ -2107,17 +2212,17 @@ func (w *muxWriter) gather() []outItem {
 		defer w.mu.Unlock()
 		used := 0
 		n := 0
-		for _, f := range w.control {
-			wl := frameWireLen(f)
+		for _, cf := range w.control {
+			wl := frameWireLen(cf.frame)
 			if total+wl > writerBatchCap || (n > 0 && used+wl > share) {
 				break
 			}
-			frames = append(frames, outItem{frame: f})
+			frames = append(frames, outItem{frame: cf.frame})
 			total += wl
 			used += wl
 			n++
 		}
-		w.control = append([][]byte{}, w.control[n:]...)
+		w.control = append([]controlFrame{}, w.control[n:]...)
 	}
 	takeWins := func(share int) {
 		w.mu.Lock()
@@ -4201,27 +4306,31 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 	if !ok {
 		return
 	}
-	// Activity and amplification credit count authenticated bytes only.
-	// FS proof is deferred until ACK fields in this datagram have been
+	// Activity and amplification credit count accepted bytes only:
+	// authenticated, length-valid, and not a replay. Crediting before
+	// dedup would let a replayed datagram inflate the amplification
+	// allowance and refresh session liveness indefinitely. FS proof
+	// is deferred until ACK fields in this datagram have been
 	// processed, so the FS resend does not duplicate covered packets.
 	fsDatagram := !early
+	credit := func() {
+		s.lastSeen = time.Now()
+		s.lastActivity.Store(time.Now().UnixNano())
+		s.bytesRecv.Add(int64(len(pkt)))
+	}
 	if early {
 		// Early acceptance is DATA-only, only when the hello was
 		// accepted for early delivery, within byte/datagram/time
 		// bounds. Byte accounting counts stream bytes, excluding the
-		// 24-byte acknowledgement prefix.
+		// 24-byte acknowledgement prefix, and is charged after dedup
+		// in the DATA branch so replays do not burn the budget.
 		if typ != udpDATA || !s.earlyAccept || time.Since(s.helloTime) > 3*time.Second ||
 			len(data) < 24 ||
 			s.earlyDgramsIn >= earlyMaxDgrams || s.earlyBytesIn+len(data)-24 > earlyMaxBytes {
 			statInc("udp_early_drop")
 			return
 		}
-		s.earlyDgramsIn++
-		s.earlyBytesIn += len(data) - 24
 	}
-	s.lastSeen = time.Now()
-	s.lastActivity.Store(time.Now().UnixNano())
-	s.bytesRecv.Add(int64(len(pkt)))
 
 	// Control datagrams carry (type<<56)|counter seqs and must be
 	// strictly fresh per type; replays are dropped. Payload length is
@@ -4253,6 +4362,7 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			statInc("udp_control_replay_drop")
 			return
 		}
+		credit()
 	}
 
 	switch typ {
@@ -4281,6 +4391,11 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 				s.sendACK()
 			}
 			return
+		}
+		credit()
+		if early {
+			s.earlyDgramsIn++
+			s.earlyBytesIn += len(data) - 24
 		}
 		sendTs := binary.BigEndian.Uint32(data[0:4])
 		ackNext := binary.BigEndian.Uint64(data[4:12])
@@ -4378,6 +4493,7 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 				}
 			}
 		}
+		credit()
 		s.nat.handle(append([]byte{}, data...))
 	case udpRST:
 		s.close()
@@ -4424,20 +4540,31 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			ev.addr.Port == s.candidateAddr.Port &&
 			time.Now().Before(s.candidateExpiry) &&
 			subtle.ConstantTimeCompare(data, s.candidateNonce) == 1 {
-			s.lastCtrlSeq[udpPATHRESP] = counter
-			s.peer = ev.addr
-			s.clientIP = remoteIP(ev.addr)
-			// Move the per-IP session charge to the new address.
-			if ipKey(s.countedIP) != ipKey(s.clientIP) {
+			newIP := remoteIP(ev.addr)
+			// Move the per-IP session charge to the new address, but
+			// only if the destination is below the per-IP cap:
+			// migration must not concentrate sessions past admission.
+			if ipKey(s.countedIP) != ipKey(newIP) {
 				udpMu.Lock()
+				if udpPerIP[ipKey(newIP)] >= udpPerIPCap {
+					udpMu.Unlock()
+					statInc("udp_migration_cap_drop")
+					return
+				}
 				oldKey := ipKey(s.countedIP)
 				udpPerIP[oldKey]--
 				if udpPerIP[oldKey] <= 0 {
 					delete(udpPerIP, oldKey)
 				}
-				udpPerIP[ipKey(s.clientIP)]++
+				udpPerIP[ipKey(newIP)]++
 				udpMu.Unlock()
-				s.countedIP = s.clientIP
+				s.countedIP = newIP
+			}
+			s.lastCtrlSeq[udpPATHRESP] = counter
+			s.peer = ev.addr
+			s.clientIP = newIP
+			if s.nat != nil {
+				s.nat.setClientIP(newIP)
 			}
 			s.candidateAddr = nil
 			s.candidateNonce = nil
@@ -4501,7 +4628,12 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	if len(wire) > len(ev.pkt) {
 		return
 	}
-	s.bytesRecv.Add(int64(len(ev.pkt)))
+	// Credit only the first challenge for a candidate: the triggering
+	// datagram is authenticated and fresh, but its replays must not
+	// keep inflating the amplification allowance.
+	if s.challengeTries == 1 {
+		s.bytesRecv.Add(int64(len(ev.pkt)))
+	}
 	if s.sendControl(wire, ev.addr) {
 		statInc("udp_challenge_sent")
 	}
