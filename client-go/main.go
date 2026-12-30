@@ -4179,15 +4179,15 @@ func (a *dgAssoc) run() {
 		if a.outBucket != nil && !a.outBucket.allow(len(payload)) {
 			continue
 		}
-		if note != nil {
-			note(payload[:an])
-		}
 		if err := send(append([]byte(nil), payload...)); err != nil {
-			if !errors.Is(err, errDatagramTooLarge) {
+			if !errors.Is(err, errDatagramTooLarge) && !errors.Is(err, errDatagramDropped) {
 				a.carrierDead()
 				return
 			}
 			continue
+		}
+		if note != nil {
+			note(payload[:an])
 		}
 		if pinned == nil {
 			a.mu.Lock()
@@ -4200,6 +4200,10 @@ func (a *dgAssoc) run() {
 }
 
 var errDatagramTooLarge = errors.New("datagram too large")
+
+// errDatagramDropped reports a datagram dropped by a full droppable
+// queue. It is not a carrier failure and must not pin the association.
+var errDatagramDropped = errors.New("datagram dropped")
 
 type carrierResult struct {
 	teardown func()
@@ -4337,7 +4341,9 @@ func setupCarrierKind(assoc *dgAssoc, kind string, onDead func()) (carrierResult
 			if t.dead.Load() {
 				return errors.New("trunk dead")
 			}
-			t.sendControl(muxFrame(0, muxUDPDG, 0, data))
+			if !t.sendControl(muxFrame(0, muxUDPDG, 0, data)) {
+				return errDatagramDropped
+			}
 			return nil
 		},
 		note: func(addr []byte) { t.noteDest(sink, addr) },
