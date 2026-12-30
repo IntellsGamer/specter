@@ -207,7 +207,9 @@ func TestMuxCtrlOutbound(t *testing.T) {
 		t.Fatalf("urgent accounting: pkts=%d byt=%d inflight=%d",
 			s.urgentPkts, s.urgentByt, s.inflight)
 	}
-	// ACK releases urgent accounting.
+	// ACK releases urgent accounting once the packet has actually
+	// been transmitted (sandbox UDP writes may not land).
+	s.markSent(pkt, time.Now())
 	s.onAck(2, 0, 256<<10, 0)
 	if s.urgentPkts != 0 || s.urgentByt != 0 || len(s.unacked) != 0 {
 		t.Fatalf("urgent accounting after ACK: pkts=%d byt=%d unacked=%d",

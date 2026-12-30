@@ -132,11 +132,19 @@ func TestTrunkBufTuner(t *testing.T) {
 	if tn.level != lvl {
 		t.Fatalf("idle gap shrank tuner: %d -> %d", lvl, tn.level)
 	}
-	// Blocked write grows immediately.
+	// Blocked write alone does not grow: on a slow link every
+	// bulk write blocks, and doubling builds standing queue.
+	// Growth needs a measured rate near the buffer clock rate.
 	tn2 := trunkBufTuner{write: false, level: trunkBufMin}
 	tn2.observe(nil, 100, 100*time.Millisecond, true)
+	if tn2.level != trunkBufMin {
+		t.Fatalf("blocked observe without rate grew: %d", tn2.level)
+	}
+	tn2.start = time.Now().Add(-600 * time.Millisecond)
+	tn2.bytes = 120000 // ~200KB/s at 100ms RTT, near 32KiB/100ms cap
+	tn2.observe(nil, 0, 100*time.Millisecond, true)
 	if tn2.level != 2*trunkBufMin {
-		t.Fatalf("blocked observe did not grow: %d", tn2.level)
+		t.Fatalf("blocked observe with rate did not grow: %d", tn2.level)
 	}
 	if tn2.write {
 		t.Fatal("read tuner marked write")

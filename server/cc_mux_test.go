@@ -278,10 +278,10 @@ func TestCCBackloggedSampleNotAppLimited(t *testing.T) {
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 	s := &udpSession{
 		cwnd: 2 << 20, ssthresh: 2 << 20, estRate: 109_030,
-		minRTT: time.Millisecond, nextSeq: 2, lastAckNext: 1,
+		minRTT: time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
 		inflight:    udpDataMax,
 		sendBuf:     make([]byte, 2<<20),
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, udpDataMax)}},
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, udpDataMax), sentAt: time.Now()}},
 		ackWinStart: time.Now().Add(-10 * time.Millisecond),
 	}
 	s.onAck(2, 0, 2<<20, 0)
@@ -294,9 +294,9 @@ func TestCCBackloggedSampleNotAppLimited(t *testing.T) {
 	// diluted estimate.
 	s2 := &udpSession{
 		cwnd: 16 << 10, ssthresh: 2 << 20,
-		minRTT: time.Millisecond, nextSeq: 2, lastAckNext: 1,
+		minRTT: time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
 		inflight:    18,
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 18)}},
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 18), sentAt: time.Now()}},
 		ackWinStart: time.Now().Add(-200 * time.Millisecond),
 	}
 	s2.onAck(2, 0, 2<<20, 0)
@@ -367,8 +367,8 @@ func TestCCCollapsedEstimateRecovers(t *testing.T) {
 	// Tiny first window does not seed.
 	s := &udpSession{
 		cwnd: 16 << 10, ssthresh: 2 << 20, minRTT: 150 * time.Millisecond,
-		nextSeq: 2, lastAckNext: 1, inflight: 11,
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 11)}},
+		nextSeq: 2, maxSentSeq: 1, lastAckNext: 1, inflight: 11,
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 11), sentAt: time.Now()}},
 		ackWinStart: time.Now().Add(-36 * time.Millisecond),
 	}
 	s.onAck(2, 0, 2<<20, 0)
@@ -380,9 +380,9 @@ func TestCCCollapsedEstimateRecovers(t *testing.T) {
 	// rate that produced it, not be discarded as an idle span.
 	s2 := &udpSession{
 		cwnd: 16 << 10, ssthresh: 2 << 20, estRate: 306,
-		minRTT: 150 * time.Millisecond, nextSeq: 2, lastAckNext: 1,
+		minRTT: 150 * time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
 		inflight: udpDataMax, sendBuf: make([]byte, 1<<20),
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, udpDataMax)}},
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, udpDataMax), sentAt: time.Now()}},
 		ackWinStart: time.Now().Add(-1360 * time.Millisecond),
 	}
 	s2.onAck(2, 0, 2<<20, 0)

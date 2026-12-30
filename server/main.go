@@ -504,19 +504,87 @@ var globalDials atomic.Int64
 // perTrunkQueuedCap bounds one trunk's share of the global queued
 // budget. Without it one client fills all 64MiB and unrelated
 // streams get RST on enqueue; with it the abusive trunk hits its
-// own cap first and only its streams fail.
-const perTrunkQueuedCap = 8 << 20
+// own cap first and only its streams fail. perIPQueuedCap bounds
+// the aggregate across one address's trunks the same way, so
+// opening many trunks does not multiply the share.
+const (
+	perTrunkQueuedCap = 8 << 20
+	perIPQueuedCap    = 16 << 20
+)
 
-func reserveQueued(owner *atomic.Int64, n int) bool {
-	if owner != nil && owner.Add(int64(n)) > perTrunkQueuedCap {
-		owner.Add(-int64(n))
+// queuedOwner is the accounting identity charged for queued bytes:
+// the owning trunk and its client address at queue creation.
+type queuedOwner struct {
+	trunk *atomic.Int64
+	ip    *atomic.Int64
+}
+
+var ipQueuedMu sync.Mutex
+var ipQueuedMap = map[string]*ipQueuedEntry{}
+
+type ipQueuedEntry struct {
+	bytes atomic.Int64
+	refs  int
+}
+
+// acquireIPQueued returns the shared queued counter for an address,
+// creating it on first use. Each acquire pairs with releaseIPQueued.
+func acquireIPQueued(ip netip.Addr) *atomic.Int64 {
+	if !ip.IsValid() {
+		return nil
+	}
+	key := ipKey(ip)
+	ipQueuedMu.Lock()
+	defer ipQueuedMu.Unlock()
+	e := ipQueuedMap[key]
+	if e == nil {
+		e = &ipQueuedEntry{}
+		ipQueuedMap[key] = e
+	}
+	e.refs++
+	return &e.bytes
+}
+
+func releaseIPQueued(ip netip.Addr) {
+	if !ip.IsValid() {
+		return
+	}
+	key := ipKey(ip)
+	ipQueuedMu.Lock()
+	defer ipQueuedMu.Unlock()
+	if e := ipQueuedMap[key]; e != nil {
+		e.refs--
+		if e.refs <= 0 && e.bytes.Load() <= 0 {
+			delete(ipQueuedMap, key)
+		}
+	}
+}
+
+func reserveQueued(owner *queuedOwner, n int) bool {
+	if owner != nil && owner.trunk != nil &&
+		owner.trunk.Add(int64(n)) > perTrunkQueuedCap {
+		owner.trunk.Add(-int64(n))
 		statInc("trunk_queued_cap_drop")
+		return false
+	}
+	if owner != nil && owner.ip != nil &&
+		owner.ip.Add(int64(n)) > perIPQueuedCap {
+		owner.ip.Add(-int64(n))
+		if owner.trunk != nil {
+			owner.trunk.Add(-int64(n))
+		}
+		statInc("ip_queued_cap_drop")
 		return false
 	}
 	if globalQueued.Add(int64(n)) > globalQueuedCap {
 		globalQueued.Add(-int64(n))
 		if owner != nil {
-			owner.Add(-int64(n))
+			if owner.trunk != nil {
+				owner.trunk.Add(-int64(n))
+			}
+			if owner.ip != nil {
+				owner.ip.Add(-int64(n))
+			}
 		}
 		statInc("global_queued_cap_drop")
 		return false
@@ -524,13 +592,18 @@ func reserveQueued(owner *atomic.Int64, n int) bool {
 	return true
 }
 
-func releaseQueued(owner *atomic.Int64, n int) {
+func releaseQueued(owner *queuedOwner, n int) {
 	if n <= 0 {
 		return
 	}
 	globalQueued.Add(-int64(n))
 	if owner != nil {
-		owner.Add(-int64(n))
+		if owner.trunk != nil {
+			owner.trunk.Add(-int64(n))
+		}
+		if owner.ip != nil {
+			owner.ip.Add(-int64(n))
+		}
 	}
 }
 
@@ -1559,15 +1632,18 @@ func trunkBufWant(rate float64) int {
 // trunkBufTuner adapts trunk socket buffers to measured rate in
 // either direction: slow links keep a small kernel queue so new
 // streams are not stuck behind seconds of bulk; fast links grow
-// buffers for throughput. The level is monotonic per trunk: a
-// proven-fast path does not shrink back during an idle or
-// download-only window, which would re-cap the next burst.
+// buffers for throughput. Growth is immediate on proof; shrink
+// requires four consecutive low windows, so an idle or
+// download-only window does not re-cap the next burst, but a path
+// that durably downgraded does not keep a fast link's kernel queue
+// standing ahead of interactive streams forever.
 type trunkBufTuner struct {
 	mu         sync.Mutex
 	start      time.Time
 	readBytes  int64
 	writeBytes int64
 	level      int
+	lowWindows int
 }
 
 func (b *trunkBufTuner) observe(c net.Conn, n int, write bool) {
@@ -1594,7 +1670,17 @@ func (b *trunkBufTuner) observe(c net.Conn, n int, write bool) {
 	b.readBytes = 0
 	b.writeBytes = 0
 	want := trunkBufWant(rate)
-	if want <= b.level {
+	if want > b.level {
+		b.lowWindows = 0
+	} else if want < b.level {
+		b.lowWindows++
+		if b.lowWindows < 4 {
+			b.mu.Unlock()
+			return
+		}
+		b.lowWindows = 0
+	} else {
+		b.lowWindows = 0
 		b.mu.Unlock()
 		return
 	}
@@ -1938,7 +2024,7 @@ type inboundQueue struct {
 	fin    bool
 	closed bool
 	cap    int
-	owner  *atomic.Int64 // per-trunk queued accounting
+	owner  *queuedOwner // trunk+IP queued accounting
 }
 
 func newInboundQueue(capBytes int) *inboundQueue {
@@ -2098,7 +2184,7 @@ type outQueue struct {
 	bytes  int
 	space  chan struct{}
 	closed bool
-	owner  *atomic.Int64 // per-trunk queued accounting
+	owner  *queuedOwner // trunk+IP queued accounting
 }
 
 func newOutQueue() *outQueue {
@@ -2404,8 +2490,12 @@ func (w *muxWriter) gather() []outItem {
 			// A first frame larger than the batch cap (small
 			// rate-sized UDP batch, large datagram frame) must
 			// still go out alone; breaking here wedges the
-			// control lane behind it forever.
-			if (total+wl > batchCap && len(frames) > 0) || (n > 0 && used+wl > share) {
+			// control lane behind it forever. Any frame that
+			// fits the batch at all respects the share, so
+			// sustained small control cannot take the batch.
+			oversize := len(frames) == 0 && wl > batchCap
+			if (total+wl > batchCap && len(frames) > 0) ||
+				(used+wl > share && !oversize) {
 				break
 			}
 			frames = append(frames, outItem{frame: cf.frame})
@@ -2431,7 +2521,7 @@ func (w *muxWriter) gather() []outItem {
 			binary.BigEndian.PutUint32(d[:], c)
 			frame := muxEncode(sid, muxWIN, 0, d[:])
 			wl := frameWireLen(frame)
-			if total+wl > batchCap || used+wl > share {
+			if total+wl > batchCap && len(frames) > 0 || used+wl > share {
 				continue
 			}
 			frames = append(frames, outItem{frame: frame})
@@ -2440,8 +2530,21 @@ func (w *muxWriter) gather() []outItem {
 			delete(w.winPending, sid)
 		}
 	}
-	takeControl(writerControlShare)
-	takeWins(writerWinShare)
+	// Control and WIN shares scale with the batch: absolute shares
+	// (16KiB/4KiB) against a 2KiB rate-sized batch let sustained
+	// PONG/SYNFAIL/RST/WIN fill every batch ahead of DRR data.
+	// Half the batch for control, a quarter for WIN, leaves a
+	// guaranteed data share in every gather.
+	ctrlShare := writerControlShare
+	if half := batchCap / 2; ctrlShare > half {
+		ctrlShare = half
+	}
+	winShare := writerWinShare
+	if quarter := batchCap / 4; winShare > quarter {
+		winShare = quarter
+	}
+	takeControl(ctrlShare)
+	takeWins(winShare)
 	// New-stream and interactive priority: SYNACK and the first DATA
 	// frame behind it, plus frames from streams with only a small
 	// amount queued (interactive request/response), go before bulk
@@ -2473,6 +2576,7 @@ func (w *muxWriter) gather() []outItem {
 	// from its fair share, not added on top.
 	interactiveCap := batchCap / 2
 	interactiveBytes := 0
+	dataServed := false // a stream DATA frame reached this batch
 	for _, sid := range newSids {
 		w.mu.Lock()
 		q := w.queues[sid]
@@ -2486,10 +2590,19 @@ func (w *muxWriter) gather() []outItem {
 				break
 			}
 			wl := frameWireLen(head.frame)
-			if total+wl > batchCap && len(frames) > 0 {
+			if total+wl > batchCap && len(frames) > 0 && !head.synack {
 				break
 			}
-			if interactiveBytes > 0 && interactiveBytes+wl > interactiveCap && !head.synack {
+			// No first-frame exemption: an interactive frame
+			// larger than the lane cap (a 4KiB frame against a
+			// 2KiB batch) served alone every gather refills the
+			// lane ahead of DRR forever, and DRR never runs
+			// because total already exceeds the batch. Oversize
+			// interactive frames take the DRR path instead,
+			// where deficit accounting is fair against bulk.
+			// SYNACKs are tiny and exempt so stream setup is
+			// never queued behind the lane cap.
+			if interactiveBytes+wl > interactiveCap && !head.synack {
 				break
 			}
 			item, ok := q.tryPop()
@@ -2499,6 +2612,9 @@ func (w *muxWriter) gather() []outItem {
 			frames = append(frames, item)
 			total += wl
 			interactiveBytes += wl
+			if !item.synack {
+				dataServed = true
+			}
 			w.mu.Lock()
 			w.deficits[sid] -= wl
 			if item.synack {
@@ -2514,8 +2630,11 @@ func (w *muxWriter) gather() []outItem {
 	// the batch is still empty and queues are backlogged, so gather
 	// never returns empty with data waiting.
 	rounds := 0
-	for total < batchCap {
+	for total < batchCap || !dataServed {
 		rounds++
+		if rounds > 8 && dataServed {
+			break
+		}
 		w.mu.Lock()
 		order := append([]uint32{}, w.order...)
 		start := w.rr
@@ -2527,7 +2646,7 @@ func (w *muxWriter) gather() []outItem {
 			start = 0
 		}
 		progress := false
-		for i := 0; i < len(order) && total < batchCap; i++ {
+		for i := 0; i < len(order) && (total < batchCap || !dataServed); i++ {
 			idx := (start + i) % len(order)
 			sid := order[idx]
 			w.mu.Lock()
@@ -2542,7 +2661,7 @@ func (w *muxWriter) gather() []outItem {
 			if q == nil {
 				continue
 			}
-			for total < batchCap {
+			for total < batchCap || !dataServed {
 				head, ok := q.peek()
 				if !ok {
 					w.mu.Lock()
@@ -2563,7 +2682,12 @@ func (w *muxWriter) gather() []outItem {
 				if deficit <= 0 {
 					break
 				}
-				if total+wl > batchCap && len(frames) > 0 {
+				// The first stream-data frame of the batch is
+				// guaranteed room even when control/interactive
+				// bytes plus its wire length exceed the batch:
+				// a 4KiB frame against a 2KiB rate-sized batch
+				// otherwise never fits behind any control byte.
+				if total+wl > batchCap && len(frames) > 0 && dataServed {
 					break
 				}
 				item, ok := q.tryPop()
@@ -2573,6 +2697,9 @@ func (w *muxWriter) gather() []outItem {
 				frames = append(frames, item)
 				total += wl
 				progress = true
+				if !item.synack {
+					dataServed = true
+				}
 				w.mu.Lock()
 				w.deficits[sid] -= wl
 				if item.synack {
@@ -2607,9 +2734,23 @@ func (w *muxWriter) gather() []outItem {
 			break
 		}
 	}
-	// Fill any remaining batch space with leftover control/WIN frames.
-	takeWins(batchCap)
-	takeControl(batchCap)
+	// Fill remaining batch space with leftover control/WIN frames,
+	// but only while no stream data is backlogged: filling to the
+	// whole batch whenever DRR yielded nothing (deficits spent)
+	// would let sustained control take every batch in full.
+	backlogged := false
+	w.mu.Lock()
+	for _, q := range w.queues {
+		if !q.isEmpty() {
+			backlogged = true
+			break
+		}
+	}
+	w.mu.Unlock()
+	if !backlogged {
+		takeWins(batchCap)
+		takeControl(batchCap)
+	}
 	return frames
 }
 
@@ -2659,7 +2800,13 @@ func (w *muxWriter) gatherCtrl() []outItem {
 	}
 	// Essential control entries; UDPDG entries keep their queue
 	// position relative to each other and wait for a data batch.
+	// Bounded to half the batch when WINs are waiting, so sustained
+	// RST/PONG traffic cannot starve credit return in this lane.
 	w.mu.Lock()
+	ctrlCap := batchCap
+	if len(w.winPending) > 0 {
+		ctrlCap = batchCap / 2
+	}
 	kept := w.control[:0]
 	for _, cf := range w.control {
 		if len(cf.frame) >= 8 && cf.frame[4] == muxUDPDG {
@@ -2667,7 +2814,7 @@ func (w *muxWriter) gatherCtrl() []outItem {
 			continue
 		}
 		wl := frameWireLen(cf.frame)
-		if total+wl > batchCap && len(frames) > 0 {
+		if total+wl > ctrlCap && len(frames) > 0 {
 			kept = append(kept, cf)
 			continue
 		}
@@ -2897,7 +3044,8 @@ type muxTrunk struct {
 	// ahead of interactive streams on a slow link.
 	rateHint atomic.Int64
 	bufTuner trunkBufTuner
-	queued   atomic.Int64 // this trunk's share of globalQueued
+	queued   atomic.Int64  // this trunk's share of globalQueued
+	ipQueued *atomic.Int64 // shared per-address queued counter
 
 	mu          sync.Mutex
 	streams     map[uint32]*muxStream
@@ -2934,8 +3082,24 @@ func (t *muxTrunk) getClientIP() netip.Addr {
 
 func (t *muxTrunk) setClientIP(ip netip.Addr) {
 	t.clientIPMu.Lock()
+	old := t.clientIP
 	t.clientIP = ip
+	if t.ipQueued != nil && old != ip {
+		// Queues created before migration keep releasing against
+		// the old counter through their captured owner; new
+		// queues charge the new address.
+		releaseIPQueued(old)
+		t.ipQueued = acquireIPQueued(ip)
+	}
 	t.clientIPMu.Unlock()
+}
+
+// owner is the queued-accounting identity for new stream queues.
+func (t *muxTrunk) owner() *queuedOwner {
+	t.clientIPMu.RLock()
+	ip := t.ipQueued
+	t.clientIPMu.RUnlock()
+	return &queuedOwner{trunk: &t.queued, ip: ip}
 }
 
 func (t *muxTrunk) kill() { t.killInternal(false) }
@@ -3024,6 +3188,9 @@ func (t *muxTrunk) killInternal(closeSession bool) {
 		}
 		if t.nat != nil {
 			t.nat.close()
+		}
+		if t.ipQueued != nil {
+			releaseIPQueued(t.getClientIP())
 		}
 		if t.conn != nil {
 			// FS keys are retired with the TCP trunk. On UDP the
@@ -3145,13 +3312,33 @@ func (s *muxStream) maybeGrant(force bool) {
 		s.mu.Unlock()
 		return
 	}
-	// Autotune: queue drained while sender was pushing hard.
+	// Autotune: queue drained while sender was pushing hard. The
+	// window never exceeds the per-trunk queued cap: a 16MiB
+	// window against an 8MiB queued budget guarantees enqueue
+	// failure and stream RST once the sender uses the credit.
 	if s.inQ.empty() && s.receivedSince >= s.targetWin/2 &&
 		time.Since(s.lastAutotune) > 100*time.Millisecond &&
-		s.targetWin < muxMaxWindow && globalQueued.Load() < globalQueuedCap/2 {
+		s.targetWin < perTrunkQueuedCap && globalQueued.Load() < globalQueuedCap/2 {
 		growth := s.targetWin
-		if s.targetWin+growth > muxMaxWindow {
-			growth = muxMaxWindow - s.targetWin
+		if s.targetWin+growth > perTrunkQueuedCap {
+			growth = perTrunkQueuedCap - s.targetWin
+		}
+		if headroom := perTrunkQueuedCap - s.trunk.queued.Load(); growth > headroom {
+			growth = headroom
+		}
+		if growth <= 0 {
+			grant := s.grantPending
+			s.grantPending = 0
+			s.mu.Unlock()
+			for grant > 0 {
+				n := grant
+				if n > 0xffffffff {
+					n = 0xffffffff
+				}
+				s.trunk.writer.enqueueWin(s.id, uint32(n))
+				grant -= n
+			}
+			return
 		}
 		s.targetWin += growth
 		s.grantPending += growth
@@ -3324,7 +3511,7 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		dead: make(chan struct{}), targetWin: muxInitWindow,
 		lastAutotune: time.Now(),
 	}
-	s.outQ.owner = &t.queued
+	s.outQ.owner = t.owner()
 	s.touch()
 	// SYNACK heads the stream outbound queue, so DATA/FIN for this sid
 	// can never overtake it; WIN frames are held by the writer until
@@ -3352,14 +3539,23 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 	delete(t.pending, p.id)
 	t.streams[p.id] = s
 	close(p.dead)
+	// Add under trunk.mu, before any drain snapshot can observe
+	// this stream: beginDrain sets draining, then snapshots under
+	// the same mutex, so its pumpWG.Wait either sees this count
+	// or publication above already failed on draining. Adding
+	// after unlock raced Wait at counter zero (panic or early
+	// drained signal with pumps still enqueueing).
+	t.pumpWG.Add(2)
 	t.mu.Unlock()
 	tuneTCP(target)
 	if !t.writer.register(s.id, s.outQ) {
+		// Pumps never start; balance the Add.
+		t.pumpWG.Done()
+		t.pumpWG.Done()
 		t.killStream(s, false)
 		return
 	}
 	t.writer.signal()
-	t.pumpWG.Add(2)
 	go s.watchdog()
 	go s.inboundPump()
 	go s.targetPump()
@@ -3410,7 +3606,7 @@ func (t *muxTrunk) handleSYN(sid uint32, data []byte) {
 		return
 	}
 	p := &muxPending{id: sid, inQ: newInboundQueue(muxInitWindow), dead: make(chan struct{})}
-	p.inQ.owner = &t.queued
+	p.inQ.owner = t.owner()
 	t.pending[sid] = p
 	t.mu.Unlock()
 	go t.dialPending(p, host, port)
@@ -4033,6 +4229,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 			dead:         make(chan struct{}),
 			drained:      make(chan struct{}),
 		}
+		trunk.ipQueued = acquireIPQueued(clientIP)
 		trunk.writer = &muxWriter{
 			trunk: trunk, winPending: map[uint32]uint32{},
 			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
@@ -4119,7 +4316,8 @@ type udpPkt struct {
 	data      []byte // stream bytes (nil for FIN)
 	fin       bool
 	wire      []byte
-	sentAt    time.Time
+	sentAt    time.Time // zero until the packet reaches the wire
+	sendTs    uint32    // timestamp stamped in the data prefix
 	firstSent time.Time
 	retries   int
 	early     bool
@@ -4195,20 +4393,24 @@ type udpSession struct {
 	nat          *natTable
 
 	// sender state (actor-owned)
-	nextSeq   uint64
-	ctrlSeq   uint64
-	sendBuf   []byte
-	heldChunk []byte
-	heldEOF   bool
-	finQueued bool
-	finSent   bool
-	unacked   map[uint64]*udpPkt
-	inflight  int
-	cwnd      float64
-	ssthresh  float64
-	srtt      time.Duration
-	rttvar    time.Duration
-	rto       time.Duration
+	nextSeq uint64
+	// maxSentSeq is the highest seq actually transmitted. ACKs are
+	// clamped to it: clamping to nextSeq (the allocation counter)
+	// let an ACK delete queued packets that never reached the wire.
+	maxSentSeq uint64
+	ctrlSeq    uint64
+	sendBuf    []byte
+	heldChunk  []byte
+	heldEOF    bool
+	finQueued  bool
+	finSent    bool
+	unacked    map[uint64]*udpPkt
+	inflight   int
+	cwnd       float64
+	ssthresh   float64
+	srtt       time.Duration
+	rttvar     time.Duration
+	rto        time.Duration
 	// Delay-based congestion control state (SPECTER_UDP_CC=delay).
 	minRTT        time.Duration
 	minRTTAt      time.Time
@@ -4380,14 +4582,23 @@ func (s *udpSession) ackFields() (ackNext, sack uint64, rwnd uint32) {
 	return ackNext, sack, rwnd
 }
 
-func (s *udpSession) dataPrefix() []byte {
+func (s *udpSession) dataPrefix() ([]byte, uint32) {
 	ackNext, sack, rwnd := s.ackFields()
 	p := make([]byte, 24)
-	binary.BigEndian.PutUint32(p[0:4], uint32(time.Now().UnixMilli()))
+	sendTs := uint32(time.Now().UnixMilli())
+	binary.BigEndian.PutUint32(p[0:4], sendTs)
 	binary.BigEndian.PutUint64(p[4:12], ackNext)
 	binary.BigEndian.PutUint64(p[12:20], sack)
 	binary.BigEndian.PutUint32(p[20:24], rwnd)
-	return p
+	return p, sendTs
+}
+
+// markSent records a packet's first wire transmission.
+func (s *udpSession) markSent(pkt *udpPkt, now time.Time) {
+	pkt.sentAt = now
+	if pkt.seq > s.maxSentSeq {
+		s.maxSentSeq = pkt.seq
+	}
 }
 
 // nextCtrlSeq returns the wire seq for a control datagram: (type<<56)|counter.
@@ -5007,8 +5218,14 @@ func ccEstRateUpdate(cur, sample float64, peakAge time.Duration) float64 {
 }
 
 func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
-	if ackNext > s.nextSeq {
-		ackNext = s.nextSeq
+	// Never ack unsent data: ackNext clamps to one past the highest
+	// seq actually transmitted, and packets still queued behind an
+	// amplification/global drop (sentAt zero) are not ackable by
+	// cumulative ACK or SACK. Otherwise a peer ACK could delete a
+	// never-sent SYNACK/WIN packet and hang the stream with no
+	// retransmit ever due.
+	if maxAck := s.maxSentSeq + 1; ackNext > maxAck {
+		ackNext = maxAck
 	}
 	if ackNext < s.lastAckNext {
 		return // stale ACK must not move rwnd or sender state
@@ -5018,21 +5235,26 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	}
 	s.peerRwnd = rwnd
 	now := time.Now()
-	// Karn's rule: an RTT sample is usable only when the packet it
-	// acknowledges was never retransmitted.
-	karnOK := false
-	if ackNext > s.lastAckNext && ackNext >= 1 {
-		if pkt, ok := s.unacked[ackNext-1]; ok && pkt.retries == 0 {
-			karnOK = true
-		}
-	}
 	ackedBytes := 0
+	ackedRetransmitted := false
+	var echoPkt *udpPkt
 	for seq, pkt := range s.unacked {
+		if pkt.sentAt.IsZero() || seq > s.maxSentSeq {
+			continue
+		}
 		acked := seq < ackNext
 		if !acked && seq > ackNext && seq <= ackNext+64 {
 			acked = sack&(1<<(seq-ackNext-1)) != 0
 		}
 		if acked {
+			if pkt.retries > 0 {
+				ackedRetransmitted = true
+			}
+			if echoTs != 0 && pkt.sendTs == echoTs && pkt.retries == 0 {
+				if echoPkt == nil || pkt.sentAt.After(echoPkt.sentAt) {
+					echoPkt = pkt
+				}
+			}
 			ackedBytes += len(pkt.data)
 			if pkt.urgent {
 				s.urgentPkts--
@@ -5048,14 +5270,15 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	if ackNext > s.lastAckNext {
 		s.lastAckNext = ackNext
 		s.dupAcks = 0
-		if echoTs != 0 && karnOK {
-			rttMs := int32(uint32(now.UnixMilli()) - echoTs)
-			if rttMs >= 0 && rttMs < 30000 {
-				sample := time.Duration(rttMs) * time.Millisecond
+		// The echo must tie to a packet actually sent and acked by
+		// this ACK, and the sample is that packet's local age. A
+		// free-floating echoTs let the peer fabricate near-zero or
+		// inflated RTTs and steer minRTT, pacing, and delay cuts.
+		// Karn's rule: no sample when any acked packet was
+		// retransmitted, since the echo may belong to the original.
+		if echoPkt != nil && !ackedRetransmitted {
+			if sample := now.Sub(echoPkt.sentAt); sample > 0 && sample < 10*time.Second {
 				if sample < time.Millisecond {
-					// ms timestamp granularity: a 0 sample is
-					// sub-ms, not zero delay; feeding 0 decays
-					// srtt toward a fiction.
 					sample = time.Millisecond
 				}
 				if cfg.udpCCDelay && !s.lastRTTAt.IsZero() &&
@@ -5210,6 +5433,18 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 						if ceiling := cfg.udpMbps * 1e6 / 8; sample > ceiling {
 							sample = ceiling
 						}
+						// ACK-compression sanity, as on the
+						// client: a bunched ACK burst measures
+						// the burst, not the bottleneck. Growth
+						// is at most 2x per window, and the seed
+						// is capped so one compressed first
+						// window cannot pace at the ceiling.
+						if s.estRate > 0 && sample > 2*s.estRate {
+							sample = 2 * s.estRate
+						}
+						if s.estRate == 0 && sample > 8<<20 {
+							sample = 8 << 20
+						}
 						s.lastSample = sample
 						s.lastSampleAt = now
 						if nv := ccEstRateUpdate(s.estRate, sample, now.Sub(s.estPeakAt)); nv != s.estRate {
@@ -5266,7 +5501,7 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 			}
 		}
 		if (s.dupAcks >= 3 || later >= 3) && hole >= 1 {
-			if pkt, ok := s.unacked[hole]; ok &&
+			if pkt, ok := s.unacked[hole]; ok && !pkt.sentAt.IsZero() &&
 				!(s.fastRetxSeq == hole && now.Sub(s.fastRetxAt) < s.rto) {
 				if s.retransmit(pkt) {
 					s.fastRetxSeq = hole
@@ -5389,9 +5624,19 @@ func (s *udpSession) pacerTake(n int) bool {
 // pacerTakeUrgent deducts n wire bytes unconditionally, letting the
 // bucket go into bounded debt. Retransmits use it so loss recovery is
 // never starved by a collapsed rate estimate; the debt is repaid from
-// future refills before new data flows.
+// future refills before new data flows. The floor scales with the
+// pacing rate: a fixed -256KiB floor at 50KB/s starves new data for
+// five seconds while the bucket refills, so debt beyond ~250ms of
+// rate is forgiven instead.
 func (s *udpSession) pacerTakeUrgent(n int) {
-	s.pacerTakeUrgentFloor(n, -(256 << 10))
+	floor := s.pacerRate() * 0.25
+	if floor < 8<<10 {
+		floor = 8 << 10
+	}
+	if floor > 64<<10 {
+		floor = 64 << 10
+	}
+	s.pacerTakeUrgentFloor(n, -floor)
 }
 
 // pacerTakeUrgentFloor is pacerTakeUrgent with a caller-chosen debt
@@ -5435,7 +5680,7 @@ func (s *udpSession) retransmit(pkt *udpPkt) bool {
 		udpGlobalBucket.refund(len(pkt.wire))
 		return false
 	}
-	pkt.sentAt = time.Now()
+	s.markSent(pkt, time.Now())
 	pkt.retries++
 	statInc("udp_retransmit")
 	return true
@@ -5481,8 +5726,29 @@ func (s *udpSession) pacerRate() float64 {
 	return ceiling
 }
 
+// ageCCOnIdle discounts congestion state after a long idle gap,
+// before the first fresh ACK can correct it. Without this a trunk
+// resuming after a route change bursts at the stale estimate's
+// pacing and inflight cap into what may now be a slow link.
+func (s *udpSession) ageCCOnIdle(now time.Time) {
+	if !cfg.udpCCDelay || s.estRate <= 0 || s.lastRTTAt.IsZero() ||
+		now.Sub(s.lastRTTAt) <= ccMinRTTWindow {
+		return
+	}
+	s.minRTTAt = now.Add(-ccMinRTTWindow - time.Second)
+	s.estPeakAt = now.Add(-ccEstRateWindow - time.Second)
+	if s.estRate > 1<<20 {
+		s.estRate = 1 << 20
+	}
+	s.ackWinBytes = 0
+	s.ackWinStart = now
+	// Mark the aging done; the next RTT sample re-baselines.
+	s.lastRTTAt = now
+}
+
 func (s *udpSession) trySend() {
 	now := time.Now()
+	s.ageCCOnIdle(now)
 	for len(s.sendBuf) > 0 || (s.finQueued && !s.finSent) {
 		if s.nextSeq >= seqCeiling {
 			s.close()
@@ -5550,7 +5816,8 @@ func (s *udpSession) trySend() {
 		}
 		data := append([]byte{}, s.sendBuf[:chunkLen]...)
 		s.sendBuf = s.sendBuf[chunkLen:]
-		ptData := append(s.dataPrefix(), data...)
+		prefix, sendTs := s.dataPrefix()
+		ptData := append(prefix, data...)
 		seq := s.nextSeq
 		s.nextSeq++
 		keys := &s.sk.s2c
@@ -5565,11 +5832,15 @@ func (s *udpSession) trySend() {
 			s.finSent = true
 		}
 		wire := s.sealDatagram(keys, typ, seq, ptData)
-		s.unacked[seq] = &udpPkt{seq: seq, data: data, fin: fin, wire: wire, sentAt: now, firstSent: now, early: early}
+		pkt := &udpPkt{seq: seq, data: data, fin: fin, wire: wire, sendTs: sendTs, firstSent: now, early: early}
+		s.unacked[seq] = pkt
 		s.inflight += chunkLen
-		if !s.sendRaw(wire, s.peer) {
+		if s.sendRaw(wire, s.peer) {
+			s.markSent(pkt, now)
+		} else {
 			// Packet stays unacked for retransmit, which charges
-			// again; refund this attempt's buckets.
+			// again; refund this attempt's buckets. sentAt stays
+			// zero so no ACK can claim it before it is sent.
 			udpGlobalBucket.refund(wireLen)
 			s.pacerTokens += float64(wireLen)
 		}
@@ -5581,15 +5852,34 @@ const (
 	urgentMaxByt  = 64 << 10
 )
 
+// muxCtrlDroppable reports whether every frame in a packed control
+// payload is WIN or PONG: credit is re-granted by later WINs and a
+// PONG is a keepalive reply, so both may be shed under pressure
+// instead of closing the session. SYNACK/SYNFAIL/RST/PING are
+// essential state and are never shed.
+func muxCtrlDroppable(payload []byte) bool {
+	frames, rest, ok := splitMuxFrames(payload)
+	if !ok || len(rest) > 0 || len(frames) == 0 {
+		return false
+	}
+	for _, f := range frames {
+		if f[4] != muxWIN && f[4] != muxPONG {
+			return false
+		}
+	}
+	return true
+}
+
 // queueMuxCtrl sends one writer batch of length-prefixed mux
 // control frames as udpMuxCtrl packets: whole frames packed into
 // datagrams of at most udpDataMax payload bytes, in the reliable
 // sequence space, exempt from pacing and the inflight window with
-// bounded debt. Unacked urgent volume is bounded; exceeding it
-// means the peer is not acknowledging control traffic, and the
-// session is closed rather than queueing without bound. Before FS
-// proof the frames ride the byte stream instead, so early
-// SYNACK/SYNFAIL keep the early-DATA path: udpMuxCtrl is FS-only.
+// bounded debt. Unacked urgent volume is bounded; WIN/PONG frames
+// are shed at the bound, and only essential control overflow (the
+// peer is not acknowledging stream state) closes the session.
+// Before FS proof the frames ride the byte stream instead, so
+// early SYNACK/SYNFAIL keep the early-DATA path: udpMuxCtrl is
+// FS-only.
 func (s *udpSession) queueMuxCtrl(chunk []byte) {
 	if s.finSent {
 		// The peer's cumulative ACK stops at the FIN; a control
@@ -5615,6 +5905,11 @@ func (s *udpSession) queueMuxCtrl(chunk []byte) {
 			return true
 		}
 		if s.urgentPkts >= urgentMaxPkts || s.urgentByt+len(payload) > urgentMaxByt {
+			if muxCtrlDroppable(payload) {
+				statInc("udp_mux_ctrl_urgent_shed")
+				payload = nil
+				return true
+			}
 			statInc("udp_mux_ctrl_urgent_overflow")
 			s.close()
 			return false
@@ -5625,9 +5920,10 @@ func (s *udpSession) queueMuxCtrl(chunk []byte) {
 		}
 		seq := s.nextSeq
 		s.nextSeq++
-		ptData := append(s.dataPrefix(), payload...)
+		prefix, sendTs := s.dataPrefix()
+		ptData := append(prefix, payload...)
 		wire := s.sealDatagram(&s.sk.s2c, udpMuxCtrl, seq, ptData)
-		pkt := &udpPkt{seq: seq, data: payload, wire: wire, firstSent: now, urgent: true}
+		pkt := &udpPkt{seq: seq, data: payload, wire: wire, sendTs: sendTs, firstSent: now, urgent: true}
 		s.unacked[seq] = pkt
 		s.inflight += len(payload)
 		s.urgentPkts++
@@ -5648,7 +5944,7 @@ func (s *udpSession) queueMuxCtrl(chunk []byte) {
 			udpGlobalBucket.refund(len(wire))
 			return true
 		}
-		pkt.sentAt = now
+		s.markSent(pkt, now)
 		return true
 	}
 	for _, frame := range frames {
@@ -5663,6 +5959,15 @@ func (s *udpSession) queueMuxCtrl(chunk []byte) {
 			// splitting it would break the whole-frame rule.
 			statInc("udp_mux_ctrl_bad_chunk")
 			return
+		}
+		if (frame[4] == muxWIN || frame[4] == muxPONG) &&
+			(s.urgentPkts >= urgentMaxPkts ||
+				s.urgentByt+len(payload)+encLen > urgentMaxByt) {
+			// Shed droppable credit/keepalive frames at the
+			// urgent bound so essential frames in the same
+			// batch still queue.
+			statInc("udp_mux_ctrl_urgent_shed")
+			continue
 		}
 		if len(payload)+encLen > udpDataMax {
 			if !flush() {
@@ -5699,7 +6004,9 @@ func (s *udpSession) proveFS() {
 	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
 	for _, seq := range seqs {
 		pkt := s.unacked[seq]
-		ptData := append(s.dataPrefix(), pkt.data...)
+		prefix, sendTs := s.dataPrefix()
+		pkt.sendTs = sendTs
+		ptData := append(prefix, pkt.data...)
 		typ := byte(udpDATA)
 		if pkt.fin {
 			typ = udpFIN
@@ -5712,7 +6019,7 @@ func (s *udpSession) proveFS() {
 			if !udpGlobalBucket.tryTake(len(pkt.wire)) {
 				s.pacerTokens += float64(len(pkt.wire))
 			} else if s.sendRaw(pkt.wire, s.peer) {
-				pkt.sentAt = time.Now()
+				s.markSent(pkt, time.Now())
 				pkt.retries++
 			} else {
 				udpGlobalBucket.refund(len(pkt.wire))
@@ -5872,6 +6179,26 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			statInc("udp_bad_datagram")
 			return
 		}
+		// Control sequenced after the session FIN (arrived or
+		// parked) must not act: a SYN there would dial after the
+		// peer half-closed and its SYNACK could never be acked.
+		afterFIN := s.recvFIN && seq > s.recvFINSeq
+		if !afterFIN {
+			for finSeq := range s.pendingFIN {
+				if seq > finSeq {
+					afterFIN = true
+					break
+				}
+			}
+		}
+		if afterFIN {
+			if fsDatagram {
+				s.proveFS()
+			}
+			statInc("udp_mux_ctrl_after_fin_drop")
+			s.sendACK()
+			return
+		}
 		frames, ok := parseMuxCtrlFrames(data[24:], true)
 		if !ok {
 			// A DATA/FIN/UDPDG frame, a server-only frame type,
@@ -5959,6 +6286,14 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 				s.dupAckLast = time.Now()
 				s.sendACK()
 			}
+			return
+		}
+		if early && seq > s.expect+256 {
+			// Early bytes far ahead of the hole would park and
+			// burn the early budget, starving the in-order early
+			// data behind them. Drop without credit or charge;
+			// the sender resends under FS keys.
+			statInc("udp_early_drop")
 			return
 		}
 		credit()
@@ -6241,9 +6576,17 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	}
 }
 
-// retransmitBudget bounds one tick's retransmit burst.
-func retransmitBudget(cwnd float64) int {
+// retransmitBudget bounds one tick's retransmit burst. With a rate
+// estimate the budget is ~20ms of rate (two ticks' worth at the
+// 10ms tick), so recovery cannot dump multiples of line rate into
+// the bottleneck queue; without one it falls back to cwnd/2.
+func retransmitBudget(cwnd, estRate float64) int {
 	b := int(cwnd) / 2
+	if estRate > 0 {
+		if rb := int(estRate * 0.02); rb < b {
+			b = rb
+		}
+	}
 	if b < 16<<10 {
 		b = 16 << 10
 	}
@@ -6304,7 +6647,7 @@ func (s *udpSession) tick() {
 		// once dumps up to the whole unacked window (urgent pacer
 		// debt included) into the bottleneck queue in one instant.
 		// The rest stay due for the next 10ms tick.
-		burstBudget := retransmitBudget(s.cwnd)
+		burstBudget := retransmitBudget(s.cwnd, s.estRate)
 		burstBytes := 0
 		for _, seq := range seqs {
 			pkt := s.unacked[seq]
@@ -6747,6 +7090,7 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 				return s.fsProvenAtom.Load() || s.earlyAccept
 			},
 		}
+		trunk.ipQueued = acquireIPQueued(clientIP)
 		trunk.writer = &muxWriter{
 			trunk: trunk, winPending: map[uint32]uint32{},
 			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),

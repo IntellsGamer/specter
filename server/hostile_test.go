@@ -96,13 +96,15 @@ func TestDelayCutDeliveryProof(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+	echo := uint32(time.Now().Add(-68 * time.Millisecond).UnixMilli())
 	mk := func(proven bool) *udpSession {
 		s := &udpSession{
 			cwnd: 1 << 20, ssthresh: 2 << 20, estRate: 7_300_000,
 			minRTT: time.Millisecond, minRTTAt: time.Now(), srtt: 68 * time.Millisecond,
-			rttvar: 10 * time.Millisecond, nextSeq: 2, lastAckNext: 1,
+			rttvar: 10 * time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
 			inflight: 500_000,
-			unacked:  map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200)}},
+			unacked: map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200),
+				sendTs: echo, sentAt: time.Now().Add(-68 * time.Millisecond)}},
 		}
 		if proven {
 			s.lastSample = s.estRate
@@ -110,7 +112,6 @@ func TestDelayCutDeliveryProof(t *testing.T) {
 		}
 		return s
 	}
-	echo := uint32(time.Now().Add(-68 * time.Millisecond).UnixMilli())
 	s := mk(true)
 	s.onAck(2, 0, 2<<20, echo)
 	if s.estRate != 7_300_000 {
@@ -209,9 +210,9 @@ func TestEstPeakNotRefreshedByDecay(t *testing.T) {
 	s := &udpSession{
 		cwnd: 1 << 20, ssthresh: 2 << 20, estRate: 1_000_000,
 		estPeakAt: peakAt, minRTT: 10 * time.Millisecond,
-		nextSeq: 2, lastAckNext: 1, inflight: 1200,
+		nextSeq: 2, maxSentSeq: 1, lastAckNext: 1, inflight: 1200,
 		sendBuf:     make([]byte, 1<<20),
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200)}},
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200), sentAt: time.Now()}},
 		ackWinStart: time.Now().Add(-50 * time.Millisecond),
 	}
 	s.onAck(2, 0, 2<<20, 0)
@@ -231,8 +232,8 @@ func TestSsthreshTrapRegrow(t *testing.T) {
 	s := &udpSession{
 		cwnd: 16 << 10, ssthresh: 16 << 10, estRate: 10_000_000,
 		minRTT: 10 * time.Millisecond, srtt: 10 * time.Millisecond,
-		nextSeq: 2, lastAckNext: 1, inflight: 1200,
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200)}},
+		nextSeq: 2, maxSentSeq: 1, lastAckNext: 1, inflight: 1200,
+		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200), sentAt: time.Now()}},
 		ackWinStart: time.Now(),
 	}
 	s.onAck(2, 0, 2<<20, 0)
@@ -241,11 +242,19 @@ func TestSsthreshTrapRegrow(t *testing.T) {
 	}
 }
 
-// M4: retransmit burst budget bounds.
+// M4: retransmit burst budget bounds, rate-scaled when estimated.
 func TestRetransmitBudget(t *testing.T) {
-	if retransmitBudget(0) != 16<<10 || retransmitBudget(1<<20) != 256<<10 ||
-		retransmitBudget(128<<10) != 64<<10 {
+	if retransmitBudget(0, 0) != 16<<10 || retransmitBudget(1<<20, 0) != 256<<10 ||
+		retransmitBudget(128<<10, 0) != 64<<10 {
 		t.Fatal("retransmit budget bounds wrong")
+	}
+	// 50KB/s estimate: budget floors at 16KiB, not cwnd/2.
+	if got := retransmitBudget(1<<20, 50_000); got != 16<<10 {
+		t.Fatalf("slow-link retransmit budget=%d", got)
+	}
+	// 10MB/s estimate: ~20ms of rate.
+	if got := retransmitBudget(1<<20, 10_000_000); got != 200_000 {
+		t.Fatalf("fast-link retransmit budget=%d", got)
 	}
 }
 
@@ -319,15 +328,28 @@ func TestInteractiveLaneBound(t *testing.T) {
 func TestPerTrunkQueuedFairness(t *testing.T) {
 	var a, b atomic.Int64
 	a.Store(perTrunkQueuedCap)
-	if reserveQueued(&a, 1024) {
+	oa := &queuedOwner{trunk: &a}
+	ob := &queuedOwner{trunk: &b}
+	if reserveQueued(oa, 1024) {
 		t.Fatal("trunk over its queued cap reserved more")
 	}
-	if !reserveQueued(&b, 1024) {
+	if !reserveQueued(ob, 1024) {
 		t.Fatal("unrelated trunk blocked by abusive trunk")
 	}
-	releaseQueued(&b, 1024)
+	releaseQueued(ob, 1024)
 	if b.Load() != 0 {
 		t.Fatal("queued accounting leak")
+	}
+	// Per-IP aggregate: many trunks, one address, one cap.
+	var ipCount atomic.Int64
+	ipCount.Store(perIPQueuedCap)
+	var c atomic.Int64
+	oc := &queuedOwner{trunk: &c, ip: &ipCount}
+	if reserveQueued(oc, 1024) {
+		t.Fatal("address over its queued cap reserved more")
+	}
+	if c.Load() != 0 {
+		t.Fatal("IP-cap failure left trunk charge")
 	}
 }
 
