@@ -36,7 +36,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-const version = "4.0.1"
+const version = "4.0.2"
 
 const (
 	wireVer       = 0x05

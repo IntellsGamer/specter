@@ -35,7 +35,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-const version = "4.0.1"
+const version = "4.0.2"
 
 const (
 	wireVer       = 0x05
@@ -138,16 +138,18 @@ const (
 	logDebug
 )
 
-var logLevel = logWarn
+// Clients default to info so the console shows access logs; the
+// server default stays warn.
+var logLevel = logInfo
 
 func initLog() {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("SPECTER_LOG"))) {
-	case "", "warn":
+	case "", "info":
+		logLevel = logInfo
+	case "warn":
 		logLevel = logWarn
 	case "error":
 		logLevel = logError
-	case "info":
-		logLevel = logInfo
 	case "debug":
 		logLevel = logDebug
 	default:
@@ -733,15 +735,15 @@ func parseAddr(b []byte) (atyp byte, host string, port int, n int, err error) {
 	return atyp, host, port, n, nil
 }
 
-func redactedTarget(addr []byte) string {
-	atyp, host, port, _, err := parseAddr(addr)
+// formatTarget renders the full target for the client console access
+// log. Redaction is a server-side concern; the client console belongs
+// to the user running it.
+func formatTarget(addr []byte) string {
+	_, host, port, _, err := parseAddr(addr)
 	if err != nil {
-		return "atyp=? port=?"
+		return "?"
 	}
-	if logLevel >= logDebug {
-		return fmt.Sprintf("%s:%d", host, port)
-	}
-	return fmt.Sprintf("atyp=%d port=%d", atyp, port)
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 func closeWrite(c net.Conn) {
@@ -4439,7 +4441,7 @@ func handleAssociate(app net.Conn) {
 }
 
 func handleConnect(app net.Conn, target []byte) {
-	logf(logInfo, "connect %s", redactedTarget(target))
+	logf(logInfo, "connect %s", formatTarget(target))
 	if cfg.EarlyReply {
 		socksReply(app, 0, nil)
 		type res struct {
@@ -4468,7 +4470,7 @@ func handleConnect(app net.Conn, target []byte) {
 			select {
 			case r := <-ch:
 				if r.err != nil {
-					logf(logWarn, "connect %s failed: %v", redactedTarget(target), r.err)
+					logf(logWarn, "connect %s failed: %v", formatTarget(target), r.err)
 					return
 				}
 				st = r.st
@@ -4498,7 +4500,7 @@ func handleConnect(app net.Conn, target []byte) {
 	}
 	st, err := establishStream(target, nil)
 	if err != nil {
-		logf(logWarn, "connect %s failed: %v", redactedTarget(target), err)
+		logf(logWarn, "connect %s failed: %v", formatTarget(target), err)
 		socksReply(app, statusCode(err), nil)
 		return
 	}

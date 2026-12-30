@@ -1,6 +1,6 @@
 # Specter wire protocol specification
 
-Version 4.0.1. Wire version byte `0x05`.
+Version 4.0.2. Wire version byte `0x05`.
 
 This document specifies the wire format and protocol rules for
 implementations of Specter 4.x. All multi-byte integers are big-endian

@@ -8,7 +8,7 @@ will block Specter too. Point any SOCKS-capable app (v2ray, browsers, curl) at t
 local client and it rides to the server inside Specter's framing. The
 full wire protocol is specified in [docs/SPEC.md](docs/SPEC.md).
 
-**Version 4.0.1 (wire break was 4.0.0).** The wire version is `0x05` only.
+**Version 4.0.2 (wire break was 4.0.0).** The wire version is `0x05` only.
 Servers silently reject `0x03`/`0x04` hellos and clients never fall back to
 an older mode: the mode is chosen by client configuration and authenticated
 in the handshake, never negotiated down by the network. **Both ends must
@@ -411,18 +411,17 @@ v2ray outbound example:
 ## Observability
 
 The server and both clients log to stderr.
-`SPECTER_LOG=error|warn|info|debug` (default `warn`). Nothing secret
+`SPECTER_LOG=error|warn|info|debug` (clients default `info` so the
+console shows access logs; server defaults `warn`). Nothing secret
 (no keys, no PSKs) is ever logged.
 
-- `warn` (default): configuration warnings (world-readable PSK file,
-  private blocking off), failed connects with the target redacted
-  (address type and port only), carrier failures. Repeated noise is
-  rate-limited with a suppressed count.
+- `warn`: configuration warnings (world-readable PSK file,
+  private blocking off), failed connects, carrier failures. Repeated
+  noise is rate-limited with a suppressed count.
 - `info`: startup line, periodic counters summary, and a client
-  access log with the target redacted (address type and port only).
+  access log with the full target.
 - `debug`: the same plus internal detail. The server never logs
-  target hostnames; the Go client logs only the redacted form, the
-  Python client logs the full target at `debug`.
+  target hostnames; clients log the full target in their own console.
 
 ## Why it looks the way it does
 

@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 
-VERSION = "4.0.1"
+VERSION = "4.0.2"
 WIRE_VER = 0x05
 DEFAULT_PORT = 43117
 
@@ -75,7 +75,7 @@ DG_DEST_MAX = 64
 DG_DEST_TTL = 120.0
 
 LOG_LEVELS = {"error": 0, "warn": 1, "info": 2, "debug": 3}
-_log_level = LOG_LEVELS.get(os.environ.get("SPECTER_LOG", "warn").strip().lower(), 1)
+_log_level = LOG_LEVELS.get(os.environ.get("SPECTER_LOG", "info").strip().lower(), 2)
 
 
 _log_lock = threading.Lock()
@@ -320,7 +320,7 @@ def load_config(argv):
             or not 1 <= c.udp_mbps <= 10000:
         _fatal("udp_mbps must be 1..10000 (true Mbit/s ceiling).")
 
-    lvl = env.get("SPECTER_LOG", "warn").strip().lower()
+    lvl = env.get("SPECTER_LOG", "info").strip().lower()
     if lvl not in LOG_LEVELS:
         _fatal("SPECTER_LOG must be error|warn|info|debug.")
     _log_level = LOG_LEVELS[lvl]
@@ -2047,16 +2047,15 @@ def parse_addr_bytes(data, off=0):
 
 
 def describe_target(atyp, addr, port):
+    # Full target in the client console; redaction is server-side only.
     p = struct.unpack(">H", port)[0]
-    if _log_level >= LOG_LEVELS["debug"]:
-        if atyp == 3:
-            host = addr[1:].decode("utf-8", "replace")
-        elif atyp in (1, 4):
-            host = str(ipaddress.ip_address(addr))
-        else:
-            host = "?"
-        return "%s:%d" % (host, p)
-    return "atyp=%d port=%d" % (atyp, p)  # redacted below debug
+    if atyp == 3:
+        host = addr[1:].decode("utf-8", "replace")
+    elif atyp in (1, 4):
+        host = str(ipaddress.ip_address(addr))
+    else:
+        host = "?"
+    return "%s:%d" % (host, p)
 
 
 class AppWriter:
