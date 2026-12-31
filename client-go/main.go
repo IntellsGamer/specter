@@ -482,7 +482,12 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		return false, err
 	}
 	tmpName := tmp.Name()
-	tmpInfo, _ := tmp.Stat()
+	tmpInfo, err := tmp.Stat()
+	if err != nil {
+		deleteCreatedFile(tmp)
+		_ = tmp.Close()
+		return false, err
+	}
 	defer removeTempFile(tmpName, tmpInfo)
 	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
@@ -862,7 +867,12 @@ func ticketKey(transport, mode byte) string {
 		"/" + hex.EncodeToString(fp[:8])
 }
 func ticketFile() string {
-	return filepath.Join(filepath.Dir(cfgPath), ".specter-tickets.json")
+	// Split and join without cleaning: a ".." after a
+	// link in the config path resolves against the link
+	// target during traversal, and a cleaned path would
+	// place the cache beside a different directory.
+	return lexicalJoin(lexicalParentDir(cfgPath),
+		".specter-tickets.json")
 }
 
 func loadTicket(transport, mode byte) []byte {
@@ -1091,8 +1101,9 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 		if !ok {
 			return false
 		}
-		release, ok := acquireFileLock(filepath.Join(
-			filepath.Dir(target), ".specter-tickets.lock"))
+		release, ok := acquireFileLock(lexicalJoin(
+			lexicalParentDir(target),
+			".specter-tickets.lock"))
 		if !ok {
 			return false
 		}
@@ -1151,12 +1162,17 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	// ACL and restricted afterwards could already have
 	// been opened by a directory grantee, and that handle
 	// would keep its access to the ticket bytes.
-	tmp, err := createTicketTemp(filepath.Dir(target))
+	tmp, err := createTicketTemp(lexicalParentDir(target))
 	if err != nil {
 		return false
 	}
 	tmpName := tmp.Name()
-	tmpInfo, _ := tmp.Stat()
+	tmpInfo, err := tmp.Stat()
+	if err != nil {
+		deleteCreatedFile(tmp)
+		_ = tmp.Close()
+		return false
+	}
 	defer removeTempFile(tmpName, tmpInfo)
 	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()

@@ -813,6 +813,25 @@ class ConfigMigrationTest(unittest.TestCase):
         self.assertTrue(broad(
             descriptor([ace(0, 0x40, other)]), me,
             client._ACE_ANCESTOR))
+        # Write access on a link retargets it, so it is
+        # broad for the link kind even though the same
+        # grant on an ancestor directory is not; read
+        # access on a link reaches nothing.
+        self.assertFalse(broad(
+            descriptor([ace(0, 0x2, everyone)]), me,
+            client._ACE_ANCESTOR))
+        for mask in (0x2, 0x4, 0x10, 0x100, 0x40000000,
+                     0x10000):
+            self.assertTrue(broad(
+                descriptor([ace(0, mask, other)]), me,
+                client._ACE_LINK))
+        self.assertFalse(broad(
+            descriptor([ace(0, 0x1, everyone)]), me,
+            client._ACE_LINK))
+        # The owner SID is read within descriptor bounds.
+        self.assertEqual(
+            client._sd_owner_sid(descriptor([])), me)
+        self.assertIsNone(client._sd_owner_sid(b"\x01\x00"))
         # Inherit-only entries do not apply to the object.
         self.assertFalse(broad(
             descriptor([ace(0, 0x10000000, everyone,
@@ -986,6 +1005,95 @@ class ConfigMigrationTest(unittest.TestCase):
             with self.assertRaises(OSError, msg=path):
                 client._parse_windows_path(path)
 
+    def test_win_long_path_form_over_260(self):
+        # A validated absolute path approaching the legacy
+        # length limit is opened in long-path form; short,
+        # relative and already-long forms are unchanged.
+        deep = "C:\\" + "\\".join(["d" * 40] * 8) \
+            + "\\config.json"
+        self.assertGreater(len(deep), 260)
+        self.assertEqual(client._win_long_path_form(deep),
+                         "\\\\?\\" + deep)
+        unc = "\\\\server\\share\\" + "\\".join(
+            ["d" * 40] * 8) + "\\config.json"
+        self.assertGreater(len(unc), 260)
+        self.assertEqual(
+            client._win_long_path_form(unc),
+            "\\\\?\\UNC\\server\\share\\"
+            + unc.split("\\", 4)[4])
+        self.assertEqual(
+            client._win_long_path_form(r"C:\dir\config.json"),
+            r"C:\dir\config.json")
+        self.assertEqual(
+            client._win_long_path_form("\\\\?\\" + deep),
+            "\\\\?\\" + deep)
+        relative = "\\".join(["d" * 40] * 8)
+        self.assertEqual(
+            client._win_long_path_form(relative), relative)
+
+    def test_win_dir_traversal_checks_final_directory(self):
+        # The directory entries will be created in is the
+        # result handle, not the last held directory,
+        # unless the walk ended on the root itself; both
+        # forms are judged under the parent rules.
+        checked = []
+
+        def verdict(handle, kind, sid):
+            checked.append((handle, kind))
+            return handle == "final"
+
+        res = {"handle": "final", "handle_in_dirs": False,
+               "dirs": ["root", "containing"],
+               "dir_kinds": [client._ACE_ANCESTOR,
+                             client._ACE_PARENT],
+               "retained": []}
+        with mock.patch.object(
+                client, "_win_current_sid",
+                return_value="S-1-5-21-1-2-3-1001"), \
+                mock.patch.object(
+                    client,
+                    "_win_handle_broadly_accessible",
+                    side_effect=verdict):
+            self.assertTrue(
+                client._win_dir_traversal_broadly_accessible(
+                    res))
+        self.assertEqual(checked,
+                         [("final", client._ACE_PARENT)])
+        checked.clear()
+        res = {"handle": "root", "handle_in_dirs": True,
+               "dirs": ["root"],
+               "dir_kinds": [client._ACE_ANCESTOR],
+               "retained": []}
+
+        def verdict_root(handle, kind, sid):
+            checked.append((handle, kind))
+            return False
+
+        with mock.patch.object(
+                client, "_win_current_sid",
+                return_value="S-1-5-21-1-2-3-1001"), \
+                mock.patch.object(
+                    client,
+                    "_win_handle_broadly_accessible",
+                    side_effect=verdict_root):
+            self.assertFalse(
+                client._win_dir_traversal_broadly_accessible(
+                    res))
+        self.assertEqual(checked,
+                         [("root", client._ACE_PARENT)])
+
+    def test_win_create_file_parameter_bounds(self):
+        # Access parameters outside the 32-bit fields the
+        # call carries are refused before any native call.
+        for kwargs in ({"access": -1},
+                       {"access": 1 << 32},
+                       {"access": True},
+                       {"access": 0, "share": -1},
+                       {"access": 0, "security": 0}):
+            with self.assertRaises(OSError):
+                client._win_create_file(
+                    r"C:\dir\config.json", **kwargs)
+
     def test_traversal_retains_link_parents(self):
         # Every directory and link the walk passes through
         # stays in the result with its access kind, so the
@@ -1018,7 +1126,7 @@ class ConfigMigrationTest(unittest.TestCase):
         self.assertEqual(retained[r"C:\broad"],
                          client._ACE_PARENT)
         self.assertEqual(retained[r"C:\broad\link"],
-                         client._ACE_ANCESTOR)
+                         client._ACE_LINK)
         self.assertEqual(retained["root:C:\\"],
                          client._ACE_ANCESTOR)
 
@@ -1203,6 +1311,129 @@ class ConfigMigrationTest(unittest.TestCase):
             self.assertTrue(
                 client._config_broadly_accessible(path))
 
+    @unittest.skipIf(os.name == "nt", "statfs types are Unix")
+    def test_unmapped_fs_acl_fails_closed(self):
+        # NFS and CIFS/SMB ACL grants are not bounded by
+        # mode bits or the POSIX ACL xattr, so a private
+        # mode on such a filesystem is broad, a statfs
+        # failure is broad, and a present but unparsed
+        # NFSv4 ACL is broad.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.chmod(path, 0o600)
+            self.assertFalse(
+                client._config_broadly_accessible(path))
+            for fs_type in (0x6969, 0xFF534D42,
+                            0xFE534D42, 0x517B):
+                with mock.patch.object(
+                        client, "_unix_fs_type",
+                        return_value=fs_type):
+                    self.assertTrue(
+                        client._config_broadly_accessible(
+                            path))
+            with mock.patch.object(
+                    client, "_unix_fs_type",
+                    side_effect=OSError("statfs failed")):
+                self.assertTrue(
+                    client._config_broadly_accessible(path))
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                def getxattr(_fd, name):
+                    if name == "system.nfs4_acl":
+                        return b"\x00" * 16
+                    raise OSError(61, "no data")
+
+                with mock.patch.object(
+                        client, "_unix_fs_type",
+                        return_value=0x1021994), \
+                        mock.patch.object(
+                            os, "getxattr",
+                            side_effect=getxattr):
+                    self.assertTrue(
+                        client._unix_acl_broad(fd, False))
+            finally:
+                os.close(fd)
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_execute_only_ancestor_traversal(self):
+        # An execute-only ancestor is traversed without
+        # reading it: 0711 grants no replacement and the
+        # config loads under strict mode, while 0733
+        # grants group/other write and is broad. The
+        # read-open failure is simulated so the test does
+        # not depend on the test runner's privileges.
+        if not hasattr(os, "O_PATH") \
+                and not hasattr(os, "O_SEARCH"):
+            self.skipTest("no search-only directory open")
+        real_open = os.open
+
+        def make_config(base, mode):
+            directory = os.path.join(base, "xonly")
+            os.makedirs(directory)
+            path = os.path.join(directory, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"server": "203.0.113.10",
+                     "port": 43117, "transport": "tcp",
+                     "mux": "off", "mux_trunks": 4,
+                     "early_reply": False,
+                     "socks_listen": "127.0.0.1:10867",
+                     "socks_user": "", "socks_pass": "",
+                     "allow_insecure_bind": False,
+                     "server_ip": "",
+                     "idle_timeout_sec": 180,
+                     "udp_mbps": 400, "udp_cc": "delay",
+                     "psk": "ab" * 32}, f)
+            os.chmod(path, 0o600)
+            os.chmod(directory, mode)
+            return path
+
+        def guarded_open(name, flags, mode=0o777,
+                         dir_fd=None):
+            search_only = flags & (
+                getattr(os, "O_PATH", 0)
+                | getattr(os, "O_SEARCH", 0))
+            if name == "xonly" and not search_only:
+                raise PermissionError(
+                    13, "permission denied", name)
+            if dir_fd is None:
+                return real_open(name, flags, mode)
+            return real_open(name, flags, mode,
+                             dir_fd=dir_fd)
+
+        for mode, broad in ((0o711, False), (0o733, True),
+                            (0o111, False), (0o333, True)):
+            with tempfile.TemporaryDirectory() as base:
+                os.chmod(base, 0o700)
+                path = make_config(base, mode)
+                try:
+                    with mock.patch.object(
+                            os, "open",
+                            side_effect=guarded_open):
+                        self.assertEqual(
+                            client._config_broadly_accessible(
+                                path), broad)
+                        with self._clean_env():
+                            with mock.patch.dict(
+                                    os.environ, {
+                                        "SPECTER_STRICT_CONFIG":
+                                        "1"}):
+                                if broad:
+                                    with self.assertRaises(
+                                            SystemExit):
+                                        client.load_config(
+                                            [path])
+                                else:
+                                    cfg = client.load_config(
+                                        [path])
+                                    self.assertEqual(
+                                        cfg.port, 43117)
+                finally:
+                    os.chmod(os.path.dirname(path), 0o700)
+
     def test_hostile_config_values_clean_error(self):
         base = {"server": "203.0.113.10", "psk": "ab" * 32}
         bad = [
@@ -1210,7 +1441,9 @@ class ConfigMigrationTest(unittest.TestCase):
             {"udp_mbps": 10 ** 400},
             {"udp_mbps": "1_0"}, {"udp_mbps": "nan"},
             {"udp_mbps": "inf"}, {"port": "1_0"},
-            {"port": "43117x"},
+            {"port": "43117x"}, {"port": "43117"},
+            {"port": " 43117 "}, {"port": "+43117"},
+            {"port": 43117.0},
             {"socks_user": "alice\ud800",
              "socks_pass": "secret"},
             {"socks_pass": "secret\ud800",
@@ -1221,6 +1454,9 @@ class ConfigMigrationTest(unittest.TestCase):
             {"psk": "ab " * 21 + "a"},
             {"socks_listen": "[::1]extra:1080"},
             {"socks_listen": "127.0.0.1:1_0"},
+            {"socks_listen": "127.0.0.1: 1080"},
+            {"socks_listen": "127.0.0.1:1080 "},
+            {"socks_listen": "127.0.0.1:+1080"},
             {"socks_listen": "127.0.0.1: 1080x"},
         ]
         for extra in bad:
@@ -1236,6 +1472,7 @@ class ConfigMigrationTest(unittest.TestCase):
                     self.assertEqual(f.read(), content)
         path = self._write(json.dumps(base))
         for env in ({"SPECTER_PORT": "1_0"},
+                    {"SPECTER_PORT": "+43117"},
                     {"SPECTER_UDP_MBPS": "nan"},
                     {"SPECTER_PSK": "ab " * 21 + "a"},
                     {"SPECTER_SERVER": "host name"}):
@@ -1244,6 +1481,18 @@ class ConfigMigrationTest(unittest.TestCase):
                     with mock.patch.dict(os.environ, env):
                         with self.assertRaises(SystemExit):
                             client.load_config([path])
+        # A quoted config port stays fatal under an
+        # environment override, and the file is preserved.
+        body = dict(base, port="43117")
+        content = json.dumps(body)
+        path = self._write(content)
+        with self._clean_env():
+            with mock.patch.dict(
+                    os.environ, {"SPECTER_PORT": "43117"}):
+                with self.assertRaises(SystemExit):
+                    client.load_config([path])
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
 
     def test_argv_handling(self):
         for argv in ([""], ["a.json", "b.json"], ["--bogus"],
@@ -1286,6 +1535,41 @@ class ConfigMigrationTest(unittest.TestCase):
                 path, json.loads(content))
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), content)
+
+    @unittest.skipIf(os.name == "nt", "uid ownership is Unix")
+    def test_migration_other_owner_not_rewritten(self):
+        # A config owned by another principal is left
+        # unmigrated rather than rewritten under the
+        # effective user's ownership; loading still works
+        # and only warns about the skipped update.
+        old = {"server": "203.0.113.10", "psk": "ab" * 32}
+        content = json.dumps(old)
+        path = self._write(content)
+        other_uid = os.stat(path).st_uid + 1
+        with mock.patch.object(os, "geteuid",
+                               return_value=other_uid):
+            with self.assertRaises(OSError):
+                client._migrate_config(path, dict(old))
+            with self._clean_env():
+                cfg = client.load_config([path])
+            self.assertEqual(cfg.port, 43117)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_dummy_cleanup_on_write_failure(self):
+        # A dummy that cannot be written is removed, not
+        # left behind for the user to fill in.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            with mock.patch.object(
+                    client, "_write_all",
+                    side_effect=OSError("write failed")):
+                with self.assertRaises(OSError):
+                    client._create_dummy_config(path, b"{}\n")
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(os.listdir(base), [])
 
     def test_ticket_expiry(self):
         def ticket(age):

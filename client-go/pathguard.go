@@ -180,11 +180,11 @@ const (
 	aceAccessParent
 	aceAccessAncestor
 	// aceAccessLink covers a traversed symlink or
-	// junction itself: a grant of delete or re-ACL rights
-	// on the link lets its holder replace the link even
-	// when the containing directory is narrow, while read
-	// or write grants on a link carry no access to the
-	// target.
+	// junction itself: a grant of write, delete or
+	// re-ACL rights on the link lets its holder retarget
+	// or replace the link even when the containing
+	// directory is narrow, while a read grant on a link
+	// carries no access to the target.
 	aceAccessLink
 )
 
@@ -261,11 +261,20 @@ func aceGrantsInsecureAccess(aceType, aceFlags byte,
 			0x02000000 | // MAXIMUM_ALLOWED
 			0x10000000 // GENERIC_ALL
 	case aceAccessLink:
-		bits = 0x00010000 | // DELETE
+		// Write-data and append-data grants on a reparse
+		// point allow its target to be rewritten, so
+		// they retarget the link just as delete and
+		// re-ACL grants replace it.
+		bits = 0x00000002 | // FILE_WRITE_DATA
+			0x00000004 | // FILE_APPEND_DATA
+			0x00000010 | // FILE_WRITE_EA
+			0x00000100 | // FILE_WRITE_ATTRIBUTES
+			0x00010000 | // DELETE
 			0x00040000 | // WRITE_DAC
 			0x00080000 | // WRITE_OWNER
 			0x02000000 | // MAXIMUM_ALLOWED
-			0x10000000 // GENERIC_ALL
+			0x10000000 | // GENERIC_ALL
+			0x40000000 // GENERIC_WRITE
 	default:
 		bits = 0x00000001 | // FILE_READ_DATA
 			0x00000002 | // FILE_WRITE_DATA
@@ -365,6 +374,27 @@ func windowsAttrPlan(attrs uint32) (createFlags, basicAttrs uint32,
 	}
 	return createFlags, basicAttrs,
 		attrs&winAttrSparse != 0, nil
+}
+
+// migrationOwnerError explains a migration temp creation
+// failure caused by the original file being owned by a
+// principal other than the current user, such as the
+// system account or the administrators group: a
+// replacement carrying that owner cannot be created
+// without the privilege to assign it, so the original is
+// left untouched and the failure is reported rather than
+// silently changing the owner. It returns nil when the
+// owner is the current user, so the caller reports the
+// underlying error unchanged.
+func migrationOwnerError(ownerSID, currentSID string,
+	err error) error {
+	if err == nil || ownerSID == "" ||
+		ownerSID == currentSID {
+		return nil
+	}
+	return fmt.Errorf(
+		"config is owned by %s, not the current user; "+
+			"not rewriting it (%v)", ownerSID, err)
 }
 
 // posixACLGrants reports whether a present POSIX access

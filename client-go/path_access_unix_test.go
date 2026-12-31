@@ -4,6 +4,8 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -51,5 +53,42 @@ func TestUnixDirBroadlyAccessibleSticky(t *testing.T) {
 	if me != 0 && !unixDirBroadlyAccessible(foreign,
 		false) {
 		t.Fatal("foreign-owned dir passed")
+	}
+}
+
+// A config under an execute-only directory is read and
+// judged from the held directory handle: the verdict is
+// established for the traversed inode even though the
+// directory cannot be opened for reading.
+func TestReadConfigExecuteOnlyParent(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("path-only directory handles are Linux")
+	}
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "xonly")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("{}"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	read, err := readRegularFileFull(path, 1<<20, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(read.data) != "{}" || read.broad ||
+		read.checkErr != nil {
+		t.Fatalf("execute-only parent read: %q broad %v "+
+			"checkErr %v", read.data, read.broad,
+			read.checkErr)
 	}
 }

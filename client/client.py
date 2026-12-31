@@ -2,15 +2,17 @@
 """Specter v4 client (Python): SOCKS5 -> Specter AEAD protocol.
 
 Modes: TCP single-stream, UDP reliable stream, UDP datagram relay
-(UDP ASSOCIATE). No mux; the mode byte is chosen by config only and is
+(UDP ASSOCIATE). SOCKS5 CONNECT and UDP ASSOCIATE are served; BIND
+is refused. No mux; the mode byte is chosen by config only and is
 authenticated in the handshake, never negotiated by the network.
 Config: config.json next to this file (see config.example.json), or
   python3 client.py other.json
 Env overrides: SPECTER_SERVER/PORT/PSK/TRANSPORT/MUX/SOCKS_USER/
-  SPECTER_SOCKS_PASS/SPECTER_SOCKS_LISTEN/SPECTER_UDP_MBPS/SPECTER_LOG/
-  SPECTER_STRICT_CONFIG. The config file is shared with the Go client:
-  mux "on"/"auto" mean mux there and single-stream here (with a
-  warning), mux "off" means single-stream in both.
+  SPECTER_SOCKS_PASS/SPECTER_SOCKS_LISTEN/SPECTER_UDP_MBPS/
+  SPECTER_UDP_CC/SPECTER_LOG/SPECTER_STRICT_CONFIG. The config
+  file is shared with the Go client: mux "on"/"auto" mean mux
+  there and single-stream here (with a warning), mux "off"
+  means single-stream in both.
 AEAD/X25519: uses `cryptography` if installed, else embedded pure-Python
 fallback (the pure-Python X25519 ladder is not constant-time).
 Not audited crypto.
@@ -389,6 +391,30 @@ def _parse_windows_path(path):
     return parts
 
 
+def _win_long_path_form(path):
+    """The long-path form of an absolute drive or UNC path
+    long enough to approach the legacy path length limit,
+    so opening it does not fail on length alone. Shorter
+    paths and relative forms are returned unchanged.
+    Callers pass paths whose components have already been
+    validated and normalized, so the literal component
+    semantics of the long-path form cannot reach a sibling
+    the plain form would have normalized away."""
+    if sum(2 if ord(c) > 0xFFFF else 1 for c in path) < 240:
+        return path
+    lower = path.lower()
+    if lower.startswith("\\\\?\\") \
+            or lower.startswith("\\\\.\\"):
+        return path
+    if len(path) >= 3 and path[1] == ":" \
+            and path[0].isascii() and path[0].isalpha() \
+            and path[2] == "\\":
+        return "\\\\?\\" + path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return path
+
+
 def _traverse_windows_path(path, cwd, follow_final, ops):
     """Walk path one component at a time through ops:
     open_root(root), open_component(parent, prefix, comp,
@@ -400,8 +426,9 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
     it, so a permission verdict covers link parents and
     link targets' parents as well as the final chain: a
     directory holding the final file or a traversed link
-    is a parent, any other traversed directory or link
-    itself is an ancestor. The caller closes the result."""
+    is a parent, any other traversed directory is an
+    ancestor, and a traversed link itself is a link. The
+    caller closes the result."""
     parts = _parse_windows_path(path)
     queue = list(parts["comps"])
     root, server, share = parts["root"], parts["server"], \
@@ -518,11 +545,11 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
             if res.get("reparse"):
                 # The directory holding the link can have
                 # the link replaced; the link itself can be
-                # deleted or re-ACL'd. Both stay in the
-                # verdict.
+                # retargeted, deleted or re-ACL'd. Both stay
+                # in the verdict.
                 mark_parent()
                 retained.append(
-                    [res["handle"], _ACE_ANCESTOR])
+                    [res["handle"], _ACE_LINK])
                 hops += 1
                 if hops > 40:
                     raise OSError(
@@ -611,11 +638,14 @@ def _owner_insecure(owner_sid, current_sid):
 
 # Access kinds for the strict-config check, mirroring the
 # Go client: the file itself, its parent directory (where
-# entries can be planted or replaced), and ancestors above
-# the parent (where the child directory can be replaced).
+# entries can be planted or replaced), ancestors above the
+# parent (where the child directory can be replaced), and
+# a traversed link itself (where write access can retarget
+# the link even when its parent directory is narrow).
 _ACE_FILE = "file"
 _ACE_PARENT = "parent"
 _ACE_ANCESTOR = "ancestor"
+_ACE_LINK = "link"
 
 
 def _ace_grants_insecure_access(ace_type, ace_flags, mask,
@@ -640,6 +670,17 @@ def _ace_grants_insecure_access(ace_type, ace_flags, mask,
     elif kind == _ACE_ANCESTOR:
         bits = (0x00000040 | 0x00010000 | 0x00040000
                 | 0x00080000 | 0x02000000 | 0x10000000)
+    elif kind == _ACE_LINK:
+        # Write-data and append-data grants on a symlink
+        # or junction allow its reparse target to be
+        # rewritten, so a write grant on the link itself
+        # is a retarget grant, unlike write access on an
+        # ancestor directory, which only plants entries
+        # beside the child.
+        bits = (0x00000002 | 0x00000004 | 0x00000010
+                | 0x00000100 | 0x00010000 | 0x00040000
+                | 0x00080000 | 0x02000000 | 0x10000000
+                | 0x40000000)
     else:
         bits = (0x00000001 | 0x00000002 | 0x00000004
                 | 0x00000010 | 0x00000100 | 0x00010000
@@ -739,6 +780,21 @@ def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
 
 def _dacl_broadly_readable(sd):
     return _sd_broadly_accessible(sd)
+
+
+def _sd_owner_sid(sd):
+    """The owner SID of a self-relative security
+    descriptor, or None when it has none or cannot be
+    parsed within the descriptor bounds."""
+    if len(sd) < 20:
+        return None
+    control = struct.unpack_from("<H", sd, 2)[0]
+    if not control & 0x8000:  # SE_SELF_RELATIVE
+        return None
+    owner_offset = struct.unpack_from("<I", sd, 4)[0]
+    if not owner_offset:
+        return None
+    return _sid_string(sd, owner_offset)
 
 
 # Windows file attribute bits used by the migration plan.
@@ -962,21 +1018,30 @@ def _win_current_sid():
         # TokenUser; first call reports the buffer size.
         advapi32.GetTokenInformation(
             token, 1, None, 0, ctypes.byref(size))
-        if not size.value or size.value > 65536:
+        if size.value < ctypes.sizeof(ctypes.c_void_p) + 8 \
+                or size.value > 65536:
             raise OSError("cannot read current user SID")
         buf = ctypes.create_string_buffer(size.value)
         if not advapi32.GetTokenInformation(
                 token, 1, buf, size.value, ctypes.byref(size)):
             raise _win_error()
-        if size.value > len(buf):
+        if size.value < ctypes.sizeof(ctypes.c_void_p) + 8 \
+                or size.value > len(buf):
             raise OSError("cannot read current user SID")
         # TOKEN_USER starts with the SID pointer, which
-        # must point inside the returned buffer.
+        # must point inside the returned buffer, and the
+        # whole SID it names must fit there too: the
+        # conversion call reads the sub-authority count
+        # and every sub-authority behind the pointer.
         sid_ptr = ctypes.c_void_p.from_buffer_copy(
             buf.raw[:ctypes.sizeof(ctypes.c_void_p)]).value
         base = ctypes.addressof(buf)
         if not sid_ptr or not base <= sid_ptr \
-                <= base + len(buf) - 8:
+                <= base + size.value - 8:
+            raise OSError("cannot read current user SID")
+        sid_offset = sid_ptr - base
+        if _sid_string(buf.raw, sid_offset,
+                       size.value) is None:
             raise OSError("cannot read current user SID")
         text = ctypes.c_wchar_p()
         if not advapi32.ConvertSidToStringSidW(
@@ -1049,9 +1114,19 @@ def _win_create_file(path, access, share=0x1 | 0x2 | 0x4,
     is inspected instead of connected to. security is a
     security-descriptor pointer value or None."""
     import ctypes
-    kernel32, _advapi32, _user32 = _win_dlls()
     if "\x00" in path or _has_surrogate(path):
         raise OSError("not a regular file: %s" % path)
+    for value in (access, share, disposition, flags):
+        if isinstance(value, bool) \
+                or not isinstance(value, int) \
+                or not 0 <= value <= 0xFFFFFFFF:
+            raise OSError("invalid file access parameters")
+    if security is not None and (
+            isinstance(security, bool)
+            or not isinstance(security, int)
+            or security <= 0):
+        raise OSError("invalid security descriptor")
+    kernel32, _advapi32, _user32 = _win_dlls()
     security_arg = None
     if security is not None:
         class _SecurityAttributes(ctypes.Structure):
@@ -1064,8 +1139,8 @@ def _win_create_file(path, access, share=0x1 | 0x2 | 0x4,
             descriptor=security, inherit=0)
         security_arg = ctypes.byref(attrs)
     handle = kernel32.CreateFileW(
-        path, access, share, security_arg, disposition,
-        flags, None)
+        _win_long_path_form(path), access, share,
+        security_arg, disposition, flags, None)
     if not handle or handle == ctypes.c_void_p(-1).value:
         raise _win_error()
     return handle
@@ -1356,21 +1431,40 @@ def _win_create_temp_with_security(directory, prefix,
             tmp_path = _win_join(
                 dir_res["resolved"],
                 prefix + secrets.token_hex(8) + ".tmp")
-            try:
-                # GENERIC_READ | GENERIC_WRITE, no
-                # sharing, CREATE_NEW.
-                handle = _win_create_file(
-                    tmp_path, 0x80000000 | 0x40000000,
-                    share=0, disposition=1,
-                    flags=create_flags | 0x02000000,
-                    security=sd_value)
-                return handle, tmp_path
-            except OSError as e:
-                if e.errno not in (80, 183):  # exists
+            # GENERIC_READ | GENERIC_WRITE, with DELETE
+            # where the copied DACL grants it so an
+            # unpublished temp file can be removed by
+            # handle; a DACL without it retries without,
+            # and cleanup falls back to the identity-
+            # checked path. No sharing, CREATE_NEW.
+            for access in (0x80000000 | 0x40000000 | 0x10000,
+                           0x80000000 | 0x40000000):
+                try:
+                    handle = _win_create_file(
+                        tmp_path, access,
+                        share=0, disposition=1,
+                        flags=create_flags | 0x02000000,
+                        security=sd_value)
+                    return handle, tmp_path
+                except OSError as e:
+                    if e.errno in (80, 183):  # exists
+                        break
+                    if e.errno == 5 \
+                            and access & 0x10000:
+                        continue
                     raise
         raise OSError("cannot create temp file")
     finally:
         _win_close_result(dir_res)
+
+
+def _win_handle_identity(handle):
+    """Volume and file index of an open handle, in the
+    same form as the first two fields of its fstat
+    identity, without duplicating the handle."""
+    info = _win_file_attributes(handle)
+    return (info.volume,
+            (info.index_high << 32) | info.index_low, 0, 0)
 
 
 def _win_create_migrated_temp(target, ident):
@@ -1378,9 +1472,13 @@ def _win_create_migrated_temp(target, ident):
     config file's owner, group, DACL and mandatory label
     from the moment it is created, so config bytes are
     never written under wider access than the original.
-    Returns (fd, tmp_path, basic_attrs, tmp_ident); any
-    failure raises OSError and leaves the original
-    untouched."""
+    A config owned by another principal, a system account
+    included, is not rewritten: the replacement could not
+    carry that owner, and silently changing it is worse
+    than leaving the file unmigrated for the caller to
+    warn about. Returns (fd, tmp_path, basic_attrs,
+    tmp_ident); any failure raises OSError and leaves the
+    original untouched."""
     import ctypes
     import msvcrt
     kernel32, advapi32, _user32 = _win_dlls()
@@ -1397,6 +1495,13 @@ def _win_create_migrated_temp(target, ident):
         attrs = _win_file_attributes(src_handle).attrs
         create_flags, basic_attrs, sparse = \
             _windows_attr_plan(attrs)
+        sid = _win_current_sid()
+        # OWNER only.
+        if _sd_owner_sid(_win_sd_bytes(src_handle, 0x1)) \
+                != sid:
+            raise OSError(
+                "config file owner cannot be preserved; "
+                "not rewriting")
         sd = ctypes.c_void_p()
         # OWNER | GROUP | DACL | LABEL
         rc = advapi32.GetSecurityInfo(
@@ -1413,7 +1518,6 @@ def _win_create_migrated_temp(target, ident):
             if not advapi32.SetSecurityDescriptorControl(
                     sd, 0x1000 | 0x2000, 0x1000 | 0x2000):
                 raise _win_error()
-            sid = _win_current_sid()
             src_broad = _win_handle_broadly_accessible(
                 src_handle, _ACE_FILE, sid)
             parent = res["dir_paths"][-1]
@@ -1421,7 +1525,7 @@ def _win_create_migrated_temp(target, ident):
                 parent, ".config-", sd.value, create_flags)
             tmp_ident = None
             try:
-                tmp_ident = _win_stat_handle(handle)
+                tmp_ident = _win_handle_identity(handle)
                 if sparse:
                     returned = ctypes.c_uint32()
                     # FSCTL_SET_SPARSE
@@ -1457,6 +1561,7 @@ def _win_create_migrated_temp(target, ident):
                 return fd, tmp_path, basic_attrs, tmp_ident
             except BaseException:
                 if handle is not None:
+                    _win_delete_handle(handle)
                     _win_close(handle)
                 _win_remove_temp(tmp_path, tmp_ident)
                 raise
@@ -1501,13 +1606,36 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
             _win_close(target_res["handle"])
             target_res["handle"] = None
             if not kernel32.ReplaceFileW(
-                    target_res["resolved"],
-                    tmp_res["resolved"], None, 0, None, None):
+                    _win_long_path_form(target_res["resolved"]),
+                    _win_long_path_form(tmp_res["resolved"]),
+                    None, 0, None, None):
                 raise _win_error()
         finally:
             _win_close_result(target_res)
     finally:
         _win_close_result(tmp_res)
+
+
+def _win_delete_handle(handle):
+    """Delete the file named by an open handle, clearing a
+    read-only attribute first. The handle itself is the
+    identity, so cleanup of a file whose identity could
+    not be recorded still removes exactly the file that
+    was created and nothing a swapped path names."""
+    import ctypes
+    if not handle:
+        return
+    kernel32, _advapi32, _user32 = _win_dlls()
+    try:
+        _win_set_basic_attrs(handle, _WIN_ATTR_NORMAL)
+    except OSError:
+        pass
+    # FileDispositionInfoEx: delete, POSIX semantics,
+    # ignore read-only.
+    flags = ctypes.c_uint32(0x1 | 0x2 | 0x10)
+    kernel32.SetFileInformationByHandle(
+        ctypes.c_void_p(handle), 21,
+        ctypes.byref(flags), ctypes.sizeof(flags))
 
 
 def _win_remove_temp(path, ident=None):
@@ -1516,10 +1644,8 @@ def _win_remove_temp(path, ident=None):
     created: a path swapped or replanted after publishing
     is left alone. Removal is by handle, clearing a
     read-only attribute first."""
-    import ctypes
     if not path or ident is None:
         return
-    kernel32, _advapi32, _user32 = _win_dlls()
     try:
         # DELETE plus attribute access only.
         res = _win_traverse(
@@ -1531,16 +1657,7 @@ def _win_remove_temp(path, ident=None):
             _win_verify_identity(res, path, ident)
         except OSError:
             return
-        try:
-            _win_set_basic_attrs(res["handle"], _WIN_ATTR_NORMAL)
-        except OSError:
-            pass
-        # FileDispositionInfoEx: delete, POSIX semantics,
-        # ignore read-only.
-        flags = ctypes.c_uint32(0x1 | 0x2 | 0x10)
-        kernel32.SetFileInformationByHandle(
-            ctypes.c_void_p(res["handle"]), 21,
-            ctypes.byref(flags), 4)
+        _win_delete_handle(res["handle"])
     finally:
         _win_close_result(res)
 
@@ -1572,12 +1689,21 @@ def _win_dir_traversal_broadly_accessible(res):
     """Verdict for a traversed directory that entries will
     be created in: the directory itself under the parent
     rules, everything the walk passed through under the
-    kind recorded for it."""
+    kind recorded for it. The final directory is the
+    result handle; it is also the last held directory
+    only when the walk ended on a root or a directory it
+    had already entered, so it is checked explicitly
+    whenever it is not already in that list."""
     sid = _win_current_sid()
     dirs = res["dirs"]
+    if not res.get("handle_in_dirs"):
+        if _win_handle_broadly_accessible(
+                res["handle"], _ACE_PARENT, sid):
+            return True
     for i, (dir_handle, kind) in enumerate(
             zip(dirs, res["dir_kinds"])):
-        if i == len(dirs) - 1:
+        if res.get("handle_in_dirs") \
+                and i == len(dirs) - 1:
             kind = _ACE_PARENT
         if _win_handle_broadly_accessible(
                 dir_handle, kind, sid):
@@ -1651,13 +1777,114 @@ def _posix_acl_broad(data, write_only):
     return False
 
 
+# Filesystem types whose ACLs do not map onto the POSIX
+# mask and other mode bits: a grant there can allow access
+# a private-looking mode denies, and the POSIX ACL xattr
+# does not describe it.
+_ACL_UNMAPPED_FS_TYPES = frozenset((
+    0x6969,      # NFS
+    0xFF534D42,  # CIFS
+    0xFE534D42,  # SMB2
+    0x517B,      # SMB
+))
+_statfs_funcs = None
+_statfs_unavailable = False
+
+
+def _unix_fs_type(fd=None, path=None):
+    """The Linux filesystem type of an open fd or a path,
+    from statfs, or None on a platform without the Linux
+    type values. A Linux statfs that cannot be made
+    raises OSError so the caller can fail closed. The
+    buffer is larger than any Linux struct statfs and
+    only its first word, the type, is read."""
+    global _statfs_funcs, _statfs_unavailable
+    if not sys.platform.startswith("linux"):
+        return None
+    if _statfs_unavailable:
+        raise OSError("cannot verify filesystem type")
+    if _statfs_funcs is None:
+        try:
+            import ctypes
+            libc = None
+            for library in (None, "libc.so.6"):
+                try:
+                    candidate = ctypes.CDLL(
+                        library, use_errno=True)
+                    candidate.fstatfs
+                    candidate.statfs
+                except (OSError, AttributeError):
+                    continue
+                libc = candidate
+                break
+            if libc is None:
+                raise OSError("cannot verify filesystem type")
+            fstatfs = libc.fstatfs
+            fstatfs.restype = ctypes.c_int
+            fstatfs.argtypes = [ctypes.c_int,
+                                ctypes.c_void_p]
+            statfs = libc.statfs
+            statfs.restype = ctypes.c_int
+            statfs.argtypes = [ctypes.c_char_p,
+                               ctypes.c_void_p]
+            _statfs_funcs = (ctypes, fstatfs, statfs)
+        except (ImportError, OSError, AttributeError):
+            _statfs_unavailable = True
+            raise OSError("cannot verify filesystem type")
+    ctypes, fstatfs, statfs = _statfs_funcs
+    buf = ctypes.create_string_buffer(256)
+    if fd is not None:
+        if isinstance(fd, bool) or not isinstance(fd, int) \
+                or fd < 0:
+            raise OSError("cannot verify filesystem type")
+        rc = fstatfs(fd, buf)
+    else:
+        raw = os.fsencode(path)
+        if b"\x00" in raw:
+            raise OSError("cannot verify filesystem type")
+        rc = statfs(raw, buf)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    word = ctypes.c_long.from_buffer_copy(
+        buf.raw[:ctypes.sizeof(ctypes.c_long)]).value
+    return word & 0xFFFFFFFF
+
+
+def _unix_acl_unmapped(fd=None, path=None):
+    """True when the filesystem's ACLs cannot be bounded
+    by mode bits, or its type cannot be verified on a
+    platform where the check applies."""
+    try:
+        return _unix_fs_type(fd=fd, path=path) \
+            in _ACL_UNMAPPED_FS_TYPES
+    except OSError:
+        return True
+
+
 def _unix_acl_broad(fd, write_only):
-    """ACL verdict for an open Unix fd. A filesystem with
-    no POSIX ACL xattr reports no ACL; a present but
-    unreadable or unparsable one raises OSError."""
+    """ACL verdict for an open Unix fd. A filesystem whose
+    ACLs mode bits cannot bound is broad whatever the
+    mode and POSIX ACL xattr show, and an NFSv4 ACL that
+    is present but not parsed here is broad rather than
+    cleared by a synthesized or absent POSIX ACL. A
+    filesystem with no POSIX ACL xattr reports no ACL; a
+    present but unreadable or unparsable one raises
+    OSError."""
+    if _unix_acl_unmapped(fd=fd):
+        return True
     getxattr = getattr(os, "getxattr", None)
     if getxattr is None:
         return False
+    try:
+        if getxattr(fd, "system.nfs4_acl"):
+            return True
+    except OSError:
+        # The filesystem type check above is the verdict
+        # for filesystems carrying NFSv4 ACLs; an xattr
+        # that cannot be read here does not clear or
+        # condemn a filesystem of another type.
+        pass
     try:
         data = getxattr(fd, "system.posix_acl_access")
     except OSError as e:
@@ -1669,7 +1896,7 @@ def _unix_acl_broad(fd, write_only):
     return _posix_acl_broad(data, write_only)
 
 
-def _unix_dir_broad(fd, st):
+def _unix_dir_broad(fd, st, execute_only=False, path=None):
     """True when a traversed Unix directory lets someone
     beyond its owner replace entries in it: another
     user's directory, group/other write without the
@@ -1678,13 +1905,47 @@ def _unix_dir_broad(fd, st):
     in a writable directory, parent and ancestor alike;
     a directory owned by another user is broad whatever
     the sticky bit says, since its owner can delete any
-    entry in it."""
+    entry in it. An execute-only directory cannot be
+    opened for reading, so its ACL cannot be read from
+    the held fd; it is judged by its mode bits, which
+    bound POSIX ACL grants through the mask and other
+    bits, unless it sits on a filesystem whose ACLs mode
+    bits cannot bound."""
     if _owner_insecure_unix(st):
         return True
     if st.st_mode & 0o022 \
             and not st.st_mode & statmod.S_ISVTX:
         return True
+    if execute_only:
+        return _unix_acl_unmapped(fd=fd, path=path)
     return _unix_acl_broad(fd, True)
+
+
+def _unix_open_dir(name, dir_fd=None, follow=False):
+    """Open a directory for traversal, returning (fd,
+    execute_only). A directory the caller may traverse
+    but not read is held through a search-only open, so
+    known entries under it can still be reached and
+    judged without listing it; the held fd still binds
+    the directory identity and serves as the dir_fd for
+    the next component."""
+    base = (getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0))
+    if not follow:
+        base |= getattr(os, "O_NOFOLLOW", 0)
+    kwargs = {}
+    if dir_fd is not None:
+        kwargs["dir_fd"] = dir_fd
+    try:
+        return os.open(name, os.O_RDONLY | base, **kwargs), \
+            False
+    except PermissionError:
+        for attr in ("O_PATH", "O_SEARCH", "O_EXEC"):
+            flag = getattr(os, attr, 0)
+            if flag:
+                return os.open(name, flag | base,
+                               **kwargs), True
+        raise
 
 
 def _unix_file_broad(fd, st):
@@ -1732,11 +1993,15 @@ def _unix_traverse(path, mode):
                 check_err = e
 
     def open_root():
-        fd = os.open("/", os.O_RDONLY
-                     | getattr(os, "O_DIRECTORY", 0)
-                     | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_CLOEXEC", 0))
-        evaluate(_unix_dir_broad, fd, os.fstat(fd))
+        fd, execute_only = _unix_open_dir("/")
+        try:
+            evaluate(
+                lambda held, st: _unix_dir_broad(
+                    held, st, execute_only),
+                fd, os.fstat(fd))
+        except BaseException:
+            os.close(fd)
+            raise
         return fd
 
     stack = [open_root()]
@@ -1817,13 +2082,8 @@ def _unix_traverse(path, mode):
                         "check_error": check_err}
             if not statmod.S_ISDIR(st.st_mode):
                 raise OSError("not a directory: %s" % path)
-            fd = os.open(
-                comp,
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0),
-                dir_fd=stack[-1])
+            fd, execute_only = _unix_open_dir(
+                comp, dir_fd=stack[-1])
             try:
                 opened = os.fstat(fd)
                 if (opened.st_dev, opened.st_ino) != \
@@ -1831,7 +2091,10 @@ def _unix_traverse(path, mode):
                         or not statmod.S_ISDIR(opened.st_mode):
                     raise OSError(
                         "not a directory: %s" % path)
-                evaluate(_unix_dir_broad, fd, opened)
+                evaluate(
+                    lambda held, held_st: _unix_dir_broad(
+                        held, held_st, execute_only),
+                    fd, opened)
             except BaseException:
                 os.close(fd)
                 raise
@@ -1883,15 +2146,34 @@ def _unix_traverse_fallback(path, mode):
             if up == directory:
                 break
             directory = up
+    if mode == "dir":
+        chains.add(os.path.abspath(path))
+        chains.add(os.path.realpath(path))
     for directory in chains:
         try:
-            fd = os.open(directory, os.O_RDONLY
-                         | getattr(os, "O_DIRECTORY", 0))
+            fd, execute_only = _unix_open_dir(
+                directory, follow=True)
             try:
-                if _unix_dir_broad(fd, os.fstat(fd)):
+                if _unix_dir_broad(fd, os.fstat(fd),
+                                   execute_only):
                     broad = True
             finally:
                 os.close(fd)
+        except PermissionError:
+            # No search-only open on this platform: judge
+            # the execute-only directory by its mode bits
+            # and filesystem type, by path.
+            try:
+                st = os.stat(directory)
+                if not statmod.S_ISDIR(st.st_mode):
+                    raise OSError(
+                        "not a directory: %s" % directory)
+                if _unix_dir_broad(None, st, True,
+                                   path=directory):
+                    broad = True
+            except OSError as e:
+                if check_err is None:
+                    check_err = e
         except OSError as e:
             if check_err is None:
                 check_err = e
@@ -1900,16 +2182,20 @@ def _unix_traverse_fallback(path, mode):
                 "broad": broad, "check_error": check_err}
     if mode == "parent":
         directory = os.path.dirname(os.path.abspath(path))
-        fd = os.open(directory, os.O_RDONLY
-                     | getattr(os, "O_DIRECTORY", 0))
+        fd, _execute_only = _unix_open_dir(
+            directory, follow=True)
         return {"fd": fd,
                 "name": os.path.basename(path),
                 "st": None, "broad": broad,
                 "check_error": check_err}
     if mode == "dir":
-        fd = os.open(path, os.O_RDONLY
-                     | getattr(os, "O_DIRECTORY", 0))
-        return {"fd": fd, "name": "", "st": os.fstat(fd),
+        fd, _execute_only = _unix_open_dir(path, follow=True)
+        try:
+            st = os.fstat(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return {"fd": fd, "name": "", "st": st,
                 "broad": broad, "check_error": check_err}
     fd = os.open(path, os.O_RDONLY
                  | getattr(os, "O_NONBLOCK", 0))
@@ -2133,6 +2419,16 @@ def _migrate_config(path, cfg):
                           "not rewriting")
     except (ValueError, RecursionError, UnicodeDecodeError):
         raise OSError("config changed since it was read; not rewriting")
+    if os.name != "nt":
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and before.st_uid != geteuid():
+            # The replacement would carry the effective
+            # user's ownership, not the original owner's;
+            # leave the file unmigrated for the caller to
+            # warn about instead of changing its owner.
+            raise OSError(
+                "config file owner cannot be preserved; "
+                "not rewriting")
     mode = before.st_mode & 0o777
     ident = (before.st_dev, before.st_ino, before.st_mtime_ns,
              before.st_size)
@@ -2310,20 +2606,19 @@ def _check_clean_string(name, val):
 
 
 def _parse_decimal_int(name, val):
-    """An integer config value written as plain decimal
-    digits, optionally signed. Python's int() also
-    accepts underscores and surrounding whitespace, which
-    would silently read a different value than written."""
+    """An integer written as plain decimal digits, with
+    no sign, padding or underscores. Python's int() also
+    accepts those forms, which would silently read a
+    different value than written; a padded or quoted
+    port is a config error, not a number to launder."""
     if isinstance(val, bool):
         _fatal("config %s has wrong type" % name)
     if isinstance(val, int):
         return val
     if isinstance(val, str):
-        text = val.strip()
-        digits = text[1:] if text[:1] in ("+", "-") else text
-        if digits and digits.isascii() and digits.isdigit() \
-                and len(digits) <= 10:
-            return int(text, 10)
+        if val and val.isascii() and val.isdigit() \
+                and len(val) <= 10:
+            return int(val, 10)
     _fatal("config %s must be a number" % name)
 
 
@@ -2384,7 +2679,7 @@ def _create_dummy_config(target, content):
             directory, name = os.getcwd(), p
         long = p.lower().startswith("\\\\?\\")
         name = _normalize_win_component(target, name, long)
-        if name in (".", ".."):
+        if name in ("", ".", ".."):
             raise OSError("not a regular file: %s" % target)
         sd, sid = _win_user_only_sd()
         try:
@@ -2399,28 +2694,28 @@ def _create_dummy_config(target, content):
                         "accessible or replaceable beyond "
                         "its owner")
                 full = _win_join(dir_res["resolved"], name)
+                # GENERIC_READ | GENERIC_WRITE | DELETE,
+                # so a dummy that cannot be restricted or
+                # written is removed by its own handle.
                 handle = _win_create_file(
-                    full, 0x80000000 | 0x40000000, share=0,
+                    full,
+                    0x80000000 | 0x40000000 | 0x10000,
+                    share=0,
                     disposition=1,
                     flags=0x80 | 0x02000000,
                     security=sd.value)
                 ident = None
                 try:
-                    ident = _win_stat_handle(handle)
+                    ident = _win_handle_identity(handle)
                     if _win_handle_broadly_accessible(
                             handle, _ACE_FILE, sid):
                         raise OSError(
                             "dummy config cannot be "
                             "restricted to the owner")
-                    try:
-                        fd = msvcrt.open_osfhandle(
-                            handle,
-                            os.O_RDWR
-                            | getattr(os, "O_BINARY", 0))
-                    except BaseException:
-                        _win_close(handle)
-                        handle = None
-                        raise
+                    fd = msvcrt.open_osfhandle(
+                        handle,
+                        os.O_RDWR
+                        | getattr(os, "O_BINARY", 0))
                     handle = None
                     try:
                         _write_all(fd, content)
@@ -2429,6 +2724,7 @@ def _create_dummy_config(target, content):
                         os.close(fd)
                 except BaseException:
                     if handle is not None:
+                        _win_delete_handle(handle)
                         _win_close(handle)
                     if ident is not None:
                         _win_remove_temp(full, ident)
@@ -2452,9 +2748,10 @@ def _create_dummy_config(target, content):
                      | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_CLOEXEC", 0),
                      0o600, dir_fd=parent_fd)
-        st = os.fstat(fd)
-        ident = (st.st_dev, st.st_ino)
+        ident = None
         try:
+            st = os.fstat(fd)
+            ident = (st.st_dev, st.st_ino)
             os.fchmod(fd, 0o600)
             st = os.fstat(fd)
             if _unix_file_broad(fd, st):
@@ -2465,13 +2762,16 @@ def _create_dummy_config(target, content):
             os.fsync(fd)
         except BaseException:
             os.close(fd)
-            try:
-                st = os.stat(walked["name"], dir_fd=parent_fd,
-                             follow_symlinks=False)
-                if (st.st_dev, st.st_ino) == ident:
-                    os.unlink(walked["name"], dir_fd=parent_fd)
-            except OSError:
-                pass
+            if ident is not None:
+                try:
+                    st = os.stat(
+                        walked["name"], dir_fd=parent_fd,
+                        follow_symlinks=False)
+                    if (st.st_dev, st.st_ino) == ident:
+                        os.unlink(walked["name"],
+                                  dir_fd=parent_fd)
+                except OSError:
+                    pass
             raise
         os.close(fd)
         try:
@@ -2651,8 +2951,21 @@ def load_config(argv):
                 _fatal(msg)
             log("warn", msg)
 
-    port = env.get("SPECTER_PORT") or cfg.get("port", DEFAULT_PORT)
-    port = _parse_decimal_int("port", port)
+    # The config port is a JSON number; a quoted or padded
+    # string there is fatal even when the environment
+    # overrides it, so an invalid file value is never
+    # laundered into an effective one or carried through
+    # migration. The environment value is text by nature
+    # and is trimmed before the same digit check.
+    if "port" in cfg:
+        _check_type("port", cfg["port"], int)
+        if not 1 <= cfg["port"] <= 65535:
+            _fatal("port must be 1..65535.")
+    if env.get("SPECTER_PORT"):
+        port = _parse_decimal_int(
+            "port", env["SPECTER_PORT"].strip())
+    else:
+        port = cfg.get("port", DEFAULT_PORT)
     if not 1 <= port <= 65535:
         _fatal("port must be 1..65535.")
     c.port = port

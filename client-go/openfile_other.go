@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,40 +17,59 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// openRegularFile opens path without blocking on a FIFO or
-// device swapped in after a stat check: the open is
-// non-blocking and the opened file itself must be regular.
-// An intermediate symlink can only lead to a directory or
-// fail; the final component is what could be a FIFO or
-// device, and it is checked from the opened handle.
-func openRegularFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	return f, nil
+// Path traversal on Unix holds a directory handle for
+// every component it walks, opening each component
+// relative to the held parent without following a final
+// link and expanding links from their targets. The
+// broad-access verdict is established from those held
+// handles and from the opened file itself, so a path
+// whose inode flips after a check cannot substitute a
+// different file or directory for the verdict, and
+// creation, publish and removal happen relative to the
+// held parent directory instead of through a path a
+// repointed parent link could redirect.
+
+// lexicalParentDir splits path into its parent directory
+// without cleaning, so a ".." after a symlink keeps
+// resolving against the link target during traversal
+// instead of naming the lexical parent.
+func lexicalParentDir(path string) string {
+	dir, _ := splitParentName(path)
+	return dir
 }
 
-// ownerInsecureUnix reports whether a file or directory
-// owner is someone other than the effective user or root.
-// Another owner can chmod the object or replace entries
-// under a directory they own, whatever the mode says.
+func splitParentName(path string) (dir, name string) {
+	if i := strings.LastIndexByte(path, '/'); i >= 0 {
+		dir, name = path[:i], path[i+1:]
+		if dir == "" {
+			dir = "/"
+		}
+		return dir, name
+	}
+	return ".", path
+}
+
+func lexicalJoin(dir, name string) string {
+	if strings.HasSuffix(dir, "/") {
+		return dir + name
+	}
+	return dir + "/" + name
+}
+
+// ownerInsecureUID reports whether an owner is someone
+// other than the effective user or root. Another owner
+// can chmod the object or replace entries under a
+// directory they own, whatever the mode says.
+func ownerInsecureUID(uid uint32) bool {
+	return uid != uint32(os.Geteuid()) && uid != 0
+}
+
 func ownerInsecureUnix(fi os.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
 		return true
 	}
-	uid := uint32(os.Geteuid())
-	return st.Uid != uid && st.Uid != 0
+	return ownerInsecureUID(st.Uid)
 }
 
 // unixDirBroadlyAccessible is the verdict for one
@@ -73,120 +94,368 @@ func unixDirBroadlyAccessible(fi os.FileInfo,
 	return fi.Mode()&os.ModeSticky == 0 || childOwnerInsecure
 }
 
-// parentChainBroadlyAccessible checks every directory
-// traversed to reach path: the final parent, every
-// ancestor, the parent of every symlink traversed, and
-// the ancestors of every link target. Checking only the
-// lexical ancestors misses a replaceable link parent that
-// can repoint the path, and the target ancestors a final
-// or intermediate link jumps to. The walk resolves one
-// component at a time and records the containing
-// directory of each component with that component's owner
-// verdict, which is exactly the set of entries someone
-// else would have to replace to redirect the path. A
-// missing final component is recorded with a trusted
-// child owner, for a file about to be created there.
-func parentChainBroadlyAccessible(path string) (bool, error) {
-	// The absolute form is built without cleaning: a
-	// ".." after a symlink resolves against the link
-	// target in the kernel, and lexical cleaning would
-	// check a different directory than the one opened.
+type unixDirCheck struct {
+	dir                *os.File
+	pathOnly           bool
+	childOwnerInsecure bool
+	key                [2]uint64
+	hasKey             bool
+}
+
+type unixWalk struct {
+	file    *os.File
+	parent  *os.File
+	name    string
+	entry   *unix.Stat_t
+	missing bool
+	held    []*os.File
+	checks  []unixDirCheck
+}
+
+func (w *unixWalk) close() {
+	seen := map[*os.File]bool{}
+	for _, f := range w.held {
+		if f != nil && !seen[f] {
+			seen[f] = true
+			_ = f.Close()
+		}
+	}
+}
+
+func (w *unixWalk) closeExcept(keep *os.File) {
+	seen := map[*os.File]bool{}
+	for _, f := range w.held {
+		if f != nil && f != keep && !seen[f] {
+			seen[f] = true
+			_ = f.Close()
+		}
+	}
+}
+
+// broadlyAccessible establishes the parent-chain verdict
+// from the held directory handles: every directory
+// traversed, the parent of every symlink traversed, and
+// the ancestors of every link target, each judged with
+// the owner of the child entry that was traversed
+// through it. An ACL write grant beyond the owner
+// replaces entries like a group or other write bit and
+// is checked even under the sticky bit.
+func (w *unixWalk) broadlyAccessible() (bool, error) {
+	for _, check := range w.checks {
+		fi, err := check.dir.Stat()
+		if err != nil {
+			return false, err
+		}
+		if !fi.IsDir() {
+			return false, fmt.Errorf(
+				"%s is not a directory", check.dir.Name())
+		}
+		if unixDirBroadlyAccessible(fi,
+			check.childOwnerInsecure) {
+			return true, nil
+		}
+		if dirACLAccessBeyondOwnerHeld(check.dir,
+			check.pathOnly, 0o2) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+const (
+	// walkFile follows every link and opens the final
+	// regular file.
+	walkFile = iota
+	// walkParent follows intermediate links and stops
+	// at the final component, returning its held
+	// parent directory and name.
+	walkParent
+	// walkChain follows every link and stops at the
+	// final component, for a parent-chain verdict over
+	// a file that may not exist yet.
+	walkChain
+	// walkDir follows every link and opens the final
+	// directory.
+	walkDir
+)
+
+func statIdentity(st *unix.Stat_t) [2]uint64 {
+	return [2]uint64{uint64(int64(st.Dev)), uint64(st.Ino)}
+}
+
+func fileIdentity(fi os.FileInfo) ([2]uint64, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return [2]uint64{}, false
+	}
+	return [2]uint64{uint64(int64(st.Dev)),
+		uint64(st.Ino)}, true
+}
+
+func entryMatchesFile(st *unix.Stat_t, fi os.FileInfo) bool {
+	if st == nil || fi == nil {
+		return false
+	}
+	id, ok := fileIdentity(fi)
+	return ok && id == statIdentity(st)
+}
+
+// walkUnix walks path one component at a time under held
+// directory handles. The absolute form is built without
+// cleaning: a ".." after a symlink resolves against the
+// link target, exactly as the kernel resolves it, and
+// lexical cleaning would check a different directory
+// than the one opened. Each opened component is
+// identity-checked against the entry that was recorded,
+// so a component swapped mid-walk is refused instead of
+// silently substituted.
+func walkUnix(path string, mode int) (*unixWalk, error) {
+	if path == "" {
+		return nil, &os.PathError{Op: "open", Path: path,
+			Err: syscall.ENOENT}
+	}
 	abs := path
 	if !filepath.IsAbs(abs) {
 		cwd, err := os.Getwd()
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		abs = cwd + string(filepath.Separator) + path
+		abs = cwd + "/" + path
 	}
 	split := func(p string) []string {
 		var parts []string
-		for _, part := range strings.Split(p,
-			string(filepath.Separator)) {
+		for _, part := range strings.Split(p, "/") {
 			if part != "" && part != "." {
 				parts = append(parts, part)
 			}
 		}
 		return parts
 	}
-	type dirCheck struct {
-		dir                string
-		childOwnerInsecure bool
+	w := &unixWalk{}
+	root, rootPathOnly, err := openHeldDirAt(-1, "/")
+	if err != nil {
+		return nil, err
 	}
-	var checks []dirCheck
-	record := func(dir string, childInsecure bool) {
-		for i := range checks {
-			if checks[i].dir == dir {
-				checks[i].childOwnerInsecure =
-					checks[i].childOwnerInsecure ||
+	w.held = append(w.held, root)
+	current, currentPathOnly := root, rootPathOnly
+	record := func(dir *os.File, pathOnly bool,
+		childInsecure bool) {
+		var key [2]uint64
+		hasKey := false
+		if fi, err := dir.Stat(); err == nil {
+			key, hasKey = fileIdentity(fi)
+		}
+		for i := range w.checks {
+			if w.checks[i].dir == dir ||
+				(hasKey && w.checks[i].hasKey &&
+					w.checks[i].key == key) {
+				w.checks[i].childOwnerInsecure =
+					w.checks[i].childOwnerInsecure ||
 						childInsecure
 				return
 			}
 		}
-		checks = append(checks, dirCheck{dir, childInsecure})
+		w.checks = append(w.checks, unixDirCheck{
+			dir: dir, pathOnly: pathOnly,
+			childOwnerInsecure: childInsecure,
+			key:                key, hasKey: hasKey,
+		})
 	}
 	pending := split(abs)
-	current := string(filepath.Separator)
 	links := 0
-	for len(pending) > 0 {
-		part := pending[0]
-		pending = pending[1:]
-		if part == ".." {
-			current = filepath.Dir(current)
-			continue
-		}
-		candidate := filepath.Join(current, part)
-		lfi, err := os.Lstat(candidate)
-		if err != nil {
-			if os.IsNotExist(err) && len(pending) == 0 {
-				record(current, false)
-				break
+	for steps := 0; steps < 8192; steps++ {
+		if len(pending) == 0 {
+			if mode == walkDir {
+				w.file = current
+				return w, nil
 			}
-			return false, err
+			w.close()
+			return nil, fmt.Errorf(
+				"%s is not a regular file", path)
 		}
-		record(current, ownerInsecureUnix(lfi))
-		if lfi.Mode()&os.ModeSymlink == 0 {
-			current = candidate
+		comp := pending[0]
+		pending = pending[1:]
+		last := len(pending) == 0
+		if comp == ".." {
+			if last && mode == walkParent {
+				w.close()
+				return nil, fmt.Errorf(
+					"%s is not a regular file", path)
+			}
+			next, pathOnly, err := openHeldDirAt(
+				int(current.Fd()), "..")
+			if err != nil {
+				w.close()
+				return nil, err
+			}
+			w.held = append(w.held, next)
+			current, currentPathOnly = next, pathOnly
+			if last {
+				if mode == walkDir {
+					w.file = current
+					return w, nil
+				}
+				w.close()
+				return nil, fmt.Errorf(
+					"%s is not a regular file", path)
+			}
 			continue
 		}
-		links++
-		if links > 40 {
-			return false, fmt.Errorf(
-				"%s: too many symbolic links", path)
-		}
-		target, err := os.Readlink(candidate)
+		var st unix.Stat_t
+		err := unix.Fstatat(int(current.Fd()), comp, &st,
+			unix.AT_SYMLINK_NOFOLLOW)
 		if err != nil {
-			return false, err
+			if errors.Is(err, syscall.ENOENT) && last {
+				// A missing final component is
+				// recorded with a trusted child
+				// owner, for a file about to be
+				// created there.
+				record(current, currentPathOnly, false)
+				if mode == walkParent ||
+					mode == walkChain {
+					w.parent = current
+					w.name = comp
+					w.missing = true
+					return w, nil
+				}
+			}
+			w.close()
+			return nil, &os.PathError{Op: "open",
+				Path: path, Err: err}
 		}
-		if filepath.IsAbs(target) {
-			current = string(filepath.Separator)
+		record(current, currentPathOnly,
+			ownerInsecureUID(st.Uid))
+		kind := uint32(st.Mode) & unix.S_IFMT
+		if kind == unix.S_IFLNK &&
+			!(last && mode == walkParent) {
+			links++
+			if links > 40 {
+				w.close()
+				return nil, fmt.Errorf(
+					"%s: too many symbolic links", path)
+			}
+			var target string
+			for size := 4096; ; size *= 2 {
+				buf := make([]byte, size)
+				n, err := unix.Readlinkat(
+					int(current.Fd()), comp, buf)
+				if err != nil {
+					w.close()
+					return nil, err
+				}
+				if n < size {
+					target = string(buf[:n])
+					break
+				}
+				if size > 1<<20 {
+					w.close()
+					return nil, fmt.Errorf(
+						"%s: link target too long",
+						path)
+				}
+			}
+			if target == "" {
+				w.close()
+				return nil, fmt.Errorf(
+					"%s is not a regular file", path)
+			}
+			if filepath.IsAbs(target) {
+				current, currentPathOnly =
+					root, rootPathOnly
+			}
+			pending = append(split(target), pending...)
+			continue
 		}
-		pending = append(split(target), pending...)
-	}
-	for _, check := range checks {
-		fi, err := os.Stat(check.dir)
+		if last && (mode == walkParent || mode == walkChain) {
+			entry := st
+			w.parent = current
+			w.name = comp
+			w.entry = &entry
+			return w, nil
+		}
+		if !last || mode == walkDir {
+			if kind != unix.S_IFDIR {
+				w.close()
+				return nil, &os.PathError{Op: "open",
+					Path: path, Err: syscall.ENOTDIR}
+			}
+			next, pathOnly, err := openHeldDirAt(
+				int(current.Fd()), comp)
+			if err != nil {
+				w.close()
+				return nil, err
+			}
+			w.held = append(w.held, next)
+			fi, err := next.Stat()
+			if err != nil || !entryMatchesFile(&st, fi) {
+				w.close()
+				return nil, errors.New(
+					"directory changed during traversal")
+			}
+			current, currentPathOnly = next, pathOnly
+			if last {
+				w.file = current
+				return w, nil
+			}
+			continue
+		}
+		// Final regular file, opened without following
+		// a link and without blocking on a FIFO or
+		// device swapped in after the entry check.
+		fd, err := unix.Openat(int(current.Fd()), comp,
+			os.O_RDONLY|syscall.O_NONBLOCK|
+				syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if err != nil {
-			return false, err
+			w.close()
+			return nil, err
 		}
-		if !fi.IsDir() {
-			return false, fmt.Errorf(
-				"%s is not a directory", check.dir)
+		f := os.NewFile(uintptr(fd), path)
+		w.held = append(w.held, f)
+		fi, err := f.Stat()
+		if err != nil || !fi.Mode().IsRegular() ||
+			!entryMatchesFile(&st, fi) {
+			w.close()
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf(
+				"%s is not a regular file", path)
 		}
-		if unixDirBroadlyAccessible(fi,
-			check.childOwnerInsecure) {
-			return true, nil
-		}
-		// An ACL write grant beyond the owner replaces
-		// entries like a group or other write bit. It
-		// is checked even under the sticky bit: on a
-		// filesystem whose ACLs mode bits cannot
-		// bound, neither the mode nor the sticky bit
-		// proves a grant cannot replace entries.
-		if dirACLAccessBeyondOwner(check.dir, 0o2) {
-			return true, nil
-		}
+		w.parent = current
+		w.name = comp
+		entry := st
+		w.entry = &entry
+		w.file = f
+		return w, nil
 	}
-	return false, nil
+	w.close()
+	return nil, fmt.Errorf("%s: too many symbolic links", path)
+}
+
+// openRegularFile opens path through the held-directory
+// walk, so the opened file is the regular file the walk
+// checked and no intermediate link can redirect it
+// between check and open.
+func openRegularFile(path string) (*os.File, error) {
+	w, err := walkUnix(path, walkFile)
+	if err != nil {
+		return nil, err
+	}
+	w.closeExcept(w.file)
+	return w.file, nil
+}
+
+// parentChainBroadlyAccessible checks every directory
+// traversed to reach path from held handles: the final
+// parent, every ancestor, the parent of every symlink
+// traversed, and the ancestors of every link target.
+func parentChainBroadlyAccessible(path string) (bool, error) {
+	w, err := walkUnix(path, walkChain)
+	if err != nil {
+		return false, err
+	}
+	defer w.close()
+	return w.broadlyAccessible()
 }
 
 // fileBroadlyAccessibleUnix establishes the verdict for an
@@ -203,19 +472,21 @@ func fileBroadlyAccessibleUnix(fi os.FileInfo,
 	return f != nil && aclAccessBeyondOwner(f, 0o7)
 }
 
-// readRegularFileFull reads at most limit bytes and
-// establishes the broad-access verdict for the same opened
-// handle (and, when requested, the parent chain), so a
-// path swapped between reading and checking cannot
-// substitute a different file for the check.
+// readRegularFileFull reads at most limit bytes from the
+// file the held-directory walk opened and establishes
+// the broad-access verdict for that same inode and the
+// held directories traversed to reach it, so a path
+// swapped between reading and checking cannot substitute
+// a different file for the check.
 func readRegularFileFull(path string, limit int64,
 	includeParent bool) (regularFileRead, error) {
 	var out regularFileRead
-	f, err := openRegularFile(path)
+	w, err := walkUnix(path, walkFile)
 	if err != nil {
 		return out, err
 	}
-	defer f.Close()
+	defer w.close()
+	f := w.file
 	if out.info, err = f.Stat(); err != nil {
 		return out, err
 	}
@@ -229,8 +500,7 @@ func readRegularFileFull(path string, limit int64,
 	out.data = data
 	out.broad = fileBroadlyAccessibleUnix(out.info, f)
 	if includeParent && !out.broad {
-		out.broad, out.checkErr =
-			parentChainBroadlyAccessible(path)
+		out.broad, out.checkErr = w.broadlyAccessible()
 	}
 	return out, nil
 }
@@ -253,12 +523,14 @@ func pathPresent(path string) (bool, error) {
 }
 
 // syncParentDir flushes the directory containing path,
-// best effort.
+// reached through the held-directory walk, best effort.
 func syncParentDir(path string) {
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	w, err := walkUnix(lexicalParentDir(path), walkDir)
+	if err != nil {
+		return
 	}
+	defer w.close()
+	_ = w.file.Sync()
 }
 
 // resolveLinkTarget returns the file a symlinked path
@@ -269,35 +541,105 @@ func resolveLinkTarget(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
 }
 
+// createRestrictedTemp creates a temp file under the held
+// directory handle for dir, restricted to mode and
+// verified on the created handle before any bytes are
+// written into it. A failure removes the created file
+// under the held parent, and only while that entry still
+// names it.
+func createRestrictedTemp(dir, prefix string,
+	mode os.FileMode, exactMode bool) (*os.File, error) {
+	w, err := walkUnix(dir, walkDir)
+	if err != nil {
+		return nil, err
+	}
+	defer w.close()
+	for attempt := 0; attempt < 100; attempt++ {
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, err
+		}
+		name := prefix + hex.EncodeToString(random[:]) +
+			".tmp"
+		fd, err := unix.Openat(int(w.file.Fd()), name,
+			os.O_RDWR|os.O_CREATE|os.O_EXCL|
+				syscall.O_NOFOLLOW|syscall.O_CLOEXEC,
+			0600)
+		if errors.Is(err, syscall.EEXIST) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		tmp := os.NewFile(uintptr(fd),
+			lexicalJoin(dir, name))
+		removeCreated := func() {
+			var created, st unix.Stat_t
+			if err := unix.Fstat(fd, &created); err == nil {
+				if err := unix.Fstatat(int(w.file.Fd()),
+					name, &st,
+					unix.AT_SYMLINK_NOFOLLOW); err == nil &&
+					statIdentity(&st) ==
+						statIdentity(&created) {
+					_ = unix.Unlinkat(
+						int(w.file.Fd()), name, 0)
+				}
+			}
+			_ = tmp.Close()
+		}
+		if err := tmp.Chmod(mode); err != nil {
+			removeCreated()
+			return nil, err
+		}
+		fi, err := tmp.Stat()
+		if err != nil || ownerInsecureUnix(fi) ||
+			aclAccessBeyondOwner(tmp, 0o7) ||
+			(exactMode && fi.Mode().Perm() != mode) ||
+			(!exactMode && fi.Mode().Perm()&0o077 != 0) {
+			removeCreated()
+			if err != nil {
+				return nil, err
+			}
+			return nil, errors.New(
+				"temp file cannot be restricted to the owner")
+		}
+		return tmp, nil
+	}
+	return nil, errors.New("cannot create temp file")
+}
+
+// deleteCreatedFile removes a temp file this process
+// created and still holds open, under its held parent
+// directory and only while that entry still names the
+// created inode, so cleanup cannot be redirected onto a
+// different file planted at its path. The caller closes
+// the file afterwards.
+func deleteCreatedFile(f *os.File) {
+	var created unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &created); err != nil {
+		return
+	}
+	w, err := walkUnix(f.Name(), walkParent)
+	if err != nil {
+		return
+	}
+	defer w.close()
+	if !w.missing && w.entry != nil &&
+		statIdentity(w.entry) == statIdentity(&created) {
+		_ = unix.Unlinkat(int(w.parent.Fd()), w.name, 0)
+	}
+}
+
 // createMigratedTemp creates the config migration temp
 // file restricted to the owner-only mode before any config
 // bytes are written into it, and verifies the restriction
 // on the created handle.
 func createMigratedTemp(target string, before os.FileInfo,
 	mode os.FileMode) (*os.File, func(*os.File) error, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".config-*.tmp")
+	tmp, err := createRestrictedTemp(
+		lexicalParentDir(target), ".config-", mode, false)
 	if err != nil {
 		return nil, nil, err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		info, _ := tmp.Stat()
-		name := tmp.Name()
-		_ = tmp.Close()
-		removeTempFile(name, info)
-		return nil, nil, err
-	}
-	if fi, err := tmp.Stat(); err != nil ||
-		fi.Mode().Perm()&0o077 != 0 ||
-		aclAccessBeyondOwner(tmp, 0o7) {
-		info, _ := tmp.Stat()
-		name := tmp.Name()
-		_ = tmp.Close()
-		removeTempFile(name, info)
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, nil, errors.New(
-			"config temp file cannot be restricted to the owner")
 	}
 	return tmp, nil, nil
 }
@@ -306,49 +648,36 @@ func createMigratedTemp(target string, before os.FileInfo,
 // restricted to the owner before ticket bytes are written
 // into it, verified on the created handle.
 func createTicketTemp(dir string) (*os.File, error) {
-	tmp, err := os.CreateTemp(dir, ".specter-tickets-*.tmp")
-	if err != nil {
-		return nil, err
-	}
-	if err := tmp.Chmod(0600); err != nil {
-		info, _ := tmp.Stat()
-		name := tmp.Name()
-		_ = tmp.Close()
-		removeTempFile(name, info)
-		return nil, err
-	}
-	if fi, err := tmp.Stat(); err != nil ||
-		fi.Mode().Perm() != 0600 || ownerInsecureUnix(fi) ||
-		aclAccessBeyondOwner(tmp, 0o7) {
-		info, _ := tmp.Stat()
-		name := tmp.Name()
-		_ = tmp.Close()
-		removeTempFile(name, info)
-		if err != nil {
-			return nil, err
-		}
-		return nil, errors.New(
-			"ticket cache cannot be restricted to the owner")
-	}
-	return tmp, nil
+	return createRestrictedTemp(dir, ".specter-tickets-",
+		0600, true)
 }
 
 // createDummyConfig creates the first-run dummy config
-// owner-only, verified on the created handle before the
-// content lands, so the file the user is about to put a
-// PSK into is never group or world accessible. A parent
-// chain someone else can replace entries in refuses
-// creation outright: the dummy sits there until the user
-// fills it in, and a replaceable parent lets another
-// account swap it for a broadly accessible file or a link
-// in between. Creation happens under a held parent
-// directory handle and the created identity is verified
-// against the path afterwards, so a parent swapped during
-// creation cannot redirect the dummy. It reports whether
-// the file was created.
+// owner-only under the held parent directory handle,
+// verified on the created handle before the content
+// lands, so the file the user is about to put a PSK into
+// is never group or world accessible. A parent chain
+// someone else can replace entries in refuses creation
+// outright: the dummy sits there until the user fills it
+// in, and a replaceable parent lets another account swap
+// it for a broadly accessible file or a link in between.
+// The verdict and the creation are bound to the same
+// held parent inode, and every failure after creation
+// removes the created file under that parent. It reports
+// whether the file was created.
 func createDummyConfig(path string,
 	content []byte) (bool, error) {
-	if broad, err := parentChainBroadlyAccessible(path); err != nil ||
+	_, name := splitParentName(path)
+	if name == "" || name == "." || name == ".." {
+		return false, fmt.Errorf(
+			"%s is not a regular file", path)
+	}
+	w, err := walkUnix(path, walkParent)
+	if err != nil {
+		return false, err
+	}
+	defer w.close()
+	if broad, err := w.broadlyAccessible(); err != nil ||
 		broad {
 		if err != nil {
 			return false, err
@@ -358,59 +687,31 @@ func createDummyConfig(path string,
 				"or replaceable beyond its owner; " +
 				"restrict it before creating a config there")
 	}
-	// Split without cleaning, so a ".." after a symlink
-	// in the parent resolves against the link target
-	// exactly as the checked walk resolved it.
-	dir, name := ".", path
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		dir, name = path[:i], path[i+1:]
-		if dir == "" {
-			dir = "/"
-		}
-	}
-	if name == "" || name == "." || name == ".." {
-		return false, fmt.Errorf(
-			"%s is not a regular file", path)
-	}
-	parent, err := os.Open(dir)
-	if err != nil {
-		return false, err
-	}
-	defer parent.Close()
-	parentInfo, err := parent.Stat()
-	if err != nil || !parentInfo.IsDir() {
-		return false, fmt.Errorf(
-			"%s is not a directory", dir)
-	}
-	if st, err := os.Stat(dir); err != nil ||
-		!os.SameFile(parentInfo, st) {
-		return false, errors.New(
-			"dummy config parent changed since it was checked")
-	}
-	fd, err := unix.Openat(int(parent.Fd()), name,
-		os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW,
-		0600)
+	fd, err := unix.Openat(int(w.parent.Fd()), w.name,
+		os.O_WRONLY|os.O_CREATE|os.O_EXCL|
+			syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return false, err
 	}
 	f := os.NewFile(uintptr(fd), path)
-	info, _ := f.Stat()
+	var created unix.Stat_t
+	createdErr := unix.Fstat(fd, &created)
 	removeCreated := func() {
 		_ = f.Close()
-		// Remove only the file created under the held
-		// parent, and only while that entry still
-		// names it.
-		if fd2, err := unix.Openat(int(parent.Fd()),
-			name, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
-			f2 := os.NewFile(uintptr(fd2), path)
-			fi2, serr := f2.Stat()
-			_ = f2.Close()
-			if serr == nil && info != nil &&
-				os.SameFile(info, fi2) {
-				_ = unix.Unlinkat(
-					int(parent.Fd()), name, 0)
-			}
+		if createdErr != nil {
+			return
 		}
+		var st unix.Stat_t
+		if err := unix.Fstatat(int(w.parent.Fd()), w.name,
+			&st, unix.AT_SYMLINK_NOFOLLOW); err == nil &&
+			statIdentity(&st) == statIdentity(&created) {
+			_ = unix.Unlinkat(int(w.parent.Fd()),
+				w.name, 0)
+		}
+	}
+	if createdErr != nil {
+		removeCreated()
+		return false, createdErr
 	}
 	if err := f.Chmod(0600); err != nil {
 		removeCreated()
@@ -438,14 +739,15 @@ func createDummyConfig(path string,
 		removeCreated()
 		return false, err
 	}
-	if st, err := os.Lstat(path); err != nil ||
-		!st.Mode().IsRegular() || info == nil ||
-		!os.SameFile(info, st) {
-		// The path no longer names the created file:
-		// remove the created file under the held
-		// parent and refuse, rather than report a
-		// dummy the user would fill through a swapped
-		// path.
+	// The entry under the held parent must still name
+	// the created file; a swapped entry is refused and
+	// the created file removed rather than reporting a
+	// dummy the user would fill through a swapped path.
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(w.parent.Fd()), w.name, &st,
+		unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+		uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG ||
+		statIdentity(&st) != statIdentity(&created) {
 		removeCreated()
 		return false, errors.New(
 			"dummy config parent changed since it was checked")
@@ -453,91 +755,119 @@ func createDummyConfig(path string,
 	return true, nil
 }
 
-// verifyPublishIdentity rechecks that tmpName and target
-// still name the exact files that were checked, so a temp
-// path swapped for a link or another file is refused
-// instead of renamed into place. A nil targetInfo means
-// the target must still be absent.
-func verifyPublishIdentity(tmpName, target string,
+// publishHeld renames the temp file over the target
+// relative to the held parent directory both entries
+// were verified under. The temp entry and the target
+// entry (or its absence) are identity-checked under
+// their held parents, and the parents must be the same
+// directory inode, so a parent link repointed between
+// temp creation and publish cannot redirect the rename
+// onto a file in another directory.
+func publishHeld(tmpName, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	fi, err := os.Lstat(tmpName)
-	if err != nil || !fi.Mode().IsRegular() ||
-		tmpInfo == nil || !os.SameFile(tmpInfo, fi) {
+	tmpWalk, err := walkUnix(tmpName, walkParent)
+	if err != nil {
+		return err
+	}
+	defer tmpWalk.close()
+	if tmpWalk.missing || tmpWalk.entry == nil ||
+		uint32(tmpWalk.entry.Mode)&unix.S_IFMT !=
+			unix.S_IFREG ||
+		!entryMatchesFile(tmpWalk.entry, tmpInfo) {
 		return errors.New(
 			"temp file changed since it was written")
 	}
+	targetWalk, err := walkUnix(target, walkParent)
+	if err != nil {
+		return err
+	}
+	defer targetWalk.close()
+	tmpParent, err := tmpWalk.parent.Stat()
+	if err != nil {
+		return err
+	}
+	targetParent, err := targetWalk.parent.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(tmpParent, targetParent) {
+		return errors.New(
+			"target parent changed since it was read")
+	}
 	if targetInfo == nil {
-		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		if !targetWalk.missing {
 			return errors.New(
 				"target appeared since it was read")
 		}
-		return nil
-	}
-	fi, err = os.Lstat(target)
-	if err != nil || !fi.Mode().IsRegular() ||
-		!os.SameFile(targetInfo, fi) {
+	} else if targetWalk.missing ||
+		targetWalk.entry == nil ||
+		uint32(targetWalk.entry.Mode)&unix.S_IFMT !=
+			unix.S_IFREG ||
+		!entryMatchesFile(targetWalk.entry, targetInfo) {
 		return errors.New(
 			"target changed since it was checked")
 	}
-	return nil
+	return unix.Renameat(int(targetWalk.parent.Fd()),
+		tmpWalk.name, int(targetWalk.parent.Fd()),
+		targetWalk.name)
 }
 
 // replaceMigratedFile publishes the migration temp file
-// over the config file after identity-checking both.
+// over the config file under the held parent directory.
 func replaceMigratedFile(tmpName, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	if err := verifyPublishIdentity(tmpName, target,
-		tmpInfo, targetInfo); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, target)
+	return publishHeld(tmpName, target, tmpInfo, targetInfo)
 }
 
 // publishTicketTemp renames the ticket temp file over the
-// cache file after identity-checking both.
+// cache file under the held parent directory.
 func publishTicketTemp(tmpName, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	if err := verifyPublishIdentity(tmpName, target,
-		tmpInfo, targetInfo); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, target)
+	return publishHeld(tmpName, target, tmpInfo, targetInfo)
 }
 
 // removeTempFile removes a temp file that was not
-// published, but only when the path still names the exact
-// file that was created: a path swapped or replanted
-// after publishing is left alone.
+// published, but only when the entry under its held
+// parent directory still names the exact file that was
+// created: a path swapped or replanted after publishing
+// is left alone.
 func removeTempFile(path string, expected os.FileInfo) {
 	if path == "" || expected == nil {
 		return
 	}
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() ||
-		!os.SameFile(expected, fi) {
+	w, err := walkUnix(path, walkParent)
+	if err != nil {
 		return
 	}
-	_ = os.Remove(path)
+	defer w.close()
+	if w.missing || w.entry == nil ||
+		uint32(w.entry.Mode)&unix.S_IFMT != unix.S_IFREG ||
+		!entryMatchesFile(w.entry, expected) {
+		return
+	}
+	_ = unix.Unlinkat(int(w.parent.Fd()), w.name, 0)
 }
 
 // configBroadlyAccessible reports whether the config file
 // is accessible beyond its owner, or sits in a parent
 // directory where someone else can plant or replace
 // entries, or under an ancestor someone else can replace.
+// The verdict is established from the opened file and
+// the held directories traversed to reach it.
 func configBroadlyAccessible(path string) (bool, error) {
-	f, err := openRegularFile(path)
+	w, err := walkUnix(path, walkFile)
 	if err != nil {
 		return false, err
 	}
-	defer f.Close()
-	fi, err := f.Stat()
+	defer w.close()
+	fi, err := w.file.Stat()
 	if err != nil {
 		return false, err
 	}
-	if fileBroadlyAccessibleUnix(fi, f) {
+	if fileBroadlyAccessibleUnix(fi, w.file) {
 		return true, nil
 	}
-	return parentChainBroadlyAccessible(path)
+	return w.broadlyAccessible()
 }
 
 func configBroadlyReadable(path string) (bool, error) {
@@ -545,34 +875,62 @@ func configBroadlyReadable(path string) (bool, error) {
 }
 
 // acquireFileLock takes an exclusive advisory lock on the
-// lock file at path, creating it owner-only if needed. A
-// planted symlink is refused rather than followed, a lock
-// file owned by another user is refused, and a broad mode
-// under the effective user's ownership is tightened
-// before locking. After locking, the path is rechecked to
-// still name the locked file, so an unlink-and-recreate
-// swap cannot split the lock between two files. The wait
-// is bounded.
+// lock file at path, creating it owner-only under the
+// held parent directory if needed. A planted symlink is
+// refused rather than followed, a lock file owned by
+// another user is refused, and a hardlinked lock file is
+// refused before any mode tightening, because tightening
+// or locking it would act on the other file it names. A
+// broad mode under the effective user's ownership is
+// tightened before locking. After locking, the entry
+// under the held parent is rechecked to still name the
+// locked file, so an unlink-and-recreate swap cannot
+// split the lock between two files. The wait is bounded.
 func acquireFileLock(path string) (func(), bool) {
-	f, err := os.OpenFile(path,
-		os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	_, name := splitParentName(path)
+	if name == "" || name == "." || name == ".." {
+		return nil, false
+	}
+	w, err := walkUnix(path, walkParent)
 	if err != nil {
+		return nil, false
+	}
+	f, err := func() (*os.File, error) {
+		fd, err := unix.Openat(int(w.parent.Fd()), w.name,
+			os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|
+				syscall.O_CLOEXEC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), path), nil
+	}()
+	if err != nil {
+		w.close()
 		return nil, false
 	}
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() ||
 		ownerInsecureUnix(fi) {
 		_ = f.Close()
+		w.close()
+		return nil, false
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok ||
+		st.Nlink != 1 {
+		_ = f.Close()
+		w.close()
 		return nil, false
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
 		if err := f.Chmod(0600); err != nil {
 			_ = f.Close()
+			w.close()
 			return nil, false
 		}
 	}
 	if aclAccessBeyondOwner(f, 0o7) {
 		_ = f.Close()
+		w.close()
 		return nil, false
 	}
 	for attempt := 0; attempt < 50; attempt++ {
@@ -580,20 +938,26 @@ func acquireFileLock(path string) (func(), bool) {
 			syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			// The locked file must still be the file
-			// the path names; otherwise another
-			// process can lock the replacement and
-			// both believe they hold the lock.
-			if st, serr := os.Lstat(path); serr != nil ||
-				!os.SameFile(fi, st) {
+			// the entry under the held parent names;
+			// otherwise another process can lock the
+			// replacement and both believe they hold
+			// the lock.
+			var st unix.Stat_t
+			if serr := unix.Fstatat(int(w.parent.Fd()),
+				w.name, &st,
+				unix.AT_SYMLINK_NOFOLLOW); serr != nil ||
+				!entryMatchesFile(&st, fi) {
 				_ = syscall.Flock(int(f.Fd()),
 					syscall.LOCK_UN)
 				_ = f.Close()
+				w.close()
 				return nil, false
 			}
 			return func() {
 				_ = syscall.Flock(int(f.Fd()),
 					syscall.LOCK_UN)
 				_ = f.Close()
+				w.close()
 			}, true
 		}
 		if err != syscall.EWOULDBLOCK {
@@ -602,5 +966,6 @@ func acquireFileLock(path string) (func(), bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	_ = f.Close()
+	w.close()
 	return nil, false
 }

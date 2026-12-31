@@ -147,18 +147,26 @@ func TestTraversalCheckDirsCoverLinkParents(t *testing.T) {
 	}
 }
 
-// Link grants that matter are delete and re-ACL rights; a
-// read grant on a link is not access to its target.
+// Link grants that matter are write, delete and re-ACL
+// rights: a write-data or append-data grant retargets a
+// symlink or junction. A read grant on a link is not
+// access to its target.
 func TestAceGrantsLinkAccess(t *testing.T) {
 	const me = "S-1-5-21-1-2-3-1001"
 	const other = "S-1-5-21-1-2-3-1002"
-	if !aceGrantsInsecureAccess(0, 0, 0x10000, other, me,
-		aceAccessLink) {
-		t.Fatal("delete grant on link not flagged")
-	}
-	if !aceGrantsInsecureAccess(0, 0, 0x40000, other, me,
-		aceAccessLink) {
-		t.Fatal("write-dac grant on link not flagged")
+	for _, mask := range []uint32{
+		0x2,        // FILE_WRITE_DATA
+		0x4,        // FILE_APPEND_DATA
+		0x10000,    // DELETE
+		0x40000,    // WRITE_DAC
+		0x80000,    // WRITE_OWNER
+		0x40000000, // GENERIC_WRITE
+		0x10000000, // GENERIC_ALL
+	} {
+		if !aceGrantsInsecureAccess(0, 0, mask, other, me,
+			aceAccessLink) {
+			t.Fatalf("link grant %#x not flagged", mask)
+		}
 	}
 	if aceGrantsInsecureAccess(0, 0, 0x1, other, me,
 		aceAccessLink) {
@@ -167,6 +175,87 @@ func TestAceGrantsLinkAccess(t *testing.T) {
 	if aceGrantsInsecureAccess(0, 0, 0x10000000, me, me,
 		aceAccessLink) {
 		t.Fatal("owner grant on link flagged")
+	}
+	if aceGrantsInsecureAccess(0, 0, 0x2,
+		"S-1-5-18", me, aceAccessLink) {
+		t.Fatal("system write grant on link flagged")
+	}
+}
+
+// A file in a drive or share root keeps that root as its
+// parent, and a parent split never cleans a ".." after a
+// link into the lexical parent.
+func TestWinParentDirRoots(t *testing.T) {
+	cases := []struct{ path, dir, name string }{
+		{`C:\config.json`, `C:\`, "config.json"},
+		{`c:\config.json`, `c:\`, "config.json"},
+		{`\\server\share\config.json`,
+			`\\server\share`, "config.json"},
+		{`\config.json`, `\`, "config.json"},
+		{`C:\link\..\config.json`, `C:\link\..`,
+			"config.json"},
+		{"config.json", ".", "config.json"},
+		{`C:\dir\config.json`, `C:\dir`, "config.json"},
+	}
+	for _, c := range cases {
+		dir, name := winParentDir(c.path)
+		if dir != c.dir || name != c.name {
+			t.Errorf("winParentDir(%q) = %q %q, want %q %q",
+				c.path, dir, name, c.dir, c.name)
+		}
+	}
+}
+
+// A path approaching the legacy length limit is opened
+// in long-path form; short and relative paths are left
+// alone, and an existing long-path form is not doubled.
+func TestWinLongPathForm(t *testing.T) {
+	long := `C:\` + strings.Repeat(`dir\`, 70) +
+		"config.json"
+	if got := winLongPathForm(long); got != `\\?\`+long {
+		t.Fatalf("drive long path = %q", got)
+	}
+	unc := `\\server\share\` + strings.Repeat(`dir\`, 70) +
+		"config.json"
+	if got := winLongPathForm(unc); got !=
+		`\\?\UNC\server\share\`+
+			strings.Repeat(`dir\`, 70)+"config.json" {
+		t.Fatalf("UNC long path = %q", got)
+	}
+	if got := winLongPathForm(`C:\dir\config.json`); got !=
+		`C:\dir\config.json` {
+		t.Fatalf("short path changed: %q", got)
+	}
+	already := `\\?\` + long
+	if got := winLongPathForm(already); got != already {
+		t.Fatalf("long-path form doubled: %q", got)
+	}
+	relative := strings.Repeat(`dir\`, 70) + "config.json"
+	if got := winLongPathForm(relative); got != relative {
+		t.Fatalf("relative path changed: %q", got)
+	}
+}
+
+// A migration failure under another principal's
+// ownership is explained as such; the same failure under
+// the current user's ownership is left to the underlying
+// error.
+func TestMigrationOwnerError(t *testing.T) {
+	cause := errors.New("access denied")
+	err := migrationOwnerError("S-1-5-18",
+		"S-1-5-21-1-2-3-1001", cause)
+	if err == nil ||
+		!strings.Contains(err.Error(), "S-1-5-18") ||
+		!strings.Contains(err.Error(), "not rewriting") {
+		t.Fatalf("system owner error = %v", err)
+	}
+	if err := migrationOwnerError("S-1-5-21-1-2-3-1001",
+		"S-1-5-21-1-2-3-1001", cause); err != nil {
+		t.Fatalf("own owner error = %v", err)
+	}
+	if err := migrationOwnerError("S-1-5-18",
+		"S-1-5-21-1-2-3-1001", nil); err != nil {
+		t.Fatalf("nil cause error = %v", err)
 	}
 }
 

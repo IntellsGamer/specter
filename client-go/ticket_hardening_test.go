@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -99,5 +100,126 @@ func TestTicketDirtyRestoredOnWriteFailure(t *testing.T) {
 		m[ticketKey(1, 3)] !=
 			base64.StdEncoding.EncodeToString(second) {
 		t.Fatalf("cache file holds %v, want both tickets", m)
+	}
+}
+
+// A parent link repointed between temp creation and
+// publish does not redirect the rename onto a file in
+// the new directory: the publish is refused and the
+// other directory's file is untouched, whether the
+// target already existed or was absent.
+func TestTicketPublishParentLinkFlipRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix link semantics")
+	}
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	victim := filepath.Join(base, "victim")
+	for _, dir := range []string{real, victim} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	target := filepath.Join(link, ".specter-tickets.json")
+	if err := os.WriteFile(
+		filepath.Join(real, ".specter-tickets.json"),
+		[]byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(victim, ".specter-tickets.json"),
+		[]byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := createTicketTemp(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpName := tmp.Name()
+	tmpInfo, _ := tmp.Stat()
+	if _, err := tmp.Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Repoint the parent link at the other directory,
+	// planting a same-named temp entry there.
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(victim, filepath.Base(tmpName)),
+		[]byte("planted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishTicketTemp(tmpName, target,
+		tmpInfo, before); err == nil {
+		t.Fatal("publish through flipped parent succeeded")
+	}
+	data, err := os.ReadFile(
+		filepath.Join(victim, ".specter-tickets.json"))
+	if err != nil || string(data) != "victim" {
+		t.Fatalf("victim cache overwritten: %q %v", data, err)
+	}
+	// With no prior cache the flipped publish is refused
+	// the same way and creates nothing in the new
+	// directory.
+	if err := os.Remove(filepath.Join(victim,
+		".specter-tickets.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishTicketTemp(tmpName, target,
+		tmpInfo, nil); err == nil {
+		t.Fatal("absent-target publish through flipped " +
+			"parent succeeded")
+	}
+	if _, err := os.Lstat(filepath.Join(victim,
+		".specter-tickets.json")); !os.IsNotExist(err) {
+		t.Fatalf("cache created in flipped parent: %v", err)
+	}
+}
+
+// A hardlinked lock file is refused before any mode
+// tightening, so the other file it names keeps its mode.
+func TestTicketLockHardlinkRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits are Unix")
+	}
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("x"),
+		0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(dir, ".specter-tickets.lock")
+	if err := os.Link(victim, lock); err != nil {
+		t.Skipf("hardlinks unavailable: %v", err)
+	}
+	if release, ok := acquireFileLock(lock); ok {
+		release()
+		t.Fatal("hardlinked lock file accepted")
+	}
+	fi, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o666 {
+		t.Fatalf("victim mode tightened to %o",
+			fi.Mode().Perm())
 	}
 }

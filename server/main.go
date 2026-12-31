@@ -476,12 +476,85 @@ func (v *onOff) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// flexInt and flexFloat accept a JSON number or a numeric string,
-// mirroring the environment values, and marshal as numbers.
+// flexInt and flexFloat accept a JSON number or a numeric
+// string in the exact JSON number spelling, mirroring the
+// environment values, and marshal as numbers. Padding,
+// quotes inside the string, a leading plus, leading zeros,
+// and other spellings a permissive parser would normalize
+// are errors: migration rewrites the value as a clean
+// number, so a sloppy spelling must not silently become
+// one the operator never wrote.
 type flexInt int
 
+// exactNumberSpelling reports whether s is a JSON number
+// literal: an optional minus, an integer part with no
+// leading zeros, and, when fraction is set, an optional
+// fraction and exponent. An integer field takes neither.
+func exactNumberSpelling(s string, fraction bool) bool {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if fraction && i < len(s) && s[i] == '.' {
+		i++
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return false
+		}
+	}
+	if fraction && i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
+// flexNumberText returns the exact number spelling of a
+// JSON number or a string holding one, and nothing else.
+func flexNumberText(b []byte, fraction bool) (string, bool) {
+	s := string(b)
+	if len(s) > 0 && s[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err != nil {
+			return "", false
+		}
+		s = str
+	}
+	if !exactNumberSpelling(s, fraction) {
+		return "", false
+	}
+	return s, true
+}
+
 func (v *flexInt) UnmarshalJSON(b []byte) error {
-	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	s, ok := flexNumberText(b, false)
+	if !ok {
+		return fmt.Errorf("must be an integer")
+	}
 	n, err := strconv.Atoi(s)
 	if err != nil {
 		return fmt.Errorf("must be an integer")
@@ -493,9 +566,12 @@ func (v *flexInt) UnmarshalJSON(b []byte) error {
 type flexFloat float64
 
 func (v *flexFloat) UnmarshalJSON(b []byte) error {
-	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	s, ok := flexNumberText(b, true)
+	if !ok {
+		return fmt.Errorf("must be a number")
+	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return fmt.Errorf("must be a number")
 	}
 	*v = flexFloat(f)
@@ -9382,17 +9458,32 @@ type udpSession struct {
 	// refill increments its gate needed. Entries clear
 	// when the packet is retransmitted or acknowledged.
 	retxWaiting map[uint64]bool
-	// retxWaitingAge counts competing lane serves since
-	// each gated retransmission episode began. A maximum
-	// packet needs its wire length above reserves that
-	// younger small lanes keep re-arming at their lower
-	// gates, so under churn it can wait while every
-	// smaller lane alternates ahead of it. After enough
-	// competing serves the packet is age-protected: its
-	// next attempt needs only its wire length and a
-	// smallest packet above zero in the aggregate bucket,
-	// charged in full to both buckets, so the oldest
-	// waiter gets a bounded turn instead of starving.
+	// retxWaitingOrder is the gated episodes in the
+	// order they gated. Aging and protected turns follow
+	// it, and a packet retransmitted and gated again
+	// joins the tail as a new episode: ordering by seq
+	// or by age alone let a small set of packets cycle
+	// protection between themselves while an episode
+	// that gated earlier never aged at all.
+	retxWaitingOrder []uint64
+	// retxWaitingAge counts competing lane serves for
+	// the one gated retransmission episode currently
+	// aging. A maximum packet needs its wire length
+	// above reserves that younger small lanes keep
+	// re-arming at their lower gates, so under churn it
+	// can wait while every smaller lane alternates
+	// ahead of it. After enough competing serves that
+	// packet alone is age-protected: its next attempt
+	// needs only its wire length and a smallest packet
+	// above zero in the aggregate bucket, and a
+	// droppable packet also needs the share bucket out
+	// of debt, charged in full to both buckets, so the
+	// oldest waiter gets one bounded turn instead of
+	// starving. Episodes behind it do not age in
+	// parallel: a pool of gated packets aging together
+	// would all reach protection at once and take
+	// bypass turns back to back, driving the share
+	// bucket into debt no single turn accounts for.
 	retxWaitingAge map[uint64]int
 	// Droppable urgent transmissions, first and
 	// retransmitted alike, have their own share of the
@@ -9893,11 +9984,22 @@ func (s *udpSession) armEssentialFlushDebt() {
 // retransmission does not stale it, and another lane's
 // send does not consume it, or alternating supply could
 // destroy the flush turn before the tick flush runs.
+// One serve also ages the gated retransmission episode
+// currently aging by one unit.
 func (s *udpSession) noteEssentialFlushServe() {
+	s.noteEssentialFlushLatch()
+	s.noteRetxWaitingAge()
+}
+
+// noteEssentialFlushLatch is noteEssentialFlushServe
+// without the age unit, for a packet whose serve is
+// already counted once by another lane mark: the age
+// unit is one exempt-bucket packet reaching the wire,
+// however many lanes that packet serves.
+func (s *udpSession) noteEssentialFlushLatch() {
 	if s.essentialWaiting {
 		s.essentialFlushServed = true
 	}
-	s.noteRetxWaitingAge()
 }
 
 // retxAgeProtectServes is the number of competing lane
@@ -9908,17 +10010,130 @@ func (s *udpSession) noteEssentialFlushServe() {
 // cannot outrun the aggregate refill the serves drew on.
 const retxAgeProtectServes = 16
 
-// noteRetxWaitingAge ages every gated retransmission
-// episode by one competing serve.
+// syncRetxWaitingOrder prunes gated episodes whose
+// packet was acknowledged and appends any waiting seq
+// missing from the order, so the order always names
+// exactly the waiting episodes. A dead episode holds
+// no reserve and blocks no aging behind it.
+func (s *udpSession) syncRetxWaitingOrder() {
+	if len(s.retxWaitingOrder) == len(s.retxWaiting) {
+		clean := true
+		for _, seq := range s.retxWaitingOrder {
+			if !s.retxWaiting[seq] || s.unacked[seq] == nil {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return
+		}
+	}
+	kept := s.retxWaitingOrder[:0]
+	seen := map[uint64]bool{}
+	for _, seq := range s.retxWaitingOrder {
+		if !s.retxWaiting[seq] || s.unacked[seq] == nil {
+			delete(s.retxWaiting, seq)
+			delete(s.retxWaitingAge, seq)
+			continue
+		}
+		if !seen[seq] {
+			kept = append(kept, seq)
+			seen[seq] = true
+		}
+	}
+	s.retxWaitingOrder = kept
+	var missing []uint64
+	for seq := range s.retxWaiting {
+		if s.unacked[seq] == nil {
+			delete(s.retxWaiting, seq)
+			delete(s.retxWaitingAge, seq)
+			continue
+		}
+		if !seen[seq] {
+			missing = append(missing, seq)
+		}
+	}
+	sort.Slice(missing, func(i, j int) bool {
+		return missing[i] < missing[j]
+	})
+	s.retxWaitingOrder = append(s.retxWaitingOrder, missing...)
+}
+
+// removeRetxWaiting ends one gated episode.
+func (s *udpSession) removeRetxWaiting(seq uint64) {
+	delete(s.retxWaiting, seq)
+	delete(s.retxWaitingAge, seq)
+	for i, waiting := range s.retxWaitingOrder {
+		if waiting == seq {
+			s.retxWaitingOrder = append(
+				s.retxWaitingOrder[:i],
+				s.retxWaitingOrder[i+1:]...)
+			break
+		}
+	}
+}
+
+// protectedRetx returns the one age-protected gated
+// retransmission, if any: the earliest gated episode
+// at or past the threshold. Only that packet may take
+// a protected turn; any other gated packet waits for
+// its own turn behind it, so protected turns
+// serialize instead of a whole pool bypassing the
+// reserves and the share gate at once.
+func (s *udpSession) protectedRetx() (uint64, *udpPkt, bool) {
+	s.syncRetxWaitingOrder()
+	for _, seq := range s.retxWaitingOrder {
+		if s.retxWaitingAge[seq] >= retxAgeProtectServes {
+			return seq, s.unacked[seq], true
+		}
+	}
+	return 0, nil, false
+}
+
+// protectedRetxGate is the aggregate bucket level the
+// protected packet needs before it may send: its wire
+// length and a smallest packet above zero.
+func protectedRetxGate(pkt *udpPkt) float64 {
+	return float64(len(pkt.wire) + paddedWireLen(24))
+}
+
+// protectedRetxReserve is the level every other spender
+// leaves affordable while a protected packet waits, so
+// a small packet spending at its own lower gate cannot
+// skim the refill increment below the protected gate
+// on every cycle and strand the oldest waiter behind
+// the churn it already waited through. The protected
+// packet's own attempt is the one spender exempt.
+func (s *udpSession) protectedRetxReserve() float64 {
+	if _, pkt, ok := s.protectedRetx(); ok {
+		return protectedRetxGate(pkt)
+	}
+	return 0
+}
+
+// noteRetxWaitingAge ages the earliest gated
+// retransmission episode by one competing serve.
+// While a protected packet waits, no episode ages:
+// episodes behind it must earn protection from serves
+// after its turn, not in parallel with it, or the
+// whole pool reaches the threshold together and
+// protected turns renew themselves back to back.
 func (s *udpSession) noteRetxWaitingAge() {
 	if len(s.retxWaiting) == 0 {
+		return
+	}
+	if _, _, ok := s.protectedRetx(); ok {
+		return
+	}
+	if len(s.retxWaitingOrder) == 0 {
 		return
 	}
 	if s.retxWaitingAge == nil {
 		s.retxWaitingAge = map[uint64]int{}
 	}
-	for seq := range s.retxWaiting {
-		s.retxWaitingAge[seq]++
+	head := s.retxWaitingOrder[0]
+	if s.retxWaitingAge[head] < retxAgeProtectServes {
+		s.retxWaitingAge[head]++
 	}
 }
 
@@ -10131,7 +10346,20 @@ func (s *udpSession) winWaitingCredit() int64 {
 // the wire, earning one bounded reserve bypass measured
 // against the credit still waiting at that moment.
 func (s *udpSession) markWinServed() {
-	s.noteEssentialFlushServe()
+	s.markWinServedCounted(true)
+}
+
+// markWinServedCounted is markWinServed for a packet whose
+// serve is already counted as one age unit by another
+// mark, so a WIN-carrying retransmission or control
+// packet ages the waiting episode once, not once per
+// lane it serves.
+func (s *udpSession) markWinServedCounted(countAge bool) {
+	if countAge {
+		s.noteEssentialFlushServe()
+	} else {
+		s.noteEssentialFlushLatch()
+	}
 	s.essentialFairServedWin = true
 	s.servedWinCredit = s.winWaitingCredit()
 	if s.droppableRetxWaiting {
@@ -10198,6 +10426,12 @@ func (s *udpSession) markRetxWaiting(pkt *udpPkt, dropCharge int) {
 	// it gated, so served state from that episode does
 	// not leak into the one starting here.
 	s.refreshRetxWaiting()
+	if !s.retxWaiting[pkt.seq] {
+		// A new episode joins the tail of the aging
+		// order; a repeated attempt of an episode
+		// already waiting keeps its place and age.
+		s.retxWaitingOrder = append(s.retxWaitingOrder, pkt.seq)
+	}
 	s.retxWaiting[pkt.seq] = true
 	if s.retxWaitingAge == nil {
 		s.retxWaitingAge = map[uint64]int{}
@@ -10221,12 +10455,7 @@ func (s *udpSession) markRetxWaiting(pkt *udpPkt, dropCharge int) {
 // in between; serving one packet does not clear the hold
 // of another still waiting behind it.
 func (s *udpSession) refreshRetxWaiting() {
-	for seq := range s.retxWaiting {
-		if s.unacked[seq] == nil {
-			delete(s.retxWaiting, seq)
-			delete(s.retxWaitingAge, seq)
-		}
-	}
+	s.syncRetxWaitingOrder()
 	s.droppableRetxWaiting = false
 	for seq := range s.retxWaiting {
 		pkt := s.unacked[seq]
@@ -10377,6 +10606,11 @@ func (s *udpSession) chargeExemptGate(wireLen int) (bool, float64) {
 // deferred ACK is waiting for, on every re-request cycle.
 func (s *udpSession) chargeExemptGateAbove(wireLen int, floor float64) (bool, float64) {
 	s.urgentRefill(time.Now())
+	if r := s.protectedRetxReserve(); r > floor {
+		// A protected retransmission keeps its gate
+		// affordable against standalone control too.
+		floor = r
+	}
 	need := s.ackChargeFloor() + float64(wireLen)
 	if f := floor + float64(wireLen); f > need {
 		need = f
@@ -12017,6 +12251,17 @@ func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool)
 			reserve = r
 		}
 	}
+	// A protected packet waiting for its turn keeps its
+	// gate affordable against every other
+	// retransmission: a small essential packet whose
+	// own gate is the protected gate, spending down to
+	// the plain reserve, otherwise repeats on every
+	// refill cycle and the protected packet never
+	// reaches its gate. The protected packet itself
+	// does not come through here.
+	if r := s.protectedRetxReserve(); r > reserve {
+		reserve = r
+	}
 	return s.urgentTokens >= float64(n)+reserve
 }
 
@@ -12070,13 +12315,21 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 		hasWin = payloadHasWin(pkt.data)
 	}
 	// Age protection: after enough competing serves
-	// against this gated episode, the packet takes one
-	// bounded turn past the reserves younger lanes keep
-	// re-arming, the sequence order, and the share gate.
-	// Both buckets still charge in full, so the turn is
-	// repaid from refill like any other send.
-	protected := s.retxWaiting[pkt.seq] &&
-		s.retxWaitingAge[pkt.seq] >= retxAgeProtectServes
+	// against this gated episode, the one protected
+	// packet takes one bounded turn past the reserves
+	// younger lanes keep re-arming, the sequence order,
+	// and the share gate. Both buckets still charge in
+	// full, so the turn is repaid from refill like any
+	// other send. A droppable protected packet may
+	// spend the share bucket below zero only from a
+	// non-negative balance, so total share debt stays
+	// within one packet and refill repays it before
+	// the next protected turn: bypassing the share
+	// gate from any balance let a pool of protected
+	// packets stack debt packet after packet, and the
+	// droppable lane then waited out the whole stack.
+	protectedSeq, _, hasProtected := s.protectedRetx()
+	protected := hasProtected && protectedSeq == pkt.seq
 	// Droppable retransmissions spend the share bucket in
 	// sequence order: while an older droppable packet is
 	// gated, a smaller later one must not skim the share
@@ -12119,7 +12372,8 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 	if protected {
 		s.urgentRefill(time.Now())
 		aggregateOK = s.urgentTokens >=
-			float64(len(pkt.wire)+paddedWireLen(24))
+			protectedRetxGate(pkt) &&
+			(dropCharge == 0 || s.droppableTokens >= 0)
 	} else {
 		aggregateOK = s.retxAllowWin(time.Now(),
 			len(pkt.wire), dropCharge, exemptWin)
@@ -12160,8 +12414,7 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 		s.urgentTokens < essentialFlushGate() {
 		s.essentialFlushDebtRetx = true
 	}
-	delete(s.retxWaiting, pkt.seq)
-	delete(s.retxWaitingAge, pkt.seq)
+	s.removeRetxWaiting(pkt.seq)
 	if dropCharge > 0 {
 		s.droppableTokens -= float64(dropCharge)
 		s.shareRetxServed = true
@@ -12190,7 +12443,9 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 	s.markRetxServed()
 	s.consumeControlTurns()
 	if pkt.urgent && payloadHasWin(pkt.data) {
-		s.markWinServed()
+		// One packet, one age unit: the retransmission
+		// mark above already counted this serve.
+		s.markWinServedCounted(false)
 	} else {
 		s.consumeWinTurn()
 	}
@@ -13510,6 +13765,12 @@ func (s *udpSession) flushEssentialRetry() {
 	if r := s.statusReserveEssential(); r > reserve {
 		reserve = r
 	}
+	if r := s.protectedRetxReserve(); r > reserve {
+		// The flush leaves the protected gate
+		// affordable even when a served turn released
+		// the wider retransmission reserve.
+		reserve = r
+	}
 	if reserve > 0 {
 		if avail := s.urgentTokens - reserve; avail < budget {
 			budget = avail
@@ -13615,7 +13876,9 @@ func (s *udpSession) flushEssentialRetry() {
 		}
 	}
 	if admitted {
-		s.noteRetxWaitingAge()
+		// Each admitted flush packet counted its own
+		// age unit in queueMuxCtrlChunkFrom, so a batch
+		// ages by its packet count, not once per batch.
 		// The flush consumes the fair-served turns only
 		// once a packet was attempted on the wire; a
 		// flush whose frames all shed again or dropped
@@ -13832,6 +14095,15 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		if r := s.statusReserve(); r > dropReserve {
 			dropReserve = r
 		}
+		if r := s.protectedRetxReserve(); r > dropReserve {
+			// A protected retransmission keeps its
+			// gate affordable against droppable first
+			// transmissions, WIN and keepalive alike:
+			// a smallest packet spending down to the
+			// plain reserve otherwise repeats at the
+			// protected gate on every refill cycle.
+			dropReserve = r
+		}
 		// Once WIN has served its turn for the gated
 		// episode, droppable progress leaves a waiting
 		// retransmission gate affordable instead of
@@ -13933,6 +14205,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			if s.droppableRetxWaiting &&
 				s.droppableRetxGateMax() > reserve {
 				reserve = s.droppableRetxGateMax()
+			}
+			if r := s.protectedRetxReserve(); r > reserve {
+				reserve = r
 			}
 			if !fromRetry {
 				if r := s.flushDebtReserve(); r > reserve {
@@ -14163,6 +14438,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				s.droppableRetxGateMax() > essentialReserve {
 				essentialReserve = s.droppableRetxGateMax()
 			}
+			if r := s.protectedRetxReserve(); r > essentialReserve {
+				essentialReserve = r
+			}
 			if !owedWin && !fromRetry {
 				if r := s.flushDebtReserve(); r > essentialReserve {
 					essentialReserve = r
@@ -14324,14 +14602,13 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		}
 		s.pacerTakeUrgent(len(wire))
 		attemptedAny = true
-		if !fromRetry && len(pkt.essentialFrames) > 0 &&
-			!payloadHasWin(pkt.data) {
-			// An essential first transmission is a
-			// competing serve against gated
-			// retransmissions; a WIN-carrying packet
-			// counts through markWinServed below.
-			s.noteRetxWaitingAge()
-		}
+		// One attempted exempt-bucket packet is one
+		// competing serve against gated
+		// retransmissions, whatever lanes it carries:
+		// essential, WIN, keepalive, mixed, and retry
+		// flush packets all age the waiting episode by
+		// the same unit, once per packet.
+		s.noteRetxWaitingAge()
 		if !fromRetry && dropCharge > 0 {
 			// Only a gated droppable/WIN packet spends
 			// the ACK/STATUS served turn; an
@@ -14351,8 +14628,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// retransmission carries the packet if the
 			// write fails. Admission shed at a gate, a
 			// keepalive packet, and a packet dropped
-			// before the wire serve nothing.
-			s.markWinServed()
+			// before the wire serve nothing. The age
+			// unit for this packet was counted above.
+			s.markWinServedCounted(false)
 		} else if !fromRetry {
 			// The retry flush consumes the turn once
 			// for its whole share-bounded batch, in
@@ -14443,6 +14721,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				if r := s.flushDebtReserve(); r > reserve {
 					reserve = r
 				}
+			}
+			if r := s.protectedRetxReserve(); r > reserve {
+				reserve = r
 			}
 			avail := s.droppableTokens
 			if a := s.urgentTokens - reserve; a < avail {

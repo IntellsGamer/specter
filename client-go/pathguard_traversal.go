@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"unicode/utf16"
 )
 
 // Component-wise Windows path traversal. Opening a full
@@ -49,9 +50,43 @@ func winParentDir(path string) (dir, name string) {
 		if dir == "" {
 			dir = `\`
 		}
+		if len(dir) == 2 && dir[1] == ':' &&
+			isDriveLetter(dir[0]) {
+			// A file in a drive root: the parent is
+			// the root itself, not the drive-relative
+			// form the bare drive letter names.
+			dir += `\`
+		}
 		return dir, name
 	}
 	return ".", path
+}
+
+// winLongPathForm returns the long-path form of an
+// absolute drive or UNC path long enough to approach the
+// legacy path length limit, so opening it does not fail
+// on length alone. Shorter paths and relative forms are
+// returned unchanged. Callers pass paths whose components
+// have already been validated, so the literal component
+// semantics of the long-path form cannot reach a sibling
+// the plain form would have normalized away.
+func winLongPathForm(path string) string {
+	if len(utf16.Encode([]rune(path))) < 240 {
+		return path
+	}
+	lower := strings.ToLower(path)
+	if strings.HasPrefix(lower, `\\?\`) ||
+		strings.HasPrefix(lower, `\\.\`) {
+		return path
+	}
+	if len(path) >= 3 && path[1] == ':' &&
+		isDriveLetter(path[0]) && path[2] == '\\' {
+		return `\\?\` + path
+	}
+	if strings.HasPrefix(path, `\\`) {
+		return `\\?\UNC\` + path[2:]
+	}
+	return path
 }
 
 // splitWinComps splits a path remainder into components,

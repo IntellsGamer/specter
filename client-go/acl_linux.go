@@ -55,30 +55,59 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 	return posixACLGrants(buf[:m], perm)
 }
 
-// dirACLAccessBeyondOwner is aclAccessBeyondOwner for a
-// directory named by path. A directory that cannot be
-// opened (execute-only, for example) is judged by its
-// mode bits, which bound POSIX ACL grants through the
-// mask, unless it sits on a filesystem whose ACLs mode
-// bits cannot bound.
-func dirACLAccessBeyondOwner(dir string, perm uint16) bool {
-	f, err := os.Open(dir)
-	if err != nil {
+// dirACLAccessBeyondOwnerHeld is aclAccessBeyondOwner
+// for a held directory handle, so the verdict is bound
+// to the directory inode that was traversed. A
+// path-only handle (an execute-only directory) cannot
+// have its ACL read; it is judged by its mode bits,
+// which bound POSIX ACL grants through the mask, unless
+// it sits on a filesystem whose ACLs mode bits cannot
+// bound.
+func dirACLAccessBeyondOwnerHeld(f *os.File,
+	pathOnly bool, perm uint16) bool {
+	if pathOnly {
 		var st syscall.Statfs_t
-		if serr := syscall.Statfs(dir, &st); serr != nil ||
+		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||
 			aclUnmappedFSType(st.Type) {
 			return true
 		}
 		return false
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.IsDir() {
-		return true
-	}
-	if st, serr := os.Stat(dir); serr != nil ||
-		!os.SameFile(fi, st) {
-		return true
-	}
 	return aclAccessBeyondOwner(f, perm)
+}
+
+// openHeldDirAt opens the directory named by name under
+// a held parent directory handle, without following a
+// final link. A negative parent handle opens name as a
+// path, for the root directory. An execute-only
+// directory that cannot be opened for reading is held
+// path-only instead, which still binds traversal and
+// identity to that inode.
+func openHeldDirAt(parentFd int, name string) (
+	*os.File, bool, error) {
+	flags := os.O_RDONLY | syscall.O_DIRECTORY |
+		syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	var fd int
+	var err error
+	if parentFd < 0 {
+		fd, err = unix.Open(name, flags, 0)
+	} else {
+		fd, err = unix.Openat(parentFd, name, flags, 0)
+	}
+	if err != nil && errors.Is(err, syscall.EACCES) {
+		flags = unix.O_PATH | syscall.O_DIRECTORY |
+			syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+		if parentFd < 0 {
+			fd, err = unix.Open(name, flags, 0)
+		} else {
+			fd, err = unix.Openat(parentFd, name, flags, 0)
+		}
+		if err == nil {
+			return os.NewFile(uintptr(fd), name), true, nil
+		}
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return os.NewFile(uintptr(fd), name), false, nil
 }

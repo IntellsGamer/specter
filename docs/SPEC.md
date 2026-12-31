@@ -1224,13 +1224,17 @@ Sender rules:
   the supplier's floor rises to the waiting lane's full
   cross-floored need until that lane sends, so neither
   standalone lane can be skimmed past repeatedly; and a
-  gated retransmission that has waited through 16
-  competing lane serves takes one protected turn with its
-  aggregate gate lowered to its wire length plus the
-  smallest packet, sequence-order and share gates waived,
-  both buckets still charged in full (the share bucket
-  may go into debt, repaid from refill), so sustained
-  rates remain refill-bound. The ACK/STATUS
+  gated retransmission episodes queue in order and only
+  the earliest ages; after 16 competing lane serves (one
+  per packet attempted on the wire) it takes one protected
+  turn with its aggregate gate lowered to its wire length
+  plus the smallest packet, sequence-order and share gates
+  waived, both buckets still charged in full. A droppable
+  protected turn requires a non-negative share balance, so
+  share debt never exceeds one maximum packet and refill
+  repays it before the next protected turn; every other
+  spender leaves the protected gate affordable, so
+  sustained rates remain refill-bound. The ACK/STATUS
   served turn is owned by the gated lanes it releases
   (WIN credit and retransmissions): every other lane
   leaves the full need affordable and never spends that

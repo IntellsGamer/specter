@@ -398,17 +398,24 @@ second turn — its floor rises to the waiting lane's full
 cross-floored need until that lane sends — so STATUS supply
 cannot keep skimming at its lower cross need while flush
 debt pins the ACK need above it. A gated retransmission
-likewise ages: after 16 competing lane serves against its
-episode (WIN, ACK, STATUS, other retransmissions, flush
-admissions, essential first sends — all refill-bounded, so
-supply attempts alone cannot inflate the count) it takes
-one protected turn with its aggregate gate lowered to its
-wire length plus the smallest packet, sequence-order and
-share gates waived, but both buckets still charged in
-full, the share bucket going into debt repaid from refill,
-so a maximum-size packet cannot be passed forever by
-small lanes fitting their lower gates while sustained
-rates stay refill-bound. Only a
+likewise ages: gated episodes queue in order and only the
+earliest ages, so a pool cannot reach the threshold in
+parallel or renew protection back to back. After 16
+competing lane serves against its episode (one per packet
+attempted on the wire — WIN, ACK, STATUS, other
+retransmissions, flush admissions, essential first sends,
+all refill-bounded, so supply attempts alone cannot
+inflate the count) it takes one protected turn with its
+aggregate gate lowered to its wire length plus the
+smallest packet, sequence-order and share gates waived,
+but both buckets still charged in full. A droppable
+protected turn needs a non-negative share balance, so
+total share debt never exceeds one maximum packet and
+refill repays it before the next protected turn; every
+other spender meanwhile leaves the protected gate
+affordable, so a maximum-size packet cannot be passed
+forever by small lanes fitting their lower gates while
+sustained rates stay refill-bound. Only a
 WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
 retransmission turn; a PING/PONG or data send, and a packet
@@ -882,8 +889,9 @@ DACL — read, write, delete, `WRITE_DAC` and `WRITE_OWNER`
 grants to anyone but you or a privileged principal (Everyone,
 Users, Authenticated Users, a specific other user, or no DACL
 at all), plus every traversed directory and link, including
-link parents a hop left behind and delete/re-ACL grants on
-the links themselves. The verdict is established from the
+link parents a hop left behind and write-data, delete, or
+re-ACL grants on the links themselves (a write grant on a
+link can retarget it). The verdict is established from the
 same handle the config was read from, with the parent
 directories held during the walk, so a swapped path cannot
 substitute a different file for the check, and a check that
