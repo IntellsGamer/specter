@@ -7455,10 +7455,14 @@ type udpSession struct {
 	// The single pacing-exempt token bucket, shared by every
 	// exempt lane: retransmissions (tick, fast retransmit,
 	// persist and tail probes), urgent control, and standalone
-	// ACKs all draw from it, so their aggregate cannot exceed
-	// the refill rate however the lanes combine. Separate
-	// retransmit and urgent buckets each refilled at the full
-	// rate and summed to multiples of it. Essential control
+	// ACKs all draw from it, so the gated lanes together
+	// cannot exceed the refill rate however they combine;
+	// ungated ACK/STATUS/RST charges are capped above a
+	// reserve floor (see chargeExemptCapped), with the
+	// global and aggregate control buckets bounding their
+	// total rate. Separate retransmit and urgent buckets
+	// each refilled at the full rate and summed to multiples
+	// of it. Essential control
 	// spends only above the ACK charge floor, leaving that
 	// reserve behind for WIN credit return and
 	// retransmissions: driving the bucket negative let
@@ -7470,16 +7474,27 @@ type udpSession struct {
 	// increments ahead of loss recovery or credit return.
 	urgentTokens float64
 	urgentLast   time.Time
-	// essentialWaiting marks essential frames shed to
-	// retry by the reserve gate. Droppable first
-	// transmissions spend only above the essential gate
-	// while it stands and retransmissions leave the full
-	// reserve behind, so refill increments accumulate to
-	// the essential gate instead of being skimmed by the
-	// lanes the reserve protects, while WIN credit return
-	// still progresses from tokens above that gate. It
-	// clears once no essential frame is held in retry.
+	// essentialWaiting marks essential frames held in
+	// retry; it stands exactly while the retry map is
+	// non-empty, never for a shed droppable frame.
+	// Droppable first transmissions spend only above the
+	// essential gate while it stands and retransmissions
+	// leave the full reserve behind, so refill increments
+	// accumulate to the essential gate instead of being
+	// skimmed by the lanes the reserve protects, while WIN
+	// credit return still progresses from tokens above
+	// that gate.
 	essentialWaiting bool
+	// essentialRetryFairServed marks a retransmission or
+	// droppable first transmission that went out while
+	// essential frames waited in retry. The next retry
+	// flush may then spend below the fair reserve that
+	// otherwise leaves the highest competing gate
+	// affordable, so the lanes alternate instead of the
+	// retry flush skimming every refill increment ahead
+	// of retransmissions and WIN credit return. The flush
+	// consumes the turn; it clears with the retry map.
+	essentialRetryFairServed bool
 	// Droppable urgent transmissions, first and
 	// retransmitted alike, have their own share of the
 	// effective rate on top of the aggregate exempt
@@ -7490,9 +7505,10 @@ type udpSession struct {
 	// droppableRetxWaiting marks a droppable-containing
 	// urgent packet whose retransmission is gated by the
 	// share or aggregate bucket. Droppable first
-	// transmissions shed while it stands, so new WIN/PONG
-	// packets cannot skim refill increments ahead of the
-	// retransmission and starve it. Tick clears it before
+	// transmissions shed while it stands, so new
+	// WIN/PING/PONG packets cannot skim refill increments
+	// ahead of the retransmission and starve it. Tick
+	// clears it before
 	// each retransmit pass; a still-gated packet sets it
 	// again, and an acknowledged packet leaves it clear.
 	droppableRetxWaiting bool
@@ -7684,12 +7700,8 @@ func (s *udpSession) nextCtrlSeq(typ byte) uint64 {
 // one-maximum-datagram reserve each gated lane leaves
 // plus one maximum datagram for a gated packet, so a
 // maximum-size retransmission or droppable packet stays
-// affordable at the floor. The bucket cap stays one
-// maximum datagram above this floor, so the charge is
-// never identically zero at slow rates and a maximum-size
-// essential packet stays affordable from a full bucket.
-// Essential control leaves this same floor behind when it
-// spends. Capping the charge
+// affordable at the floor. Essential control leaves this
+// same floor behind when it spends. Capping the charge
 // at the retransmit reserve alone let an ACK stream pin
 // the bucket there, below the droppable gate (wire length
 // plus the reserve), so WIN credit return could never
@@ -7697,6 +7709,93 @@ func (s *udpSession) nextCtrlSeq(typ byte) uint64 {
 // stalled on credit the receiver was trying to return.
 func ackExemptFloor() float64 {
 	return 2 * udpMaxDatagram
+}
+
+// droppableReserveWaiting is the reserve a droppable
+// packet leaves behind while essential frames wait in
+// retry: the plain floor plus the smallest essential
+// packet, so WIN progress cannot skim the refill
+// increments the essential gate needs.
+func droppableReserveWaiting() float64 {
+	return ackExemptFloor() + float64(paddedWireLen(24))
+}
+
+// ackExemptFloorWaiting is the ACK/STATUS/RST charge floor
+// while essential frames wait in retry: the highest gate
+// any competing lane must reach in that state, a
+// maximum-size droppable packet above its waiting
+// reserve. An ACK stream pinning the bucket at a lower
+// floor consumed every refill increment above it, so a
+// packed WIN packet and the essential retry flush (which
+// leaves this gate affordable) could both wait forever
+// behind ACK charges; pinning here leaves the gate
+// itself affordable.
+func ackExemptFloorWaiting() float64 {
+	return droppableReserveWaiting() + udpMaxDatagram
+}
+
+// exemptCapFloor is the smallest exempt bucket cap. It
+// stays two smallest packets above the waiting ACK charge
+// floor: one ACK datagram of real charge headroom and one
+// essential packet of retry-flush budget above the fair
+// reserve. A cap at the waiting charge floor made the
+// ACK/STATUS/RST charge identically zero in that state
+// and the maximum-size droppable gate unreachable; at
+// this floor one ACK charge from a full bucket is real
+// and still leaves every maximum-size gate affordable.
+func exemptCapFloor() float64 {
+	return ackExemptFloorWaiting() +
+		2*float64(paddedWireLen(24))
+}
+
+// essentialRetryCompetingWaiting reports whether a
+// retransmission or droppable lane is waiting for the
+// exempt refill the essential retry flush would spend:
+// held WIN credit, pending writer WIN/keepalive control,
+// a gated droppable retransmission, or an unacked packet
+// due for retransmission. With no competing lane the
+// flush needs no fair reserve; holding it anyway let an
+// ACK stream pinning the bucket at the waiting charge
+// floor starve essential frames no other lane was
+// waiting behind.
+func (s *udpSession) essentialRetryCompetingWaiting(now time.Time) bool {
+	if len(s.shedWin) > 0 || s.droppableRetxWaiting {
+		return true
+	}
+	for _, pkt := range s.unacked {
+		if pkt.sentAt.IsZero() || now.Sub(pkt.sentAt) > s.rto {
+			return true
+		}
+	}
+	if s.mux != nil {
+		s.mux.writer.mu.Lock()
+		defer s.mux.writer.mu.Unlock()
+		for _, credit := range s.mux.writer.winPending {
+			if credit > 0 {
+				return true
+			}
+		}
+		for _, cf := range s.mux.writer.control {
+			if len(cf.frame) >= 8 {
+				switch cf.frame[4] {
+				case muxWIN, muxPING, muxPONG:
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// syncEssentialWaiting restores the invariant that
+// essentialWaiting stands exactly while essential frames
+// are held in retry, and drops any fair-served turn once
+// none wait.
+func (s *udpSession) syncEssentialWaiting() {
+	s.essentialWaiting = len(s.essentialRetry) > 0
+	if !s.essentialWaiting {
+		s.essentialRetryFairServed = false
+	}
 }
 
 // chargeExemptCapped counts one ungated control datagram
@@ -7714,19 +7813,22 @@ func ackExemptFloor() float64 {
 // volume, a droppable WIN packet stays affordable, and
 // spending it still leaves one maximum datagram of
 // positive tokens for a retransmission. While essential
-// frames wait in retry the charge floor rises by one
-// maximum datagram, the essential gate for a maximum-size
-// packet: pinning the bucket at the plain floor would
-// consume every refill increment above it and essential
-// frames would never reach their gate under an ACK
-// stream. The cap also bounds the cost of a dropped
-// attempt and its retry: neither can push the bucket
-// below the floor.
+// frames wait in retry the charge floor rises to the
+// highest competing gate: pinning the bucket at the plain
+// floor would consume every refill increment above it
+// and essential frames would never reach their gate
+// under an ACK stream. The bucket cap floor stays above
+// even the raised charge floor by two smallest packets,
+// so the charge from a full bucket is the real wire length
+// in either state, never identically zero, and refill
+// increments above the floor are charged as they arrive.
+// The cap also bounds the cost of a dropped attempt and
+// its retry: neither can push the bucket below the floor.
 func (s *udpSession) chargeExemptCapped(wireLen int) {
 	s.urgentRefill(time.Now())
 	floor := ackExemptFloor()
 	if s.essentialWaiting {
-		floor += udpMaxDatagram
+		floor = ackExemptFloorWaiting()
 	}
 	charge := s.urgentTokens - floor
 	if charge > float64(wireLen) {
@@ -9208,6 +9310,12 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 		s.droppableTokens -= float64(dropCharge)
 		s.droppableRetxWaiting = false
 	}
+	if len(s.essentialRetry) > 0 {
+		// Retransmission progress while essential frames
+		// wait serves the turn that lets the next retry
+		// flush spend below its fair reserve.
+		s.essentialRetryFairServed = true
+	}
 }
 
 // retransmit resends one unacked packet, bounded by the
@@ -9624,27 +9732,50 @@ const (
 	urgentMaxByt  = 64 << 10
 )
 
-// muxCtrlDroppable reports whether every frame in a packed control
-// payload is WIN or PONG: shed WIN credit is held and re-granted
-// once urgent volume drains (see noteShedWin), and a PONG is a
-// keepalive reply, so both may be shed under pressure instead of
-// closing the session. SYNACK/SYNFAIL/RST/PING are essential
-// state and are never shed.
+// muxCtrlDroppable reports whether every frame in a packed
+// control payload is WIN, PING, or PONG: shed WIN credit is
+// held and re-granted once urgent volume drains (see
+// noteShedWin), and PING/PONG are keepalives, so all three
+// may be shed under pressure instead of closing the
+// session. Only SYNACK/SYNFAIL/RST are essential state;
+// treating a shed PING as essential marked essential frames
+// waiting when none were held in retry, raising every
+// waiting gate and charge floor for a frame that was
+// simply dropped.
 func muxCtrlDroppable(payload []byte) bool {
 	frames, rest, ok := splitMuxFrames(payload)
 	if !ok || len(rest) > 0 || len(frames) == 0 {
 		return false
 	}
 	for _, f := range frames {
-		if f[4] != muxWIN && f[4] != muxPONG {
+		if f[4] != muxWIN && f[4] != muxPING && f[4] != muxPONG {
 			return false
 		}
 	}
 	return true
 }
 
+// hasEssentialCtrl reports whether a packed control payload
+// carries an essential SYNACK/SYNFAIL/RST frame.
+func hasEssentialCtrl(payload []byte) bool {
+	frames, rest, ok := splitMuxFrames(payload)
+	if !ok || len(rest) > 0 {
+		return false
+	}
+	for _, f := range frames {
+		if len(f) >= 8 {
+			switch f[4] {
+			case muxSYNACK, muxSYNFAIL, muxRST:
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // droppablePayloadBytes is the length-prefixed payload
-// bytes of the WIN/PONG frames in a packed control payload.
+// bytes of the WIN/PING/PONG frames in a packed control
+// payload.
 func droppablePayloadBytes(payload []byte) int {
 	frames, rest, ok := splitMuxFrames(payload)
 	if !ok || len(rest) > 0 {
@@ -9652,7 +9783,8 @@ func droppablePayloadBytes(payload []byte) int {
 	}
 	n := 0
 	for _, f := range frames {
-		if len(f) >= 8 && (f[4] == muxWIN || f[4] == muxPONG) {
+		if len(f) >= 8 && (f[4] == muxWIN || f[4] == muxPING ||
+			f[4] == muxPONG) {
 			n += 2 + len(f)
 		}
 	}
@@ -9661,7 +9793,7 @@ func droppablePayloadBytes(payload []byte) int {
 
 // droppableShareCharge is the droppable share-bucket
 // charge for one control packet: the whole wire length
-// when the packet carries any WIN/PONG frame, mixed with
+// when the packet carries any WIN/PING/PONG frame, mixed with
 // essential frames or not, and zero otherwise. Charging
 // only the droppable payload bytes of a mixed packet let
 // its padding and prefix overhead bypass the share, so a
@@ -9674,7 +9806,7 @@ func droppableShareCharge(payload []byte, wireLen int) int {
 	return 0
 }
 
-// splitDroppableCtrl separates the WIN/PONG frames of a
+// splitDroppableCtrl separates the WIN/PING/PONG frames of a
 // packed control payload from the rest, preserving order and
 // incarnation identity in both halves. mixed reports whether
 // both halves are non-empty.
@@ -9692,7 +9824,7 @@ func splitDroppableCtrl(payload []byte, ids []essentialIdentity) (
 		}
 		var lb [2]byte
 		binary.BigEndian.PutUint16(lb[:], uint16(len(f)))
-		if f[4] == muxWIN || f[4] == muxPONG {
+		if f[4] == muxWIN || f[4] == muxPING || f[4] == muxPONG {
 			shed = append(shed, lb[:]...)
 			shed = append(shed, f...)
 			shedIDs = append(shedIDs, id)
@@ -9898,16 +10030,17 @@ func (s *udpSession) urgentRefillRate() float64 {
 // for stream setup; once an implied or estimated rate exists
 // the cap is a pacing burst of the exempt refill rate, so a
 // measured slow path does not keep the setup burst. The cap
-// stays one maximum datagram above the ACK charge floor, so
-// ACK charges are never identically zero at slow rates and
-// a full bucket always admits a gated maximum-size packet
-// above its reserve.
+// floor (exemptCapFloor) stays above the highest waiting
+// gate and the raised ACK charge floor, so ACK charges are
+// never identically zero at slow rates and a full bucket
+// always admits a gated maximum-size packet above its
+// reserve, droppable packets included.
 func (s *udpSession) urgentTokenCap() float64 {
 	if s.estRate <= 0 && s.srtt <= 0 {
 		return 16 << 10
 	}
 	cap := ccPaceBurst(s.urgentRefillRate())
-	if floor := ackExemptFloor() + udpMaxDatagram; cap < floor {
+	if floor := exemptCapFloor(); cap < floor {
 		cap = floor
 	}
 	if cap > urgentMaxByt {
@@ -10346,9 +10479,10 @@ func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdenti
 // Called from tick.
 func (s *udpSession) flushEssentialRetry() {
 	if len(s.essentialRetry) == 0 {
-		s.essentialWaiting = false
+		s.syncEssentialWaiting()
 		return
 	}
+	s.syncEssentialWaiting()
 	now := time.Now()
 	// Prune stale incarnations before the deadline check: a
 	// frame for a replaced incarnation is irrelevant state,
@@ -10387,7 +10521,7 @@ func (s *udpSession) flushEssentialRetry() {
 		}
 		s.essentialRetryOrder = kept
 		if len(s.essentialRetry) == 0 {
-			s.essentialWaiting = false
+			s.syncEssentialWaiting()
 			return
 		}
 	}
@@ -10414,8 +10548,42 @@ func (s *udpSession) flushEssentialRetry() {
 	// cannot burst hundreds of pacing-exempt packets at once
 	// when urgent volume drains. Survivors keep their order
 	// and deadlines for the next tick.
+	//
+	// The flush also takes only a per-tick share of the
+	// exempt bucket: at most a third of the bucket cap in
+	// wire bytes, and, while a retransmission or droppable
+	// lane waits and has not had a served turn since the
+	// last flush, only the tokens above the fair reserve
+	// that leaves the highest competing gate affordable
+	// (a maximum-size droppable packet above its waiting
+	// reserve, which also covers a maximum-size
+	// retransmission). Running first in tick with only the
+	// entry bound, the flush spent every refill increment
+	// down to the essential floor each tick, so tokens
+	// never accumulated to the retransmission or WIN gates
+	// while essential churn lasted. With the reserve held,
+	// those lanes progress on the refill the flush leaves
+	// behind and their send serves the turn that lets the
+	// next flush spend below the reserve; with no
+	// competing lane waiting, the share alone bounds the
+	// flush, so essential progress never depends on
+	// another lane sending.
+	s.urgentRefill(now)
+	budget := s.urgentTokenCap() / 3
+	if min := float64(paddedWireLen(24)); budget < min {
+		budget = min
+	}
+	if !s.essentialRetryFairServed &&
+		s.essentialRetryCompetingWaiting(now) {
+		if avail := s.urgentTokens - ackExemptFloorWaiting(); avail < budget {
+			budget = avail
+		}
+	}
+	if budget < float64(paddedWireLen(24)) {
+		return
+	}
 	order := append([]essentialKey{}, s.essentialRetryOrder...)
-	flushed, flushedBytes := 0, 0
+	flushed, flushedBytes, flushedWire := 0, 0, 0
 	for _, key := range order {
 		if flushed >= 32 || flushedBytes >= 16<<10 {
 			break
@@ -10444,6 +10612,11 @@ func (s *udpSession) flushEssentialRetry() {
 				continue
 			}
 		}
+		if wire := paddedWireLen(24 + 2 + len(e.frame)); float64(flushedWire+wire) > budget {
+			break
+		} else {
+			flushedWire += wire
+		}
 		// The chunk takes its own parked reference before
 		// the entry releases its one, so the generation
 		// stays guarded across the hand-off; a re-shed
@@ -10462,9 +10635,11 @@ func (s *udpSession) flushEssentialRetry() {
 		// queueMuxCtrlChunk re-notes the frame if it sheds
 		// again, with this incarnation identity, preserving
 		// the original deadline through the merge below.
-		s.queueMuxCtrlChunk(muxCtrlChunk{data: chunk, parked: parked, ids: []essentialIdentity{{
+		// The flush consumes any fair-served turn.
+		s.essentialRetryFairServed = false
+		s.queueMuxCtrlChunkFrom(muxCtrlChunk{data: chunk, parked: parked, ids: []essentialIdentity{{
 			stream: e.stream, pending: e.pending, queue: e.queue, gen: e.gen,
-		}}})
+		}}}, true)
 		if re, ok := s.essentialRetry[key]; ok && re.first.After(e.first) {
 			re.first = e.first
 			s.essentialRetry[key] = re
@@ -10480,9 +10655,7 @@ func (s *udpSession) flushEssentialRetry() {
 		}
 	}
 	s.essentialRetryOrder = kept
-	if len(s.essentialRetry) == 0 {
-		s.essentialWaiting = false
-	}
+	s.syncEssentialWaiting()
 }
 
 // essentialFramesOf extracts exact essential frames with
@@ -10515,8 +10688,8 @@ func essentialFramesOf(payload []byte, ids []essentialIdentity) []essentialInFli
 // matching is incarnation-aware: a new stream's SYNACK window
 // or RST does not coalesce behind the old incarnation's
 // packet. The in-flight index makes the check O(frames), not
-// O(unacked x frames) under churn. WIN/PONG frames do not
-// block coalescing; their credit is held by the caller.
+// O(unacked x frames) under churn. WIN/PING/PONG frames
+// do not block coalescing; WIN credit is held by the caller.
 func (s *udpSession) essentialCtrlDuplicate(payload []byte, ids []essentialIdentity) bool {
 	frames, rest, ok := splitMuxFrames(payload)
 	if !ok || len(rest) > 0 {
@@ -10528,7 +10701,7 @@ func (s *udpSession) essentialCtrlDuplicate(payload []byte, ids []essentialIdent
 			return false
 		}
 		switch f[4] {
-		case muxWIN, muxPONG:
+		case muxWIN, muxPING, muxPONG:
 			continue
 		case muxRST, muxSYNFAIL, muxSYNACK:
 		default:
@@ -10551,9 +10724,10 @@ func (s *udpSession) essentialCtrlDuplicate(payload []byte, ids []essentialIdent
 // datagrams of at most udpDataMax payload bytes, in the reliable
 // sequence space, exempt from pacing and the inflight window with
 // bounded debt. Unacked urgent volume is bounded in wire
-// bytes; WIN/PONG frames are shed at the bound (WIN credit held
-// for re-grant), and shed essential frames are held for retry
-// rather than dropped into zombie stream state.
+// bytes; WIN/PING/PONG frames are shed at the bound (WIN
+// credit held for re-grant), and shed essential frames are
+// held for retry rather than dropped into zombie stream
+// state.
 // Before FS proof the frames ride the byte stream instead, so
 // early SYNACK/SYNFAIL keep the early-DATA path: udpMuxCtrl is
 // FS-only.
@@ -10562,6 +10736,13 @@ func (s *udpSession) queueMuxCtrl(chunk []byte) {
 }
 
 func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
+	s.queueMuxCtrlChunkFrom(mc, false)
+}
+
+// queueMuxCtrlChunkFrom is queueMuxCtrlChunk with the
+// essential-retry barrier bypassed for frames the retry
+// flush itself is re-queueing.
+func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) {
 	// A parked chunk's references cover the frames until
 	// they are emitted, dropped, or re-parked in essential
 	// retry, shed-WIN credit, or send-buffer segments,
@@ -10622,8 +10803,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 		// between WIN packets.
 		dropReserve := float64(udpMaxDatagram)
 		if s.essentialWaiting {
-			dropReserve = ackExemptFloor() +
-				float64(paddedWireLen(24))
+			dropReserve = droppableReserveWaiting()
 		}
 		if droppable && (s.droppableRetxWaiting ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
@@ -10635,14 +10815,16 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			// dump another pacing-exempt batch ahead of data.
 			// Droppable frames also stop at half the unacked
 			// bound, reserving the rest for essential state:
-			// a WIN/PONG flood filling the whole bound sheds
-			// every SYNACK/RST behind it to retry, and the
+			// a WIN/PING/PONG flood filling the whole bound
+			// sheds every SYNACK/RST behind it to retry, and
+			// the
 			// retry deadline then closes the session.
 			// Droppable frames may only spend tokens above a
 			// one-maximum-datagram retransmit reserve, the
 			// same reserve capped ACK/STATUS/RST charges
-			// leave: small WIN/PONG packets otherwise skim
-			// each refill increment as it arrives, so tokens
+			// leave: small WIN/PING/PONG packets otherwise
+			// skim each refill increment as it arrives, so
+			// tokens
 			// never accumulate to the size a retransmission
 			// needs and loss recovery starves under a steady
 			// keepalive or credit-return stream. The share
@@ -10665,8 +10847,8 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			// the droppable share, or half the unacked
 			// bound, or a droppable retransmission or
 			// shed essential frame is waiting for those
-			// refills, shed the WIN/PONG frames here, WIN
-			// credit held for re-grant, and let the
+			// refills, shed the WIN/PING/PONG frames here,
+			// WIN credit held for re-grant, and let the
 			// essential frames proceed alone. When the
 			// bounds pass, the whole wire length is
 			// charged to the share bucket below.
@@ -10715,9 +10897,27 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			if s.essentialCtrlDuplicate(payload, payloadIDs) {
 				statInc("udp_mux_ctrl_essential_coalesced")
 				s.noteShedWinPayload(payload, payloadIDs)
-				if len(s.essentialRetry) == 0 {
-					s.essentialWaiting = false
-				}
+				s.syncEssentialWaiting()
+				payload, payloadIDs = nil, nil
+				return true
+			}
+			// Barrier: while essential frames wait in
+			// retry, a new essential first transmission
+			// queues behind them instead of spending the
+			// refill increments the retry flush, WIN
+			// credit return, and retransmissions are
+			// waiting to accumulate. Without it, essential
+			// churn arriving between ticks bypassed the
+			// retry flush share bound entirely and skimmed
+			// every increment at the essential gate, below
+			// the other lanes' gates. The retry flush
+			// itself bypasses the barrier.
+			if !fromRetry && len(s.essentialRetry) > 0 &&
+				hasEssentialCtrl(payload) {
+				statInc("udp_mux_ctrl_essential_shed")
+				s.noteShedWinPayload(payload, payloadIDs)
+				s.noteEssentialRetryIDs(payload, payloadIDs)
+				s.syncEssentialWaiting()
 				payload, payloadIDs = nil, nil
 				return true
 			}
@@ -10725,7 +10925,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 				statInc("udp_mux_ctrl_essential_shed")
 				s.noteShedWinPayload(payload, payloadIDs)
 				s.noteEssentialRetryIDs(payload, payloadIDs)
-				s.essentialWaiting = true
+				s.syncEssentialWaiting()
 				payload, payloadIDs = nil, nil
 				return true
 			}
@@ -10738,9 +10938,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			statInc("udp_mux_ctrl_urgent_shed")
 			s.noteShedWinPayload(payload, payloadIDs)
 			s.noteEssentialRetryIDs(payload, payloadIDs)
-			if !droppable {
-				s.essentialWaiting = true
-			}
+			s.syncEssentialWaiting()
 			payload, payloadIDs = nil, nil
 			return true
 		}
@@ -10752,9 +10950,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 		// waited for the actor.
 		payload, payloadIDs = s.revalidateCtrlPayload(payload, payloadIDs)
 		if len(payload) == 0 {
-			if len(s.essentialRetry) == 0 {
-				s.essentialWaiting = false
-			}
+			s.syncEssentialWaiting()
 			payload, payloadIDs = nil, nil
 			return true
 		}
@@ -10765,7 +10961,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 		// packet the earlier mixed gate never checked as
 		// droppable-only. Recheck the droppable bounds
 		// against the surviving payload: shed the
-		// WIN/PONG frames, credit held, and let any
+		// WIN/PING/PONG frames, credit held, and let any
 		// surviving essential frames proceed alone.
 		if dropCharge > 0 && (s.droppableRetxWaiting ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
@@ -10788,6 +10984,12 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 		}
 		s.urgentTokens -= float64(wireLen)
 		s.droppableTokens -= float64(dropCharge)
+		if dropCharge > 0 && len(s.essentialRetry) > 0 {
+			// Droppable admission while essential frames
+			// wait serves the turn that lets the next
+			// retry flush spend below its fair reserve.
+			s.essentialRetryFairServed = true
+		}
 		if s.nextSeq >= seqCeiling {
 			s.close()
 			return false
@@ -10818,9 +11020,8 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 					binary.BigEndian.Uint32([]byte(f.frame[0:4])), f.frame[4]))
 			}
 		}
-		if len(pkt.essentialFrames) > 0 &&
-			len(s.essentialRetry) == 0 {
-			s.essentialWaiting = false
+		if len(pkt.essentialFrames) > 0 {
+			s.syncEssentialWaiting()
 		}
 		payload, payloadIDs = nil, nil
 		// Charge order: amplification, global, pacer. On an
@@ -10887,7 +11088,8 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			statInc("udp_mux_ctrl_bad_chunk")
 			return
 		}
-		if (frame[4] == muxWIN || frame[4] == muxPONG) &&
+		if (frame[4] == muxWIN || frame[4] == muxPING ||
+			frame[4] == muxPONG) &&
 			(s.urgentPkts >= urgentMaxPkts/2 ||
 				s.urgentByt+paddedWireLen(24+len(payload)+encLen) > urgentMaxByt/2) {
 			// Shed droppable credit/keepalive frames at half

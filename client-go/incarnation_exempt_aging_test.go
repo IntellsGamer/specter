@@ -160,7 +160,7 @@ func TestEssentialBarrierHoldsLaterData(t *testing.T) {
 		urgent: true, essential: true}
 	data := &udpPkt{seq: 2, data: make([]byte, 100)}
 	win := &udpPkt{seq: 3, data: appendMuxFrame(nil, muxFrame(7, muxWIN, 0, []byte{0, 0, 0, 1})),
-		urgent: true}
+		urgent: true, win: true}
 	u.allocLocked(syn)
 	u.allocLocked(data)
 	u.allocLocked(win)

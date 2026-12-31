@@ -443,13 +443,14 @@ func TestCCLongIdleDiscountContinues(t *testing.T) {
 	}
 }
 
-// An ACK stream is charged to the aggregate bucket down to
-// empty and never into debt, so the accounting is nonzero
-// at slow rates where the droppable floor exceeds the whole
-// bucket. Essential control can still spend its bounded
-// overdraw from empty, and refill restores the retransmit
-// lane above the reserve.
-func TestAckChargeBoundedAtEmpty(t *testing.T) {
+// An ACK stream is charged to the aggregate bucket into
+// debt down to the essential reserve, so the accounting
+// is real at slow rates where the droppable floor exceeds
+// the whole bucket and an ACK stream cannot escape the
+// aggregate budget past the first bucketful. Essential
+// control can still spend its bounded overdraw, and
+// refill restores the retransmit lane above the reserve.
+func TestAckChargeBoundedAtDebtFloor(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	u := testUDPSession(t, modeUDPMux)
 	now := time.Now()
@@ -466,16 +467,16 @@ func TestAckChargeBoundedAtEmpty(t *testing.T) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.exemptTokens != 0 {
-		t.Fatalf("ACK stream exempt bucket = %v, want charged to empty",
-			u.exemptTokens)
+	if u.exemptTokens < -reserve || u.exemptTokens >= 0 || !u.ackPending {
+		t.Fatalf("ACK stream exempt bucket = %v pending=%v, want bounded debt and deferral",
+			u.exemptTokens, u.ackPending)
 	}
 	if !u.exemptAllowedLocked(true, reserve) {
 		t.Fatal("essential lane starved by ACK stream")
 	}
-	// Refill to the reserve puts the retransmit lane back
-	// above it.
-	u.exemptTokens += ccBudgetRate(rate) * 0.05
+	// Refill past the reserve puts the retransmit lane
+	// back above it.
+	u.exemptTokens += ccBudgetRate(rate) * 0.1
 	if !u.exemptAllowedLocked(false, reserve) {
 		t.Fatal("retransmit lane starved after refill")
 	}
@@ -512,8 +513,10 @@ func TestRateSRTTFloor(t *testing.T) {
 // One-packet ACK chunks from a backlogged sender are steady
 // delivery on a slow link, even when their spacing exceeds the
 // seed gap threshold. They must accumulate toward the minimum
-// seed window without resetting the aged discount state, and
-// seed once a minimum window is proven.
+// seed window without resetting the aged discount state. A
+// completion far below half the aged bound retains the bound
+// and the counted interval instead of seeding the collapsed
+// rate, however much backlog is held.
 func TestCCDelayTinyChunksAccumulateToSeed(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
@@ -545,13 +548,12 @@ func TestCCDelayTinyChunksAccumulateToSeed(t *testing.T) {
 			}
 		}
 	}
-	if u.bwEst < 1500 || u.bwEst > 3000 {
-		t.Fatalf("tiny-chunk seed = %v, want near %v",
-			u.bwEst, float64(pkt)/0.6)
+	if u.bwEst != 0 || !u.agedEpisode || u.agedBw != aged {
+		t.Fatalf("tiny-chunk completion below half the aged bound seeded or cleared it: bwEst=%v aged=%v episode=%v",
+			u.bwEst, u.agedBw, u.agedEpisode)
 	}
-	if u.agedEpisode || u.agedBw != 0 {
-		t.Fatalf("aged bound not lifted after proven seed: aged=%v episode=%v",
-			u.agedBw, u.agedEpisode)
+	if u.rateBytes < ccMinWindow {
+		t.Fatalf("counted interval not kept: rateBytes=%d", u.rateBytes)
 	}
 }
 
@@ -675,10 +677,20 @@ func TestCCAppTrickleDoesNotClearAgedBound(t *testing.T) {
 	if rate := u.paceRateLocked(); rate < aged*0.99 || rate > aged*1.01 {
 		t.Fatalf("app trickle pacing %v, want aged bound %v", rate, aged)
 	}
-	// Bulk delivery proves a new estimate and lifts the bound.
+	// A bulk completion far below half the aged bound
+	// retains it; sustained bulk delivery at a rate near
+	// the bound then seeds from its own span.
 	u.backlogByt = 1 << 20
 	at := now.Add(11*time.Second + 7*400*time.Millisecond + 50*time.Millisecond)
 	u.ccSampleLocked(50*time.Millisecond, ccMinWindow, at)
+	if u.bwEst != 0 || !u.agedEpisode {
+		t.Fatalf("bulk completion below half the aged bound seeded: bwEst=%v episode=%v",
+			u.bwEst, u.agedEpisode)
+	}
+	for i := 1; i <= 5 && u.bwEst == 0; i++ {
+		u.ccSampleLocked(50*time.Millisecond, ccMinWindow,
+			at.Add(time.Duration(i)*10*time.Millisecond))
+	}
 	if u.bwEst < 50000 {
 		t.Fatalf("bulk seed after trickle = %v, want prompt bulk rate", u.bwEst)
 	}
@@ -714,6 +726,15 @@ func TestAIMDAppTrickleDoesNotLift(t *testing.T) {
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(4*time.Millisecond, pkt,
 		now.Add(16*time.Second))
+	if u.agedBw != aged {
+		t.Fatalf("bulk completion below half the aged bound lifted it: %v -> %v",
+			aged, u.agedBw)
+	}
+	// Sustained bulk delivery near the bound lifts it.
+	for i := 0; i < 5; i++ {
+		u.ccSampleLocked(4*time.Millisecond, pkt,
+			now.Add(16*time.Second+time.Duration(i)*10*time.Millisecond))
+	}
 	if u.agedBw <= aged || u.agedBw > 2*aged*1.01 {
 		t.Fatalf("bulk sample did not lift AIMD bound: %v -> %v",
 			aged, u.agedBw)
@@ -722,11 +743,10 @@ func TestAIMDAppTrickleDoesNotLift(t *testing.T) {
 
 // Tiny acked chunks from a backlogged sender spaced just over
 // a second apart are steady slow delivery: the accumulation
-// persists across the gaps and seeds from the proven bytes
-// over the accumulation interval, instead of resetting on
-// every chunk and leaving pacing at the aged bound hundreds
-// of times above the proven rate. There is no cliff at the
-// substantial-chunk size.
+// persists across the gaps instead of resetting on every
+// chunk. A completion far below half the aged bound retains
+// the bound and the counted interval, with no cliff at the
+// substantial-chunk size or at any held-bytes threshold.
 func TestCCTinyChunkGapAccumulatesToSeed(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
@@ -751,23 +771,17 @@ func TestCCTinyChunkGapAccumulatesToSeed(t *testing.T) {
 			u.ccSampleLocked(50*time.Millisecond, tc.chunk,
 				now.Add(11*time.Second+time.Duration(i)*tc.gap))
 		}
-		// The seed numerator counts at most one proven
-		// window, so a chunk size that overshoots the
-		// window seeds below the spacing rate and the
-		// estimate doubles from there.
-		chunks := (ccMinWindow + tc.chunk - 1) / tc.chunk
-		want := float64(ccMinWindow) /
-			(float64(chunks) * tc.gap.Seconds())
-		if u.bwEst < want*0.8 || u.bwEst > want*1.25 {
-			t.Fatalf("chunk %d gap %v seed = %v, want near %v",
-				tc.chunk, tc.gap, u.bwEst, want)
+		if u.bwEst != 0 || !u.agedEpisode || u.agedBw <= 0 {
+			t.Fatalf("chunk %d gap %v completion below half the aged bound seeded or cleared it: bwEst=%v aged=%v episode=%v",
+				tc.chunk, tc.gap, u.bwEst, u.agedBw, u.agedEpisode)
 		}
-		if u.agedEpisode || u.agedBw != 0 {
-			t.Fatalf("aged bound not lifted after tiny-chunk seed: aged=%v episode=%v",
-				u.agedBw, u.agedEpisode)
+		if u.rateBytes < ccMinWindow {
+			t.Fatalf("chunk %d gap %v counted interval not kept: rateBytes=%d",
+				tc.chunk, tc.gap, u.rateBytes)
 		}
-		if rate := u.paceRateLocked(); rate > want*2 {
-			t.Fatalf("pacing %v far above proven rate %v", rate, want)
+		if rate := u.paceRateLocked(); rate < u.agedBw*0.99 ||
+			rate > u.agedBw*1.01 {
+			t.Fatalf("pacing %v, want retained aged bound %v", rate, u.agedBw)
 		}
 	}
 }
@@ -934,9 +948,9 @@ func TestDroppableUrgentLeavesRetransmitReserve(t *testing.T) {
 	t.Fatal("RTO retransmit starved by droppable urgent skim")
 }
 
-// The pacing charge is bounded at empty like the exempt
-// charge, never into debt, and refill at the pacing rate
-// restores a data packet.
+// The pacing charge goes into debt down to the debt
+// floor like the exempt charge, further ACKs defer, and
+// refill at the pacing rate restores a data packet.
 func TestAckChargeBoundedInPacingBucket(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	u := testUDPSession(t, modeUDPMux)
@@ -953,11 +967,12 @@ func TestAckChargeBoundedInPacingBucket(t *testing.T) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.tokens != 0 {
-		t.Fatalf("ACK stream pacing bucket = %v, want charged to empty",
-			u.tokens)
+	if u.tokens < ccDebtFloor(u.paceRateLocked()) || u.tokens >= 0 ||
+		!u.ackPending {
+		t.Fatalf("ACK stream pacing bucket = %v pending=%v, want bounded debt and deferral",
+			u.tokens, u.ackPending)
 	}
-	u.tokens += u.paceRateLocked() * 1.1
+	u.tokens += u.paceRateLocked() * 2.1
 	if u.tokens < udpMaxTotal {
 		t.Fatalf("pacing refill did not restore a data packet: %v",
 			u.tokens)
@@ -991,9 +1006,10 @@ func TestCCKarnGapChunksDoNotSeed(t *testing.T) {
 
 // Mixed app-limited and backlogged delivery is one proven
 // stream: the app-limited bytes count toward the seed
-// accumulation, so repeated cycles seed the estimate in delay
-// mode and lift the aged bound in AIMD mode instead of
-// refreshing the idle clock forever at the aged bound.
+// accumulation. A completion far below half the aged bound
+// retains the bound in both modes instead of seeding or
+// lifting at the demand rate, and the idle clock is not
+// refreshed, so the discount keeps deepening.
 func TestCCMixedAppBackloggedSeedsAndLifts(t *testing.T) {
 	now := time.Now()
 	pkt := udpMaxChunk + udpDataPrefix
@@ -1018,13 +1034,13 @@ func TestCCMixedAppBackloggedSeedsAndLifts(t *testing.T) {
 		u.ccSampleLocked(50*time.Millisecond, pkt, at)
 		at = at.Add(time.Second)
 	}
-	if u.bwEst < 1000 || u.bwEst > 1500 {
-		t.Fatalf("mixed app/backlogged seed = %v, want near %v",
-			u.bwEst, float64(pkt))
+	if u.bwEst != 0 || !u.agedEpisode || u.agedBw <= 0 {
+		t.Fatalf("mixed app/backlogged completion below half the aged bound seeded or cleared it: bwEst=%v aged=%v episode=%v",
+			u.bwEst, u.agedBw, u.agedEpisode)
 	}
-	if u.agedEpisode || u.agedBw != 0 {
-		t.Fatalf("aged bound not lifted after mixed seed: aged=%v episode=%v",
-			u.agedBw, u.agedEpisode)
+	if !u.lastRTTAt.Equal(u.agedSince) {
+		t.Fatalf("idle clock refreshed by mixed completion: lastRTTAt=%v agedSince=%v",
+			u.lastRTTAt, u.agedSince)
 	}
 
 	udpCCDelayCached.Store(false)
@@ -1042,18 +1058,17 @@ func TestCCMixedAppBackloggedSeedsAndLifts(t *testing.T) {
 	}
 	a.backlogByt = 1 << 20
 	a.ccSampleLocked(4*time.Millisecond, pkt, at)
-	if a.agedBw <= aged || a.agedBw > 2*aged*1.01 {
-		t.Fatalf("mixed app/backlogged did not lift AIMD bound: %v -> %v",
+	if a.agedBw != aged {
+		t.Fatalf("mixed app/backlogged completion below half the aged bound lifted it: %v -> %v",
 			aged, a.agedBw)
 	}
 }
 
-// A full minimum window acked after a long gap with
-// nothing held behind it is demand spacing, not capacity
-// proof: it retains the aged bound instead of seeding a
-// collapsed estimate and clearing the bound. The same
-// chunks from a backlogged sender seed at their spacing
-// rate and lift the bound, at sub-second spacing and at
+// A full minimum window acked after a long gap at a rate
+// far below half the aged bound retains the aged bound
+// instead of seeding a collapsed estimate and clearing
+// the bound, with nothing held behind it and from a
+// backlogged sender alike, at sub-second spacing and at
 // spacing near the idle window.
 func TestCCFullChunkGapSeeds(t *testing.T) {
 	udpCCDelayCached.Store(true)
@@ -1088,18 +1103,14 @@ func TestCCFullChunkGapSeeds(t *testing.T) {
 		}
 
 		u := mk(1 << 20)
-		for i := 0; i < 4 && u.bwEst == 0; i++ {
+		for i := 0; i < 4; i++ {
 			u.ccSampleLocked(50*time.Millisecond, ccMinWindow,
 				now.Add(11*time.Second+time.Duration(i)*gap))
 		}
-		want := float64(ccMinWindow) / gap.Seconds()
-		if u.bwEst < want*0.8 || u.bwEst > want*1.25 {
-			t.Fatalf("full chunk gap %v seed = %v, want near %v",
-				gap, u.bwEst, want)
-		}
-		if u.agedEpisode || u.agedBw != 0 {
-			t.Fatalf("full chunk gap %v aged bound not lifted: aged=%v episode=%v",
-				gap, u.agedBw, u.agedEpisode)
+		if u.bwEst != 0 || !u.agedEpisode ||
+			u.agedBw <= 0 || u.agedBw > aged {
+			t.Fatalf("full chunk gap %v backlogged completion seeded or cleared aged bound: bwEst=%v aged=%v episode=%v",
+				gap, u.bwEst, u.agedBw, u.agedEpisode)
 		}
 	}
 }
@@ -1108,6 +1119,8 @@ func TestCCFullChunkGapSeeds(t *testing.T) {
 // window is retained across gaps and counts when a
 // backlogged chunk completes it, in both modes, instead of
 // being discarded where a full window would have seeded.
+// A completion far below half the aged bound then retains
+// the bound instead of seeding or lifting at that rate.
 func TestCCNearProvenAccumulationSurvivesGap(t *testing.T) {
 	now := time.Now()
 	pkt := udpMaxChunk + udpDataPrefix
@@ -1127,13 +1140,12 @@ func TestCCNearProvenAccumulationSurvivesGap(t *testing.T) {
 		u.ccSampleLocked(50*time.Millisecond, pkt, at)
 		at = at.Add(800 * time.Millisecond)
 	}
-	want := float64(ccMinWindow-1+pkt) / 1.6
-	if u.bwEst < want*0.8 || u.bwEst > want*1.25 {
-		t.Fatalf("near-proven seed = %v, want near %v", u.bwEst, want)
+	if u.bwEst != 0 || !u.agedEpisode || u.agedBw <= 0 {
+		t.Fatalf("near-proven completion below half the aged bound seeded or cleared it: bwEst=%v aged=%v episode=%v",
+			u.bwEst, u.agedBw, u.agedEpisode)
 	}
-	if u.agedEpisode || u.agedBw != 0 {
-		t.Fatalf("aged bound not lifted after near-proven seed: aged=%v episode=%v",
-			u.agedBw, u.agedEpisode)
+	if u.rateBytes < ccMinWindow {
+		t.Fatalf("near-proven counted interval not kept: rateBytes=%d", u.rateBytes)
 	}
 
 	udpCCDelayCached.Store(false)
@@ -1149,17 +1161,17 @@ func TestCCNearProvenAccumulationSurvivesGap(t *testing.T) {
 	a.backlogByt = 1 << 20
 	a.ccSampleLocked(4*time.Millisecond, pkt,
 		now.Add(12*time.Second+800*time.Millisecond))
-	if a.agedBw <= aged || a.agedBw > 2*aged*1.01 {
-		t.Fatalf("near-proven accumulation did not lift AIMD bound: %v -> %v",
+	if a.agedBw != aged {
+		t.Fatalf("near-proven completion below half the aged bound lifted it: %v -> %v",
 			aged, a.agedBw)
 	}
 }
 
 // A Karn-ambiguous chunk neither counts its bytes toward the
 // seed nor stretches the seed interval: valid accumulation
-// before a long Karn gap seeds from its own span when valid
-// delivery completes it, instead of collapsing to the
-// gap-diluted rate.
+// before a long Karn gap keeps its own span when valid
+// delivery completes it. A completion far below half the
+// aged bound retains the bound and the counted interval.
 func TestCCKarnGapExcludedFromSeedInterval(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
@@ -1182,13 +1194,12 @@ func TestCCKarnGapExcludedFromSeedInterval(t *testing.T) {
 	}
 	u.ccSampleLocked(50*time.Millisecond, 2*pkt,
 		now.Add(22*time.Second+600*time.Millisecond))
-	if u.bwEst < 2100 || u.bwEst > 2800 {
-		t.Fatalf("seed after Karn gap = %v, want near %v",
-			u.bwEst, float64(ccMinWindow)/2)
+	if u.bwEst != 0 || !u.agedEpisode || u.agedBw <= 0 {
+		t.Fatalf("completion after Karn gap below half the aged bound seeded or cleared it: bwEst=%v aged=%v episode=%v",
+			u.bwEst, u.agedBw, u.agedEpisode)
 	}
-	if u.agedEpisode || u.agedBw != 0 {
-		t.Fatalf("aged bound not lifted after Karn-gap seed: aged=%v episode=%v",
-			u.agedBw, u.agedEpisode)
+	if u.rateBytes < ccMinWindow {
+		t.Fatalf("counted interval not kept after Karn gap: rateBytes=%d", u.rateBytes)
 	}
 }
 
@@ -1254,7 +1265,7 @@ func TestAckStreamLeavesWinRoom(t *testing.T) {
 	u.exemptTokens = reserve
 	u.exemptLast = now
 	u.mu.Lock()
-	win := &udpPkt{seq: 1, data: make([]byte, 417), urgent: true}
+	win := &udpPkt{seq: 1, data: make([]byte, 417), urgent: true, win: true}
 	u.allocLocked(win)
 	u.nextSeq = 2
 	u.mu.Unlock()

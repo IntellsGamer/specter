@@ -9,9 +9,10 @@ import (
 // The Karn anchor bound is retained through the chunk that
 // completes the seed window. App-limited accumulation before
 // and after a Karn pause, completed by a backlogged crossing
-// chunk, seeds near the rate the counted bytes accumulated
-// at instead of from the compressed post-pause spacing, at
-// startup and while an aged bound stands alike.
+// chunk, is measured over the accumulation span instead of
+// the compressed post-pause spacing: at startup it seeds
+// near that rate, and while an aged bound stands a rate far
+// below half the bound retains the bound and the interval.
 func TestCCKarnBoundRetainedThroughCrossingChunk(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
@@ -46,12 +47,13 @@ func TestCCKarnBoundRetainedThroughCrossingChunk(t *testing.T) {
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, 1000,
 		now.Add(26*time.Second+200*time.Millisecond))
-	if want := float64(ccMinWindow) / 9.2; u.bwEst < want*0.8 || u.bwEst > want*1.25 {
-		t.Fatalf("crossing-chunk seed = %v, want near %v", u.bwEst, want)
+	if u.bwEst != 0 || !u.agedEpisode || u.agedBw <= 0 {
+		t.Fatalf("crossing chunk below half the aged bound seeded or cleared it: bwEst=%v aged=%v episode=%v",
+			u.bwEst, u.agedBw, u.agedEpisode)
 	}
-	if u.agedEpisode || u.agedBw != 0 {
-		t.Fatalf("aged bound not cleared by proven seed: aged=%v episode=%v",
-			u.agedBw, u.agedEpisode)
+	if u.rateBytes < ccMinWindow {
+		t.Fatalf("counted interval not kept through crossing chunk: rateBytes=%d",
+			u.rateBytes)
 	}
 
 	// Startup, no aged episode: the same accumulation
@@ -87,9 +89,9 @@ func TestCCKarnBoundRetainedThroughCrossingChunk(t *testing.T) {
 // App-limited bytes alone never seed or clear an aged bound:
 // a 1-byte app-limited completing chunk over a minimum
 // window of counted accumulation leaves the bound and pacing
-// standing in both modes. Only proven delivery, a minimum
-// window of counted bytes completed by a non-app-limited
-// chunk, seeds in delay mode and lifts in AIMD mode.
+// standing in both modes, and a backlogged completion far
+// below half the bound retains it too. Sustained delivery
+// near the bound seeds in delay mode and lifts in AIMD mode.
 func TestCCAppLimitedChunkDoesNotSeedOrClearAged(t *testing.T) {
 	now := time.Now()
 	pkt := udpMaxChunk + udpDataPrefix
@@ -120,8 +122,17 @@ func TestCCAppLimitedChunkDoesNotSeedOrClearAged(t *testing.T) {
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, pkt,
 		now.Add(5*time.Second+100*time.Millisecond))
+	if u.bwEst != 0 || !u.agedEpisode {
+		t.Fatalf("backlogged completion below half the aged bound seeded or cleared it: bwEst=%v episode=%v",
+			u.bwEst, u.agedEpisode)
+	}
+	for i := 1; i <= 5 && u.bwEst == 0; i++ {
+		u.ccSampleLocked(50*time.Millisecond, pkt,
+			now.Add(5*time.Second+100*time.Millisecond+
+				time.Duration(i)*10*time.Millisecond))
+	}
 	if u.bwEst <= 0 || u.agedEpisode || u.agedBw != 0 {
-		t.Fatalf("proven delivery did not seed and clear: bwEst=%v aged=%v episode=%v",
+		t.Fatalf("sustained delivery near the bound did not seed and clear: bwEst=%v aged=%v episode=%v",
 			u.bwEst, u.agedBw, u.agedEpisode)
 	}
 
@@ -140,8 +151,16 @@ func TestCCAppLimitedChunkDoesNotSeedOrClearAged(t *testing.T) {
 	}
 	a.backlogByt = 1 << 20
 	a.ccSampleLocked(50*time.Millisecond, pkt, now.Add(5*time.Second))
+	if a.agedBw != 11600 || !a.agedEpisode {
+		t.Fatalf("backlogged completion below half the aged bound lifted it: aged=%v episode=%v",
+			a.agedBw, a.agedEpisode)
+	}
+	for i := 0; i < 5; i++ {
+		a.ccSampleLocked(50*time.Millisecond, pkt,
+			now.Add(5*time.Second+time.Duration(i)*100*time.Millisecond))
+	}
 	if a.agedBw != 23200 {
-		t.Fatalf("proven delivery did not lift AIMD bound: aged=%v, want 23200",
+		t.Fatalf("sustained delivery near the bound did not lift AIMD bound: aged=%v, want 23200",
 			a.agedBw)
 	}
 }
@@ -193,7 +212,7 @@ func TestFastRetransmitLeavesWinRoom(t *testing.T) {
 	u.inflightByt += udpMaxChunk + udpDataPrefix
 	u.retxNow[1] = true
 	win := &udpPkt{seq: 2, data: make([]byte, 417), urgent: true,
-		dropByt: 417}
+		dropByt: 417, win: true}
 	u.allocLocked(win)
 	u.maxSentSeq = 1
 	u.nextSeq = 3

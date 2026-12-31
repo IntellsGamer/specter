@@ -260,36 +260,56 @@ retransmissions, standalone ACKs, server STATUS/RST) share one
 aggregate budget at both ends refilling at two thirds of the
 rate — the effective rate estimate on the server, floored at
 853 B/s, the pacing rate on the client, floored at 816 B/s —
-and droppable WIN/PONG additionally spend from a share bucket
-refilling at half the rate (floored at 640 B/s server, 612 B/s
-client; burst clamped to [1280 B, 32 KiB]), first transmissions
-and retransmissions alike, so they cannot skim the refill ahead
-of data or starve retransmissions. On the server, essential
-control needs its wire length plus 2560 bytes in the bucket and
-never drives it negative; while essential frames wait in retry,
-WIN/PONG need wire length plus 2688 bytes, retransmissions wire
-length plus 2560 bytes, and ungated ACK (128 bytes) and
-STATUS/RST (64 bytes) charges are capped above a 3840-byte
-floor instead of the usual 2560 bytes, so refill reaches the
-essential gate; a packet carrying WIN/PONG, mixed with essential
-frames or not, charges its whole wire length to the droppable
-share. On the client, every retransmission leaves the droppable
+and droppable WIN/PING/PONG additionally spend from a share
+bucket refilling at half the rate (floored at 640 B/s server,
+612 B/s client; burst clamped to [1280 B, 32 KiB]), first
+transmissions and retransmissions alike, so they cannot skim
+the refill ahead of data or starve retransmissions. On the
+server, essential control needs its wire length plus 2560
+bytes in the bucket and never drives it negative; while
+essential frames wait in retry, WIN/PING/PONG need wire length
+plus 2688 bytes, retransmissions wire length plus 2560 bytes,
+and ungated ACK (128 bytes) and STATUS/RST (64 bytes) charges
+are capped above a 3968-byte floor instead of the usual 2560
+bytes, with the excess forgiven and the global and aggregate
+control buckets bounding their total rate. The server bucket
+cap floor is 4224 bytes, above that raised charge floor and
+the highest waiting gate (3968 bytes for a maximum-size
+droppable packet), so the charge from a full bucket is real
+in either state and every maximum-size gate stays reachable.
+New essential frames queue behind the retry queue, whose
+per-tick flush takes at most a third of the bucket cap and,
+while a retransmission or droppable lane waits unserved,
+leaves that 3968-byte gate affordable, so the lanes alternate
+instead of the flush skimming every refill increment; a packet
+carrying WIN/PING/PONG, mixed with essential frames or not,
+charges its whole wire length to the droppable share. On the client, every retransmission leaves the droppable
 floor (essential plus retransmit reserves plus one maximum
 datagram, 3116 bytes at the floor rate) behind while a
 share-affordable droppable packet waits, and a droppable send
 then lets the next
-retransmission spend past it once; essential control may
+retransmission spend past it once; droppable first transmissions
+send in allocation order and a droppable retransmission waits
+behind a queued droppable first transmission, so small
+PING/PONG packets cannot skim both buckets ahead of a packed
+WIN packet. Essential control may
 overdraw to at most its reserve below empty (reserve floored at
-1224 bytes), but only after a waiting droppable, retransmission,
-or data lane has had a served turn — the lanes alternate instead
-of starving each other. The client ACK (128 bytes) is charged to
-both the pacing and exempt buckets down to empty, never into
-debt; a lone ACK with no competing lane waiting is not
-bucket-bounded, only scheduled (every second data datagram or
-10 ms), so the two-thirds exempt share does not include lone
-ACKs, while under contention an ACK that would cross the
-droppable floor is deferred and coalesced, capped at 2 s at the
-floor rate and 75 ms at a 102400 B/s pacing rate. Stream-id
+1224 bytes), but only after every waiting droppable,
+retransmission, and data lane has had a send of its own — a
+data or PING send does not serve a waiting WIN packet — and
+packets held behind an essential packet's ordering barrier do
+not reserve against it, so a maximum essential packet and the
+WIN packet behind it both progress at the floor rate. The
+client ACK (128 bytes) is charged in full to both the pacing
+and exempt buckets, into debt down to each bucket's debt
+floor; an ACK whose charge would spend a bucket below a
+waiting lane's own gate (essential retransmissions included)
+or below a debt floor is deferred and coalesced, bounded by
+the true refill time for the actual deficit and by one ACK
+per half the exempt refill rate, so an ACK stream cannot
+escape the aggregate budget or pin a waiting WIN packet,
+while a charge that leaves every waiting gate affordable is
+not contention and sends at once. Stream-id
 reuse is generation-checked with bounded tombstones, so a stale
 tail stays stale even after the reusing incarnation exits; a
 generation is never evicted while live, pending, queued, or
@@ -330,8 +350,8 @@ valid RTT samples and completed by a non-app-limited sample;
 tiny or app-trickle chunks accumulate toward that minimum
 without resetting the estimate or the post-idle discount,
 but app-limited bytes alone never seed or clear the aged
-bound, mixed app-limited and backlogged delivery seeds on
-its backlogged completion, and Karn-ambiguous spans count
+bound, mixed app-limited and backlogged delivery accumulates
+as one proven stream, and Karn-ambiguous spans count
 neither bytes nor interval time, with the seed interval
 anchor bounded and retained through the crossing chunk so
 excluding the span cannot compress counted bytes into the
@@ -340,10 +360,14 @@ completing chunk after an idle gap over max(4×srtt, 500 ms)
 whose interval was unbacklogged or is dominated by the gap
 restarts the interval instead of seeding at the collapsed idle
 rate. On the client, a seed completing below half the aged
-bound with less than 4896 bytes still held does not seed: the
-aged bound is retained and pacing stays at it, and the AIMD
-aged-bound lift retains the bound the same way instead of
-doubling it. Post-idle congestion state ages to a
+bound does not seed, however much is still held behind it:
+the aged bound and the counted interval are retained, pacing
+stays at the bound, and the idle discount keeps deepening
+until a completion near the discounted bound seeds from the
+retained span. The AIMD aged-bound lift retains the bound
+the same way instead of doubling it, restarting its
+accumulation so the next proven window is measured from its
+own span. Post-idle congestion state ages to a
 small probe window with fresh
 RTT baselines in either CC mode, the AIMD aged bound doubles
 per proven minimum window with spacing measured from the last

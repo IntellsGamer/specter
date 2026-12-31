@@ -202,9 +202,10 @@ func TestPreEstimateUrgentFloorsScale(t *testing.T) {
 	if s.pacerTokens < -2*udpMaxDatagram {
 		t.Fatalf("pre-estimate pacer debt floor unscaled: %v", s.pacerTokens)
 	}
-	// An implied rate from RTT samples scales the cap down.
+	// An implied rate from RTT samples scales the cap down
+	// to the exempt cap floor.
 	s.srtt = time.Second
-	if cap := s.urgentTokenCap(); cap > 4<<10 {
+	if cap := s.urgentTokenCap(); cap != exemptCapFloor() {
 		t.Fatalf("implied-rate urgent cap=%v", cap)
 	}
 }

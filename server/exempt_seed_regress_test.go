@@ -101,10 +101,10 @@ func TestSeedCapBindsCompressedBurst(t *testing.T) {
 // The aggregate exempt bucket refills at two thirds of
 // the effective rate and the droppable lane at half,
 // with share-of-one-datagram floors on a collapsed
-// estimate. The bucket cap stays one datagram above the
-// ACK charge floor, so ACK charges at slow rates are
-// nonzero and a WIN packet stays affordable at the
-// floor.
+// estimate. The bucket cap floor stays above the waiting
+// ACK charge floor and the highest waiting gate, so ACK
+// charges at slow rates are nonzero in either state and
+// a WIN packet stays affordable at the floor.
 func TestExemptRefillShareAndSlowFloors(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -123,7 +123,7 @@ func TestExemptRefillShareAndSlowFloors(t *testing.T) {
 	if got, want := s.droppableRate(), 640.0; got != want {
 		t.Fatalf("slow droppable refill = %v, want %v", got, want)
 	}
-	if got, want := s.urgentTokenCap(), 3840.0; got != want {
+	if got, want := s.urgentTokenCap(), 4224.0; got != want {
 		t.Fatalf("slow exempt cap = %v, want %v", got, want)
 	}
 	if got, want := ackExemptFloor(), 2560.0; got != want {
@@ -134,7 +134,7 @@ func TestExemptRefillShareAndSlowFloors(t *testing.T) {
 	}
 	// Essential control spends only above the ACK floor,
 	// so its gate for a maximum-size packet is the floor
-	// plus one maximum datagram, exactly the slow cap.
+	// plus one maximum datagram, below the slow cap.
 	if got, want := ackExemptFloor()+udpMaxDatagram, 3840.0; got != want {
 		t.Fatalf("slow essential gate = %v, want %v", got, want)
 	}
@@ -156,7 +156,7 @@ func TestExemptRefillShareAndSlowFloors(t *testing.T) {
 	s.urgentTokens = s.urgentTokenCap()
 	s.urgentLast = time.Now()
 	s.chargeExemptCapped(128)
-	if s.urgentTokens > 3840-100 {
+	if s.urgentTokens > 4224-100 {
 		t.Fatalf("slow ACK charge forgiven: tokens %v", s.urgentTokens)
 	}
 	for i := 0; i < 100; i++ {
@@ -444,8 +444,15 @@ func TestRetransmitLeavesWinReserve(t *testing.T) {
 	if len(s.unacked) != 2 {
 		t.Fatal("WIN shed behind retransmission reserve")
 	}
-	// The next maximum-size retransmission waits for
-	// refill above the reserve instead of spending it.
+	// A further maximum-size retransmission is admitted
+	// only while it still leaves the droppable reserve
+	// behind; at the reserve boundary it waits for refill.
+	if s.retxAllow(time.Now(), udpMaxDatagram) &&
+		s.urgentTokens-udpMaxDatagram < udpMaxDatagram-1 {
+		t.Fatal("retransmission spent the droppable reserve")
+	}
+	s.urgentTokens = 2*udpMaxDatagram - 1
+	s.urgentLast = time.Now()
 	if s.retxAllow(time.Now(), udpMaxDatagram) {
 		t.Fatal("retransmission spent the droppable reserve")
 	}
@@ -679,22 +686,21 @@ func TestEssentialChurnLeavesWinAndRetxProgress(t *testing.T) {
 		t.Fatalf("churn queued=%d retry=%d, want both",
 			queued, len(s.essentialRetry))
 	}
-	// WIN waits held while essential frames are in retry
-	// and tokens are below the essential gate, instead of
-	// skimming the refill they need; from tokens above
-	// that gate it progresses without spending it.
+	// The barrier queues churn behind the first shed
+	// frame instead of letting it skim refill increments
+	// at the essential gate, so WIN credit return
+	// progresses from tokens above that gate without
+	// spending it, and serves the retry flush turn.
 	before := len(s.unacked)
-	s.queueMuxCtrlChunk(win)
-	if len(s.unacked) != before || s.shedWin[3].credit == 0 {
-		t.Fatal("WIN skimmed refill ahead of waiting essential frames")
-	}
-	s.urgentLast = time.Now().Add(-time.Second)
 	s.queueMuxCtrlChunk(win)
 	if len(s.unacked) != before+1 {
 		t.Fatal("WIN blocked above the essential gate")
 	}
 	if s.urgentTokens < ackExemptFloor()+128-1 {
 		t.Fatalf("WIN spent the essential gate: %v", s.urgentTokens)
+	}
+	if !s.essentialRetryFairServed {
+		t.Fatal("WIN progress did not serve the retry flush turn")
 	}
 	before = len(s.unacked)
 	// A retransmission still progresses on refill, leaving
@@ -708,21 +714,26 @@ func TestEssentialChurnLeavesWinAndRetxProgress(t *testing.T) {
 		t.Fatalf("retransmission spent the essential floor: %v",
 			s.urgentTokens)
 	}
-	// Refill queues a waiting essential frame, then WIN
-	// credit return and another retransmission follow.
-	s.urgentLast = time.Now().Add(-time.Second)
+	// The retry flush queues waiting essential frames
+	// within its per-tick share, then WIN credit return
+	// and another retransmission follow on refill.
+	s.urgentLast = time.Now().Add(-2 * time.Second)
 	s.flushEssentialRetry()
 	if len(s.unacked) <= before {
 		t.Fatal("waiting essential frame not queued after refill")
 	}
+	if flushed := len(s.unacked) - before; flushed > 11 {
+		t.Fatalf("retry flush exceeded per-tick share: %d packets",
+			flushed)
+	}
 	before = len(s.unacked)
 	s.droppableTokens = s.droppableBurst()
 	s.droppableLast = time.Now()
+	s.urgentLast = time.Now().Add(-2 * time.Second)
 	s.queueMuxCtrlChunk(win)
 	if len(s.unacked) != before+1 {
 		t.Fatal("WIN starved after essential churn")
 	}
-	s.urgentLast = time.Now().Add(-200 * time.Millisecond)
 	if !s.retxAllow(time.Now(), udpMaxDatagram) {
 		t.Fatal("retransmission starved after WIN progress")
 	}

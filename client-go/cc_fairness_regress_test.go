@@ -36,12 +36,13 @@ func TestCCKarnResumeChunkSeedNumeratorCapped(t *testing.T) {
 	}
 }
 
-// App-spaced accumulation completed by a full window with
-// less than a full window held behind it retains the aged
-// bound instead of seeding the demand rate and clearing
-// the bound, on both sides of the app-limited backlog
-// threshold. A full window held behind the completing
-// chunk is backlogged proof and seeds the measured rate.
+// App-spaced accumulation completed by a full window
+// retains the aged bound instead of seeding the demand
+// rate and clearing the bound, however much is held
+// behind the completing chunk: retention follows the
+// measured rate against the bound, with no held-bytes
+// cliff. The counted interval is kept and the discount
+// keeps deepening from the original idle start.
 func TestCCIdleAppCompletionRetainsAgedBound(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
@@ -62,7 +63,8 @@ func TestCCIdleAppCompletionRetainsAgedBound(t *testing.T) {
 			now.Add(26040*time.Millisecond))
 		return u
 	}
-	for _, held := range []int{0, ccSeedChunk - 1, ccSeedChunk} {
+	for _, held := range []int{0, ccSeedChunk - 1, ccSeedChunk,
+		ccMinWindow - 1, ccMinWindow, 1 << 20} {
 		u := mk(held)
 		if u.bwEst != 0 || u.agedBw != 11600 || !u.agedEpisode {
 			t.Fatalf("held %d demand completion seeded or cleared aged bound: bwEst=%v aged=%v episode=%v",
@@ -73,24 +75,32 @@ func TestCCIdleAppCompletionRetainsAgedBound(t *testing.T) {
 			t.Fatalf("held %d pacing = %v, want aged bound 11600",
 				held, rate)
 		}
+		if u.rateBytes < ccMinWindow {
+			t.Fatalf("held %d counted interval not kept: rateBytes=%d",
+				held, u.rateBytes)
+		}
+		if !u.lastRTTAt.Equal(u.agedSince) {
+			t.Fatalf("held %d idle clock refreshed: lastRTTAt=%v agedSince=%v",
+				held, u.lastRTTAt, u.agedSince)
+		}
 	}
-	// A following backlogged chunk seeds from the retained
-	// interval.
-	u := mk(ccSeedChunk)
-	u.backlogByt = 1 << 20
-	u.ccSampleLocked(50*time.Millisecond, pkt,
+	// The discount deepens from the original idle start
+	// while only demand spacing arrives.
+	u := mk(1 << 20)
+	u.ageCCLocked(now.Add(36200 * time.Millisecond))
+	if u.agedBw >= 11600 || u.agedBw <= 0 || !u.agedEpisode {
+		t.Fatalf("discount did not deepen: aged=%v episode=%v",
+			u.agedBw, u.agedEpisode)
+	}
+	// A following chunk at the same demand spacing still
+	// does not seed, bulk backlog notwithstanding.
+	v := mk(ccMinWindow)
+	v.backlogByt = 1 << 20
+	v.ccSampleLocked(50*time.Millisecond, pkt,
 		now.Add(26140*time.Millisecond))
-	if u.bwEst <= 0 || u.agedEpisode {
-		t.Fatalf("backlogged completion did not seed: bwEst=%v episode=%v",
-			u.bwEst, u.agedEpisode)
-	}
-	// A full window held behind the completing chunk seeds
-	// the measured demand rate at once.
-	backlogged := mk(ccMinWindow)
-	if want := float64(ccMinWindow) / 13.04; backlogged.bwEst < want*0.9 ||
-		backlogged.bwEst > want*1.1 {
-		t.Fatalf("backlogged completion seed = %v, want near %v",
-			backlogged.bwEst, want)
+	if v.bwEst != 0 || !v.agedEpisode {
+		t.Fatalf("bulk demand completion seeded: bwEst=%v episode=%v",
+			v.bwEst, v.agedEpisode)
 	}
 }
 
@@ -111,7 +121,7 @@ func TestRTOLeavesWinRoom(t *testing.T) {
 	u.backlogPkts--
 	u.inflightByt += udpMaxChunk + udpDataPrefix
 	win := &udpPkt{seq: 2, data: make([]byte, 417), urgent: true,
-		dropByt: 417}
+		dropByt: 417, win: true}
 	u.allocLocked(win)
 	u.maxSentSeq = 1
 	u.nextSeq = 3
@@ -147,7 +157,7 @@ func TestEssentialChurnLeavesWinAndRetxProgress(t *testing.T) {
 	u.exemptTokens = 0
 	u.mu.Lock()
 	win := &udpPkt{seq: 1, data: make([]byte, 417), urgent: true,
-		dropByt: 417}
+		dropByt: 417, win: true}
 	u.allocLocked(win)
 	var essentials []*udpPkt
 	for i := 0; i < 20; i++ {
@@ -197,8 +207,11 @@ func TestEssentialChurnLeavesWinAndRetxProgress(t *testing.T) {
 
 // At the pacing floor the droppable floor exceeds the
 // whole exempt burst, so an ACK charge capped at the floor
-// would always be zero. The charge is the full datagram
-// down to empty in both buckets, and a pending ACK is
+// would always be zero, and a charge capped at empty
+// forgives an ACK stream past the first bucketful. The
+// charge is the full datagram into debt in both buckets,
+// bounded by their debt floors, with further ACKs
+// deferred at the true refill rate; a pending ACK is
 // deferred while a WIN packet waits for the bucket instead
 // of pinning it below the WIN gate.
 func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
@@ -220,13 +233,18 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 			u.tokens, u.exemptTokens, burst-ackDatagramBytes)
 	}
 	u.mu.Unlock()
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 100; i++ {
 		u.sendAck()
 	}
 	u.mu.Lock()
-	if u.tokens != 0 || u.exemptTokens != 0 {
-		t.Fatalf("ACK charge bound: tokens=%v exempt=%v, want empty",
-			u.tokens, u.exemptTokens)
+	// One bounded burst: the buckets drain through empty
+	// into debt at their floors, then ACKs defer instead
+	// of escaping the aggregate budget uncharged.
+	if u.tokens < ccDebtFloor(rate) || u.tokens >= 0 ||
+		u.exemptTokens < -reserve || u.exemptTokens >= 0 ||
+		!u.ackPending || u.ctrlSeq > 29 {
+		t.Fatalf("ACK aggregate escape: tokens=%v exempt=%v pending=%v sent=%d",
+			u.tokens, u.exemptTokens, u.ackPending, u.ctrlSeq)
 	}
 	u.mu.Unlock()
 
@@ -235,7 +253,7 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	v.exemptTokens = reserve
 	v.mu.Lock()
 	win := &udpPkt{seq: 1, data: make([]byte, 417), urgent: true,
-		dropByt: 417}
+		dropByt: 417, win: true}
 	v.allocLocked(win)
 	v.nextSeq = 2
 	v.mu.Unlock()
@@ -257,30 +275,34 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	v.mu.Unlock()
 	v.kill(errors.New("test done"))
 
-	// Deferral caps at the pacing floor and at a faster
-	// rate.
-	if cap := u.ackDeferCapLocked(true); cap != 2*time.Second {
-		t.Fatalf("exempt ACK deferral cap at floor = %v, want 2s", cap)
+	// Deferral caps follow the true refill rate: half
+	// the exempt refill per ACK at the pacing floor,
+	// longer only while a waiting gate's actual deficit
+	// refills, and the 5ms floor at a faster rate.
+	w := floorRateSession(t, now)
+	if cap := w.ackDeferCapLocked(0, 0, false, false); cap < 300*time.Millisecond ||
+		cap > 330*time.Millisecond {
+		t.Fatalf("ACK deferral cap at floor = %v, want near 314ms", cap)
 	}
-	if cap := u.ackDeferCapLocked(false); cap != 250*time.Millisecond {
-		t.Fatalf("data ACK deferral cap at floor = %v, want 250ms", cap)
+	w.exemptTokens = reserve
+	if cap := w.ackDeferCapLocked(burst, 0, true, false); cap < 1400*time.Millisecond ||
+		cap > 1600*time.Millisecond {
+		t.Fatalf("ACK deferral cap for full-bucket deficit = %v, want near 1.5s", cap)
 	}
-	u.bwEst = 81920 // pacing rate 102400 with the probe gain
-	if cap := u.ackDeferCapLocked(true); cap < 70*time.Millisecond ||
-		cap > 80*time.Millisecond {
-		t.Fatalf("exempt ACK deferral cap at 102400 B/s = %v, want near 75ms",
-			cap)
+	w.bwEst = 81920 // pacing rate 102400 with the probe gain
+	w.tokens, w.exemptTokens = 1<<20, 1<<20
+	if cap := w.ackDeferCapLocked(0, 0, false, false); cap != 5*time.Millisecond {
+		t.Fatalf("ACK deferral cap at 102400 B/s = %v, want 5ms", cap)
 	}
-	if cap := u.ackDeferCapLocked(false); cap != 5*time.Millisecond {
-		t.Fatalf("data ACK deferral cap at 102400 B/s = %v, want 5ms", cap)
-	}
+	w.kill(errors.New("test done"))
 	u.kill(errors.New("test done"))
 }
 
 // AIMD follows the delay-mode rule for demand-spaced
 // accumulation: it retains the aged bound instead of
-// doubling it, and lifts once a full window is held behind
-// the completing chunk.
+// doubling it, however much is held behind the completing
+// chunk, and lifts once accumulation arrives near the
+// bound.
 func TestAIMDAppTrickleRetainsAgedBound(t *testing.T) {
 	udpCCDelayCached.Store(false)
 	defer udpCCDelayCached.Store(true)
@@ -294,18 +316,31 @@ func TestAIMDAppTrickleRetainsAgedBound(t *testing.T) {
 		u.ccSampleLocked(50*time.Millisecond, pkt,
 			now.Add(time.Duration(i)*time.Second))
 	}
-	u.backlogByt = ccSeedChunk
-	u.ccSampleLocked(50*time.Millisecond, pkt,
-		now.Add(4*time.Second))
-	if u.agedBw != 11600 || !u.agedEpisode {
-		t.Fatalf("demand completion lifted AIMD bound: aged=%v episode=%v",
-			u.agedBw, u.agedEpisode)
+	for i, held := range []int{ccSeedChunk, ccMinWindow - 1,
+		ccMinWindow, 1 << 20} {
+		u.backlogByt = held
+		u.ccSampleLocked(50*time.Millisecond, pkt,
+			now.Add(time.Duration(4+i)*time.Second))
+		if u.agedBw != 11600 || !u.agedEpisode {
+			t.Fatalf("held %d demand completion lifted AIMD bound: aged=%v episode=%v",
+				held, u.agedBw, u.agedEpisode)
+		}
 	}
-	u.backlogByt = 1 << 20
-	u.ccSampleLocked(50*time.Millisecond, pkt,
-		now.Add(5*time.Second))
-	if u.agedBw != 23200 {
-		t.Fatalf("backlogged completion did not lift AIMD bound: aged=%v, want 23200",
-			u.agedBw)
+	if !u.lastRTTAt.Equal(u.agedSince) {
+		t.Fatalf("idle clock refreshed by demand completion: lastRTTAt=%v agedSince=%v",
+			u.lastRTTAt, u.agedSince)
+	}
+	// Accumulation near the bound lifts it.
+	v := &udpSession{cwnd: ccMinWindow, ssthresh: ccMinWindow,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		lastRTTAt: now, agedBw: 11600, agedBase: 11600,
+		agedSince: now, agedEpisode: true, backlogByt: 1 << 20}
+	for i := 0; i < 5; i++ {
+		v.ccSampleLocked(50*time.Millisecond, pkt,
+			now.Add(time.Duration(i)*100*time.Millisecond))
+	}
+	if v.agedBw != 23200 {
+		t.Fatalf("near-bound accumulation did not lift AIMD bound: aged=%v, want 23200",
+			v.agedBw)
 	}
 }
