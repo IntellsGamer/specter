@@ -274,10 +274,10 @@ func TestExemptBucketSharedAcrossLanes(t *testing.T) {
 	udpControlBucket.tokens = udpControlBucket.burst
 	udpControlBucket.last = time.Now()
 	udpControlBucket.mu.Unlock()
-	s.urgentTokens = 2000
+	s.urgentTokens = 4000
 	s.urgentLast = time.Now()
 	s.sendACK()
-	if s.urgentTokens >= 2000 {
+	if s.urgentTokens >= 4000 {
 		t.Fatal("standalone ACK not counted in exempt bucket")
 	}
 }

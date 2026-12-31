@@ -104,12 +104,20 @@ func TestCCBwEstSeedBounded(t *testing.T) {
 // Urgent/retransmit/pacing floors scale with the pacing rate on a
 // slow link instead of standing at fixed values far above it,
 // while a one-packet-per-second floor keeps recovery moving.
+// The aggregate exempt budget is the exempt share of the
+// pacing rate, leaving the rest of each refill for data.
 func TestSlowLinkBudgetsScaleDown(t *testing.T) {
 	pkt := float64(udpMaxChunk + udpDataPrefix)
 	// Pacing rate far below the old fixed floors.
 	rate := 4000.0
-	if got := ccBudgetRate(rate); got != rate {
-		t.Fatalf("budget rate = %v, want pacing rate %v", got, rate)
+	if got, want := ccBudgetRate(rate), rate*ccExemptShare; got != want {
+		t.Fatalf("budget rate = %v, want exempt share %v", got, want)
+	}
+	if got, want := ccDroppableRate(rate), rate*ccDroppableShare; got != want {
+		t.Fatalf("droppable rate = %v, want droppable share %v", got, want)
+	}
+	if ccBudgetRate(rate)+rate/3 > rate*1.01 {
+		t.Fatal("aggregate exempt share leaves no data share")
 	}
 	if got := paceBurst(rate); got != 2*pkt {
 		t.Fatalf("urgent burst = %v, want 2 packets %v", got, 2*pkt)
@@ -122,10 +130,14 @@ func TestSlowLinkBudgetsScaleDown(t *testing.T) {
 	if got := ccDebtFloor(rate); got != -pkt {
 		t.Fatalf("debt floor = %v, want %v", got, -pkt)
 	}
-	// Progress floor: one packet per second, for the budgets
-	// and for pacing itself under a collapsed estimate.
-	if got := ccBudgetRate(100); got != pkt {
-		t.Fatalf("budget progress floor = %v, want %v", got, pkt)
+	// Progress floor: the exempt share of one packet per
+	// second for the budgets, one packet per second for
+	// pacing itself under a collapsed estimate.
+	if got, want := ccBudgetRate(100), pkt*ccExemptShare; got != want {
+		t.Fatalf("budget progress floor = %v, want %v", got, want)
+	}
+	if got, want := ccDroppableRate(100), pkt*ccDroppableShare; got != want {
+		t.Fatalf("droppable progress floor = %v, want %v", got, want)
 	}
 	now := time.Now()
 	u := &udpSession{cwnd: 64 << 10, ssthresh: 64 << 10, ceiling: 1e7,
@@ -135,8 +147,9 @@ func TestSlowLinkBudgetsScaleDown(t *testing.T) {
 		t.Fatalf("pacing progress floor = %v, want %v", got, pkt)
 	}
 	// Fast link: budgets follow the rate up to their caps.
-	if got := ccBudgetRate(17e6); got != 17e6 {
-		t.Fatalf("fast budget rate = %v", got)
+	if got, want := ccBudgetRate(17e6), 17e6*ccExemptShare; got < want*0.99 ||
+		got > want*1.01 {
+		t.Fatalf("fast budget rate = %v, want %v", got, want)
 	}
 	if got := ccRetxBurst(17e6, 1<<20); got != 256<<10 {
 		t.Fatalf("fast retransmit burst = %v, want 256KiB cap", got)
@@ -1120,14 +1133,14 @@ func TestCCKarnGapExcludedFromSeedInterval(t *testing.T) {
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(11*time.Second))
 	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(12*time.Second))
-	u.ccSampleLocked(50*time.Millisecond, 2*pkt, now.Add(13*time.Second))
+	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(13*time.Second))
 	acked := u.agedAcked
 	u.ccSampleLocked(0, pkt, now.Add(22*time.Second+500*time.Millisecond))
 	if u.bwEst != 0 || u.agedAcked != acked {
 		t.Fatalf("Karn chunk counted toward seed: bwEst=%v agedAcked=%v want %v",
 			u.bwEst, u.agedAcked, acked)
 	}
-	u.ccSampleLocked(50*time.Millisecond, pkt,
+	u.ccSampleLocked(50*time.Millisecond, 2*pkt,
 		now.Add(22*time.Second+600*time.Millisecond))
 	if u.bwEst < 2100 || u.bwEst > 2800 {
 		t.Fatalf("seed after Karn gap = %v, want near %v",

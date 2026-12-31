@@ -219,7 +219,12 @@ func TestMuxCtrlOutbound(t *testing.T) {
 	}
 
 	// Packing: many WIN frames split across packets, each payload
-	// within the chunk cap and frame-aligned.
+	// within the chunk cap and frame-aligned. A high estimate
+	// refills the exempt and droppable share buckets so the
+	// packing bound, not the rate bound, is what splits them.
+	s.estRate = 10_000_000
+	s.urgentLast = time.Time{}
+	s.droppableLast = time.Time{}
 	var big []byte
 	for i := 0; i < 300; i++ {
 		big = append(big, ctrlPayload(win)[24:]...)

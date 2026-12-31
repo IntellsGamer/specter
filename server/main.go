@@ -2795,7 +2795,8 @@ type muxWriter struct {
 	// under the sid tombstones the token, so the frame
 	// stays stale after that incarnation leaves instead of
 	// relying on occupant checks alone. Bounded by the
-	// generation cap; past it the frame is dropped and the
+	// generation cap; unreferenced tokens are pruned at
+	// the bound, and past it the frame is dropped and the
 	// peer fails by timeout.
 	parkedUnbound map[uint32]*muxPending
 	// liveGen is the generation of the live pending or
@@ -2911,6 +2912,9 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 					}
 					token := w.parkedUnbound[sid]
 					if token == nil {
+						if len(w.parkedUnbound) >= incarnationTombstoneCap {
+							w.pruneUnboundLocked()
+						}
 						if len(w.parkedUnbound) >= incarnationTombstoneCap {
 							w.mu.Unlock()
 							statInc("mux_control_unbound_token_cap_drop")
@@ -3069,12 +3073,26 @@ func (w *muxWriter) releaseParkedGen(sid uint32, gen uint64) {
 // protected frames carries the references (muxCtrlChunk
 // parked) and its holder releases them with
 // releaseChunkParked once the frames are emitted, dropped,
-// or re-parked under a new holder.
+// or re-parked under a new holder. Gather paths note the
+// reference at the moment a frame leaves the queue that
+// guarded its generation, under w.mu (protectFrameLocked):
+// protecting only after gather returns leaves a window
+// where the incarnation ends and sid churn evicts the
+// generation, and the gathered FIN/RST then fails closed
+// as stale at revalidation.
 func (w *muxWriter) protectFrames(frames []outItem) {
 	for _, f := range frames {
-		if len(f.frame) >= 8 {
-			w.noteParkedGen(binary.BigEndian.Uint32(f.frame[0:4]), f.gen)
-		}
+		w.protectFrameLocked(f)
+	}
+}
+
+// protectFrameLocked notes one parked reference for a frame
+// being gathered. Caller holds w.mu, the lock eviction
+// runs under, so removal from the guarding queue and the
+// reference are atomic against eviction.
+func (w *muxWriter) protectFrameLocked(f outItem) {
+	if len(f.frame) >= 8 {
+		w.noteParkedGen(binary.BigEndian.Uint32(f.frame[0:4]), f.gen)
 	}
 }
 
@@ -3249,11 +3267,46 @@ func (w *muxWriter) tombstoneLocked(id essentialIdentity) {
 // supersedeUnboundLocked tombstones the identity token of
 // an unbound essential frame parked under sid, so the frame
 // is stale permanently once an incarnation takes the sid.
-// Caller holds w.mu.
+// The token itself is marked dead as well: the tombstone
+// set is bounded and evicts oldest-first, and a frame that
+// outlives its tombstone must fail closed, not deliver
+// against the incarnation that superseded it or a later
+// one. Caller holds w.mu.
 func (w *muxWriter) supersedeUnboundLocked(sid uint32) {
 	if token := w.parkedUnbound[sid]; token != nil {
+		token.unboundDead = true
 		w.tombstoneLocked(essentialIdentity{pending: token})
 		delete(w.parkedUnbound, sid)
+	}
+}
+
+// pruneUnboundLocked drops identity tokens no writer queue
+// references any more, marking each dead first. A token
+// whose frame already delivered or dropped otherwise stays
+// in the map until an incarnation takes its sid, so churn
+// through distinct sids fills the bound with dead entries
+// and every later unbound frame drops. Marking dead keeps
+// the prune fail-closed for a frame still parked outside
+// the writer queues (gathered batch, session retry): it
+// drops as stale instead of acting on a later incarnation.
+// Caller holds w.mu.
+func (w *muxWriter) pruneUnboundLocked() {
+	referenced := map[*muxPending]bool{}
+	for _, cf := range w.control {
+		if cf.pending != nil {
+			referenced[cf.pending] = true
+		}
+	}
+	for _, e := range w.essentialRetry {
+		if e.pending != nil {
+			referenced[e.pending] = true
+		}
+	}
+	for sid, token := range w.parkedUnbound {
+		if !referenced[token] {
+			token.unboundDead = true
+			delete(w.parkedUnbound, sid)
+		}
 	}
 }
 
@@ -3378,6 +3431,9 @@ func (w *muxWriter) identityDeadLocked(id essentialIdentity) bool {
 		}
 	}
 	if id.pending != nil {
+		if id.pending.unboundDead {
+			return true
+		}
 		if _, dead := w.deadPending[id.pending]; dead {
 			return true
 		}
@@ -3803,7 +3859,9 @@ func (w *muxWriter) gather() []outItem {
 					keptOrder = append(keptOrder, key)
 					continue
 				}
-				frames = append(frames, outItem{frame: e.frame, stream: e.stream, pending: e.pending, gen: e.gen})
+				item := outItem{frame: e.frame, stream: e.stream, pending: e.pending, gen: e.gen}
+				w.protectFrameLocked(item)
+				frames = append(frames, item)
 				total += wl
 				used += wl
 				delete(w.essentialRetry, key)
@@ -3847,7 +3905,9 @@ func (w *muxWriter) gather() []outItem {
 				kept = append(kept, cf)
 				continue
 			}
-			frames = append(frames, outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen})
+			item := outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen}
+			w.protectFrameLocked(item)
+			frames = append(frames, item)
 			total += wl
 			used += wl
 		}
@@ -3877,7 +3937,9 @@ func (w *muxWriter) gather() []outItem {
 			if total+wl > batchCap && len(frames) > 0 || used+wl > share {
 				continue
 			}
-			frames = append(frames, outItem{frame: frame, queue: q, gen: q.gen})
+			item := outItem{frame: frame, queue: q, gen: q.gen}
+			w.protectFrameLocked(item)
+			frames = append(frames, item)
 			total += wl
 			used += wl
 			w.clearWinLocked(sid)
@@ -3919,14 +3981,19 @@ func (w *muxWriter) gather() []outItem {
 	synackCap := batchCap / 2
 	dataServed := false // a stream DATA frame reached this batch
 	for _, sid := range newSids {
+		// Hold w.mu across peek, pop, and protect: the
+		// registered queue guards the generation until
+		// the frame leaves it, and the parked reference
+		// must be noted before unregister and churn can
+		// evict the generation in between.
 		w.mu.Lock()
 		q := w.queues[sid]
 		var qGen uint64
 		if q != nil {
 			qGen = q.gen
 		}
-		w.mu.Unlock()
 		if q == nil {
+			w.mu.Unlock()
 			continue
 		}
 		for taken := 0; taken < 2; taken++ {
@@ -3959,6 +4026,7 @@ func (w *muxWriter) gather() []outItem {
 			}
 			item.queue = q
 			item.gen = qGen
+			w.protectFrameLocked(item)
 			frames = append(frames, item)
 			total += wl
 			interactiveBytes += wl
@@ -3968,7 +4036,6 @@ func (w *muxWriter) gather() []outItem {
 				dataServed = true
 				servedSids[sid] = true
 			}
-			w.mu.Lock()
 			w.deficits[sid] -= wl
 			if w.deficits[sid] < -4*drrQuantum {
 				w.deficits[sid] = -4 * drrQuantum
@@ -3980,8 +4047,8 @@ func (w *muxWriter) gather() []outItem {
 				// new-stream serve, not only SYNACKs.
 				w.synackCursor = sid
 			}
-			w.mu.Unlock()
 		}
+		w.mu.Unlock()
 	}
 	// Deficit round-robin over stream queues with a persistent cursor.
 	// A frame is served only when the stream's deficit covers it;
@@ -4128,8 +4195,22 @@ func (w *muxWriter) gather() []outItem {
 				if total > batchCap+batchCap/2 {
 					break
 				}
+				// Pop and protect under w.mu: the
+				// registered queue guards the generation
+				// until the frame leaves it, and the
+				// parked reference must be noted before
+				// unregister and churn can evict the
+				// generation in between. A queue already
+				// unregistered was killed and drained;
+				// its tail is not gathered.
+				w.mu.Lock()
+				if w.queues[sid] != q {
+					w.mu.Unlock()
+					break
+				}
 				item, ok := q.tryPop()
 				if !ok {
+					w.mu.Unlock()
 					break
 				}
 				// The queue is part of the frame's
@@ -4139,6 +4220,8 @@ func (w *muxWriter) gather() []outItem {
 				// stream is left without its SYNACK.
 				item.queue = q
 				item.gen = qGen
+				w.protectFrameLocked(item)
+				w.mu.Unlock()
 				frames = append(frames, item)
 				total += wl
 				progress = true
@@ -4303,37 +4386,45 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 	synackSids = rotateSids(synackSids, synackCursor)
 	synackBytes := 0
 	for _, sid := range synackSids {
+		// Hold w.mu across peek, pop, and protect, as in
+		// gather: the parked reference must be noted
+		// before unregister and churn can evict the
+		// generation the SYNACK is stamped with.
 		w.mu.Lock()
 		q := w.queues[sid]
 		var qGen uint64
 		if q != nil {
 			qGen = q.gen
 		}
-		w.mu.Unlock()
 		if q == nil {
+			w.mu.Unlock()
 			continue
 		}
 		head, ok := q.peek()
 		if !ok || !head.synack {
+			w.mu.Unlock()
 			continue
 		}
 		wl := frameWireLen(head.frame)
 		if synackBytes > 0 && synackBytes+wl > synackCap {
+			w.mu.Unlock()
 			continue
 		}
 		if total+wl > batchCap && len(frames) > 0 {
+			w.mu.Unlock()
 			continue
 		}
 		item, ok := q.tryPop()
 		if !ok {
+			w.mu.Unlock()
 			continue
 		}
 		item.queue = q
 		item.gen = qGen
+		w.protectFrameLocked(item)
 		frames = append(frames, item)
 		total += wl
 		synackBytes += wl
-		w.mu.Lock()
 		w.noteSynackServedLocked(sid, q)
 		w.mu.Unlock()
 	}
@@ -4364,7 +4455,9 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 				keptOrder = append(keptOrder, key)
 				continue
 			}
-			frames = append(frames, outItem{frame: e.frame, stream: e.stream, pending: e.pending, gen: e.gen})
+			item := outItem{frame: e.frame, stream: e.stream, pending: e.pending, gen: e.gen}
+			w.protectFrameLocked(item)
+			frames = append(frames, item)
 			total += wl
 			delete(w.essentialRetry, key)
 		}
@@ -4401,7 +4494,9 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 				kept = append(kept, cf)
 				continue
 			}
-			frames = append(frames, outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen})
+			item := outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen}
+			w.protectFrameLocked(item)
+			frames = append(frames, item)
 			total += wl
 			if isPong {
 				pongBytes += wl
@@ -4434,7 +4529,9 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 		if total+wl > batchCap && len(frames) > 0 {
 			continue
 		}
-		frames = append(frames, outItem{frame: frame, queue: q, gen: q.gen})
+		item := outItem{frame: frame, queue: q, gen: q.gen}
+		w.protectFrameLocked(item)
+		frames = append(frames, item)
 		total += wl
 		w.clearWinLocked(sid)
 	}
@@ -4640,12 +4737,10 @@ func (w *muxWriter) run() {
 				return
 			}
 		}
-		// Gathered frames leave the writer queues that
-		// guarded their generations from eviction; hold a
-		// parked reference per frame until the batch is
-		// written, handed to the actor as a parked chunk,
-		// or dropped as stale.
-		w.protectFrames(frames)
+		// Gathered frames hold a parked reference per
+		// frame, noted at gather time under w.mu, until
+		// the batch is written, handed to the actor as a
+		// parked chunk, or dropped as stale.
 		if w.trunk.udpOut != nil {
 			frames = w.revalidateFrames(frames)
 			if len(frames) == 0 {
@@ -4801,6 +4896,13 @@ type muxPending struct {
 	outReserved int64
 	reservation *admissionReservation
 	gen         uint64 // incarnation generation, assigned at SYN
+	// unboundDead marks an identity token for an unbound
+	// essential frame that an incarnation has superseded.
+	// Guarded by the writer mutex. The mark lives on the
+	// token the frame itself holds, so eviction of the
+	// bounded tombstone set cannot resurrect the frame
+	// against a later incarnation.
+	unboundDead bool
 }
 
 const (
@@ -7180,6 +7282,12 @@ type deliverItem struct {
 	fin  bool
 }
 
+// ackChunk is one counted acked chunk in the seed interval.
+type ackChunk struct {
+	at    time.Time
+	bytes int
+}
+
 type dialResult struct {
 	conn net.Conn
 	err  error
@@ -7272,31 +7380,44 @@ type udpSession struct {
 	rttvar       time.Duration
 	rto          time.Duration
 	// Delay-based congestion control state (SPECTER_UDP_CC=delay).
-	minRTT        time.Duration
-	minRTTAt      time.Time
-	estRate       float64 // bottleneck delivery-rate estimate, bytes/s
-	estPeakAt     time.Time
-	lastSample    float64 // most recent delivery-rate sample, bytes/s
-	lastSampleAt  time.Time
-	lastRTTAt     time.Time
-	ackWinBytes   int
-	ackWinStart   time.Time
-	lastDelayCut  time.Time
-	lastLossAt    time.Time
-	dupAcks       int
-	lastAckNext   uint64
-	lossMark      uint64
-	peerRwnd      uint32
-	pacerTokens   float64
-	pacerLast     time.Time
-	paceTimer     *time.Timer // actor-owned pacing wakeup
-	fastRetxSeq   uint64
-	fastRetxAt    time.Time
-	persistProbe  bool
-	lastPersist   time.Time
-	lastCtrlSeq   map[byte]uint64
-	dupAckLast    time.Time
-	statusRepLast time.Time
+	minRTT       time.Duration
+	minRTTAt     time.Time
+	estRate      float64 // bottleneck delivery-rate estimate, bytes/s
+	estPeakAt    time.Time
+	lastSample   float64 // most recent delivery-rate sample, bytes/s
+	lastSampleAt time.Time
+	lastRTTAt    time.Time
+	// Delivery-rate accumulation: ackWinBytes counts acked
+	// bytes after the chunk that started the interval
+	// (ackWinStart, ackWinStartBytes uncounted), so an idle
+	// or app-limited wait before that chunk does not dilute
+	// the sample. ackWinChunks holds the counted chunks
+	// while seeding, oldest first; the interval slides over
+	// the most recent minimum window of counted bytes.
+	// ackWinPausedAt is the last valid sample time when a
+	// Karn-ambiguous chunk paused the seed interval.
+	ackWinBytes      int
+	ackWinStart      time.Time
+	ackWinStartBytes int
+	ackWinLastAt     time.Time
+	ackWinChunks     []ackChunk
+	ackWinPausedAt   time.Time
+	lastDelayCut     time.Time
+	lastLossAt       time.Time
+	dupAcks          int
+	lastAckNext      uint64
+	lossMark         uint64
+	peerRwnd         uint32
+	pacerTokens      float64
+	pacerLast        time.Time
+	paceTimer        *time.Timer // actor-owned pacing wakeup
+	fastRetxSeq      uint64
+	fastRetxAt       time.Time
+	persistProbe     bool
+	lastPersist      time.Time
+	lastCtrlSeq      map[byte]uint64
+	dupAckLast       time.Time
+	statusRepLast    time.Time
 
 	// receiver state (actor-owned)
 	expect       uint64
@@ -7325,6 +7446,12 @@ type udpSession struct {
 	// skim refill increments ahead of loss recovery.
 	urgentTokens float64
 	urgentLast   time.Time
+	// Droppable urgent first transmissions have their own
+	// share of the effective rate on top of the aggregate
+	// exempt bucket, so a packed droppable stream cannot
+	// skim the full exempt refill ahead of new data.
+	droppableTokens float64
+	droppableLast   time.Time
 	// WIN credit shed at the urgent bound, re-granted once
 	// urgent volume drains. Dropping it outright loses the
 	// credit forever: grantPending was already consumed, and
@@ -7508,10 +7635,24 @@ func (s *udpSession) nextCtrlSeq(typ byte) uint64 {
 	return uint64(typ)<<56 | s.ctrlSeq
 }
 
+// ackExemptFloor is the exempt-bucket level an ungated
+// ACK/STATUS/RST charge may not push below: the
+// one-maximum-datagram retransmit reserve plus one maximum
+// datagram for a droppable packet. The essential reserve
+// below zero stays untouched either way. Capping the charge
+// at the retransmit reserve alone let an ACK stream pin
+// the bucket there, below the droppable gate (wire length
+// plus the reserve), so WIN credit return could never
+// afford to send between ACKs and a bidirectional transfer
+// stalled on credit the receiver was trying to return.
+func ackExemptFloor() float64 {
+	return 2 * udpMaxDatagram
+}
+
 // chargeExemptCapped counts one ungated control datagram
 // (standalone ACK, STATUS, RST) in the shared pacing-exempt
-// bucket, capped at the tokens above a one-datagram reserve
-// and forgiving the excess. These datagrams are never
+// bucket, capped at the tokens above ackExemptFloor and
+// forgiving the excess. These datagrams are never
 // blocked by the bucket: ACKs clock the peer, and STATUS/RST
 // carry session state, while the global and aggregate
 // control buckets in sendControl bound their total rate.
@@ -7520,15 +7661,16 @@ func (s *udpSession) nextCtrlSeq(typ byte) uint64 {
 // the essential-control reserve, so essential frames shed
 // to retry and retransmissions (which need positive tokens)
 // starved for as long as the ACK stream lasted. Capped at
-// the reserve, the charge still bounds the other lanes
+// the floor, the charge still bounds the other lanes
 // around ordinary ACK volume, the essential reserve below
-// zero stays untouched, and one maximum datagram of
-// positive tokens always remains for a retransmission.
+// zero stays untouched, a droppable WIN packet stays
+// affordable, and spending it still leaves one maximum
+// datagram of positive tokens for a retransmission.
 // The cap also bounds the cost of a dropped attempt and
-// its retry: neither can push the bucket below the reserve.
+// its retry: neither can push the bucket below the floor.
 func (s *udpSession) chargeExemptCapped(wireLen int) {
 	s.urgentRefill(time.Now())
-	charge := s.urgentTokens - udpMaxDatagram
+	charge := s.urgentTokens - ackExemptFloor()
 	if charge > float64(wireLen) {
 		charge = float64(wireLen)
 	}
@@ -8156,6 +8298,264 @@ func ccEstRateUpdate(cur, sample float64, peakAge time.Duration) float64 {
 	return cur
 }
 
+// resetAckWin clears the delivery-rate accumulation. The
+// next acked chunk starts a fresh interval uncounted.
+func (s *udpSession) resetAckWin() {
+	s.ackWinBytes = 0
+	s.ackWinStart = time.Time{}
+	s.ackWinStartBytes = 0
+	s.ackWinLastAt = time.Time{}
+	s.ackWinChunks = nil
+	s.ackWinPausedAt = time.Time{}
+}
+
+// ccSeedCap bounds the first delivery-rate estimate:
+// sustained delivery cannot exceed roughly the window
+// clocked by the RTT, so a compressed first ACK burst must
+// not seed the estimate far above cwnd/RTT (with headroom
+// for slow-start growth during the interval), nor above an
+// absolute cap when the RTT is tiny. The doubling bound on
+// later samples then lets a genuinely fast link raise the
+// estimate within a few intervals.
+func (s *udpSession) ccSeedCap(rtt time.Duration) float64 {
+	effRTT := s.srtt
+	if rtt > effRTT {
+		effRTT = rtt
+	}
+	if effRTT <= 0 {
+		effRTT = s.minRTT
+	}
+	if effRTT <= 0 {
+		effRTT = 100 * time.Millisecond
+	}
+	window := s.cwnd
+	if window < ccMinInflight {
+		window = ccMinInflight
+	}
+	seedCap := 2 * window / rateSRTT(effRTT).Seconds()
+	if seedCap > 2<<20 {
+		seedCap = 2 << 20
+	}
+	return seedCap
+}
+
+// ccDeliverySample folds ackedBytes into the delivery-rate
+// estimate. rtt is the valid RTT sample this ACK carried,
+// or zero when Karn's rule or a stalled ackNext suppressed
+// it. Actor goroutine only.
+//
+// Only proven delivery may seed the first estimate: at
+// least a minimum window of counted bytes acked with valid
+// RTT samples, completed by a sample that is not
+// app-limited. An acked chunk below a minimum window with
+// little inflight or backlogged behind it is app-limited:
+// it measures demand, not capacity, so it cannot by itself
+// prove delivery, whatever its exact size. App-limited
+// bytes still count toward the accumulation, so mixed
+// app-limited and backlogged delivery seeds on its
+// backlogged completion; pure app-limited trickle cannot
+// complete a seed, because the completing sample is
+// app-limited. Chunks from a backlogged sender are ACK
+// clocking on a slow link and accumulate across ACK gaps
+// of any size, and a full minimum window acked at once is
+// proven volume on its own. Karn-ambiguous chunks neither
+// count bytes nor stretch the seed interval: accumulation
+// from valid samples is retained and the ambiguous span is
+// excluded when the next valid chunk lands. The interval
+// slides over the most recent minimum window of counted
+// bytes, so older accumulation does not dilute a later
+// bulk seed, and the chunk that started the interval is
+// not counted, so the wait before it does not dilute the
+// sample either. Once an estimate exists, SACK/Karn
+// delivery still updates it; the guards below keep
+// app-limited and stall-spanning samples from decaying it.
+func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Duration) {
+	seeding := s.estRate == 0
+	behind := s.inflight + len(s.sendBuf)
+	appLimited := ackedBytes < ccMinInflight && behind < ccMinInflight/2
+	provenSeed := rtt > 0 && !appLimited
+	var gap time.Duration
+	if !s.ackWinLastAt.IsZero() {
+		gap = now.Sub(s.ackWinLastAt)
+	}
+	startInterval := func() {
+		s.ackWinBytes = 0
+		s.ackWinStart = now
+		s.ackWinStartBytes = ackedBytes
+		s.ackWinLastAt = now
+		s.ackWinChunks = nil
+		s.ackWinPausedAt = time.Time{}
+	}
+	switch {
+	case seeding && rtt == 0:
+		// Karn-ambiguous bytes stay out of the seed
+		// interval and pause its clock. With no
+		// accumulation the interval restarts at this
+		// chunk.
+		if s.ackWinBytes == 0 {
+			startInterval()
+		} else if s.ackWinPausedAt.IsZero() {
+			s.ackWinPausedAt = s.ackWinLastAt
+		}
+	case s.ackWinStart.IsZero():
+		// These bytes were delivered over an unknown
+		// prior interval and must not be counted.
+		startInterval()
+	case seeding && appLimited && s.ackWinPausedAt.IsZero() &&
+		gap > max(4*s.srtt, 500*time.Millisecond):
+		// An app-limited chunk after a long gap spans a
+		// demand wait, not delivery spacing: retaining
+		// the accumulation across it seeds from the wait
+		// and collapses the estimate when backlogged
+		// delivery later completes it. The chunk starts
+		// a fresh interval; prompt app-limited chunks
+		// still accumulate toward a mixed seed.
+		startInterval()
+	case seeding && ackedBytes >= ccMinInflight &&
+		s.ackWinPausedAt.IsZero() &&
+		gap > max(4*s.srtt, 500*time.Millisecond) &&
+		behind < ccMinInflight/2 &&
+		s.ackWinBytes < ccMinInflight/2 &&
+		s.ackWinStartBytes < ccMinInflight:
+		// A lone minimum window after a long gap with
+		// nothing behind it and no substantial
+		// accumulation before it spans an idle span,
+		// not delivery spacing: seeding from it
+		// collapses the estimate to the idle rate.
+		// It starts a fresh interval instead, so a
+		// repeated minimum window seeds at its
+		// spacing rate and prompt bulk seeds from
+		// its own span. Substantial accumulation is
+		// retained across the gap and counts when
+		// this chunk completes it.
+		startInterval()
+	default:
+		if seeding && !s.ackWinPausedAt.IsZero() {
+			shift := now.Sub(s.ackWinPausedAt)
+			s.ackWinStart = s.ackWinStart.Add(shift)
+			for i := range s.ackWinChunks {
+				s.ackWinChunks[i].at =
+					s.ackWinChunks[i].at.Add(shift)
+			}
+			s.ackWinPausedAt = time.Time{}
+		}
+		s.ackWinBytes += ackedBytes
+		if seeding {
+			s.ackWinChunks = append(s.ackWinChunks,
+				ackChunk{at: now, bytes: ackedBytes})
+			for len(s.ackWinChunks) > 1 &&
+				s.ackWinBytes-s.ackWinChunks[0].bytes >= ccMinInflight {
+				s.ackWinBytes -= s.ackWinChunks[0].bytes
+				s.ackWinStart = s.ackWinChunks[0].at
+				s.ackWinChunks = s.ackWinChunks[1:]
+			}
+		}
+		s.ackWinLastAt = now
+	}
+	// Sample over a window clamped to [5ms, 50ms]: a full
+	// baseline RTT on a slow path delays the estimate by
+	// that RTT, and a longer window on a fast path averages
+	// the ramp and understates the rate. A tiny accumulation
+	// must not seed the first estimate; keep accumulating
+	// until the interval holds a minimum window of counted
+	// bytes proven as above.
+	win := s.minRTT
+	if win < 5*time.Millisecond {
+		win = 5 * time.Millisecond
+	}
+	if win > 50*time.Millisecond {
+		win = 50 * time.Millisecond
+	}
+	iv := now.Sub(s.ackWinStart)
+	if iv < win || s.ackWinBytes == 0 ||
+		(seeding && !(provenSeed && s.ackWinBytes >= ccMinInflight)) {
+		return
+	}
+	sample := float64(s.ackWinBytes) / iv.Seconds()
+	counted := s.ackWinBytes
+	// The completing chunk starts the next interval
+	// uncounted, like the first chunk of this one.
+	s.ackWinBytes = 0
+	s.ackWinStart = now
+	s.ackWinStartBytes = ackedBytes
+	s.ackWinLastAt = now
+	s.ackWinChunks = nil
+	s.ackWinPausedAt = time.Time{}
+	if ceiling := cfg.udpMbps * 1e6 / 8; sample > ceiling {
+		sample = ceiling
+	}
+	// ACK-compression sanity: a bunched ACK burst measures
+	// the burst, not the bottleneck. Growth is at most 2x
+	// per window, and the seed is capped so one compressed
+	// first window cannot pace at the ceiling.
+	if s.estRate > 0 && sample > 2*s.estRate {
+		sample = 2 * s.estRate
+	}
+	if seeding {
+		if seedCap := s.ccSeedCap(rtt); sample > seedCap {
+			sample = seedCap
+		}
+	}
+	backlogged := len(s.sendBuf) > 0 || behind >= ccMinInflight/2
+	switch {
+	case !seeding && iv > 4*s.srtt && iv > 500*time.Millisecond &&
+		!backlogged:
+		// The interval spans a stall or idle gap with
+		// nothing queued behind it: it measures neither
+		// capacity nor its absence. With a backlogged
+		// send buffer the long duration is the pacer
+		// serializing at a collapsed estimate, and the
+		// sample is exactly what lets the estimate
+		// climb back; discarding it freezes pacing at
+		// the collapsed rate forever. The first seed is
+		// exempt either way: steady slow delivery takes
+		// this long to accumulate a minimum window.
+		return
+	case !seeding && sample < s.estRate && counted < ccMinInflight &&
+		behind < ccMinInflight:
+		// App-limited: too little was in flight for
+		// delivery to say anything about capacity.
+		// Decaying here punishes interactive use and
+		// the next bulk burst starts from a collapsed
+		// estimate.
+		return
+	}
+	s.lastSample = sample
+	s.lastSampleAt = now
+	if nv := ccEstRateUpdate(s.estRate, sample, now.Sub(s.estPeakAt)); nv != s.estRate {
+		// Only a new peak refreshes the peak timestamp;
+		// refreshing on decay would keep a stale estimate
+		// authoritative forever, one decay step per window.
+		if nv > s.estRate {
+			s.estPeakAt = now
+		}
+		s.estRate = nv
+	}
+}
+
+// ccGrowCwnd grows the congestion window for acked bytes.
+// Fast regrow to the proven BDP: a delay cut pins ssthresh
+// at the cut cwnd, and AIMD growth from there (one datagram
+// per RTT) traps the session far below a rate delivery
+// already proved. While no queueing is observed and cwnd
+// is below the estimated BDP, grow at slow-start pace; the
+// inflight cap still bounds what actually goes on the wire.
+func (s *udpSession) ccGrowCwnd(ackedBytes int) {
+	provenBDP := 0.0
+	if cfg.udpCCDelay && s.estRate > 0 && s.minRTT > 0 &&
+		ccDelayFactor(s.srtt, s.minRTT) >= 1 {
+		provenBDP = s.estRate * (s.minRTT + ccQueueTarget).Seconds()
+	}
+	if s.cwnd < s.ssthresh || s.cwnd < provenBDP {
+		s.cwnd += float64(ackedBytes)
+	} else {
+		s.cwnd += float64(udpDataMax) * float64(ackedBytes) / s.cwnd
+	}
+	if s.cwnd > 4<<20 {
+		s.cwnd = 4 << 20
+	}
+}
+
 func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	// Never ack unsent data: ackNext clamps to one past the highest
 	// seq actually transmitted, and packets still queued behind an
@@ -8233,7 +8633,9 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 			delete(s.unacked, seq)
 		}
 	}
-	if contigAck > s.lastAckNext {
+	advanced := contigAck > s.lastAckNext
+	var rttSample time.Duration
+	if advanced {
 		s.lastAckNext = contigAck
 		s.dupAcks = 0
 		// The echo must tie to a packet actually sent and acked by
@@ -8255,9 +8657,9 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 					// fighting stale state.
 					s.minRTTAt = now.Add(-ccMinRTTWindow - time.Second)
 					s.estPeakAt = now.Add(-ccEstRateWindow - time.Second)
-					s.ackWinBytes = 0
-					s.ackWinStart = now
+					s.resetAckWin()
 				}
+				rttSample = sample
 				s.lastRTTAt = now
 				if s.srtt == 0 {
 					s.srtt = sample
@@ -8344,119 +8746,28 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 		}
 		if ackedBytes > 0 {
 			if cfg.udpCCDelay {
-				// Delivery-rate window: bytes acked over a window
-				// clamped to [5ms, 50ms]. A full baseline RTT on a
-				// slow path delays the estimate by that RTT; a
-				// longer window on a fast path averages the ramp
-				// and understates the rate.
-				if s.ackWinStart.IsZero() {
-					s.ackWinStart = now
-				}
-				s.ackWinBytes += ackedBytes
-				win := s.minRTT
-				if win < 5*time.Millisecond {
-					win = 5 * time.Millisecond
-				}
-				if win > 50*time.Millisecond {
-					win = 50 * time.Millisecond
-				}
-				if dur := now.Sub(s.ackWinStart); dur >= win {
-					// Skip app-limited windows: a sender that was
-					// not pushing measures its own demand, not the
-					// bottleneck. A backlogged send buffer is not
-					// app-limited even when inflight momentarily
-					// reads zero: at a low estimated rate the pacer
-					// serializes to one packet in flight, its ACK
-					// zeroes inflight, and discarding that sample
-					// would freeze the estimate at the low rate
-					// forever (pacing and the inflight cap both
-					// derive from it). A window that spanned an
-					// idle gap (long duration, few bytes) measures
-					// the gap, not the path, so it restarts
-					// without sampling; this also keeps a small
-					// control frame acked before bulk data starts
-					// from seeding a diluted first estimate.
-					backlogged := len(s.sendBuf) > 0 || s.inflight > 0 ||
-						s.ackWinBytes >= ccMinInflight
-					// An idle-spanning window is only discarded
-					// when nothing is queued: with a backlogged
-					// send buffer the long duration is the pacer
-					// serializing at a collapsed estimate, and
-					// the sample (acked bytes over that duration)
-					// is exactly what lets the estimate climb
-					// back. Discarding it freezes pacing at the
-					// collapsed rate forever. Likewise a tiny
-					// window must never seed the first estimate:
-					// a control frame acked on an idle session
-					// measures demand, not capacity, and a seed
-					// of a few hundred bytes/s then throttles
-					// the first bulk transfer on that session.
-					idleSpan := dur > 4*win && s.ackWinBytes < ccMinInflight &&
-						len(s.sendBuf) == 0
-					seedOK := s.estRate > 0 || s.ackWinBytes >= ccMinInflight
-					if backlogged && !idleSpan && seedOK {
-						sample := float64(s.ackWinBytes) / dur.Seconds()
-						if ceiling := cfg.udpMbps * 1e6 / 8; sample > ceiling {
-							sample = ceiling
-						}
-						// ACK-compression sanity, as on the
-						// client: a bunched ACK burst measures
-						// the burst, not the bottleneck. Growth
-						// is at most 2x per window, and the seed
-						// is capped so one compressed first
-						// window cannot pace at the ceiling.
-						if s.estRate > 0 && sample > 2*s.estRate {
-							sample = 2 * s.estRate
-						}
-						if s.estRate == 0 && sample > 2<<20 {
-							sample = 2 << 20
-						}
-						s.lastSample = sample
-						s.lastSampleAt = now
-						if nv := ccEstRateUpdate(s.estRate, sample, now.Sub(s.estPeakAt)); nv != s.estRate {
-							// Only a new peak refreshes the peak
-							// timestamp; refreshing on decay would
-							// keep a stale estimate authoritative
-							// forever, one decay step per window.
-							if nv > s.estRate {
-								s.estPeakAt = now
-							}
-							s.estRate = nv
-						}
-					}
-					if seedOK || dur > 2*time.Second {
-						s.ackWinBytes = 0
-						s.ackWinStart = now
-					}
-					// Otherwise keep accumulating: resetting a
-					// sub-threshold window every 50ms would
-					// never reach the seed threshold on a slow
-					// path, leaving the estimate at zero and
-					// the session in unbounded slow start.
-				}
+				s.ccDeliverySample(now, ackedBytes, rttSample)
 			}
-			// Fast regrow to the proven BDP: a delay cut pins
-			// ssthresh at the cut cwnd, and AIMD growth from there
-			// (one datagram per RTT) traps the session far below
-			// a rate delivery already proved. While no queueing
-			// is observed and cwnd is below the estimated BDP,
-			// grow at slow-start pace; the inflight cap still
-			// bounds what actually goes on the wire.
-			provenBDP := 0.0
-			if cfg.udpCCDelay && s.estRate > 0 && s.minRTT > 0 &&
-				ccDelayFactor(s.srtt, s.minRTT) >= 1 {
-				provenBDP = s.estRate * (s.minRTT + ccQueueTarget).Seconds()
-			}
-			if s.cwnd < s.ssthresh || s.cwnd < provenBDP {
-				s.cwnd += float64(ackedBytes)
-			} else {
-				s.cwnd += float64(udpDataMax) * float64(ackedBytes) / s.cwnd
-			}
-			if s.cwnd > 4<<20 {
-				s.cwnd = 4 << 20
-			}
+			s.ccGrowCwnd(ackedBytes)
 		}
-	} else if ackNext == s.lastAckNext && s.unacked[ackNext] != nil && sack != 0 {
+	}
+	if !advanced {
+		// Acked bytes count toward the delivery-rate
+		// estimate and cwnd growth even when ackNext is
+		// stalled behind a hole (SACK) or Karn suppresses
+		// the RTT sample; discarding them during loss
+		// recovery collapses the estimate exactly when it
+		// is needed. Seeding still requires valid-RTT
+		// proven delivery, so these chunks only update an
+		// existing estimate.
+		if ackedBytes > 0 {
+			if cfg.udpCCDelay {
+				s.ccDeliverySample(now, ackedBytes, 0)
+			}
+			s.ccGrowCwnd(ackedBytes)
+		}
+	}
+	if !advanced && ackNext == s.lastAckNext && s.unacked[ackNext] != nil && sack != 0 {
 		s.dupAcks++
 		// Fast retransmit on 3 dup ACKs or a SACK hole with >=3 later pkts.
 		hole := ackNext
@@ -8803,11 +9114,13 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 		if s.estRate > 512<<10 {
 			s.estRate = 512 << 10
 		}
-		s.ackWinBytes = 0
-		s.ackWinStart = now
+		s.resetAckWin()
 	}
 	if cap := s.urgentTokenCap(); s.urgentTokens > cap {
 		s.urgentTokens = cap
+	}
+	if burst := s.droppableBurst(); s.droppableTokens > burst {
+		s.droppableTokens = burst
 	}
 	// Mark the aging done; the next RTT sample re-baselines.
 	s.lastRTTAt = now
@@ -9089,6 +9402,25 @@ func muxCtrlDroppable(payload []byte) bool {
 	return true
 }
 
+// droppablePayloadBytes is the length-prefixed payload
+// bytes of the WIN/PONG frames in a packed control payload:
+// the share-bucket charge for droppable frames riding in a
+// mixed packet, whose whole wire length is charged to the
+// aggregate bucket.
+func droppablePayloadBytes(payload []byte) int {
+	frames, rest, ok := splitMuxFrames(payload)
+	if !ok || len(rest) > 0 {
+		return 0
+	}
+	n := 0
+	for _, f := range frames {
+		if len(f) >= 8 && (f[4] == muxWIN || f[4] == muxPONG) {
+			n += 2 + len(f)
+		}
+	}
+	return n
+}
+
 // splitDroppableCtrl separates the WIN/PONG frames of a
 // packed control payload from the rest, preserving order and
 // incarnation identity in both halves. mixed reports whether
@@ -9319,6 +9651,40 @@ func (s *udpSession) urgentDebtBound() float64 {
 	return bound
 }
 
+// ccDroppableShare is the share of the effective rate that
+// droppable urgent first transmissions may spend sustained.
+// The aggregate exempt bucket alone refills at 1.25x the
+// effective rate, and droppable packets are picked ahead of
+// new data, so a packed droppable stream could skim every
+// refill increment and run ahead of data at that rate.
+// Bounding the lane to half the effective rate leaves the
+// rest of each refill to accumulate for data and recovery,
+// while credit return still progresses at the share rate.
+const ccDroppableShare = 0.5
+
+// droppableRate is the droppable lane refill rate: the
+// share of the effective rate, floored with it at one
+// maximum datagram per second shared the same way.
+func (s *udpSession) droppableRate() float64 {
+	return s.effectiveRate() * ccDroppableShare
+}
+
+// droppableBurst is the droppable lane bucket size: the
+// share of the pacing burst at the effective rate, bounded
+// to [one maximum datagram, 32KiB], so a full bucket admits
+// at least one packed droppable packet but cannot dump a
+// large burst ahead of data on a fast link.
+func (s *udpSession) droppableBurst() float64 {
+	burst := ccPaceBurst(s.effectiveRate()) * ccDroppableShare
+	if burst < udpMaxDatagram {
+		burst = udpMaxDatagram
+	}
+	if burst > 32<<10 {
+		burst = 32 << 10
+	}
+	return burst
+}
+
 func (s *udpSession) urgentRefill(now time.Time) {
 	// Refill at 1.25x the effective rate with a
 	// one-datagram-per-second floor, so credit return still
@@ -9339,6 +9705,21 @@ func (s *udpSession) urgentRefill(now time.Time) {
 		s.urgentTokens = cap
 	}
 	s.urgentLast = now
+	// The droppable share bucket refills alongside, at its
+	// share of the effective rate with its burst clamped,
+	// so sustained droppable traffic is share-bound even
+	// while the aggregate bucket has tokens.
+	burst := s.droppableBurst()
+	if !s.droppableLast.IsZero() {
+		s.droppableTokens += now.Sub(s.droppableLast).Seconds() *
+			s.droppableRate()
+		if s.droppableTokens > burst {
+			s.droppableTokens = burst
+		}
+	} else {
+		s.droppableTokens = burst
+	}
+	s.droppableLast = now
 }
 
 // essentialIdentity is the incarnation a frame belongs to.
@@ -9950,7 +10331,16 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 		// payload: the bound and rate bucket describe what
 		// goes on the wire.
 		wireLen := paddedWireLen(24 + len(payload))
+		// Share-bucket charge for the droppable frames in
+		// this packet: the whole wire length when the
+		// packet is droppable, their payload bytes when
+		// they ride with essential frames.
+		dropCharge := droppablePayloadBytes(payload)
+		if droppable {
+			dropCharge = wireLen
+		}
 		if droppable && (s.urgentTokens < float64(wireLen+udpMaxDatagram) ||
+			s.droppableTokens < float64(dropCharge) ||
 			s.urgentPkts >= urgentMaxPkts/2 ||
 			s.urgentByt+wireLen > urgentMaxByt/2) {
 			// Rate bound, not just unacked bound: ACKs freeing
@@ -9968,9 +10358,13 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			// each refill increment as it arrives, so tokens
 			// never accumulate to the size a retransmission
 			// needs and loss recovery starves under a steady
-			// keepalive or credit-return stream. Shed WIN
-			// credit is held for re-grant once tokens rise
-			// above the reserve.
+			// keepalive or credit-return stream. The share
+			// bucket additionally bounds sustained droppable
+			// traffic to its share of the effective rate, so
+			// it cannot skim the full exempt refill ahead of
+			// data. Shed WIN credit is held for re-grant once
+			// tokens rise above the reserve and the share
+			// refills.
 			statInc("udp_mux_ctrl_urgent_shed")
 			s.noteShedWinPayload(payload, payloadIDs)
 			payload, payloadIDs = nil, nil
@@ -9980,12 +10374,13 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			// A mixed payload must not let its droppable
 			// frames ride the essential lane past the
 			// droppable bounds: when spending the whole
-			// packet would cross the retransmit reserve
-			// or half the unacked bound, shed the
-			// WIN/PONG frames here, WIN credit held for
-			// re-grant, and let the essential frames
-			// proceed alone.
+			// packet would cross the retransmit reserve,
+			// the droppable share, or half the unacked
+			// bound, shed the WIN/PONG frames here, WIN
+			// credit held for re-grant, and let the
+			// essential frames proceed alone.
 			if s.urgentTokens < float64(wireLen+udpMaxDatagram) ||
+				s.droppableTokens < float64(dropCharge) ||
 				s.urgentPkts >= urgentMaxPkts/2 ||
 				s.urgentByt+wireLen > urgentMaxByt/2 {
 				if kept, keptIDs, shed, shedIDs, mixed :=
@@ -9998,6 +10393,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 						return true
 					}
 					wireLen = paddedWireLen(24 + len(payload))
+					dropCharge = 0
 				}
 			}
 			// Essential control is rate-bounded too: charging
@@ -10049,10 +10445,16 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			return true
 		}
 		wireLen = paddedWireLen(24 + len(payload))
+		if muxCtrlDroppable(payload) {
+			dropCharge = wireLen
+		} else {
+			dropCharge = droppablePayloadBytes(payload)
+		}
 		s.urgentTokens -= float64(wireLen)
 		if floor := -2 * s.urgentDebtBound(); s.urgentTokens < floor {
 			s.urgentTokens = floor
 		}
+		s.droppableTokens -= float64(dropCharge)
 		if s.nextSeq >= seqCeiling {
 			s.close()
 			return false
@@ -10100,6 +10502,10 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			s.urgentTokens += float64(wireLen)
 			if cap := s.urgentTokenCap(); s.urgentTokens > cap {
 				s.urgentTokens = cap
+			}
+			s.droppableTokens += float64(dropCharge)
+			if burst := s.droppableBurst(); s.droppableTokens > burst {
+				s.droppableTokens = burst
 			}
 		}
 		if !s.ampOK(len(wire)) {
@@ -10744,11 +11150,12 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.minRTTAt = time.Time{}
 			s.estRate = 0
 			s.estPeakAt = time.Time{}
-			s.ackWinBytes = 0
-			s.ackWinStart = time.Time{}
+			s.resetAckWin()
 			s.lastDelayCut = time.Time{}
 			s.urgentTokens = 0
 			s.urgentLast = time.Now()
+			s.droppableTokens = 0
+			s.droppableLast = time.Now()
 			s.validated = true
 			s.lastSeen = time.Now()
 			s.lastActivity.Store(time.Now().UnixNano())
