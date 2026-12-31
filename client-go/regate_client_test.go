@@ -58,8 +58,12 @@ func TestAckNextRemoteUrgentPoison(t *testing.T) {
 // WIN requeue after a partially accepted WriteUrgent returns only
 // the unqueued frames' credit; accepted WINs are not granted twice.
 func TestWinRequeuePartial(t *testing.T) {
+	s1 := &muxStream{id: 1, changed: make(chan struct{})}
+	s2 := &muxStream{id: 2, changed: make(chan struct{})}
 	tr := &muxTrunk{wake: make(chan struct{}, 1),
+		streams:    map[uint32]*muxStream{1: s1, 2: s2},
 		winPending: map[uint32]winEntry{}}
+	s1.trunk, s2.trunk = tr, tr
 	win := func(sid uint32, credit uint32) []byte {
 		var d [4]byte
 		d[0] = byte(credit >> 24)
@@ -68,7 +72,11 @@ func TestWinRequeuePartial(t *testing.T) {
 		d[3] = byte(credit)
 		return muxFrame(sid, muxWIN, 0, d[:])
 	}
-	frames := []ctrlItem{{frame: win(1, 1000)}, {frame: win(2, 2000)}, {frame: win(1, 4000)}}
+	frames := []ctrlItem{
+		{frame: win(1, 1000), stream: s1},
+		{frame: win(2, 2000), stream: s2},
+		{frame: win(1, 4000), stream: s1},
+	}
 	// First frame (12 bytes framed, 14 length-prefixed) queued.
 	tr.requeueWinFrames(frames, 14)
 	if got := tr.winPending[1].credit; got != 4000 {
@@ -79,6 +87,7 @@ func TestWinRequeuePartial(t *testing.T) {
 	}
 	// Nothing queued: everything returns.
 	tr2 := &muxTrunk{wake: make(chan struct{}, 1),
+		streams:    map[uint32]*muxStream{1: s1, 2: s2},
 		winPending: map[uint32]winEntry{}}
 	tr2.requeueWinFrames(frames, 0)
 	if tr2.winPending[1].credit != 5000 || tr2.winPending[2].credit != 2000 {

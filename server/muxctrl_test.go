@@ -175,7 +175,8 @@ func TestMuxCtrlOutbound(t *testing.T) {
 	s.validated = true
 	win := muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0})
 	synack := muxEncode(3, muxSYNACK, 0, []byte{0, 16, 0, 0})
-	chunk := ctrlPayload(win, synack)[24:]
+	// Writer order: SYNACK heads the stream, WIN follows it.
+	chunk := ctrlPayload(synack, win)[24:]
 
 	// Pre-FS: byte stream, no urgent packet.
 	s.queueMuxCtrl(chunk)

@@ -250,9 +250,13 @@ unchanged — but are dispatched immediately instead of queueing behind
 a data hole or bulk backlog, and are exempt from data pacing on
 bounded debt, so credit return cannot be starved by the congestion
 controller it feeds. Essential SYNACK/SYNFAIL/RST shed under pressure
-retry from a bounded queue (768 entries) with incarnation checks, so
-a reused stream id never receives stale state and overflow never
-kills the trunk; shed WIN credit re-grants only after its SYNACK. MUXCTRL is FS-keys only; before FS proof, control
+retry from a bounded queue (768 entries) with incarnation checks at
+emission, so a reused stream id never receives stale state and
+overflow never kills the trunk; an undeliverable SYNACK fails its
+stream honestly instead of leaving a zombie, and WIN credit is held
+until its SYNACK is emitted. Pacing-exempt lanes (control,
+retransmissions) share one aggregate budget at the pacing rate with
+an essential reserve inside it. MUXCTRL is FS-keys only; before FS proof, control
 frames ride the byte stream within the early-data bounds. One warm
 session carries every stream, so opening a connection costs a SYN
 frame instead of a handshake plus slow-start. The hello target is

@@ -331,7 +331,7 @@ func TestShedWinMapBound(t *testing.T) {
 	q := newOutQueue()
 	trunk.writer.register(3, q)
 	defer q.drain()
-	s.noteShedWin(muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0}))
+	s.noteShedWin(muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0}), q)
 	if s.shedWin[3].credit != 65536 {
 		t.Fatal("live shed WIN credit lost to dead-entry map pressure")
 	}

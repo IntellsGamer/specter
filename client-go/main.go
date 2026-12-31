@@ -1816,8 +1816,14 @@ func (t *muxTrunk) takePendingRSTs() []ctrlItem {
 	return frames
 }
 
-// ctrlStale reports whether a queued control frame's
-// incarnation has been replaced by sid reuse.
+// ctrlStale reports whether a queued frame's incarnation has
+// been replaced by sid reuse. Stream-bound frames (SYN, WIN,
+// DATA, FIN) with no recorded incarnation are stale: emitting
+// them would apply them to whatever stream currently holds the
+// sid. RST is the exception in one direction only: a reset for
+// a removed stream whose sid is still unclaimed must still go
+// out to clear the peer's state, so it is stale only once a
+// different incarnation has claimed the sid.
 func (t *muxTrunk) ctrlStale(item ctrlItem) bool {
 	f := item.frame
 	if len(f) < muxFrameHdr {
@@ -1828,25 +1834,60 @@ func (t *muxTrunk) ctrlStale(item ctrlItem) bool {
 	cur := t.streams[sid]
 	t.mu.Unlock()
 	switch f[4] {
-	case muxSYN:
-		return item.stream != nil && cur != item.stream
+	case muxSYN, muxWIN, muxDATA, muxFIN:
+		return item.stream == nil || cur != item.stream
 	case muxRST:
 		if item.absent {
 			return cur != nil
 		}
 		return item.stream != nil && cur != nil && cur != item.stream
-	case muxWIN:
-		return item.stream != nil && cur != item.stream
 	}
 	return false
 }
 
-func (t *muxTrunk) sendWIN(sid uint32, credit uint32) {
-	t.sendWINFor(sid, credit, nil)
+// filterStaleItems drops frames whose incarnation is no longer
+// current. The writer revalidates every gathered batch with it
+// immediately before handing frames to the carrier, so a sid
+// reused while a batch was gathering or waiting for carrier
+// space cannot receive the previous incarnation's frames. The
+// writer is the only emitter, so validation followed by
+// enqueue in the same goroutine also orders the frames ahead
+// of any SYN gathered later for the new incarnation.
+func (t *muxTrunk) filterStaleItems(items []ctrlItem) []ctrlItem {
+	kept := items[:0]
+	for _, item := range items {
+		if !t.ctrlStale(item) {
+			kept = append(kept, item)
+		}
+	}
+	return kept
 }
 
+// sendWIN grants credit to the incarnation currently holding
+// sid, capturing its identity now; with no such stream the
+// credit is dropped rather than parked for a future reuse.
+func (t *muxTrunk) sendWIN(sid uint32, credit uint32) {
+	t.mu.Lock()
+	stream := t.streams[sid]
+	t.mu.Unlock()
+	if stream != nil {
+		t.sendWINFor(sid, credit, stream)
+	}
+}
+
+// sendWINFor parks credit for one stream incarnation. The
+// incarnation check and the merge are atomic against sid
+// reuse (t.mu held across winMu; no path takes t.mu while
+// holding winMu): credit re-queued after the stream died and
+// its sid was reused is dropped, and a stale merge cannot
+// replace the new incarnation's pending entry.
 func (t *muxTrunk) sendWINFor(sid uint32, credit uint32, stream *muxStream) {
-	if credit == 0 || t.dead.Load() {
+	if credit == 0 || stream == nil || t.dead.Load() {
+		return
+	}
+	t.mu.Lock()
+	if t.streams[sid] != stream {
+		t.mu.Unlock()
 		return
 	}
 	t.winMu.Lock()
@@ -1865,6 +1906,7 @@ func (t *muxTrunk) sendWINFor(sid uint32, credit uint32, stream *muxStream) {
 	}
 	t.winPending[sid] = e
 	t.winMu.Unlock()
+	t.mu.Unlock()
 	t.wakeWriter()
 }
 
@@ -1928,8 +1970,13 @@ func (t *muxTrunk) removeStream(s *muxStream) {
 		}
 	}
 	t.mu.Unlock()
+	// Only this incarnation's pending credit is discarded; an
+	// entry already parked by a new stream reusing the sid
+	// belongs to that stream.
 	t.winMu.Lock()
-	delete(t.winPending, s.id)
+	if e, ok := t.winPending[s.id]; ok && e.stream == s {
+		delete(t.winPending, s.id)
+	}
 	t.winMu.Unlock()
 }
 
@@ -2016,6 +2063,11 @@ func (t *muxTrunk) batchCap() int {
 	if t.udp != nil {
 		t.udp.mu.Lock()
 		r := t.udp.ccBwEstLocked()
+		if r <= 0 {
+			// Post-idle probe: size batches to the aged
+			// estimate, not the pre-estimate default.
+			r = t.udp.agedBw
+		}
 		t.udp.mu.Unlock()
 		if r > 0 {
 			// Clamp in float space first: a huge estimate must
@@ -2162,8 +2214,12 @@ func (t *muxTrunk) writerLoop() {
 		defer t.ks.retireFS()
 	}
 	var pendingControl []ctrlItem
-	var pendingData []byte
-	var pendingFin []*muxStream
+	// pendingData holds gathered DATA/FIN/UDPDG frames waiting
+	// for carrier backlog space, each with its incarnation so
+	// frames for a stream removed (and possibly replaced)
+	// while waiting are dropped instead of delivered to the
+	// sid's new incarnation.
+	var pendingData []ctrlItem
 	tuner := trunkBufTuner{write: true, level: trunkBufMin}
 	for !t.dead.Load() {
 		// Control/WIN frames and stream data are batched separately
@@ -2171,7 +2227,7 @@ func (t *muxTrunk) writerLoop() {
 		// data pacing) while data stays paced. Frame order within
 		// the byte stream is preserved: control is written first,
 		// as before.
-		var batch [][]byte
+		var batch []ctrlItem
 		var ctrlBatch []ctrlItem
 		batchBytes := 0
 		var finStreams []*muxStream
@@ -2197,7 +2253,9 @@ func (t *muxTrunk) writerLoop() {
 		}
 		if pendingData != nil {
 			dataWaiting = true
-			batchBytes = len(pendingData)
+			for _, item := range pendingData {
+				batchBytes += len(item.frame) + 2
+			}
 		}
 		batchCap := t.batchCap()
 		ctrlBudget := batchCap
@@ -2223,7 +2281,7 @@ func (t *muxTrunk) writerLoop() {
 				frame[4] != muxFIN && frame[4] != muxUDPDG {
 				ctrlBatch = append(ctrlBatch, item)
 			} else {
-				batch = append(batch, frame)
+				batch = append(batch, item)
 			}
 			// Sealed-record estimate; for UDP it overstates the
 			// length-prefixed size slightly, which only tightens
@@ -2233,7 +2291,9 @@ func (t *muxTrunk) writerLoop() {
 				t.lastActivity.Store(time.Now().UnixNano())
 			}
 		}
-		sealFrame := func(frame []byte) { sealItem(ctrlItem{frame: frame}) }
+		sealFrame := func(frame []byte, stream *muxStream) {
+			sealItem(ctrlItem{frame: frame, stream: stream})
+		}
 		// Parked RSTs (control queue was full when they were issued)
 		// go first so resets are not starved by datagram floods.
 		if rsts := t.takePendingRSTs(); len(rsts) > 0 {
@@ -2302,17 +2362,17 @@ func (t *muxTrunk) writerLoop() {
 			if len(f) >= muxFrameHdr && f[4] == muxUDPDG {
 				dgBytes += len(f)
 			}
-			if len(f) >= muxFrameHdr && f[4] == muxSYN {
-				sid := binary.BigEndian.Uint32(f[0:4])
-				t.mu.Lock()
-				s := t.streams[sid]
-				t.mu.Unlock()
-				if s != nil {
-					s.mu.Lock()
-					s.synSent = true
-					s.notifyLocked()
-					s.mu.Unlock()
-				}
+			if len(f) >= muxFrameHdr && f[4] == muxSYN && item.stream != nil {
+				// Mark the incarnation the SYN belongs to,
+				// never the stream a sid lookup finds now:
+				// after reuse that would flag the new stream
+				// SYN-sent while its own SYN is still queued,
+				// letting its DATA gather ahead of the SYN.
+				s := item.stream
+				s.mu.Lock()
+				s.synSent = true
+				s.notifyLocked()
+				s.mu.Unlock()
 			}
 		}
 		// WINs coalesced per sid, same bounded share; leftovers stay in
@@ -2506,7 +2566,7 @@ func (t *muxTrunk) writerLoop() {
 					} else {
 						servedEstablished = true
 					}
-					sealFrame(frame)
+					sealFrame(frame, s)
 					lastServed = id
 					served = true
 					progress = true
@@ -2544,6 +2604,16 @@ func (t *muxTrunk) writerLoop() {
 			case <-time.After(200 * time.Millisecond):
 			}
 			continue
+		}
+		// Revalidate incarnations at emission: streams may have
+		// died and their sids been reused while this batch was
+		// gathering. Essential frames enqueue to the carrier
+		// before this batch's data, so a SYN always precedes
+		// its stream's DATA in carrier sequence order.
+		ctrlBatch = t.filterStaleItems(ctrlBatch)
+		batch = t.filterStaleItems(batch)
+		if len(batch) == 0 {
+			finStreams = nil
 		}
 		if t.udp != nil {
 			if len(ctrlBatch) > 0 {
@@ -2588,16 +2658,27 @@ func (t *muxTrunk) writerLoop() {
 				}
 			}
 			if pendingData == nil && len(batch) > 0 {
-				buf := make([]byte, 0, batchBytes)
-				for _, frame := range batch {
-					buf = appendMuxFrame(buf, frame)
-				}
-				pendingData = buf
-				pendingFin = finStreams
+				pendingData = batch
 				finStreams = nil
 			}
 			if pendingData != nil {
-				ok, err := t.udp.tryWrite(pendingData)
+				// The batch may have waited behind a full
+				// backlog while control (including a SYN
+				// reusing a sid in it) went out urgently:
+				// drop frames whose incarnation ended
+				// instead of delivering them to the new
+				// stream behind its SYN.
+				pendingData = t.filterStaleItems(pendingData)
+				if len(pendingData) == 0 {
+					pendingData = nil
+				}
+			}
+			if pendingData != nil {
+				buf := make([]byte, 0, batchBytes)
+				for _, item := range pendingData {
+					buf = appendMuxFrame(buf, item.frame)
+				}
+				ok, err := t.udp.tryWrite(buf)
 				if err != nil {
 					logf(logWarn, "udp mux trunk write failed (last RTT %v): %v", t.lastRTT(), err)
 					t.kill()
@@ -2613,17 +2694,31 @@ func (t *muxTrunk) writerLoop() {
 					}
 					continue
 				}
+				// Only FINs actually written count as flushed.
+				finStreams = nil
+				for _, item := range pendingData {
+					if item.stream != nil && len(item.frame) >= muxFrameHdr &&
+						(item.frame[4] == muxFIN ||
+							(item.frame[4] == muxDATA && item.frame[5]&1 != 0)) {
+						finStreams = append(finStreams, item.stream)
+					}
+				}
 				pendingData = nil
-				finStreams = pendingFin
-				pendingFin = nil
 			}
 		} else {
 			wire := make([]byte, 0, batchCap)
-			frames := make([][]byte, 0, len(ctrlBatch)+len(batch))
-			for _, item := range ctrlBatch {
-				frames = append(frames, item.frame)
+			items := append(ctrlBatch, batch...)
+			// Only FINs actually written count as flushed.
+			finStreams = nil
+			for _, item := range items {
+				if item.stream != nil && len(item.frame) >= muxFrameHdr &&
+					(item.frame[4] == muxFIN ||
+						(item.frame[4] == muxDATA && item.frame[5]&1 != 0)) {
+					finStreams = append(finStreams, item.stream)
+				}
 			}
-			for _, frame := range append(frames, batch...) {
+			for _, item := range items {
+				frame := item.frame
 				if t.sendSeq >= seqCeiling {
 					t.kill()
 					return
@@ -3506,16 +3601,16 @@ type udpSession struct {
 	tokens      float64
 	lastPace    time.Time
 	ceiling     float64
-	// Time-based budgets for droppable urgent control and for
-	// retransmits. A per-pass byte budget is not a rate limit:
-	// wake-triggered passes can run back to back and dump the
-	// whole bound into a slow modem queue at once.
-	urgentTokens    float64
-	urgentLast      time.Time
-	essentialTokens float64
-	retxTokens      float64
-	retxLast        time.Time
-	lastTailProbe   time.Time
+	// Time-based aggregate budget for all pacing-exempt
+	// traffic: urgent control (essential and droppable) and
+	// retransmits share one bucket, so the lanes cannot each
+	// spend a full pacing rate and flood the bottleneck in
+	// combination. A per-pass byte budget is not a rate
+	// limit: wake-triggered passes can run back to back and
+	// dump the whole bound into a slow modem queue at once.
+	exemptTokens  float64
+	exemptLast    time.Time
+	lastTailProbe time.Time
 
 	// Delay-based congestion state (see ccSampleLocked).
 	minRTT      time.Duration // min RTT in the current window
@@ -3523,6 +3618,7 @@ type udpSession struct {
 	minRTTAt    time.Time     // start of the current minRTT window
 	bwEst       float64       // bytes/sec, ACK delivery-rate estimate
 	bwEstAt     time.Time     // when bwEst last rose to a new peak
+	agedBw      float64       // discounted pre-idle rate; bounds the post-idle probe until bwEst re-seeds
 	rateBytes   int           // acked bytes accumulated for the next estimate
 	rateSince   time.Time
 	lastDelayAt time.Time // last RTT-inflation cwnd cut
@@ -3862,15 +3958,31 @@ func (u *udpSession) lossEventLocked() {
 	u.recoverySeq = u.nextSeq
 	u.lastLossAt = time.Now()
 	u.cwnd /= 2
-	if u.cwnd < 16<<10 {
-		u.cwnd = 16 << 10
+	// Floors scale to the aged estimate while it bounds the
+	// post-idle probe: fixed floors would re-expand the
+	// window past the probe on a slow link after one loss.
+	cwndFloor := float64(16 << 10)
+	ssthreshFloor := float64(64 << 10)
+	if u.agedBw > 0 && u.ccBwEstLocked() <= 0 {
+		if f := u.agedBw * 0.1; f < ssthreshFloor {
+			ssthreshFloor = f
+		}
+		if ssthreshFloor < ccMinWindow {
+			ssthreshFloor = ccMinWindow
+		}
+		if cwndFloor > ssthreshFloor {
+			cwndFloor = ssthreshFloor
+		}
+	}
+	if u.cwnd < cwndFloor {
+		u.cwnd = cwndFloor
 	}
 	// ssthresh at the halved cwnd traps recovery in AIMD crawl
 	// (one MSS per RTT) long after the loss epoch; keep headroom
 	// so slow start can re-probe toward the pre-loss window.
 	u.ssthresh = u.cwnd * 1.5
-	if u.ssthresh < 64<<10 {
-		u.ssthresh = 64 << 10
+	if u.ssthresh < ssthreshFloor {
+		u.ssthresh = ssthreshFloor
 	}
 }
 
@@ -3974,9 +4086,14 @@ func (u *udpSession) ccBwEstLocked() float64 {
 // with no RTT sample: route and bottleneck may both have changed
 // while idle, and pacing/caps from the old estimate would dump a
 // stale-rate burst into the new path before the first ACK corrects
-// it. The estimate re-seeds from fresh delivery; cwnd and ssthresh
-// restart from a bounded probe window, and the RTT baseline
-// (srtt, rttvar, minRTT) is cleared so no stale propagation delay
+// it. The probe that replaces it scales to the aged estimate:
+// the pre-idle rate (delivery estimate, or cwnd/srtt in AIMD
+// mode) discounted by idle length and capped at the probe rate,
+// never a fixed window paced at a fixed rate that a slow link
+// would take seconds to drain. cwnd and ssthresh restart at
+// 100ms of the aged rate, pacing follows it until the estimate
+// re-seeds from fresh delivery, and the RTT baseline (srtt,
+// rttvar, minRTT) is cleared so no stale propagation delay
 // steers pacing, queueing detection, or the RTO. Reports whether
 // aging happened, so a fresh sample in the same call can re-seed
 // srtt from itself instead of blending with the stale value.
@@ -3984,20 +4101,62 @@ func (u *udpSession) ageCCLocked(now time.Time) bool {
 	if u.lastRTTAt.IsZero() || now.Sub(u.lastRTTAt) <= ccMinRTTWindow {
 		return false
 	}
+	idle := now.Sub(u.lastRTTAt)
+	aged := u.ccBwEstLocked()
+	if aged <= 0 && u.srtt > 0 && u.cwnd > 0 {
+		aged = u.cwnd / u.srtt.Seconds()
+	}
+	if aged > 0 {
+		// Halve per idle window past the first: the longer
+		// the path went unobserved, the less the old rate
+		// says about it.
+		halvings := float64(idle-ccMinRTTWindow) / float64(ccMinRTTWindow)
+		if halvings > 10 {
+			halvings = 10
+		}
+		aged /= math.Pow(2, halvings)
+		if cap := float64(ccProbeWindow) / 0.1; aged > cap {
+			aged = cap
+		}
+		if u.ceiling > 0 && aged > u.ceiling {
+			aged = u.ceiling
+		}
+	}
+	u.agedBw = aged
 	u.bwEst = 0
 	u.bwEstAt = time.Time{}
 	u.rateBytes = 0
 	u.rateSince = time.Time{}
-	if u.cwnd > ccProbeWindow {
-		u.cwnd = ccProbeWindow
+	probe := float64(ccProbeWindow)
+	if aged > 0 {
+		probe = aged * 0.1
+		if probe < ccMinWindow {
+			probe = ccMinWindow
+		}
+		if probe > ccProbeWindow {
+			probe = ccProbeWindow
+		}
 	}
-	u.ssthresh = ccProbeWindow
+	if u.cwnd > probe {
+		u.cwnd = probe
+	}
+	u.ssthresh = probe
 	u.srtt = 0
 	u.rttvar = 0
 	u.minRTT = 0
 	u.minRTTPrev = 0
 	u.minRTTAt = time.Time{}
 	u.lastRTTAt = now
+	// Token balances accumulated at the stale rate are part of
+	// the burst: clamp them to the probe's burst sizes.
+	if rate := u.paceRateLocked(); rate > 0 {
+		if burst := paceBurst(rate); u.tokens > burst {
+			u.tokens = burst
+		}
+		if burst := ccExemptBurst(rate, u.cwnd); u.exemptTokens > burst {
+			u.exemptTokens = burst
+		}
+	}
 	return true
 }
 
@@ -4017,6 +4176,13 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		}
 	}
 	if !udpCCDelay() {
+		// AIMD has no delivery estimate to re-seed; the aged
+		// probe bound lifts once a minimum window of fresh
+		// delivery is acked, after which cwnd/srtt pacing and
+		// slow-start growth govern again.
+		if ackedBytes >= ccMinWindow {
+			u.agedBw = 0
+		}
 		return
 	}
 	if rtt > 0 {
@@ -4149,6 +4315,11 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				u.bwEst += (inst - u.bwEst) * alpha
 			}
 		}
+	}
+	if u.bwEst > 0 {
+		// Fresh delivery has re-seeded the estimate; the
+		// aged probe bound no longer applies.
+		u.agedBw = 0
 	}
 	minRTT := u.ccMinRTTAtLocked(now)
 	if u.srtt == 0 || minRTT == 0 || !u.ccQueueingAtLocked(now) {
@@ -4300,6 +4471,15 @@ func (u *udpSession) paceRateLocked() float64 {
 		if r := bw * gain; r < rate {
 			rate = r
 		}
+	} else if u.agedBw > 0 {
+		// Post-idle probe: pace at the aged estimate until
+		// fresh delivery re-seeds bwEst. Falling through to
+		// cwnd/minRTT here would let the first fresh RTT
+		// sample (possibly tiny) unbound pacing before any
+		// delivery rate is proven.
+		if u.agedBw < rate {
+			rate = u.agedBw
+		}
 	} else if minRTT := u.ccMinRTTLocked(); minRTT > 0 {
 		if r := u.cwnd / minRTT.Seconds(); r < rate {
 			rate = r
@@ -4312,6 +4492,13 @@ func (u *udpSession) paceRateLocked() float64 {
 		if r := u.cwnd / 0.1; r < rate {
 			rate = r
 		}
+	}
+	// In AIMD mode the aged estimate caps pacing the same way
+	// until a fresh estimate exists; the scaled probe window
+	// alone would pace at its floor size over 100ms even when
+	// the aged rate is far below that.
+	if u.agedBw > 0 && u.ccBwEstLocked() <= 0 && rate > u.agedBw {
+		rate = u.agedBw
 	}
 	// Progress floor: one packet per second. A larger fixed
 	// floor would itself exceed a slow link's rate and stand as
@@ -4342,12 +4529,12 @@ func paceBurst(rate float64) float64 {
 	return burst
 }
 
-// ccBudgetRate is the refill rate for the droppable-urgent and
-// retransmit token buckets: the pacing rate itself, floored at
-// one packet per second so recovery and credit return always
-// progress. A fixed floor far above a slow link's pacing rate
-// would let exempt traffic dump multiples of the bottleneck
-// rate into its queue.
+// ccBudgetRate is the refill rate for the aggregate
+// pacing-exempt token bucket: the pacing rate itself, floored
+// at one packet per second so recovery and credit return
+// always progress. A fixed floor far above a slow link's
+// pacing rate would let exempt traffic dump multiples of the
+// bottleneck rate into its queue.
 func ccBudgetRate(rate float64) float64 {
 	if floor := float64(udpMaxChunk + udpDataPrefix); rate < floor {
 		return floor
@@ -4373,6 +4560,38 @@ func ccRetxBurst(rate, cwnd float64) float64 {
 		burst = half
 	}
 	return burst
+}
+
+// ccExemptBurst is the aggregate pacing-exempt bucket size:
+// the larger of the urgent-control burst and the retransmit
+// burst, shared by every exempt lane instead of granted to
+// each. Mass loss and a control flood together therefore
+// burst no more than either would alone.
+func ccExemptBurst(rate, cwnd float64) float64 {
+	burst := paceBurst(rate)
+	if rb := ccRetxBurst(rate, cwnd); rb > burst {
+		burst = rb
+	}
+	return burst
+}
+
+// ccEssentialReserve is the slice of the aggregate exempt
+// bucket that only essential control (SYN/RST) may spend:
+// droppable control and retransmits stop at the reserve, so
+// a WIN/PONG flood or mass loss cannot leave stream setup
+// and teardown with no budget. Essential packets may also
+// overdraw the bucket by the reserve; the debt is repaid by
+// refill before any other exempt lane proceeds, keeping the
+// sustained aggregate within the refill rate.
+func ccEssentialReserve(burst float64) float64 {
+	reserve := burst / 2
+	if floor := float64(udpMaxChunk + udpDataPrefix); reserve < floor {
+		reserve = floor
+	}
+	if reserve > 32<<10 {
+		reserve = 32 << 10
+	}
+	return reserve
 }
 
 // ccDebtFloor bounds pacer debt forgiven for exempt packets:
@@ -5005,6 +5224,19 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 	return true
 }
 
+// exemptAllowedLocked reports whether one pacing-exempt
+// packet may spend from the aggregate bucket. Non-essential
+// lanes (droppable control, retransmits) stop at the
+// essential reserve; essential control may spend the reserve
+// and overdraw by it, with refill repaying the debt before
+// other lanes proceed.
+func (u *udpSession) exemptAllowedLocked(essentialFirst bool, reserve float64) bool {
+	if essentialFirst {
+		return u.exemptTokens > -reserve
+	}
+	return u.exemptTokens > reserve
+}
+
 func (u *udpSession) sendLoop() {
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
@@ -5064,45 +5296,28 @@ func (u *udpSession) sendLoop() {
 			u.tokens = burst
 		}
 		u.lastPace = now
-		// Droppable urgent control refills over time at the pacing
-		// rate (floored at one packet per second, so credit
-		// return never stalls outright), with a pacing-sized
-		// burst. Essential SYN/RST use a parallel bucket with
-		// a bounded debt floor: they queue rather than shed,
-		// but a SYN/RST flood cannot bypass rate bounds
-		// entirely on a slow link.
-		urgentRate := ccBudgetRate(rate)
-		urgentBurst := paceBurst(rate)
-		if u.urgentLast.IsZero() {
-			u.urgentTokens = urgentBurst
-			u.essentialTokens = urgentBurst
+		// All pacing-exempt traffic shares one aggregate
+		// bucket refilling at the pacing rate (floored at
+		// one packet per second, so recovery and credit
+		// return never stall outright), with a burst scaled
+		// to the rate and bounded by the window. Separate
+		// per-lane buckets would each refill at the full
+		// rate, letting urgent control, essential control,
+		// and retransmits flood the bottleneck in
+		// combination; mass loss must not dump every unacked
+		// packet at once either.
+		exemptRate := ccBudgetRate(rate)
+		exemptBurst := ccExemptBurst(rate, u.cwnd)
+		essentialReserve := ccEssentialReserve(exemptBurst)
+		if u.exemptLast.IsZero() {
+			u.exemptTokens = exemptBurst
 		} else {
-			u.urgentTokens += urgentRate * now.Sub(u.urgentLast).Seconds()
-			if u.urgentTokens > urgentBurst {
-				u.urgentTokens = urgentBurst
-			}
-			u.essentialTokens += urgentRate * now.Sub(u.urgentLast).Seconds()
-			if u.essentialTokens > urgentBurst {
-				u.essentialTokens = urgentBurst
+			u.exemptTokens += exemptRate * now.Sub(u.exemptLast).Seconds()
+			if u.exemptTokens > exemptBurst {
+				u.exemptTokens = exemptBurst
 			}
 		}
-		u.urgentLast = now
-		// Retransmits refill at the pacing rate (floored at one
-		// packet per second) with a burst scaled to the rate and
-		// bounded by the window: mass loss must not dump every
-		// unacked packet into the bottleneck at once, and the
-		// debt it creates must not starve new data.
-		retxRate := ccBudgetRate(rate)
-		retxBurst := ccRetxBurst(rate, u.cwnd)
-		if u.retxLast.IsZero() {
-			u.retxTokens = retxBurst
-		} else {
-			u.retxTokens += retxRate * now.Sub(u.retxLast).Seconds()
-			if u.retxTokens > retxBurst {
-				u.retxTokens = retxBurst
-			}
-		}
-		u.retxLast = now
+		u.exemptLast = now
 		// Pick packets in priority order: fast retransmits,
 		// urgent control, RTO retransmits, then new data within
 		// min(cwnd, rwnd, inflight cap). Iteration follows the
@@ -5177,6 +5392,7 @@ func (u *udpSession) sendLoop() {
 			p          *udpPkt
 			dg         []byte
 			first      bool
+			exempt     bool
 			prevSentAt time.Time
 		}
 		var dgrams []sendItem
@@ -5187,23 +5403,35 @@ func (u *udpSession) sendLoop() {
 		// for seconds while tokens refill from deep negative.
 		debtFloor := ccDebtFloor(rate)
 		spaceFreed := false
+		// Ordering barrier: the lowest unsent essential
+		// control packet (SYN/RST) holds back first
+		// transmissions allocated after it. The writer queues
+		// essential control before the data gathered with it,
+		// so sequence order is frame order; without the
+		// barrier an aggregate-budget deferral of the SYN
+		// packet would let paced DATA for the new stream
+		// reach the wire first. Retransmissions already
+		// transmitted once are not held.
+		var barrierSeq uint64
+		for _, seq := range u.seqOrder[u.orderHead:] {
+			if p := u.unacked[seq]; p != nil && p.urgent &&
+				p.essential && p.sentAt.IsZero() {
+				barrierSeq = seq
+				break
+			}
+		}
 		for _, p := range toSend {
-			if p.urgent && p.sentAt.IsZero() && !p.essential &&
-				u.urgentTokens <= 0 {
+			essentialFirst := p.urgent && p.sentAt.IsZero() && p.essential
+			exempt := p.urgent || !p.sentAt.IsZero()
+			if barrierSeq != 0 && p.seq > barrierSeq &&
+				p.sentAt.IsZero() && !essentialFirst {
 				continue
 			}
-			if p.urgent && p.sentAt.IsZero() && p.essential &&
-				u.essentialTokens <= -urgentBurst {
-				// Essential debt bound: the packet stays
+			if exempt && !u.exemptAllowedLocked(essentialFirst, essentialReserve) {
+				// Aggregate budget exhausted (down to the
+				// essential reserve, or past its debt bound
+				// for essential packets): the packet stays
 				// queued for the next tick, never shed.
-				continue
-			}
-			if !p.sentAt.IsZero() && p != tailProbe && u.retxTokens <= 0 {
-				// Retransmit budget exhausted for now; the flag
-				// and RTO state stay, the next tick retries.
-				continue
-			}
-			if p == tailProbe && u.retxTokens <= -retxBurst {
 				continue
 			}
 			if p.sealed == nil {
@@ -5231,7 +5459,6 @@ func (u *udpSession) sendLoop() {
 			// starve loss recovery or credit return, either of
 			// which stalls the stream. A pacer-blocked data
 			// packet does not stop the loop.
-			exempt := p.urgent || !p.sentAt.IsZero()
 			if pacerBlocked && !exempt {
 				continue
 			}
@@ -5243,14 +5470,8 @@ func (u *udpSession) sendLoop() {
 			if exempt && u.tokens < debtFloor {
 				u.tokens = debtFloor
 			}
-			if p.urgent && p.sentAt.IsZero() && !p.essential {
-				u.urgentTokens -= float64(len(p.sealed))
-			}
-			if p.urgent && p.sentAt.IsZero() && p.essential {
-				u.essentialTokens -= float64(len(p.sealed))
-			}
-			if !p.sentAt.IsZero() {
-				u.retxTokens -= float64(len(p.sealed))
+			if exempt {
+				u.exemptTokens -= float64(len(p.sealed))
 			}
 			delete(u.retxNow, p.seq)
 			if p == persistPkt {
@@ -5261,7 +5482,7 @@ func (u *udpSession) sendLoop() {
 				u.lossEventLocked()
 			}
 			item := sendItem{p: p, dg: p.sealed, first: p.sentAt.IsZero(),
-				prevSentAt: p.sentAt}
+				exempt: exempt, prevSentAt: p.sentAt}
 			if !p.sentAt.IsZero() {
 				p.retries++
 			} else {
@@ -5309,14 +5530,8 @@ func (u *udpSession) sendLoop() {
 					continue
 				}
 				u.tokens += float64(len(item.dg))
-				if item.first && p.urgent && !p.essential {
-					u.urgentTokens += float64(len(item.dg))
-				}
-				if item.first && p.urgent && p.essential {
-					u.essentialTokens += float64(len(item.dg))
-				}
-				if !item.first {
-					u.retxTokens += float64(len(item.dg))
+				if item.exempt {
+					u.exemptTokens += float64(len(item.dg))
 				}
 				if item.first {
 					p.sentAt = time.Time{}
@@ -5521,7 +5736,11 @@ func (u *udpSession) backlogCapLocked() int {
 		return 2 << 20
 	}
 	capF := float64(256 << 10)
-	if bw := u.ccBwEstLocked(); udpCCDelay() && bw > 0 {
+	bw := u.ccBwEstLocked()
+	if bw <= 0 {
+		bw = u.agedBw
+	}
+	if udpCCDelay() && bw > 0 {
 		capF = bw * 0.1
 		if bdp := float64(u.ccInflightCapLocked()); capF < bdp {
 			capF = bdp

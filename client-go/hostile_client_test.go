@@ -526,11 +526,15 @@ func TestWriterDataRoomAndSynPriority(t *testing.T) {
 		winPending: map[uint32]winEntry{}, dgSinks: map[dgSink]bool{},
 		dgByDest: map[string]dgDestEntry{}, rng: 1}
 	bulk.trunk = tr
+	fresh := &muxStream{id: 3, changed: make(chan struct{}), openRes: make(chan byte, 1)}
+	fresh.trunk = tr
+	tr.streams[3] = fresh
+	tr.order = append(tr.order, 3)
 	// UDPDG flood, then a SYN behind it.
 	for i := 0; i < 40; i++ {
 		tr.control <- ctrlItem{frame: muxFrame(9, muxUDPDG, 0, make([]byte, 1200))}
 	}
-	tr.control <- ctrlItem{frame: muxFrame(3, muxSYN, 0, []byte{1, 127, 0, 0, 1, 0, 80})}
+	tr.control <- ctrlItem{frame: muxFrame(3, muxSYN, 0, []byte{1, 127, 0, 0, 1, 0, 80}), stream: fresh}
 	go tr.writerLoop()
 	defer tr.kill()
 	deadline := time.Now().Add(3 * time.Second)

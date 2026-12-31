@@ -672,7 +672,15 @@ the client per session; a hello whose session id collides with a
 different existing session is rejected (Section 9.3). The server
 dials the target and replies SYNACK (with its initial receive window)
 or SYNFAIL (with a reason code). SYNACK is ordered before any DATA,
-FIN, or WIN frame for the same stream. A duplicate SYN for a live or
+FIN, or WIN frame for the same stream; WIN credit for a stream is
+held until its SYNACK has been emitted. A SYNACK that cannot be
+delivered fails the stream honestly (RST and cleanup) rather than
+leaving it pending. Queued control and data frames are bound to the
+stream incarnation that produced them and are revalidated at
+emission: a frame from a previous incarnation of a reused id is
+dropped, never delivered to the new stream. (A packet already
+sealed into the reliable sequence space retransmits as-is; dropping
+it would leave a permanent sequence hole.) A duplicate SYN for a live or
 pending stream id resets that stream id. A second SYNACK for an
 established stream is ignored.
 
@@ -727,10 +735,14 @@ are pending. Initial top-ups, autotune growth, and outbound regrowth
 may not consume a future-minimum headroom (reference: 32 minimum
 stream slots at address/global scope, and at trunk scope while that
 many stream slots remain), so early streams at their fair share
-cannot make a later stream's 64 KiB minimum fail. A large autotuned
+cannot make a later stream's 64 KiB minimum fail. Inbound and
+outbound admission are independent dimensions: filling one never
+vetoes the other's minimum. A large autotuned
 window whose sender uses only a small slice of it decays by
-withholding earned-but-ungranted credit toward the promised floor,
-and idle windows decay without waiting for admission pressure.
+withholding earned-but-ungranted credit toward the promised floor
+at the rate credit is earned, so even a trickle sender's window
+shrinks and frees its reservation, and idle windows decay without
+waiting for admission pressure.
 Under admission pressure the server reclaims only
 earned-but-ungranted credit and outbound queue space above queued
 bytes, from the requesting trunk and same-address trunks only
@@ -1018,9 +1030,14 @@ Sender rules:
 
 - Unacknowledged data is capped at 2 MiB and 1024 datagrams;
   backpressure is applied to the local stream when full.
-- Retransmissions are byte-identical (Section 5.1) and pass through
-  the same pacing as new data; the pacer budgets full wire length
-  including header, tag, and padding.
+- Retransmissions are byte-identical (Section 5.1). Pacing-exempt
+  traffic (retransmissions and out-of-band control) draws from one
+  aggregate token bucket refilling at the pacing rate, so combined
+  exempt lanes cannot exceed it; essential control holds a reserve
+  inside that bound that droppable control and retransmissions may
+  not spend. The pacer budgets full wire length including header,
+  tag, and padding. Before any rate estimate exists, exempt budgets
+  are initial-window sized and refill at the probe rate.
 - RTT estimation: the receiver echoes the latest `sendTs` it has
   seen in `echoTs`. A sample is taken only when an ACK newly advances
   `ackNext` and the highest newly acknowledged datagram was never
