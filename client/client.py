@@ -26,6 +26,7 @@ Wire summary (v4, version byte 0x05):
   nonce  = IV XOR seq (u64be in low 8 bytes); AD binds ver/transport/mode/
            direction/type/seq/sid.
 """
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -39,7 +40,6 @@ import socket
 import stat as statmod
 import struct
 import sys
-import tempfile
 import threading
 import time
 
@@ -203,6 +203,10 @@ def _reserved_device_stem(component):
             and stem[3] in "0123456789¹²³")
 
 
+def _has_surrogate(text):
+    return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
 def _check_windows_components(path, components):
     for component in components:
         if component in ("", ".", ".."):
@@ -232,6 +236,8 @@ def _reject_windows_device_path(path):
     connect to a named pipe or block on a device instead of
     reading a file. Ordinary drive, UNC file-share and
     long-path forms pass."""
+    if not path or "\x00" in path or _has_surrogate(path):
+        raise OSError("not a regular file: %s" % path)
     p = path.replace("/", "\\")
     lower = p.lower()
     if lower.startswith("\\\\.\\") or lower.startswith("\\??\\"):
@@ -282,73 +288,14 @@ def _split_win_comps(s):
     return [c for c in s.split("\\") if c]
 
 
-def _check_win_server_share(path, server, share):
-    if server in ("", ".", "..") or share in ("", ".", ".."):
-        raise OSError("not a regular file: %s" % path)
-    stem = share.rstrip(". ").split(".", 1)[0].rstrip(". ")
-    if stem.upper() in ("PIPE", "PIPE$", "IPC$"):
-        raise OSError("not a regular file: %s" % path)
-    _check_windows_components(path, [server, share])
-
-
-def _parse_windows_path(path):
-    """Classify a Windows path without opening anything.
-    Device-namespace, named-pipe and drive-relative forms
-    raise OSError; component checks run again as each
-    component is reached."""
-    if not path or "\x00" in path:
-        raise OSError("not a regular file: %s" % path)
-    p = path.replace("/", "\\")
-    lower = p.lower()
-    if lower.startswith("\\\\.\\") or lower.startswith("\\??\\"):
-        raise OSError("not a regular file: %s" % path)
-    parts = {"root": "", "server": "", "share": "",
-             "comps": [], "relative": False, "rooted": False,
-             "long": False}
-    if lower.startswith("\\\\?\\"):
-        parts["long"] = True
-        comps = _split_win_comps(p[4:])
-        if comps and len(comps[0]) == 2 and comps[0][1] == ":" \
-                and comps[0][0].isalpha():
-            parts["root"] = comps[0] + "\\"
-            parts["comps"] = comps[1:]
-            return parts
-        if len(comps) >= 3 and comps[0].upper() == "UNC":
-            parts["server"], parts["share"] = comps[1], comps[2]
-            _check_win_server_share(
-                path, parts["server"], parts["share"])
-            parts["root"] = "\\\\%s\\%s\\" % (
-                parts["server"], parts["share"])
-            parts["comps"] = comps[3:]
-            return parts
-        raise OSError("not a regular file: %s" % path)
-    if p.startswith("\\\\"):
-        comps = _split_win_comps(p[2:])
-        if len(comps) < 2:
-            raise OSError("not a regular file: %s" % path)
-        parts["server"], parts["share"] = comps[0], comps[1]
-        _check_win_server_share(
-            path, parts["server"], parts["share"])
-        parts["root"] = "\\\\%s\\%s\\" % (
-            parts["server"], parts["share"])
-        parts["comps"] = comps[2:]
-        return parts
-    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
-        if len(p) < 3 or p[2] != "\\":
-            raise OSError("not a regular file: %s" % path)
-        parts["root"] = p[:2] + "\\"
-        parts["comps"] = _split_win_comps(p[3:])
-        return parts
-    if p.startswith("\\"):
-        parts["rooted"] = True
-        parts["comps"] = _split_win_comps(p[1:])
-        return parts
-    parts["relative"] = True
-    parts["comps"] = _split_win_comps(p)
-    return parts
-
-
 def _normalize_win_component(path, comp, long):
+    """The literal name to open for one component. A
+    long-path component is literal: a trailing dot or
+    space is part of the name and must survive to the
+    open, or a sibling entry would be opened instead. An
+    ordinary component is normalized the way Win32
+    normalizes it, by stripping trailing dots and spaces,
+    so the name checked is the name opened."""
     if comp in (".", ".."):
         return comp
     if ":" in comp or _reserved_device_stem(comp):
@@ -360,15 +307,103 @@ def _normalize_win_component(path, comp, long):
     return comp
 
 
+def _check_win_server_share(path, server, share, long=False):
+    """Validate a UNC server/share pair and return the
+    share name to open: normalized for an ordinary path,
+    literal for a long path."""
+    if server in ("", ".", "..") or share in ("", ".", ".."):
+        raise OSError("not a regular file: %s" % path)
+    stem = share.rstrip(". ").split(".", 1)[0].rstrip(". ")
+    if stem.upper() in ("PIPE", "PIPE$", "IPC$"):
+        raise OSError("not a regular file: %s" % path)
+    _check_windows_components(path, [server, share])
+    return _normalize_win_component(path, share, long)
+
+
+def _parse_windows_path(path):
+    """Classify a Windows path without opening anything.
+    Device-namespace, named-pipe and drive-relative forms
+    raise OSError. Components are returned in the literal
+    form to open, normalized according to the form of the
+    path they came from, and a long path keeps its prefix
+    in the root so every candidate built from it is opened
+    literally."""
+    if not path or "\x00" in path or _has_surrogate(path):
+        raise OSError("not a regular file: %s" % path)
+    p = path.replace("/", "\\")
+    lower = p.lower()
+    if lower.startswith("\\\\.\\") or lower.startswith("\\??\\"):
+        raise OSError("not a regular file: %s" % path)
+    parts = {"root": "", "server": "", "share": "",
+             "comps": [], "relative": False, "rooted": False,
+             "long": False}
+
+    def normalized(comps, long):
+        return [_normalize_win_component(path, c, long)
+                for c in comps]
+
+    if lower.startswith("\\\\?\\"):
+        parts["long"] = True
+        comps = _split_win_comps(p[4:])
+        if comps and len(comps[0]) == 2 and comps[0][1] == ":" \
+                and comps[0][0].isascii() \
+                and comps[0][0].isalpha():
+            parts["root"] = "\\\\?\\%s:\\" % comps[0][0].upper()
+            parts["comps"] = normalized(comps[1:], True)
+            return parts
+        if len(comps) >= 3 and comps[0].upper() == "UNC":
+            parts["server"] = comps[1]
+            parts["share"] = _check_win_server_share(
+                path, comps[1], comps[2], True)
+            parts["root"] = "\\\\?\\UNC\\%s\\%s\\" % (
+                parts["server"], parts["share"])
+            parts["comps"] = normalized(comps[3:], True)
+            return parts
+        raise OSError("not a regular file: %s" % path)
+    if p.startswith("\\\\"):
+        comps = _split_win_comps(p[2:])
+        if len(comps) < 2:
+            raise OSError("not a regular file: %s" % path)
+        parts["server"] = comps[0]
+        parts["share"] = _check_win_server_share(
+            path, comps[0], comps[1], False)
+        parts["root"] = "\\\\%s\\%s\\" % (
+            parts["server"], parts["share"])
+        parts["comps"] = normalized(comps[2:], False)
+        return parts
+    if len(p) >= 2 and p[1] == ":" and p[0].isascii() \
+            and p[0].isalpha():
+        if len(p) < 3 or p[2] != "\\":
+            raise OSError("not a regular file: %s" % path)
+        parts["root"] = p[0].upper() + ":\\"
+        parts["comps"] = normalized(
+            _split_win_comps(p[3:]), False)
+        return parts
+    if p.startswith("\\"):
+        parts["rooted"] = True
+        parts["comps"] = normalized(
+            _split_win_comps(p[1:]), False)
+        return parts
+    parts["relative"] = True
+    parts["comps"] = normalized(_split_win_comps(p), False)
+    return parts
+
+
 def _traverse_windows_path(path, cwd, follow_final, ops):
     """Walk path one component at a time through ops:
     open_root(root), open_component(parent, prefix, comp,
     final) returning a dict with handle/reparse/directory/
     target, and close(handle). cwd supplies the root and
-    starting components for a relative or rooted path."""
+    starting components for a relative or rooted path.
+    Every directory and link traversed stays open in the
+    result, tagged with the access kind that matters for
+    it, so a permission verdict covers link parents and
+    link targets' parents as well as the final chain: a
+    directory holding the final file or a traversed link
+    is a parent, any other traversed directory or link
+    itself is an ancestor. The caller closes the result."""
     parts = _parse_windows_path(path)
     queue = list(parts["comps"])
-    long = parts["long"]
     root, server, share = parts["root"], parts["server"], \
         parts["share"]
     if parts["relative"] or parts["rooted"]:
@@ -379,13 +414,16 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
         server, share = cwd_parts["server"], cwd_parts["share"]
         if parts["relative"]:
             queue = list(cwd_parts["comps"]) + queue
-        long = False
     root_handle = ops["open_root"](root)
-    stack = []  # [name, handle] verified directories
+    root_kind = _ACE_ANCESTOR
+    stack = []  # [name, handle, kind] verified directories
+    retained = []  # [handle, kind] traversed links and dirs
     above_share = False
 
     def cleanup():
-        for _name, handle in stack:
+        for _name, handle, _kind in stack:
+            ops["close"](handle)
+        for handle, _kind in retained:
             ops["close"](handle)
         if root_handle is not None:
             ops["close"](root_handle)
@@ -394,21 +432,37 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
         if above_share:
             return "\\\\" + server + "\\"
         return root + "".join(
-            name + "\\" for name, _h in stack)
+            name + "\\" for name, _h, _k in stack)
 
     def parent_handle():
         return stack[-1][1] if stack else root_handle
 
+    def mark_parent():
+        nonlocal root_kind
+        if stack:
+            stack[-1][2] = _ACE_PARENT
+        else:
+            root_kind = _ACE_PARENT
+
+    def retain_stack():
+        for _name, handle, kind in stack:
+            retained.append([handle, kind])
+        stack.clear()
+
     def result(handle, resolved, in_dirs):
         dirs = [root_handle]
+        dir_kinds = [root_kind]
         dir_paths = [root]
         p = root
-        for name, handle_ in stack:
+        for name, handle_, kind in stack:
             p += name + "\\"
             dirs.append(handle_)
+            dir_kinds.append(kind)
             dir_paths.append(p)
         return {"handle": handle, "resolved": resolved,
-                "dirs": dirs, "dir_paths": dir_paths,
+                "dirs": dirs, "dir_kinds": dir_kinds,
+                "dir_paths": dir_paths,
+                "retained": retained,
                 "parent": parent_handle(),
                 "handle_in_dirs": in_dirs}
 
@@ -431,31 +485,44 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
                 continue
             if comp == "..":
                 if stack:
-                    ops["close"](stack.pop()[1])
+                    _name, handle, kind = stack.pop()
+                    retained.append([handle, kind])
                 elif share and not above_share:
                     # Above the share root the next
                     # component names a share again, and
                     # is checked as one.
-                    ops["close"](root_handle)
+                    retained.append([root_handle, root_kind])
                     root_handle = None
                     above_share = True
                 continue
-            comp = _normalize_win_component(path, comp, long)
             if above_share:
-                _check_win_server_share(path, server, comp)
-                share = comp
-                root = "\\\\%s\\%s\\" % (server, share)
+                share = _check_win_server_share(
+                    path, server, comp,
+                    root.lower().startswith("\\\\?\\"))
+                if root.lower().startswith("\\\\?\\"):
+                    root = "\\\\?\\UNC\\%s\\%s\\" % (
+                        server, share)
+                else:
+                    root = "\\\\%s\\%s\\" % (server, share)
                 root_handle = ops["open_root"](root)
+                root_kind = _ACE_ANCESTOR
                 above_share = False
                 continue
             final = not queue
             res = ops["open_component"](
                 parent_handle(), prefix(), comp, final)
             if final and not follow_final:
+                mark_parent()
                 return result(res["handle"],
                               prefix() + comp, False)
             if res.get("reparse"):
-                ops["close"](res["handle"])
+                # The directory holding the link can have
+                # the link replaced; the link itself can be
+                # deleted or re-ACL'd. Both stay in the
+                # verdict.
+                mark_parent()
+                retained.append(
+                    [res["handle"], _ACE_ANCESTOR])
                 hops += 1
                 if hops > 40:
                     raise OSError(
@@ -464,32 +531,31 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
                 if target["relative"]:
                     queue = list(target["comps"]) + queue
                 elif target["rooted"]:
-                    for _n, handle in stack:
-                        ops["close"](handle)
-                    stack = []
+                    retain_stack()
                     queue = list(target["comps"]) + queue
                 else:
-                    for _n, handle in stack:
-                        ops["close"](handle)
-                    stack = []
+                    retain_stack()
                     if root_handle is not None:
-                        ops["close"](root_handle)
+                        retained.append(
+                            [root_handle, root_kind])
                     root = target["root"]
                     server = target["server"]
                     share = target["share"]
-                    long = target["long"]
                     root_handle = None
                     root_handle = ops["open_root"](root)
+                    root_kind = _ACE_ANCESTOR
                     above_share = False
                     queue = list(target["comps"]) + queue
                 continue
             if final:
+                mark_parent()
                 return result(res["handle"],
                               prefix() + comp, False)
             if not res.get("directory"):
                 ops["close"](res["handle"])
                 raise OSError("not a regular file: %s" % path)
-            stack.append([comp, res["handle"]])
+            stack.append(
+                [comp, res["handle"], _ACE_ANCESTOR])
     except BaseException:
         cleanup()
         raise
@@ -635,6 +701,9 @@ def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
         return True  # SE_DACL_PRESENT unset: null DACL
     if dacl_offset + 8 > len(sd):
         raise ValueError("bad DACL offset")
+    acl_size = struct.unpack_from("<H", sd, dacl_offset + 2)[0]
+    if acl_size < 8 or dacl_offset + acl_size > len(sd):
+        raise ValueError("bad DACL size")
     ace_count = struct.unpack_from("<H", sd, dacl_offset + 4)[0]
     offset = dacl_offset + 8
     for _ in range(ace_count):
@@ -643,7 +712,8 @@ def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
         ace_type = sd[offset]
         ace_flags = sd[offset + 1]
         ace_size = struct.unpack_from("<H", sd, offset + 2)[0]
-        if ace_size < 8 or offset + ace_size > len(sd):
+        if ace_size < 8 \
+                or offset + ace_size > dacl_offset + acl_size:
             raise ValueError("bad ACE size")
         mask = struct.unpack_from("<I", sd, offset + 4)[0]
         sid_offset = offset + 8
@@ -741,10 +811,16 @@ def _parse_reparse_target(data, link_path):
         raise OSError("not a regular file: %s" % link_path)
     if len(data) < header_len:
         raise OSError("short reparse data")
+    # The declared reparse data length bounds every field
+    # after the 8-byte header; bytes past it are not part
+    # of the target however long the buffer is.
+    declared = struct.unpack_from("<H", data, 4)[0]
+    if declared < header_len - 8 or 8 + declared > len(data):
+        raise OSError("bad reparse target")
     sub_off, sub_len = struct.unpack_from("<HH", data, 8)
     start = header_len + sub_off
     end = start + sub_len
-    if sub_len == 0 or sub_len % 2 or end > len(data):
+    if sub_len == 0 or sub_len % 2 or end > 8 + declared:
         raise OSError("bad reparse target")
     try:
         target = data[start:end].decode("utf-16-le")
@@ -757,29 +833,35 @@ def _parse_reparse_target(data, link_path):
         # the one that was checked; a lone surrogate has
         # no valid encoding at all.
         raise OSError("bad reparse target")
-    if target.startswith("\\??\\UNC\\"):
-        return "\\\\" + target[len("\\??\\UNC\\"):]
-    if target.startswith("\\??\\"):
+    # An NT-namespace or long-path target is literal: a
+    # trailing dot or space in a component is part of the
+    # name. Returning it in ordinary form would let Win32
+    # normalization strip that and open a sibling entry,
+    # so it is returned in long form with its identity
+    # intact. Prefix matching is case-insensitive, as the
+    # namespace itself is.
+    lower = target.lower()
+    if lower.startswith("\\??\\unc\\"):
+        return "\\\\?\\UNC\\" + target[len("\\??\\UNC\\"):]
+    if lower.startswith("\\??\\"):
         rest = target[len("\\??\\"):]
-        if len(rest) >= 3 and rest[1] == ":" and rest[2] == "\\":
-            return rest
+        if len(rest) >= 3 and rest[1] == ":" \
+                and rest[0].isascii() and rest[0].isalpha() \
+                and rest[2] == "\\":
+            return "\\\\?\\" + rest
         return target
-    if target.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + target[len("\\\\?\\UNC\\"):]
+    if lower.startswith("\\\\?\\"):
+        return target
     if target.startswith("\\\\") or (
             len(target) >= 3 and target[1] == ":"
             and target[2] == "\\"):
         return target
     if len(target) >= 2 and target[1] == ":":
         raise OSError("not a regular file: %s" % link_path)
-    if target.startswith("\\"):
-        drive = link_path[:2] if len(link_path) >= 2 \
-            and link_path[1] == ":" else ""
-        return drive + target if drive else target
-    # Relative target: resolve against the link's directory
-    # with Windows separators regardless of host platform.
-    parent = link_path.replace("/", "\\").rpartition("\\")[0]
-    return parent + "\\" + target if parent else target
+    # Rooted and relative targets are returned as written;
+    # the traversal splices them onto the verified prefix
+    # and normalizes them as the ordinary form they are.
+    return target
 
 
 _WIN_DLLS = None
@@ -880,16 +962,21 @@ def _win_current_sid():
         # TokenUser; first call reports the buffer size.
         advapi32.GetTokenInformation(
             token, 1, None, 0, ctypes.byref(size))
-        if not size.value:
-            raise _win_error()
+        if not size.value or size.value > 65536:
+            raise OSError("cannot read current user SID")
         buf = ctypes.create_string_buffer(size.value)
         if not advapi32.GetTokenInformation(
                 token, 1, buf, size.value, ctypes.byref(size)):
             raise _win_error()
-        # TOKEN_USER starts with the SID pointer.
+        if size.value > len(buf):
+            raise OSError("cannot read current user SID")
+        # TOKEN_USER starts with the SID pointer, which
+        # must point inside the returned buffer.
         sid_ptr = ctypes.c_void_p.from_buffer_copy(
             buf.raw[:ctypes.sizeof(ctypes.c_void_p)]).value
-        if not sid_ptr:
+        base = ctypes.addressof(buf)
+        if not sid_ptr or not base <= sid_ptr \
+                <= base + len(buf) - 8:
             raise OSError("cannot read current user SID")
         text = ctypes.c_wchar_p()
         if not advapi32.ConvertSidToStringSidW(
@@ -963,7 +1050,7 @@ def _win_create_file(path, access, share=0x1 | 0x2 | 0x4,
     security-descriptor pointer value or None."""
     import ctypes
     kernel32, _advapi32, _user32 = _win_dlls()
-    if "\x00" in path:
+    if "\x00" in path or _has_surrogate(path):
         raise OSError("not a regular file: %s" % path)
     security_arg = None
     if security is not None:
@@ -1009,6 +1096,9 @@ def _win_file_attributes(handle):
     import ctypes
 
     class _Info(ctypes.Structure):
+        # BY_HANDLE_FILE_INFORMATION packs its FILETIME
+        # fields at 4-byte alignment.
+        _pack_ = 4
         _fields_ = [("attrs", ctypes.c_uint32),
                     ("created", ctypes.c_uint64),
                     ("accessed", ctypes.c_uint64),
@@ -1049,6 +1139,8 @@ def _win_close_result(res, keep_handle=False):
         if keep_handle and res["handle_in_dirs"] \
                 and handle == res["handle"]:
             continue
+        _win_close(handle)
+    for handle, _kind in reversed(res.get("retained", [])):
         _win_close(handle)
 
 
@@ -1140,12 +1232,12 @@ def _win_validate_regular(handle, path):
         raise OSError("not a regular file: %s" % path)
 
 
-def _win_traverse_dir(directory):
+def _win_traverse_dir(directory, degraded=None):
     """Walk to a directory, expanding links at every depth.
     The caller closes the result."""
     res = _win_traverse(
         directory, _WIN_DIR_ACCESS, share=0x1 | 0x2,
-        disposition=3, follow_final=True)
+        disposition=3, follow_final=True, degraded=degraded)
     try:
         info = _win_file_attributes(res["handle"])
         if not info.attrs & 0x10 or info.attrs & 0x400:
@@ -1181,8 +1273,14 @@ def _win_stat_handle(handle):
             proc, ctypes.c_void_p(handle), proc,
             ctypes.byref(dup), 0, 0, 0x2):
         raise _win_error()
-    fd = msvcrt.open_osfhandle(
-        dup.value, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    if not dup.value:
+        raise OSError("cannot duplicate handle")
+    try:
+        fd = msvcrt.open_osfhandle(
+            dup.value, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except BaseException:
+        _win_close(dup.value)
+        raise
     try:
         st = os.fstat(fd)
         return (st.st_dev, st.st_ino, st.st_mtime_ns,
@@ -1450,19 +1548,42 @@ def _win_remove_temp(path, ident=None):
 def _win_traversal_broadly_accessible(res, handle,
                                       include_parent=True):
     """Verdict for a traversed file from its own handle and
-    the held directory handles: the parent under the
-    parent rules, ancestors under the replacement rules."""
+    every held handle the walk passed through: directories
+    holding the file or a traversed link under the parent
+    rules, other traversed directories, link targets'
+    parents and the links themselves under the replacement
+    rules."""
     sid = _win_current_sid()
     if _win_handle_broadly_accessible(handle, _ACE_FILE, sid):
         return True
     if not include_parent:
         return False
-    dirs = res["dirs"]
-    for i, dir_handle in enumerate(dirs):
-        kind = _ACE_PARENT if i == len(dirs) - 1 \
-            else _ACE_ANCESTOR
+    for dir_handle, kind in zip(res["dirs"], res["dir_kinds"]):
         if _win_handle_broadly_accessible(
                 dir_handle, kind, sid):
+            return True
+    for held, kind in res.get("retained", []):
+        if _win_handle_broadly_accessible(held, kind, sid):
+            return True
+    return False
+
+
+def _win_dir_traversal_broadly_accessible(res):
+    """Verdict for a traversed directory that entries will
+    be created in: the directory itself under the parent
+    rules, everything the walk passed through under the
+    kind recorded for it."""
+    sid = _win_current_sid()
+    dirs = res["dirs"]
+    for i, (dir_handle, kind) in enumerate(
+            zip(dirs, res["dir_kinds"])):
+        if i == len(dirs) - 1:
+            kind = _ACE_PARENT
+        if _win_handle_broadly_accessible(
+                dir_handle, kind, sid):
+            return True
+    for held, kind in res.get("retained", []):
+        if _win_handle_broadly_accessible(held, kind, sid):
             return True
     return False
 
@@ -1493,47 +1614,348 @@ def _owner_insecure_unix(st):
     return st.st_uid != geteuid() and st.st_uid != 0
 
 
-def _parent_chain_broadly_accessible(path):
-    """Parent directory and ancestors on Unix: the parent
-    must not be group/other writable without the sticky
-    bit, or another user's; an ancestor must not be
-    other-writable without the sticky bit or another
-    user's. A sticky parent still protects the owner's
-    entries from deletion or replacement."""
-    directory = os.path.dirname(os.path.abspath(path))
-    parent = True
-    while True:
-        st = os.stat(directory)
-        if not statmod.S_ISDIR(st.st_mode):
-            raise OSError("not a directory: %s" % directory)
-        if _owner_insecure_unix(st):
-            return True
-        if parent:
-            if st.st_mode & 0o022 \
-                    and not st.st_mode & statmod.S_ISVTX:
+def _posix_acl_broad(data, write_only):
+    """True when a POSIX access ACL grants effective
+    access beyond the owner: any permission for a file,
+    write permission for a directory. Named-user, group
+    and other entries count, masked by the ACL mask entry
+    where one is present. Unparsable data raises OSError
+    so the caller can fail closed."""
+    if len(data) < 4:
+        raise OSError("cannot parse file ACL")
+    version = struct.unpack_from("<I", data, 0)[0]
+    if version != 2 or (len(data) - 4) % 8:
+        raise OSError("cannot parse file ACL")
+    entries = []
+    mask = None
+    for offset in range(4, len(data), 8):
+        tag, perm = struct.unpack_from("<HH", data, offset)
+        entries.append((tag, perm))
+        if tag == 0x10:  # ACL_MASK
+            mask = perm
+    for tag, perm in entries:
+        if tag == 0x01:  # ACL_USER_OBJ, the owner
+            continue
+        if tag == 0x10:  # the mask itself grants nothing
+            continue
+        if tag not in (0x02, 0x04, 0x08, 0x20):
+            raise OSError("cannot parse file ACL")
+        effective = perm
+        if mask is not None and tag != 0x20:  # ACL_OTHER
+            effective &= mask
+        if write_only:
+            if effective & 0o2:
                 return True
-        elif st.st_mode & 0o002 \
-                and not st.st_mode & statmod.S_ISVTX:
+        elif effective & 0o7:
             return True
-        up = os.path.dirname(directory)
-        if up == directory:
+    return False
+
+
+def _unix_acl_broad(fd, write_only):
+    """ACL verdict for an open Unix fd. A filesystem with
+    no POSIX ACL xattr reports no ACL; a present but
+    unreadable or unparsable one raises OSError."""
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        return False
+    try:
+        data = getxattr(fd, "system.posix_acl_access")
+    except OSError as e:
+        if e.errno in (errno.ENODATA,
+                       getattr(errno, "EOPNOTSUPP", -1),
+                       getattr(errno, "ENOTSUP", -2)):
             return False
-        directory = up
-        parent = False
+        raise
+    return _posix_acl_broad(data, write_only)
+
+
+def _unix_dir_broad(fd, st):
+    """True when a traversed Unix directory lets someone
+    beyond its owner replace entries in it: another
+    user's directory, group/other write without the
+    sticky bit, or an ACL write grant. The sticky bit
+    protects the owner's entries from deletion by others
+    in a writable directory, parent and ancestor alike;
+    a directory owned by another user is broad whatever
+    the sticky bit says, since its owner can delete any
+    entry in it."""
+    if _owner_insecure_unix(st):
+        return True
+    if st.st_mode & 0o022 \
+            and not st.st_mode & statmod.S_ISVTX:
+        return True
+    return _unix_acl_broad(fd, True)
+
+
+def _unix_file_broad(fd, st):
+    if st.st_mode & 0o077 or _owner_insecure_unix(st):
+        return True
+    return _unix_acl_broad(fd, False)
+
+
+def _unix_traverse(path, mode):
+    """Walk a Unix path one component at a time through
+    directory fds, expanding every symlink from its own
+    target and evaluating each traversed directory as it
+    is entered: lexical parents, link parents and link
+    targets' parents alike. mode is "open" (final regular
+    file fd), "parent" (parent directory fd and final
+    name, for creating or renaming the final entry),
+    "dir" (final directory fd) or "chain" (verdict only,
+    final file mode excluded). Returns a dict with fd,
+    name, st, broad and check_error; a check that could
+    not be made is reported in check_error instead of
+    failing the walk. The caller closes fd."""
+    if not path or "\x00" in path:
+        raise OSError("not a regular file: %s" % path)
+    if mode in ("open", "parent") and len(path) > 1 \
+            and path.endswith("/"):
+        raise OSError("not a regular file: %s" % path)
+    if os.open not in os.supports_dir_fd \
+            or os.stat not in os.supports_dir_fd \
+            or os.readlink not in os.supports_dir_fd:
+        return _unix_traverse_fallback(path, mode)
+    if path.startswith("/"):
+        queue = path.split("/")
+    else:
+        queue = os.getcwd().split("/") + path.split("/")
+    broad = False
+    check_err = None
+
+    def evaluate(fn, fd, st):
+        nonlocal broad, check_err
+        try:
+            if fn(fd, st):
+                broad = True
+        except OSError as e:
+            if check_err is None:
+                check_err = e
+
+    def open_root():
+        fd = os.open("/", os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
+        evaluate(_unix_dir_broad, fd, os.fstat(fd))
+        return fd
+
+    stack = [open_root()]
+    hops = 0
+    try:
+        while queue:
+            comp = queue.pop(0)
+            if comp in ("", "."):
+                continue
+            if comp == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                continue
+            final = not any(c not in ("", ".") for c in queue)
+            if final and mode == "parent":
+                parent_fd = stack.pop()
+                for fd in stack:
+                    os.close(fd)
+                stack = []
+                return {"fd": parent_fd, "name": comp,
+                        "st": None, "broad": broad,
+                        "check_error": check_err}
+            try:
+                st = os.stat(comp, dir_fd=stack[-1],
+                             follow_symlinks=False)
+            except FileNotFoundError:
+                if final and mode == "chain":
+                    break
+                raise
+            if statmod.S_ISLNK(st.st_mode):
+                # A link owned by another user can be
+                # deleted by that user even in a sticky
+                # directory, then replaced.
+                if _owner_insecure_unix(st):
+                    broad = True
+                hops += 1
+                if hops > 40:
+                    raise OSError(
+                        errno.ELOOP,
+                        "too many symbolic links: %s" % path)
+                target = os.readlink(comp, dir_fd=stack[-1])
+                if target.startswith("/"):
+                    for fd in stack:
+                        os.close(fd)
+                    stack = [open_root()]
+                queue = target.split("/") + queue
+                continue
+            if final and mode == "chain":
+                break
+            if final and mode == "open":
+                if not statmod.S_ISREG(st.st_mode):
+                    raise OSError(
+                        "not a regular file: %s" % path)
+                fd = os.open(
+                    comp,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=stack[-1])
+                try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino) != \
+                            (st.st_dev, st.st_ino) \
+                            or not statmod.S_ISREG(
+                                opened.st_mode):
+                        raise OSError(
+                            "not a regular file: %s" % path)
+                    evaluate(_unix_file_broad, fd, opened)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                for held in stack:
+                    os.close(held)
+                stack = []
+                return {"fd": fd, "name": comp, "st": opened,
+                        "broad": broad,
+                        "check_error": check_err}
+            if not statmod.S_ISDIR(st.st_mode):
+                raise OSError("not a directory: %s" % path)
+            fd = os.open(
+                comp,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=stack[-1])
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != \
+                        (st.st_dev, st.st_ino) \
+                        or not statmod.S_ISDIR(opened.st_mode):
+                    raise OSError(
+                        "not a directory: %s" % path)
+                evaluate(_unix_dir_broad, fd, opened)
+            except BaseException:
+                os.close(fd)
+                raise
+            stack.append(fd)
+            if final and mode == "dir":
+                dir_fd = stack.pop()
+                for held in stack:
+                    os.close(held)
+                stack = []
+                return {"fd": dir_fd, "name": comp,
+                        "st": opened, "broad": broad,
+                        "check_error": check_err}
+            if final:
+                raise OSError("not a regular file: %s" % path)
+        if mode == "dir":
+            dir_fd = stack.pop()
+            for held in stack:
+                os.close(held)
+            stack = []
+            return {"fd": dir_fd, "name": "",
+                    "st": os.fstat(dir_fd), "broad": broad,
+                    "check_error": check_err}
+        if mode == "chain":
+            return {"fd": None, "name": "", "st": None,
+                    "broad": broad, "check_error": check_err}
+        raise OSError("not a regular file: %s" % path)
+    finally:
+        for fd in stack:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _unix_traverse_fallback(path, mode):
+    """Path-based walk for a Unix without dir_fd support:
+    the lexical and resolved ancestor chains are both
+    evaluated, which covers link parents and targets'
+    parents without holding directory fds."""
+    broad = False
+    check_err = None
+    chains = set()
+    for candidate in (os.path.abspath(path),
+                      os.path.realpath(path)):
+        directory = os.path.dirname(candidate)
+        while True:
+            chains.add(directory)
+            up = os.path.dirname(directory)
+            if up == directory:
+                break
+            directory = up
+    for directory in chains:
+        try:
+            fd = os.open(directory, os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0))
+            try:
+                if _unix_dir_broad(fd, os.fstat(fd)):
+                    broad = True
+            finally:
+                os.close(fd)
+        except OSError as e:
+            if check_err is None:
+                check_err = e
+    if mode == "chain":
+        return {"fd": None, "name": "", "st": None,
+                "broad": broad, "check_error": check_err}
+    if mode == "parent":
+        directory = os.path.dirname(os.path.abspath(path))
+        fd = os.open(directory, os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0))
+        return {"fd": fd,
+                "name": os.path.basename(path),
+                "st": None, "broad": broad,
+                "check_error": check_err}
+    if mode == "dir":
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0))
+        return {"fd": fd, "name": "", "st": os.fstat(fd),
+                "broad": broad, "check_error": check_err}
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not statmod.S_ISREG(st.st_mode):
+            raise OSError("not a regular file: %s" % path)
+        try:
+            if _unix_file_broad(fd, st):
+                broad = True
+        except OSError as e:
+            if check_err is None:
+                check_err = e
+    except BaseException:
+        os.close(fd)
+        raise
+    return {"fd": fd, "name": os.path.basename(path),
+            "st": st, "broad": broad,
+            "check_error": check_err}
+
+
+def _parent_chain_broadly_accessible(path):
+    """True when any directory traversed to reach path on
+    Unix, link parents and link targets' parents
+    included, lets someone beyond its owner replace
+    entries in it."""
+    res = _unix_traverse(path, "chain")
+    if res["check_error"] is not None:
+        raise res["check_error"]
+    return res["broad"]
 
 
 def _config_broadly_accessible(path):
     """True when the config file is accessible or
-    replaceable beyond its owner: mode, owner and parent
-    chain on Unix; owner, DACL and parent directories on
-    Windows."""
+    replaceable beyond its owner: mode, owner, ACL and
+    every traversed directory on Unix; owner, DACL and
+    every traversed directory on Windows."""
     if os.name == "nt":
         return _win_config_broadly_accessible(path)
-    with _open_regular(path) as f:
-        st = os.fstat(f.fileno())
-    if st.st_mode & 0o077 or _owner_insecure_unix(st):
-        return True
-    return _parent_chain_broadly_accessible(path)
+    res = _unix_traverse(path, "open")
+    try:
+        if res["check_error"] is not None:
+            raise res["check_error"]
+        return res["broad"]
+    finally:
+        os.close(res["fd"])
 
 
 def _config_broadly_readable(path):
@@ -1546,14 +1968,8 @@ def _open_regular(path):
     if os.name == "nt":
         return os.fdopen(_win_open_regular_fd(path),
                          encoding="utf-8")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    try:
-        if not statmod.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("not a regular file")
-    except BaseException:
-        os.close(fd)
-        raise
-    return os.fdopen(fd, encoding="utf-8")
+    return os.fdopen(_unix_traverse(path, "open")["fd"],
+                     encoding="utf-8")
 
 
 def _read_config_bytes(path):
@@ -1582,8 +1998,13 @@ def _read_config_bytes(path):
             _win_close_result(res)
             raise
     else:
-        fd = os.open(path,
-                     os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        # The verdict is established from the same walk
+        # that opens the file, so the directories checked
+        # are the directories traversed to this inode.
+        walked = _unix_traverse(path, "open")
+        fd = walked["fd"]
+        broad = walked["broad"]
+        check_err = walked["check_error"]
     try:
         st = os.fstat(fd)
         if not statmod.S_ISREG(st.st_mode):
@@ -1608,12 +2029,7 @@ def _read_config_bytes(path):
                     raise OSError(
                         "a directory on the path could not "
                         "be inspected")
-            else:
-                broad = bool(st.st_mode & 0o077) \
-                    or _owner_insecure_unix(st)
-                if not broad:
-                    broad = _parent_chain_broadly_accessible(
-                        path)
+            # On Unix the verdict came with the walk above.
         except OSError as e:
             check_err = e
         return data, st, broad, check_err
@@ -1691,6 +2107,8 @@ def _migrate_config(path, cfg):
             merged, indent=2, sort_keys=True).encode("utf-8")) + 1
     except RecursionError:
         raise OSError("config is nested too deeply; not rewriting")
+    except UnicodeEncodeError:
+        raise OSError("config is not valid UTF-8; not rewriting")
     if out_len > _CONFIG_MAX_BYTES:
         # The rewritten file must stay inside the read
         # bound, or the next start would refuse the config
@@ -1722,25 +2140,45 @@ def _migrate_config(path, cfg):
     tmp = None
     tmp_ident = None
     basic_attrs = None
+    parent_fd = None
+    final_name = None
     try:
         if os.name == "nt":
             fd, tmp, basic_attrs, tmp_ident = \
                 _win_create_migrated_temp(target, ident)
         else:
-            fd, tmp = tempfile.mkstemp(
-                dir=os.path.dirname(os.path.abspath(target)),
-                prefix=".config-", suffix=".tmp")
-            # mkstemp creates the temp file owner-only; keep
-            # it that way while it holds the PSK, whatever
-            # the final mode is, and verify it on the fd.
+            # The temp file is created and renamed through
+            # the held parent directory fd, so a swapped
+            # parent path cannot redirect it.
+            walked = _unix_traverse(target, "parent")
+            parent_fd = walked["fd"]
+            final_name = walked["name"]
+            for _attempt in range(100):
+                tmp = ".config-%s.tmp" % secrets.token_hex(8)
+                try:
+                    fd = os.open(
+                        tmp,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0),
+                        0o600, dir_fd=parent_fd)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OSError("cannot create temp file")
+            # Keep the temp file owner-only while it holds
+            # the PSK, whatever the final mode is, and
+            # verify mode, owner and ACL on the fd before
+            # any content is written.
             os.fchmod(fd, 0o600)
             st = os.fstat(fd)
-            if st.st_mode & 0o077 or _owner_insecure_unix(st):
+            tmp_ident = (st.st_dev, st.st_ino,
+                         st.st_mtime_ns, st.st_size)
+            if _unix_file_broad(fd, st):
                 raise OSError(
                     "config temp file cannot be restricted "
                     "to the owner")
-            tmp_ident = (st.st_dev, st.st_ino,
-                         st.st_mtime_ns, st.st_size)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = None  # the file object owns it now
             json.dump(merged, f, indent=2, sort_keys=True)
@@ -1783,29 +2221,34 @@ def _migrate_config(path, cfg):
         if os.name == "nt":
             _win_replace_file(tmp, target, tmp_ident, ident)
         else:
-            # The temp path must still name the file that
-            # was written; a swapped temp path is refused
-            # instead of renamed into place.
-            st = os.lstat(tmp)
+            # The temp entry must still name the file that
+            # was written and the final entry the file that
+            # was read; a swapped entry is refused instead
+            # of renamed into place.
+            st = os.stat(tmp, dir_fd=parent_fd,
+                         follow_symlinks=False)
             if not statmod.S_ISREG(st.st_mode) \
                     or (st.st_dev, st.st_ino) != tmp_ident[:2]:
                 raise OSError(
                     "temp file changed since it was written")
-            os.replace(tmp, target)
+            st = os.stat(final_name, dir_fd=parent_fd,
+                         follow_symlinks=False)
+            if not statmod.S_ISREG(st.st_mode) \
+                    or (st.st_dev, st.st_ino) != ident[:2]:
+                raise OSError("config changed since it was read; "
+                              "not rewriting")
+            os.replace(tmp, final_name, src_dir_fd=parent_fd,
+                       dst_dir_fd=parent_fd)
         tmp = None
         if os.name != "nt":
             try:
-                dfd = os.open(
-                    os.path.dirname(os.path.abspath(target)),
-                    os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
+                os.fsync(parent_fd)
             except OSError:
                 pass
     except RecursionError:
         raise OSError("config is nested too deeply; not rewriting")
+    except UnicodeEncodeError:
+        raise OSError("config is not valid UTF-8; not rewriting")
     finally:
         # The temp fd is closed on every path that did not
         # hand it to the file object, and an unpublished
@@ -1820,17 +2263,23 @@ def _migrate_config(path, cfg):
                 _win_remove_temp(tmp, tmp_ident)
             else:
                 # Only remove the exact file that was
-                # created; a swapped or replanted path is
+                # created; a swapped or replanted entry is
                 # left alone.
                 try:
-                    st = os.lstat(tmp)
+                    st = os.stat(tmp, dir_fd=parent_fd,
+                                 follow_symlinks=False)
                     if statmod.S_ISREG(st.st_mode) \
                             and tmp_ident is not None \
                             and (st.st_dev, st.st_ino) \
                             == tmp_ident[:2]:
-                        os.unlink(tmp)
+                        os.unlink(tmp, dir_fd=parent_fd)
                 except OSError:
                     pass
+        if parent_fd is not None:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
     return True
 
 
@@ -1846,6 +2295,36 @@ def _check_type(name, val, types):
     if not isinstance(val, types):
         _fatal("config %s has wrong type" % name)
     return val
+
+
+def _check_clean_string(name, val):
+    """A config string that will be encoded, resolved or
+    sent: no lone surrogates, NUL or other control
+    characters, which would crash an encode or truncate
+    at a C boundary instead of failing as a config
+    error."""
+    if _has_surrogate(val) or any(
+            ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+        _fatal("config %s contains invalid characters" % name)
+    return val
+
+
+def _parse_decimal_int(name, val):
+    """An integer config value written as plain decimal
+    digits, optionally signed. Python's int() also
+    accepts underscores and surrounding whitespace, which
+    would silently read a different value than written."""
+    if isinstance(val, bool):
+        _fatal("config %s has wrong type" % name)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        text = val.strip()
+        digits = text[1:] if text[:1] in ("+", "-") else text
+        if digits and digits.isascii() and digits.isdigit() \
+                and len(digits) <= 10:
+            return int(text, 10)
+    _fatal("config %s must be a number" % name)
 
 
 def _notify(title, msg):
@@ -1872,77 +2351,136 @@ def _notify(title, msg):
     print("%s: %s" % (title, msg))
 
 
+def _write_all(fd, content):
+    view = memoryview(content)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
 def _create_dummy_config(target, content):
     """Create the first-run dummy config restricted to the
     owner at creation, verified before the content lands,
+    in a parent directory held open through the fill and
+    itself not accessible or replaceable beyond its owner,
     so the file the user is about to put a PSK into never
-    sits under a broad directory ACL or mode. Returns
-    (wrote, error); a created file whose restriction could
-    not be verified returns (True, error)."""
+    sits under broad access. A dummy that cannot be
+    created that way is refused and removed, never left
+    behind broad. Returns (True, None) on success and
+    raises OSError otherwise."""
     if os.name == "nt":
-        import ctypes
         import msvcrt
         kernel32, _advapi32, _user32 = _win_dlls()
+        p = target.replace("/", "\\")
+        if "\\" in p:
+            directory, _sep, name = p.rpartition("\\")
+            if directory.endswith(":"):
+                directory += "\\"
+            if not directory:
+                directory = "\\"
+        else:
+            directory, name = os.getcwd(), p
+        long = p.lower().startswith("\\\\?\\")
+        name = _normalize_win_component(target, name, long)
+        if name in (".", ".."):
+            raise OSError("not a regular file: %s" % target)
         sd, sid = _win_user_only_sd()
         try:
-            directory = os.path.dirname(
-                os.path.abspath(target))
-            dir_res = _win_traverse_dir(directory)
+            degraded = [False]
+            dir_res = _win_traverse_dir(directory, degraded)
             try:
-                name = os.path.basename(target)
-                _normalize_win_component(target, name, False)
+                if degraded[0] or \
+                        _win_dir_traversal_broadly_accessible(
+                            dir_res):
+                    raise OSError(
+                        "dummy config parent directory is "
+                        "accessible or replaceable beyond "
+                        "its owner")
                 full = _win_join(dir_res["resolved"], name)
                 handle = _win_create_file(
                     full, 0x80000000 | 0x40000000, share=0,
                     disposition=1,
                     flags=0x80 | 0x02000000,
                     security=sd.value)
+                ident = None
+                try:
+                    ident = _win_stat_handle(handle)
+                    if _win_handle_broadly_accessible(
+                            handle, _ACE_FILE, sid):
+                        raise OSError(
+                            "dummy config cannot be "
+                            "restricted to the owner")
+                    try:
+                        fd = msvcrt.open_osfhandle(
+                            handle,
+                            os.O_RDWR
+                            | getattr(os, "O_BINARY", 0))
+                    except BaseException:
+                        _win_close(handle)
+                        handle = None
+                        raise
+                    handle = None
+                    try:
+                        _write_all(fd, content)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except BaseException:
+                    if handle is not None:
+                        _win_close(handle)
+                    if ident is not None:
+                        _win_remove_temp(full, ident)
+                    raise
             finally:
                 _win_close_result(dir_res)
         finally:
             kernel32.LocalFree(sd)
-        ident = _win_stat_handle(handle)
-        fd = msvcrt.open_osfhandle(
-            handle, os.O_RDWR | getattr(os, "O_BINARY", 0))
+        return True, None
+    walked = _unix_traverse(target, "parent")
+    parent_fd = walked["fd"]
+    try:
+        if walked["check_error"] is not None:
+            raise walked["check_error"]
+        if walked["broad"]:
+            raise OSError(
+                "dummy config parent directory is accessible "
+                "or replaceable beyond its owner")
+        fd = os.open(walked["name"],
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0),
+                     0o600, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        ident = (st.st_dev, st.st_ino)
         try:
-            os.write(fd, content)
+            os.fchmod(fd, 0o600)
+            st = os.fstat(fd)
+            if _unix_file_broad(fd, st):
+                raise OSError(
+                    "dummy config cannot be restricted "
+                    "to the owner")
+            _write_all(fd, content)
             os.fsync(fd)
-            broad = _win_handle_broadly_accessible(
-                msvcrt.get_osfhandle(fd), _ACE_FILE, sid)
         except BaseException:
             os.close(fd)
-            _win_remove_temp(full, ident)
+            try:
+                st = os.stat(walked["name"], dir_fd=parent_fd,
+                             follow_symlinks=False)
+                if (st.st_dev, st.st_ino) == ident:
+                    os.unlink(walked["name"], dir_fd=parent_fd)
+            except OSError:
+                pass
             raise
         os.close(fd)
-        if broad:
-            return True, OSError(
-                "dummy config could not be restricted "
-                "to the owner")
-        return True, None
-    fd = os.open(target,
-                 os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    st = os.fstat(fd)
-    ident = (st.st_dev, st.st_ino)
-    try:
-        os.fchmod(fd, 0o600)
-        st = os.fstat(fd)
-        if st.st_mode & 0o077 or _owner_insecure_unix(st):
-            raise OSError(
-                "dummy config cannot be restricted to the owner")
-        os.write(fd, content)
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
         try:
-            st = os.lstat(target)
-            if (st.st_dev, st.st_ino) == ident:
-                os.unlink(target)
+            os.fsync(parent_fd)
         except OSError:
             pass
-        raise
-    os.close(fd)
-    return True, None
+        return True, None
+    finally:
+        os.close(parent_fd)
 
 
 def _first_run(target, present=False):
@@ -1982,8 +2520,14 @@ def _first_run(target, present=False):
 def load_config(argv):
     global _log_level
     arg_path = None
+    literal = False
     for a in argv:
-        if a.startswith("-"):
+        if not isinstance(a, str) or not a or "\x00" in a:
+            _fatal("invalid argument")
+        if not literal and a == "--":
+            literal = True
+            continue
+        if not literal and a.startswith("-"):
             _fatal("unknown argument: %s" % a)
         if arg_path is not None:
             _fatal("unexpected extra argument: %s" % a)
@@ -2003,7 +2547,7 @@ def load_config(argv):
     # with a dummy.
     try:
         present = _path_present(path)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         _fatal("cannot read config file %s: %s." % (path, e))
     config_broad = False
     config_check_err = None
@@ -2065,48 +2609,50 @@ def load_config(argv):
         _fatal("SPECTER_STRICT_CONFIG must be 0 or 1.")
     c.server = env.get("SPECTER_SERVER") or cfg.get("server", "")
     _check_type("server", c.server, str)
+    _check_clean_string("server", c.server)
+    if c.server != c.server.strip() \
+            or any(c.isspace() for c in c.server) \
+            or len(c.server) > 253:
+        _fatal("config server is not a valid host")
     raw_psk = env.get("SPECTER_PSK") or cfg.get("psk", "")
     _check_type("psk", raw_psk, str)
     if (not c.server or c.server in ("YOUR_SERVER_IP", "REPLACE_ME")
             or not raw_psk or "REPLACE" in raw_psk):
         _first_run(path, present)
-    try:
-        c.psk = bytes.fromhex(raw_psk.strip())
-    except ValueError:
+    psk_text = raw_psk.strip()
+    if len(psk_text) != 64 or not all(
+            c in "0123456789abcdefABCDEF" for c in psk_text):
         _fatal("psk is not valid hex (need 64 hex chars).")
-    if len(c.psk) != 32:
-        _fatal("psk must decode to exactly 32 bytes.")
-    # Warn whenever the file holds a PSK, even when the
-    # environment overrides it: the file copy is still on
-    # disk. The check covers read, write, delete and
-    # re-ACL grants, the owner, and the parent directories,
-    # on every platform, and a check that cannot be made
-    # is fatal under strict mode rather than a silent pass.
-    if cfg_from_file and cfg.get("psk"):
+    c.psk = bytes.fromhex(psk_text)
+    # Validate the config file's access whenever one was
+    # read, wherever the PSK came from: a file copy of the
+    # PSK is still on disk when the environment overrides
+    # it, and the file still controls the server and bind
+    # settings when the PSK comes only from the
+    # environment. The check covers read, write, delete
+    # and re-ACL grants, the owner, and every traversed
+    # directory, on every platform, and a check that
+    # cannot be made is fatal under strict mode rather
+    # than a silent pass.
+    if cfg_from_file:
         strict = env.get("SPECTER_STRICT_CONFIG") == "1"
         if config_check_err is not None:
             msg = ("cannot verify who can access config file "
-                   "%s, which holds the PSK: %s"
-                   % (path, config_check_err))
+                   "%s: %s" % (path, config_check_err))
             if strict:
                 _fatal(msg)
             log("warn", msg)
         elif config_broad:
             msg = ("config file %s is accessible or "
-                   "replaceable beyond its owner and holds "
-                   "the PSK; restrict it and its parent "
-                   "directory to the owner" % path)
+                   "replaceable beyond its owner; restrict "
+                   "it and its parent directory to the owner"
+                   % path)
             if strict:
                 _fatal(msg)
             log("warn", msg)
 
     port = env.get("SPECTER_PORT") or cfg.get("port", DEFAULT_PORT)
-    if isinstance(port, str):
-        try:
-            port = int(port, 10)
-        except ValueError:
-            _fatal("port must be a number.")
-    _check_type("port", port, int)
+    port = _parse_decimal_int("port", port)
     if not 1 <= port <= 65535:
         _fatal("port must be 1..65535.")
     c.port = port
@@ -2144,11 +2690,14 @@ def load_config(argv):
     c.socks_listen = env.get("SPECTER_SOCKS_LISTEN") or cfg.get(
         "socks_listen", "127.0.0.1:10867")
     _check_type("socks_listen", c.socks_listen, str)
+    _check_clean_string("socks_listen", c.socks_listen)
     parse_listen(c.socks_listen)
     c.socks_user = env.get("SPECTER_SOCKS_USER") or cfg.get("socks_user", "")
     c.socks_pass = env.get("SPECTER_SOCKS_PASS") or cfg.get("socks_pass", "")
     _check_type("socks_user", c.socks_user, str)
     _check_type("socks_pass", c.socks_pass, str)
+    _check_clean_string("socks_user", c.socks_user)
+    _check_clean_string("socks_pass", c.socks_pass)
     if c.socks_user and not c.socks_pass:
         _fatal("socks_user set but socks_pass empty.")
     if c.socks_pass and not c.socks_user:
@@ -2166,16 +2715,36 @@ def load_config(argv):
 
     c.idle_timeout = cfg.get("idle_timeout_sec", 180)
     _check_type("idle_timeout_sec", c.idle_timeout, (int, float))
-    if not math.isfinite(c.idle_timeout) \
-            or not 10 <= c.idle_timeout <= 86400:
+    # Range first: a huge integer is out of range without
+    # converting it to float, which would overflow.
+    if not 10 <= c.idle_timeout <= 86400 \
+            or not math.isfinite(c.idle_timeout):
         _fatal("idle_timeout_sec must be 10..86400.")
 
     udp_mbps = env.get("SPECTER_UDP_MBPS") or cfg.get("udp_mbps", 400)
+    if isinstance(udp_mbps, bool) \
+            or not isinstance(udp_mbps, (int, float, str)):
+        _fatal("udp_mbps must be a number.")
+    if isinstance(udp_mbps, str):
+        text = udp_mbps.strip()
+        # Plain decimal notation only: float() would also
+        # accept underscores, "nan" and "inf".
+        body = text[1:] if text[:1] in ("+", "-") else text
+        mantissa, _e, exponent = body.lower().partition("e")
+        digits = mantissa.replace(".", "", 1)
+        exp_digits = exponent[1:] \
+            if exponent[:1] in ("+", "-") else exponent
+        if not digits.isascii() or not digits.isdigit() \
+                or (exponent and (not exp_digits.isascii()
+                                  or not exp_digits.isdigit())) \
+                or len(text) > 32:
+            _fatal("udp_mbps must be a number.")
+        udp_mbps = text
     try:
         c.udp_mbps = float(udp_mbps)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _fatal("udp_mbps must be a number.")
-    if isinstance(udp_mbps, bool) or not math.isfinite(c.udp_mbps) \
+    if not math.isfinite(c.udp_mbps) \
             or not 1 <= c.udp_mbps <= 10000:
         _fatal("udp_mbps must be 1..10000 (true Mbit/s ceiling).")
 
@@ -2207,15 +2776,25 @@ def load_config(argv):
 
 
 def parse_listen(s):
+    _check_type("socks_listen", s, str)
+    _check_clean_string("socks_listen", s)
     host, sep, port = s.rpartition(":")
-    if not sep or not host:
+    if not sep or not host or host != host.strip() \
+            or any(c.isspace() for c in host) \
+            or len(host) > 255:
         _fatal("socks_listen must be host:port.")
-    if host.startswith("[") and host.endswith("]"):
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]")
+                and len(host) > 2):
+            _fatal("socks_listen must be host:port.")
         host = host[1:-1]
-    try:
-        port = int(port, 10)
-    except ValueError:
-        _fatal("socks_listen port must be a number.")
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            _fatal("socks_listen must be host:port.")
+    elif "[" in host or "]" in host:
+        _fatal("socks_listen must be host:port.")
+    port = _parse_decimal_int("socks_listen port", port)
     if not 1 <= port <= 65535:
         _fatal("socks_listen port must be 1..65535.")
     return host, port
@@ -2231,7 +2810,7 @@ def is_loopback_host(host):
     try:
         infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC,
                                    socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):
         return False
     if not infos:
         return False
@@ -5077,10 +5656,14 @@ def handle(app, peer):
 def main(argv=None):
     global CFG
     argv = list(sys.argv[1:] if argv is None else argv)
-    if any(a in ("--version", "-version", "version") for a in argv):
+    # Version and help are commands only as the sole
+    # argument; alongside a config path they are an error
+    # or a path, never a silent override of it.
+    if len(argv) == 1 and argv[0] in (
+            "--version", "-version", "version"):
         print("specter-client %s (python, %s)" % (VERSION, CRYPTO_IMPL))
         return 0
-    if any(a in ("--help", "-h", "help") for a in argv):
+    if len(argv) == 1 and argv[0] in ("--help", "-h", "help"):
         print("usage: client.py [config.json] [--version]")
         return 0
     CFG = load_config(argv)

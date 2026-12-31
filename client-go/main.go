@@ -520,6 +520,39 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	return true, nil
 }
 
+// configAccessProblem reports the broad-access problem
+// with a present config file, if any, and whether it is
+// fatal. The check applies when the file contains a PSK
+// and when the PSK comes from the environment: a
+// replaceable config can redirect an environment PSK to
+// another server or weaken the settings around it, so an
+// environment PSK does not exempt a broadly accessible
+// config from validation. With no PSK from either source
+// there is nothing to protect yet. A check that cannot be
+// made is fatal under strict mode rather than a silent
+// pass.
+func configAccessProblem(path string, present bool,
+	filePSK, envPSK string, read regularFileRead,
+	strict bool) (string, bool) {
+	if !present || (filePSK == "" && envPSK == "") {
+		return "", false
+	}
+	if read.checkErr != nil {
+		return fmt.Sprintf(
+			"cannot verify who can access config %s, "+
+				"which is used with a PSK: %v",
+			path, read.checkErr), strict
+	}
+	if read.broad {
+		return fmt.Sprintf(
+			"config %s is accessible or replaceable "+
+				"beyond its owner and is used with a PSK; "+
+				"restrict it and its parent directory "+
+				"to the owner", path), strict
+	}
+	return "", false
+}
+
 func loadConfig() {
 	// SPECTER_STRICT_CONFIG is a security knob: anything
 	// other than 0 or 1 is fatal instead of silently
@@ -575,28 +608,21 @@ func loadConfig() {
 		if _, err := dec.Token(); err != io.EOF {
 			log.Fatalf("config %s: trailing data after JSON object", cfgPath)
 		}
-		if cfg.Psk != "" {
-			// The check runs on every platform: mode and
-			// owner on Unix, owner and DACL on Windows,
-			// including write, delete, WRITE_DAC and
-			// WRITE_OWNER grants and the parent
-			// directories. A check that cannot be made
-			// is fatal under strict mode rather than a
-			// silent pass.
-			strict := os.Getenv("SPECTER_STRICT_CONFIG") == "1"
-			if configRead.checkErr != nil {
-				msg := fmt.Sprintf("cannot verify who can access config %s, which contains a PSK: %v", cfgPath, configRead.checkErr)
-				if strict {
-					log.Fatal(msg)
-				}
-				logf(logWarn, "warning: %s", msg)
-			} else if configRead.broad {
-				msg := fmt.Sprintf("config %s is accessible or replaceable beyond its owner and contains a PSK; restrict it and its parent directory to the owner", cfgPath)
-				if strict {
-					log.Fatal(msg)
-				}
-				logf(logWarn, "warning: %s", msg)
+		// The check runs on every platform: mode and
+		// owner on Unix, owner and DACL on Windows,
+		// including write, delete, WRITE_DAC and
+		// WRITE_OWNER grants and every traversed parent
+		// directory. It applies to an environment PSK
+		// as well as a file PSK.
+		strict := os.Getenv("SPECTER_STRICT_CONFIG") == "1"
+		if msg, fatal := configAccessProblem(cfgPath,
+			configPresent, cfg.Psk,
+			os.Getenv("SPECTER_PSK"), configRead,
+			strict); msg != "" {
+			if fatal {
+				log.Fatal(msg)
 			}
+			logf(logWarn, "warning: %s", msg)
 		}
 	} else if !os.IsNotExist(err) {
 		log.Fatalf("config %s: %v", cfgPath, err)

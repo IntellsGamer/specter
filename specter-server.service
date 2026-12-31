@@ -12,7 +12,8 @@ ExecStart=/usr/local/bin/specter-server
 # Without -config, specter-server.json beside the binary (never
 # the working directory) is used when present; it must be owned by
 # root or the service user, not group/world writable, under
-# ancestor directories owned by root or the service user that
+# ancestor directories (including the parents of every symlink
+# traversed to reach it) owned by root or the service user that
 # others cannot replace entries in, and with no group/world access
 # (mode or ACL) if it contains a PSK. An explicit -config file
 # containing a PSK only warns on group/world access.

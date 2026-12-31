@@ -19,7 +19,11 @@ import (
 // (and, for callers that publish or create under them, for
 // the publish), opened without delete sharing, so a verified
 // directory cannot be renamed or replaced by a junction
-// while the walk is in progress.
+// while the walk is in progress. Every traversed directory
+// and link handle is retained in the result, including
+// link parents a hop left behind, so the access verdict
+// covers the whole traversed path and not only the final
+// resolved chain.
 
 type winPathParts struct {
 	root     string // C:\ or \\server\share\
@@ -33,6 +37,21 @@ type winPathParts struct {
 
 func isDriveLetter(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// winParentDir splits a path into parent and final
+// component without cleaning: a ".." after a junction
+// resolves against the junction target during traversal,
+// and lexical cleaning would name a different directory.
+func winParentDir(path string) (dir, name string) {
+	if i := strings.LastIndexAny(path, `\/`); i >= 0 {
+		dir, name = path[:i], path[i+1:]
+		if dir == "" {
+			dir = `\`
+		}
+		return dir, name
+	}
+	return ".", path
 }
 
 // splitWinComps splits a path remainder into components,
@@ -136,24 +155,24 @@ func parseWindowsPath(path string) (winPathParts, error) {
 	return parts, nil
 }
 
-// normalizeWinComponent applies the trailing dot and space
-// stripping Win32 performs, so the component that is opened
-// is the component that was checked. A component that
-// strips to nothing is refused.
-func normalizeWinComponent(path, comp string,
-	long bool) (string, error) {
+// normalizeWinComponent validates one component before it
+// is opened. A component ending in a dot or space is
+// refused in every path form: under a long-path prefix it
+// names a literal component, but the walk opens components
+// under a plain prefix where Win32 strips the suffix, so
+// opening it would silently reach a sibling directory or
+// file instead of the one named. Refusing keeps the
+// component that was checked identical to the component
+// that is opened.
+func normalizeWinComponent(path, comp string) (string, error) {
 	if comp == "." || comp == ".." {
 		return comp, nil
 	}
-	if strings.Contains(comp, ":") || reservedDeviceStem(comp) {
+	if strings.Contains(comp, ":") ||
+		strings.HasSuffix(comp, ".") ||
+		strings.HasSuffix(comp, " ") ||
+		reservedDeviceStem(comp) {
 		return "", fmt.Errorf("%s is not a regular file", path)
-	}
-	if !long {
-		comp = strings.TrimRight(comp, ". ")
-		if comp == "" {
-			return "", fmt.Errorf(
-				"%s is not a regular file", path)
-		}
 	}
 	return comp, nil
 }
@@ -172,6 +191,19 @@ type winTraversalOps struct {
 	closeHandle func(any)
 }
 
+// winCheckDir is one traversed directory or link whose
+// access verdict the caller must establish: every root and
+// intermediate directory of every hop, including the
+// parents of traversed links and the directories a hop
+// left behind, plus each traversed link itself. Checking
+// only the final resolved chain would miss a replaceable
+// junction parent that can repoint the path at will.
+type winCheckDir struct {
+	handle any
+	kind   int
+	path   string
+}
+
 type winTraversalResult struct {
 	handle   any
 	resolved string
@@ -184,6 +216,13 @@ type winTraversalResult struct {
 	dirs     []any
 	dirPaths []string
 	parent   any
+	// checkDirs holds every traversed directory and link
+	// handle, held open until the result is closed, with
+	// the access kind each must be judged under. The final
+	// component's parent (or the final directory itself)
+	// carries the parent kind; other directories carry
+	// the ancestor kind and links the link kind.
+	checkDirs []winCheckDir
 	// handleInDirs is set when handle is also the last dirs
 	// entry (the path named the root or a directory reached
 	// by trailing dot components), so callers do not close
@@ -210,7 +249,6 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 		return nil, err
 	}
 	queue := parts.comps
-	long := parts.long
 	root := parts.root
 	server, share := parts.server, parts.share
 	if parts.relative || parts.rooted {
@@ -225,20 +263,35 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			queue = append(append([]string{},
 				cwdParts.comps...), queue...)
 		}
-		long = false
+	}
+	// held records every handle the walk opens, and
+	// checkDirs every directory and link among them.
+	// Handles are not closed when a hop leaves a directory
+	// behind: the caller judges access from the held
+	// handles, and holding them without delete sharing
+	// also keeps a verified directory or link parent from
+	// being renamed or replaced during the walk.
+	var held []any
+	var checkDirs []winCheckDir
+	record := func(handle any, kind int, p string) {
+		held = append(held, handle)
+		checkDirs = append(checkDirs,
+			winCheckDir{handle, kind, p})
 	}
 	rootHandle, err := ops.openRoot(root)
 	if err != nil {
 		return nil, err
 	}
+	record(rootHandle, aceAccessAncestor, root)
 	var stack []winStackEntry
 	aboveShare := false
 	cleanup := func() {
-		for _, e := range stack {
-			ops.closeHandle(e.handle)
-		}
-		if rootHandle != nil {
-			ops.closeHandle(rootHandle)
+		seen := map[any]bool{}
+		for _, h := range held {
+			if h != nil && !seen[h] {
+				seen[h] = true
+				ops.closeHandle(h)
+			}
 		}
 	}
 	prefix := func() string {
@@ -258,7 +311,7 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 		return rootHandle
 	}
 	result := func(handle any, resolved string,
-		inDirs bool) *winTraversalResult {
+		inDirs, finalDir bool) *winTraversalResult {
 		dirs := []any{rootHandle}
 		dirPaths := []string{root}
 		p := root
@@ -267,10 +320,33 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			dirs = append(dirs, e.handle)
 			dirPaths = append(dirPaths, p)
 		}
+		// The directory entries will be planted beside
+		// the final component, or inside the final
+		// directory itself, carries the parent kind;
+		// every other traversed directory only has to
+		// resist replacement of the child on the path.
+		parentEntry := parentHandle()
+		if finalDir {
+			parentEntry = handle
+		}
+		checks := append([]winCheckDir{}, checkDirs...)
+		found := false
+		for i := range checks {
+			if checks[i].handle == parentEntry &&
+				checks[i].kind == aceAccessAncestor {
+				checks[i].kind = aceAccessParent
+				found = true
+			}
+		}
+		if !found && finalDir {
+			checks = append(checks, winCheckDir{
+				handle, aceAccessParent, resolved})
+		}
 		return &winTraversalResult{
 			handle: handle, resolved: resolved,
 			dirs: dirs, dirPaths: dirPaths,
-			parent: parentHandle(), handleInDirs: inDirs,
+			parent: parentHandle(), checkDirs: checks,
+			handleInDirs: inDirs,
 		}
 	}
 	hops := 0
@@ -288,9 +364,10 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			if len(stack) > 0 {
 				resolved = strings.TrimRight(prefix(), `\`)
 				return result(stack[len(stack)-1].handle,
-					resolved, true), nil
+					resolved, true, true), nil
 			}
-			return result(rootHandle, resolved, true), nil
+			return result(rootHandle, resolved,
+				true, true), nil
 		}
 		comp := queue[0]
 		queue = queue[1:]
@@ -300,7 +377,10 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 		if comp == ".." {
 			switch {
 			case len(stack) > 0:
-				ops.closeHandle(stack[len(stack)-1].handle)
+				// The popped directory stays held
+				// and checked: it was traversed,
+				// and its parent could have
+				// replaced it before the walk.
 				stack = stack[:len(stack)-1]
 			case share != "" && !aboveShare:
 				// Above the share root the next
@@ -309,13 +389,12 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				// how a target such as
 				// \\server\share\..\pipe\evil is
 				// refused instead of opened.
-				ops.closeHandle(rootHandle)
 				rootHandle = nil
 				aboveShare = true
 			}
 			continue
 		}
-		comp, err = normalizeWinComponent(path, comp, long)
+		comp, err = normalizeWinComponent(path, comp)
 		if err != nil {
 			cleanup()
 			return nil, err
@@ -333,6 +412,7 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				cleanup()
 				return nil, err
 			}
+			record(rootHandle, aceAccessAncestor, root)
 			aboveShare = false
 			continue
 		}
@@ -344,11 +424,16 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			return nil, err
 		}
 		if final && !followFinal {
+			if res.reparse {
+				record(res.handle, aceAccessLink,
+					prefix()+comp)
+			}
 			return result(res.handle, prefix()+comp,
-				false), nil
+				false, res.directory && !res.reparse), nil
 		}
 		if res.reparse {
-			ops.closeHandle(res.handle)
+			record(res.handle, aceAccessLink,
+				prefix()+comp)
 			hops++
 			if hops > 40 {
 				cleanup()
@@ -365,29 +450,23 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				queue = append(append([]string{},
 					target.comps...), queue...)
 			case target.rooted:
-				for _, e := range stack {
-					ops.closeHandle(e.handle)
-				}
+				// Directories left behind stay held
+				// and checked as traversed link
+				// parents and ancestors.
 				stack = nil
 				queue = append(append([]string{},
 					target.comps...), queue...)
 			default:
-				for _, e := range stack {
-					ops.closeHandle(e.handle)
-				}
 				stack = nil
-				if rootHandle != nil {
-					ops.closeHandle(rootHandle)
-				}
 				root, server, share = target.root,
 					target.server, target.share
-				long = target.long
 				rootHandle, err = ops.openRoot(root)
 				if err != nil {
 					rootHandle = nil
 					cleanup()
 					return nil, err
 				}
+				record(rootHandle, aceAccessAncestor, root)
 				aboveShare = false
 				queue = append(append([]string{},
 					target.comps...), queue...)
@@ -396,7 +475,7 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 		}
 		if final {
 			return result(res.handle, prefix()+comp,
-				false), nil
+				false, res.directory), nil
 		}
 		if !res.directory {
 			ops.closeHandle(res.handle)
@@ -404,6 +483,7 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			return nil, fmt.Errorf(
 				"%s is not a regular file", path)
 		}
+		record(res.handle, aceAccessAncestor, prefix()+comp)
 		stack = append(stack, winStackEntry{comp, res.handle})
 	}
 	cleanup()

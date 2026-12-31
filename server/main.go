@@ -447,11 +447,28 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 type onOff bool
 
 func (v *onOff) UnmarshalJSON(b []byte) error {
-	s := strings.ToLower(strings.Trim(strings.TrimSpace(string(b)), `"`))
-	switch strings.TrimSpace(s) {
-	case "true", "on":
+	// Only a JSON boolean or the exact environment
+	// spelling as a JSON string: trimming quotes and
+	// spaces from the raw bytes would also accept a
+	// string containing a quoted or padded value, which
+	// migration would then rewrite as a clean boolean
+	// the operator never wrote.
+	switch string(b) {
+	case "true":
 		*v = true
-	case "false", "off":
+		return nil
+	case "false":
+		*v = false
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("must be true, false, \"on\", or \"off\"")
+	}
+	switch strings.ToLower(s) {
+	case "on":
+		*v = true
+	case "off":
 		*v = false
 	default:
 		return fmt.Errorf("must be true, false, \"on\", or \"off\"")
@@ -1458,7 +1475,8 @@ func parseConfig(configPath string) config {
 // and returns the resolved file's identity: the file must be
 // regular, owned by root or the effective user, and not
 // writable by group or others. Every ancestor directory of
-// the link and of the target must likewise be owned by root
+// the link, of the target, and of every symlink traversed
+// on the way must likewise be owned by root
 // or the effective user and must not let others replace
 // entries: checking only the immediate directory left a
 // writable or foreign-owned ancestor free to rename the
@@ -1473,9 +1491,30 @@ func parseConfig(configPath string) config {
 // an attacker-owned intermediate link passes target
 // checks while its owner can repoint it at will.
 func resolveCheckedSymlinks(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	resolved, _, err := resolveCheckedSymlinksParents(path)
+	return resolved, err
+}
+
+// resolveCheckedSymlinksParents additionally returns the
+// containing directory of every symlink traversed. The
+// ancestors of the lexical path and of the final target
+// do not cover those: a link inside a target directory
+// can sit in a replaceable directory neither chain
+// visits, and whoever can replace that link repoints the
+// whole path.
+func resolveCheckedSymlinksParents(path string) (string,
+	[]string, error) {
+	// The absolute form is built without cleaning: a
+	// ".." after a symlink resolves against the link
+	// target in the kernel, and lexical cleaning would
+	// check a different directory than the one opened.
+	abs := path
+	if !filepath.IsAbs(abs) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", nil, err
+		}
+		abs = cwd + string(filepath.Separator) + path
 	}
 	euid := os.Geteuid()
 	split := func(p string) []string {
@@ -1490,6 +1529,7 @@ func resolveCheckedSymlinks(path string) (string, error) {
 	pending := split(abs)
 	current := string(filepath.Separator)
 	links := 0
+	var linkParents []string
 	for len(pending) > 0 {
 		part := pending[0]
 		pending = pending[1:]
@@ -1500,7 +1540,7 @@ func resolveCheckedSymlinks(path string) (string, error) {
 		candidate := filepath.Join(current, part)
 		lfi, err := os.Lstat(candidate)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if lfi.Mode()&os.ModeSymlink == 0 {
 			current = candidate
@@ -1508,26 +1548,28 @@ func resolveCheckedSymlinks(path string) (string, error) {
 		}
 		if lid, ok := identityOf(lfi); ok &&
 			int(lid.uid) != 0 && int(lid.uid) != euid {
-			return "", fmt.Errorf("passes through symlink %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", candidate, lid.uid, euid)
+			return "", nil, fmt.Errorf("passes through symlink %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", candidate, lid.uid, euid)
 		}
 		links++
 		if links > 40 {
-			return "", errors.New("too many levels of symbolic links")
+			return "", nil, errors.New("too many levels of symbolic links")
 		}
+		linkParents = append(linkParents, current)
 		target, err := os.Readlink(candidate)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if filepath.IsAbs(target) {
 			current = string(filepath.Separator)
 		}
 		pending = append(split(target), pending...)
 	}
-	return current, nil
+	return current, linkParents, nil
 }
 
 func checkAutoConfig(path string) (fileIdentity, error) {
-	resolved, err := resolveCheckedSymlinks(path)
+	resolved, linkParents, err :=
+		resolveCheckedSymlinksParents(path)
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
 	}
@@ -1546,7 +1588,9 @@ func checkAutoConfig(path string) (fileIdentity, error) {
 	if pathWritableByOthers(resolved, fi) {
 		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
 	}
-	for _, start := range []string{filepath.Dir(path), filepath.Dir(resolved)} {
+	starts := append([]string{filepath.Dir(path),
+		filepath.Dir(resolved)}, linkParents...)
+	for _, start := range starts {
 		dir, err := filepath.Abs(start)
 		if err != nil {
 			return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
@@ -9318,6 +9362,18 @@ type udpSession struct {
 	// datagram keeps the lanes alternating.
 	ackServedTurn    bool
 	statusServedTurn bool
+	// ackWaitStatusServed marks a STATUS/RST that reached
+	// the wire while an ACK was waiting, and
+	// statusWaitAckServed an ACK that reached the wire
+	// while a STATUS was waiting. Each lane gets one turn
+	// against the waiting lane; after that turn the
+	// waiting lane is age-protected and the other lane
+	// leaves its full cross-floored need affordable
+	// instead of skimming the refill increment below it
+	// on every supply cycle. The marks clear when the
+	// waiting lane sends.
+	ackWaitStatusServed bool
+	statusWaitAckServed bool
 	// retxWaiting holds the seqs whose retransmission
 	// attempt was gated, fast retransmit and persist and
 	// tail probes included. A gated fast retransmission is
@@ -9326,6 +9382,18 @@ type udpSession struct {
 	// refill increments its gate needed. Entries clear
 	// when the packet is retransmitted or acknowledged.
 	retxWaiting map[uint64]bool
+	// retxWaitingAge counts competing lane serves since
+	// each gated retransmission episode began. A maximum
+	// packet needs its wire length above reserves that
+	// younger small lanes keep re-arming at their lower
+	// gates, so under churn it can wait while every
+	// smaller lane alternates ahead of it. After enough
+	// competing serves the packet is age-protected: its
+	// next attempt needs only its wire length and a
+	// smallest packet above zero in the aggregate bucket,
+	// charged in full to both buckets, so the oldest
+	// waiter gets a bounded turn instead of starving.
+	retxWaitingAge map[uint64]int
 	// Droppable urgent transmissions, first and
 	// retransmitted alike, have their own share of the
 	// effective rate on top of the aggregate exempt
@@ -9829,6 +9897,29 @@ func (s *udpSession) noteEssentialFlushServe() {
 	if s.essentialWaiting {
 		s.essentialFlushServed = true
 	}
+	s.noteRetxWaitingAge()
+}
+
+// retxAgeProtectServes is the number of competing lane
+// serves after which a gated retransmission is
+// age-protected. Serves are refill-bounded, so the
+// threshold bounds the protected rate as well: one
+// protected packet per threshold of competing serves
+// cannot outrun the aggregate refill the serves drew on.
+const retxAgeProtectServes = 16
+
+// noteRetxWaitingAge ages every gated retransmission
+// episode by one competing serve.
+func (s *udpSession) noteRetxWaitingAge() {
+	if len(s.retxWaiting) == 0 {
+		return
+	}
+	if s.retxWaitingAge == nil {
+		s.retxWaitingAge = map[uint64]int{}
+	}
+	for seq := range s.retxWaiting {
+		s.retxWaitingAge[seq]++
+	}
 }
 
 // owedWinReserve is the level other lanes leave
@@ -9854,6 +9945,12 @@ func (s *udpSession) syncControlTurns() {
 	if !s.essentialWaiting && !s.gatedLaneWaiting() {
 		s.ackServedTurn = false
 		s.statusServedTurn = false
+	}
+	if !s.ackWaiting {
+		s.ackWaitStatusServed = false
+	}
+	if !s.statusWaiting {
+		s.statusWaitAckServed = false
 	}
 	if !s.droppableRetxWaiting {
 		s.shareFirstServed = false
@@ -9974,6 +10071,9 @@ func (s *udpSession) droppableRetxShareGate() float64 {
 // competing lane earns no bypass for lanes arriving later.
 func (s *udpSession) markAckServed() {
 	s.noteEssentialFlushServe()
+	if s.statusWaiting {
+		s.statusWaitAckServed = true
+	}
 	if s.essentialWaiting || s.winWaiting() ||
 		len(s.retxWaiting) > 0 || s.droppableRetxWaiting {
 		s.ackServedTurn = true
@@ -9983,6 +10083,9 @@ func (s *udpSession) markAckServed() {
 // markStatusServed is markAckServed for STATUS/RST.
 func (s *udpSession) markStatusServed() {
 	s.noteEssentialFlushServe()
+	if s.ackWaiting {
+		s.ackWaitStatusServed = true
+	}
 	if s.essentialWaiting || s.winWaiting() ||
 		len(s.retxWaiting) > 0 || s.droppableRetxWaiting {
 		s.statusServedTurn = true
@@ -10096,6 +10199,12 @@ func (s *udpSession) markRetxWaiting(pkt *udpPkt, dropCharge int) {
 	// not leak into the one starting here.
 	s.refreshRetxWaiting()
 	s.retxWaiting[pkt.seq] = true
+	if s.retxWaitingAge == nil {
+		s.retxWaitingAge = map[uint64]int{}
+	}
+	if _, ok := s.retxWaitingAge[pkt.seq]; !ok {
+		s.retxWaitingAge[pkt.seq] = 0
+	}
 	if dropCharge > 0 {
 		if !s.droppableRetxWaiting {
 			s.droppableRetxWinServed = false
@@ -10115,6 +10224,7 @@ func (s *udpSession) refreshRetxWaiting() {
 	for seq := range s.retxWaiting {
 		if s.unacked[seq] == nil {
 			delete(s.retxWaiting, seq)
+			delete(s.retxWaitingAge, seq)
 		}
 	}
 	s.droppableRetxWaiting = false
@@ -10242,6 +10352,14 @@ func (s *udpSession) chargeExemptGate(wireLen int) (bool, float64) {
 		// for the gated lanes, not for the ACK datagram:
 		// honoring it here gave one serve two bypasses.
 		floor = s.statusGate()
+		if s.statusWaitAckServed {
+			// An ACK already had its turn against the
+			// waiting STATUS: leave the STATUS
+			// cross-floored need itself affordable, so
+			// an ACK supply cannot skim the increment
+			// below it on every cycle.
+			floor += float64(paddedWireLen(1))
+		}
 	}
 	if r := s.flushDebtReserve(); r > floor {
 		// The flush is owed the next turn: the ACK
@@ -10349,6 +10467,7 @@ func (s *udpSession) sendACKMode(migration bool) {
 		s.pacerTakeUrgent(len(wire))
 		s.ackWaiting = false
 		s.markAckServed()
+		s.ackWaitStatusServed = false
 		s.ackCount = 0
 		s.ackDeadline = time.Time{}
 	} else {
@@ -10381,6 +10500,16 @@ func (s *udpSession) sendStatus(code byte) {
 	floor := 0.0
 	if s.ackWaiting {
 		floor = s.ackGate()
+		if s.ackWaitStatusServed {
+			// A STATUS already had its turn against
+			// the waiting ACK: leave the ACK
+			// cross-floored need itself affordable, so
+			// a STATUS supply cannot skim the
+			// increment below it on every cycle while
+			// the flush debt holds the ACK gate at
+			// that need.
+			floor += float64(paddedWireLen(24))
+		}
 	}
 	if r := s.flushDebtReserve(); r > floor {
 		floor = r
@@ -10395,6 +10524,7 @@ func (s *udpSession) sendStatus(code byte) {
 		s.statusWaiting = false
 		s.statusDeadline = time.Time{}
 		s.markStatusServed()
+		s.statusWaitAckServed = false
 	} else {
 		if !attempted {
 			s.refundExemptGate(len(wire))
@@ -11939,6 +12069,14 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 		dropCharge = droppableShareCharge(pkt.data, len(pkt.wire))
 		hasWin = payloadHasWin(pkt.data)
 	}
+	// Age protection: after enough competing serves
+	// against this gated episode, the packet takes one
+	// bounded turn past the reserves younger lanes keep
+	// re-arming, the sequence order, and the share gate.
+	// Both buckets still charge in full, so the turn is
+	// repaid from refill like any other send.
+	protected := s.retxWaiting[pkt.seq] &&
+		s.retxWaitingAge[pkt.seq] >= retxAgeProtectServes
 	// Droppable retransmissions spend the share bucket in
 	// sequence order: while an older droppable packet is
 	// gated, a smaller later one must not skim the share
@@ -11949,7 +12087,8 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 	// reached its share charge. The oldest gated packet
 	// always progresses, because droppable first
 	// transmissions already shed behind the hold.
-	if dropCharge > 0 && s.olderDroppableRetxWaiting(pkt.seq) {
+	if dropCharge > 0 && !protected &&
+		s.olderDroppableRetxWaiting(pkt.seq) {
 		s.markRetxWaiting(pkt, dropCharge)
 		return dropCharge, false
 	}
@@ -11970,15 +12109,24 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 	// charge affordable. A small retransmission supply
 	// otherwise skimmed each share refill increment and
 	// the WIN packet shed forever behind the hold.
-	shareWinGate := dropCharge > 0 &&
+	shareWinGate := dropCharge > 0 && !protected &&
 		(!hasWin || len(s.shedWin) > 0) &&
 		s.winWaiting() && s.shareRetxServed &&
 		!s.shareFirstServed &&
 		s.droppableTokens-float64(dropCharge) <
 			float64(paddedWireLen(24))
-	if shareWinGate ||
-		!s.retxAllowWin(time.Now(), len(pkt.wire), dropCharge, exemptWin) ||
-		(dropCharge > 0 && s.droppableTokens < float64(dropCharge)) {
+	aggregateOK := false
+	if protected {
+		s.urgentRefill(time.Now())
+		aggregateOK = s.urgentTokens >=
+			float64(len(pkt.wire)+paddedWireLen(24))
+	} else {
+		aggregateOK = s.retxAllowWin(time.Now(),
+			len(pkt.wire), dropCharge, exemptWin)
+	}
+	if shareWinGate || !aggregateOK ||
+		(!protected && dropCharge > 0 &&
+			s.droppableTokens < float64(dropCharge)) {
 		s.markRetxWaiting(pkt, dropCharge)
 		return dropCharge, false
 	}
@@ -12013,6 +12161,7 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 		s.essentialFlushDebtRetx = true
 	}
 	delete(s.retxWaiting, pkt.seq)
+	delete(s.retxWaitingAge, pkt.seq)
 	if dropCharge > 0 {
 		s.droppableTokens -= float64(dropCharge)
 		s.shareRetxServed = true
@@ -13466,6 +13615,7 @@ func (s *udpSession) flushEssentialRetry() {
 		}
 	}
 	if admitted {
+		s.noteRetxWaitingAge()
 		// The flush consumes the fair-served turns only
 		// once a packet was attempted on the wire; a
 		// flush whose frames all shed again or dropped
@@ -14174,6 +14324,14 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		}
 		s.pacerTakeUrgent(len(wire))
 		attemptedAny = true
+		if !fromRetry && len(pkt.essentialFrames) > 0 &&
+			!payloadHasWin(pkt.data) {
+			// An essential first transmission is a
+			// competing serve against gated
+			// retransmissions; a WIN-carrying packet
+			// counts through markWinServed below.
+			s.noteRetxWaitingAge()
+		}
 		if !fromRetry && dropCharge > 0 {
 			// Only a gated droppable/WIN packet spends
 			// the ACK/STATUS served turn; an

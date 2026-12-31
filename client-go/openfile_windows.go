@@ -62,16 +62,8 @@ func reparseTarget(h windows.Handle, linkPath string) (string, error) {
 		units[i] = binary.LittleEndian.Uint16(
 			buf[start+uint32(2*i):])
 	}
-	for i, u := range units {
-		if u == 0 {
-			return "", errors.New("bad reparse target")
-		}
-		if utf16.IsSurrogate(rune(u)) {
-			if u >= 0xDC00 || i+1 >= len(units) ||
-				units[i+1] < 0xDC00 || units[i+1] > 0xDFFF {
-				return "", errors.New("bad reparse target")
-			}
-		}
+	if !validUTF16Units(units) {
+		return "", errors.New("bad reparse target")
 	}
 	target := string(utf16.Decode(units))
 	switch {
@@ -125,6 +117,13 @@ type winOpenOptions struct {
 	flags       uint32
 	sd          *windows.SECURITY_DESCRIPTOR
 	followFinal bool
+	// rootAccess is extra access requested on a root
+	// handle, for a caller whose final directory is the
+	// root itself and which renames into it by handle:
+	// the root is opened by the root opener, not as a
+	// final component, so the final-component access
+	// would never reach it.
+	rootAccess uint32
 	// degraded is set when a directory on the path could
 	// be traversed but its ACL could not be read, so a
 	// broad-access verdict over the path is incomplete.
@@ -166,8 +165,9 @@ func winHandleInfo(h windows.Handle) (windows.ByHandleFileInformation, error) {
 func traverseWin(path string,
 	opts winOpenOptions) (*winTraversalResult, error) {
 	cwd, _ := os.Getwd()
-	openDir := func(candidate string) (windows.Handle, error) {
-		h, err := winCreateFile(candidate, winDirAccess,
+	openDirAccess := func(candidate string,
+		access uint32) (windows.Handle, error) {
+		h, err := winCreateFile(candidate, access,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 			nil, windows.OPEN_EXISTING,
 			windows.FILE_FLAG_OPEN_REPARSE_POINT|
@@ -191,9 +191,13 @@ func traverseWin(path string,
 		}
 		return h, err
 	}
+	openDir := func(candidate string) (windows.Handle, error) {
+		return openDirAccess(candidate, winDirAccess)
+	}
 	ops := winTraversalOps{
 		openRoot: func(root string) (any, error) {
-			h, err := openDir(root)
+			h, err := openDirAccess(root,
+				winDirAccess|opts.rootAccess)
 			if err != nil {
 				return nil, err
 			}
@@ -268,25 +272,34 @@ func traverseWin(path string,
 	return traverseWindowsPath(path, cwd, opts.followFinal, ops)
 }
 
-// closeWinResult closes the directory handles of a
-// traversal and, unless keepHandle, the final handle.
+// closeWinResult closes every handle a traversal holds:
+// the final handle unless keepHandle, the directory
+// handles, and the retained traversed directory and link
+// handles, each exactly once.
 func closeWinResult(res *winTraversalResult, keepHandle bool) {
 	if res == nil {
 		return
 	}
-	if !keepHandle && !res.handleInDirs {
-		if h, ok := res.handle.(windows.Handle); ok && h != 0 {
-			_ = windows.CloseHandle(h)
+	seen := map[windows.Handle]bool{}
+	closeOne := func(v any) {
+		h, ok := v.(windows.Handle)
+		if !ok || h == 0 || seen[h] {
+			return
 		}
+		if keepHandle && v == res.handle {
+			return
+		}
+		seen[h] = true
+		_ = windows.CloseHandle(h)
+	}
+	if !keepHandle {
+		closeOne(res.handle)
 	}
 	for i := len(res.dirs) - 1; i >= 0; i-- {
-		if keepHandle && res.handleInDirs &&
-			res.dirs[i] == res.handle {
-			continue
-		}
-		if h, ok := res.dirs[i].(windows.Handle); ok && h != 0 {
-			_ = windows.CloseHandle(h)
-		}
+		closeOne(res.dirs[i])
+	}
+	for i := len(res.checkDirs) - 1; i >= 0; i-- {
+		closeOne(res.checkDirs[i].handle)
 	}
 }
 
@@ -715,9 +728,14 @@ func createTicketTemp(dir string) (*os.File, error) {
 // createDummyConfig creates the first-run dummy config
 // restricted to the current user at creation, so the file
 // the user is about to put a PSK into never sits under a
-// broad directory ACL. It reports whether the file was
-// created; a created file whose restriction could not be
-// verified is reported with an error alongside true.
+// broad directory ACL. A parent chain someone else can
+// replace entries in refuses creation outright: the dummy
+// sits there until the user fills it in, and a replaceable
+// parent lets another account swap it for a broadly
+// accessible file or a link in between. It reports
+// whether the file was created; a created file whose
+// restriction or identity could not be verified is
+// reported with an error alongside true.
 func createDummyConfig(path string,
 	content []byte) (bool, error) {
 	sd, sid, err := userOnlySD()
@@ -725,14 +743,28 @@ func createDummyConfig(path string,
 		return false, err
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
-	dirRes, err := traverseWinDir(filepath.Dir(path))
+	dir, name := winParentDir(path)
+	if name == "" || name == "." || name == ".." {
+		return false, fmt.Errorf(
+			"%s is not a regular file", path)
+	}
+	dirRes, err := traverseWinDir(dir)
 	if err != nil {
 		return false, err
 	}
 	defer closeWinResult(dirRes, false)
-	name := filepath.Base(path)
-	if _, err := normalizeWinComponent(path, name, false); err != nil {
+	if _, err := normalizeWinComponent(path, name); err != nil {
 		return false, err
+	}
+	if broad, err := traversalDirsBroadlyAccessible(
+		dirRes, sid); err != nil || broad {
+		if err != nil {
+			return false, err
+		}
+		return false, errors.New(
+			"dummy config parent directory is accessible " +
+				"or replaceable beyond its owner; " +
+				"restrict it before creating a config there")
 	}
 	full := winJoin(dirRes.resolved, name)
 	h, err := winCreateFile(full,
@@ -764,6 +796,25 @@ func createDummyConfig(path string,
 	if broad {
 		return true, errors.New(
 			"dummy config could not be restricted to the owner")
+	}
+	// The path must still name the file that was created
+	// and verified, reached by walking every component
+	// without following a final link.
+	res, err := traverseWin(full, winOpenOptions{
+		access: windows.FILE_READ_ATTRIBUTES |
+			windows.READ_CONTROL,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: false,
+	})
+	if err != nil {
+		return true, err
+	}
+	defer closeWinResult(res, false)
+	if err := verifyWinIdentity(res, full, info); err != nil {
+		return true, err
 	}
 	return true, nil
 }
@@ -930,7 +981,7 @@ func publishTicketTemp(tmpName, target string,
 		defer closeWinResult(parentRes, false)
 		targetName = filepath.Base(target)
 		if _, err := normalizeWinComponent(
-			target, targetName, false); err != nil {
+			target, targetName); err != nil {
 			return err
 		}
 		// The cache must still be absent under the held
@@ -969,6 +1020,11 @@ func publishTicketTemp(tmpName, target string,
 		share:       windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE,
 		disposition: windows.OPEN_EXISTING,
 		followFinal: true,
+		// When the parent is a volume or share root,
+		// it is opened as a root rather than a final
+		// component and still needs add-file access
+		// for the rename.
+		rootAccess: windows.FILE_WRITE_DATA,
 	})
 	if err != nil {
 		return err
@@ -1077,11 +1133,29 @@ func handleBroadlyAccessible(h windows.Handle, kind int,
 	return false, nil
 }
 
+// traversalDirsBroadlyAccessible establishes the verdict
+// for every traversed directory and link from the held
+// handles: the final parent under the parent rules, other
+// directories under the replacement rules, and traversed
+// links under the link rules. Link parents a hop left
+// behind are included, so a junction in a replaceable
+// directory cannot pass on the strength of a narrow
+// target directory.
+func traversalDirsBroadlyAccessible(
+	res *winTraversalResult, sid string) (bool, error) {
+	for _, dir := range res.checkDirs {
+		broad, err := handleBroadlyAccessible(
+			dir.handle.(windows.Handle), dir.kind, sid)
+		if err != nil || broad {
+			return broad, err
+		}
+	}
+	return false, nil
+}
+
 // traversalBroadlyAccessible establishes the verdict for a
 // traversed file from its own handle and the held
-// directory handles: the parent directory under the
-// parent rules, ancestors above it under the replacement
-// rules.
+// traversed directory and link handles.
 func traversalBroadlyAccessible(res *winTraversalResult,
 	h windows.Handle, includeParent bool) (bool, error) {
 	sid, err := currentUserSID()
@@ -1092,18 +1166,7 @@ func traversalBroadlyAccessible(res *winTraversalResult,
 	if err != nil || broad || !includeParent {
 		return broad, err
 	}
-	for i, dir := range res.dirs {
-		kind := aceAccessAncestor
-		if i == len(res.dirs)-1 {
-			kind = aceAccessParent
-		}
-		broad, err := handleBroadlyAccessible(
-			dir.(windows.Handle), kind, sid)
-		if err != nil || broad {
-			return broad, err
-		}
-	}
-	return false, nil
+	return traversalDirsBroadlyAccessible(res, sid)
 }
 
 // configBroadlyAccessible reports whether the config file
@@ -1205,7 +1268,7 @@ func acquireFileLock(path string) (func(), bool) {
 	}
 	releaseDirs := func() { closeWinResult(dirRes, false) }
 	name := filepath.Base(path)
-	if _, err := normalizeWinComponent(path, name, false); err != nil {
+	if _, err := normalizeWinComponent(path, name); err != nil {
 		releaseDirs()
 		return nil, false
 	}
@@ -1244,44 +1307,49 @@ func acquireFileLock(path string) (func(), bool) {
 			releaseDirs()
 			return nil, false
 		}
-		if err := validateWinRegular(h, path); err != nil {
+	}
+	// A newly created lock file is verified exactly like
+	// an existing one: on a volume that cannot carry the
+	// creation DACL it would otherwise sit broadly
+	// accessible with no check at all.
+	if err := validateWinRegular(h, path); err != nil {
+		_ = windows.CloseHandle(h)
+		releaseDirs()
+		return nil, false
+	}
+	broad, err := handleBroadlyAccessible(
+		h, aceAccessFile, sid)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		releaseDirs()
+		return nil, false
+	}
+	if broad {
+		// Reset a broad DACL only when the file is
+		// the current user's to reset; another
+		// owner's lock file is refused, because the
+		// owner check still fails after the reset.
+		dacl, _, derr := sd.DACL()
+		if derr != nil || dacl == nil {
 			_ = windows.CloseHandle(h)
 			releaseDirs()
 			return nil, false
 		}
-		broad, err := handleBroadlyAccessible(
+		if err := windows.SetSecurityInfo(h,
+			windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|
+				windows.PROTECTED_DACL_SECURITY_INFORMATION,
+			nil, nil, dacl, nil); err != nil {
+			_ = windows.CloseHandle(h)
+			releaseDirs()
+			return nil, false
+		}
+		broad, err = handleBroadlyAccessible(
 			h, aceAccessFile, sid)
-		if err != nil {
+		if err != nil || broad {
 			_ = windows.CloseHandle(h)
 			releaseDirs()
 			return nil, false
-		}
-		if broad {
-			// Reset a broad DACL only when the file is
-			// the current user's to reset; another
-			// owner's lock file is refused.
-			dacl, _, derr := sd.DACL()
-			if derr != nil || dacl == nil {
-				_ = windows.CloseHandle(h)
-				releaseDirs()
-				return nil, false
-			}
-			if err := windows.SetSecurityInfo(h,
-				windows.SE_FILE_OBJECT,
-				windows.DACL_SECURITY_INFORMATION|
-					windows.PROTECTED_DACL_SECURITY_INFORMATION,
-				nil, nil, dacl, nil); err != nil {
-				_ = windows.CloseHandle(h)
-				releaseDirs()
-				return nil, false
-			}
-			broad, err = handleBroadlyAccessible(
-				h, aceAccessFile, sid)
-			if err != nil || broad {
-				_ = windows.CloseHandle(h)
-				releaseDirs()
-				return nil, false
-			}
 		}
 	}
 	var overlapped windows.Overlapped

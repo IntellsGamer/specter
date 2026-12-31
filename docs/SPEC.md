@@ -1218,7 +1218,19 @@ Sender rules:
   affordable under the bucket cap, so small WIN and
   retransmission supply alternating at their low gates
   cannot pin the bucket below the flush gate until the
-  retry deadline. The ACK/STATUS
+  retry deadline. Age protection bounds the remaining
+  cycles in the reference server: once STATUS has served
+  against a waiting ACK, or ACK against a waiting STATUS,
+  the supplier's floor rises to the waiting lane's full
+  cross-floored need until that lane sends, so neither
+  standalone lane can be skimmed past repeatedly; and a
+  gated retransmission that has waited through 16
+  competing lane serves takes one protected turn with its
+  aggregate gate lowered to its wire length plus the
+  smallest packet, sequence-order and share gates waived,
+  both buckets still charged in full (the share bucket
+  may go into debt, repaid from refill), so sustained
+  rates remain refill-bound. The ACK/STATUS
   served turn is owned by the gated lanes it releases
   (WIN credit and retransmissions): every other lane
   leaves the full need affordable and never spends that

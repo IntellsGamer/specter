@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
@@ -48,9 +49,15 @@ func reservedDeviceStem(component string) bool {
 }
 
 // checkPathComponents refuses a component that carries an
-// alternate data stream (a colon) or names a reserved
-// device. A drive component such as "C:" is handled by the
-// caller and never reaches this check.
+// alternate data stream (a colon), names a reserved
+// device, or ends in a dot or space. A trailing dot or
+// space is refused in every path form: a long-path form
+// names the literal component, while opening the same
+// component without the long-path prefix lets Win32 strip
+// the suffix and open a sibling instead, so the literal
+// identity cannot be preserved by the component walk. A
+// drive component such as "C:" is handled by the caller
+// and never reaches this check.
 func checkPathComponents(path string, components []string) error {
 	for _, component := range components {
 		if component == "" || component == "." ||
@@ -58,6 +65,8 @@ func checkPathComponents(path string, components []string) error {
 			continue
 		}
 		if strings.Contains(component, ":") ||
+			strings.HasSuffix(component, ".") ||
+			strings.HasSuffix(component, " ") ||
 			reservedDeviceStem(component) {
 			return fmt.Errorf("%s is not a regular file", path)
 		}
@@ -170,6 +179,13 @@ const (
 	aceAccessFile = iota
 	aceAccessParent
 	aceAccessAncestor
+	// aceAccessLink covers a traversed symlink or
+	// junction itself: a grant of delete or re-ACL rights
+	// on the link lets its holder replace the link even
+	// when the containing directory is narrow, while read
+	// or write grants on a link carry no access to the
+	// target.
+	aceAccessLink
 )
 
 // trustedSID reports whether a trustee is a principal that
@@ -240,6 +256,12 @@ func aceGrantsInsecureAccess(aceType, aceFlags byte,
 	case aceAccessAncestor:
 		bits = 0x00000040 | // FILE_DELETE_CHILD
 			0x00010000 | // DELETE
+			0x00040000 | // WRITE_DAC
+			0x00080000 | // WRITE_OWNER
+			0x02000000 | // MAXIMUM_ALLOWED
+			0x10000000 // GENERIC_ALL
+	case aceAccessLink:
+		bits = 0x00010000 | // DELETE
 			0x00040000 | // WRITE_DAC
 			0x00080000 | // WRITE_OWNER
 			0x02000000 | // MAXIMUM_ALLOWED
@@ -343,4 +365,70 @@ func windowsAttrPlan(attrs uint32) (createFlags, basicAttrs uint32,
 	}
 	return createFlags, basicAttrs,
 		attrs&winAttrSparse != 0, nil
+}
+
+// posixACLGrants reports whether a present POSIX access
+// ACL grants perm (4 read, 2 write, 1 execute) to anyone
+// beyond the owner: a named user or group, the owning
+// group, or others. Named and group entries are bounded
+// by the mask entry when one is present; the other entry
+// is not. A malformed ACL fails closed.
+func posixACLGrants(buf []byte, perm uint16) bool {
+	if len(buf) < 4 || (len(buf)-4)%8 != 0 ||
+		binary.LittleEndian.Uint32(buf[0:4]) != 2 {
+		return true
+	}
+	type entry struct{ tag, perm uint16 }
+	var entries []entry
+	mask := uint16(0o7)
+	hasMask := false
+	for off := 4; off+8 <= len(buf); off += 8 {
+		tag := binary.LittleEndian.Uint16(buf[off:])
+		p := binary.LittleEndian.Uint16(buf[off+2:])
+		entries = append(entries, entry{tag, p})
+		if tag == 0x10 { // ACL_MASK
+			mask, hasMask = p, true
+		}
+	}
+	for _, e := range entries {
+		switch e.tag {
+		case 0x02, 0x04, 0x08, 0x20:
+			// Named user, owning group, named
+			// group, other.
+			p := e.perm
+			if hasMask && e.tag != 0x20 {
+				p &= mask
+			}
+			if p&perm != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validUTF16Units reports whether units form a well-formed
+// UTF-16 string with no embedded NUL: every high surrogate
+// is followed by its low surrogate, and no low surrogate
+// stands alone.
+func validUTF16Units(units []uint16) bool {
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		if u == 0 {
+			return false
+		}
+		if u >= 0xD800 && u <= 0xDBFF {
+			if i+1 >= len(units) ||
+				units[i+1] < 0xDC00 ||
+				units[i+1] > 0xDFFF {
+				return false
+			}
+			i++
+			continue
+		}
+		if u >= 0xDC00 && u <= 0xDFFF {
+			return false
+		}
+	}
+	return true
 }

@@ -32,7 +32,11 @@ so the operator can tell it apart from a blocked port.
 
 Run the client once and it writes a dummy `config.json` next to itself,
 created restricted to your account (with a popup when a display is
-present) — fill in your server details.
+present) — fill in your server details. If the directory is
+replaceable beyond its owner (group/other-writable without sticky
+protection, or the Windows equivalent), the dummy is refused rather
+than left swappable: create the config manually in a private
+directory instead.
 
 > **Warning:** Specter has real forward secrecy (X25519 + HKDF per
 > connection) and authenticated frames, but it is NOT independently audited.
@@ -386,7 +390,25 @@ retransmission allowed below that reserve per arming since a
 maximum-size retransmission cannot leave it affordable under
 the bucket cap. Small WIN and retransmission supply
 alternating at their low gates therefore cannot pin the
-bucket below the flush gate until the retry deadline. Only a
+bucket below the flush gate until the retry deadline. Age
+protection bounds the remaining cycles: between the
+standalone lanes, once STATUS has served against a waiting
+ACK (or ACK against a waiting STATUS), the supplier gets no
+second turn — its floor rises to the waiting lane's full
+cross-floored need until that lane sends — so STATUS supply
+cannot keep skimming at its lower cross need while flush
+debt pins the ACK need above it. A gated retransmission
+likewise ages: after 16 competing lane serves against its
+episode (WIN, ACK, STATUS, other retransmissions, flush
+admissions, essential first sends — all refill-bounded, so
+supply attempts alone cannot inflate the count) it takes
+one protected turn with its aggregate gate lowered to its
+wire length plus the smallest packet, sequence-order and
+share gates waived, but both buckets still charged in
+full, the share bucket going into debt repaid from refill,
+so a maximum-size packet cannot be passed forever by
+small lanes fitting their lower gates while sustained
+rates stay refill-bound. Only a
 WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
 retransmission turn; a PING/PONG or data send, and a packet
@@ -626,8 +648,9 @@ credential) instead. An auto-discovered file must pass
 more: the resolved file must be regular, owned by root or the
 server user, not group/world-writable by mode or ACL, and mode
 0600 (no group/world access by mode or ACL) when it contains a
-PSK; every ancestor directory of the link and its target must
-be owned by root or the server user and must not let others
+PSK; every ancestor directory of the link and its target —
+including the parents of every symlink traversed to reach
+it — must be owned by root or the server user and must not let others
 replace entries in it (a sticky directory owned by root or the
 server user, which still protects another owner's file from
 replacement, does not count; an execute-only ancestor with no
@@ -705,7 +728,9 @@ go build -o specter-server ./server
 
 Those eleven keys are the whole config file schema; any other key
 is fatal. In JSON, `mux` and `block_private` take a boolean (or
-`"on"`/`"off"`), `stats_sec` an integer, `udp_mbps` and
+exactly `"on"`/`"off"`, case-insensitive; padded or quoted
+spellings such as `" on "` or `"true"` are fatal when effective,
+never migrated into a clean boolean), `stats_sec` an integer, `udp_mbps` and
 `udp_global_mbps` numbers, and the rest strings. For example, a
 `specter-server.json` beside the binary with just
 `{"psk_file": "psk.txt", "listen": ":43117"}` is a complete
@@ -820,6 +845,13 @@ untrusted local users, the ladder timing is a local side channel).
 python3 client/client.py [path/to/config.json]
 ```
 
+The Python client takes at most one config path (`--` separates
+it from options; `--version`/`--help` act only as the sole
+argument). Its values are validated strictly: the PSK must be
+exactly 64 hex characters, `server` and SOCKS credentials reject
+whitespace and control characters, and `port`/`udp_mbps` accept
+plain decimal only (no underscores, `nan`, or `inf`).
+
 ### Client configuration
 
 Config parsing is strict in both clients: malformed JSON, a
@@ -831,19 +863,27 @@ key. The config read is bounded at 1 MiB in both clients. A
 config path that is not a regular file is refused rather than
 opened, and a dangling symlink is a present but unreadable
 config, never a missing one replaced with a dummy. A file that
-fails to parse or validate is left byte-identical. A config
-file containing a PSK that is accessible or replaceable beyond
-its owner draws a warning even when the environment overrides
-the PSK (`SPECTER_STRICT_CONFIG=1` makes it fatal; the variable
-accepts only `0` or `1`). The check runs on every platform and
-covers more than readability: on Unix, group/other access
-bits, an owner other than you or root, and a parent directory
-others can replace entries in; on Windows, the owner and the
+fails to parse or validate is left byte-identical. A present
+config file used with a PSK from the file or the environment
+that is accessible or replaceable beyond its owner draws a
+warning — an environment-only PSK does not exempt a
+world-writable config (`SPECTER_STRICT_CONFIG=1` makes it
+fatal; the variable accepts only `0` or `1`). The check runs
+on every platform and covers more than readability: on Unix,
+group/other access bits and POSIX ACL grants (Linux; a
+filesystem whose ACLs mode bits cannot bound, such as
+NFS/CIFS, fails closed), an owner other than you or root,
+and every traversed directory — the parent, ancestors, the
+parents of every symlink traversed, and link-target
+ancestors — that is group/other-writable, a sticky writable
+directory passing only when both its owner and the child
+entry's owner are trusted; on Windows, the owner and the
 DACL — read, write, delete, `WRITE_DAC` and `WRITE_OWNER`
 grants to anyone but you or a privileged principal (Everyone,
 Users, Authenticated Users, a specific other user, or no DACL
-at all), plus the parent directory and ancestors someone else
-can replace entries under. The verdict is established from the
+at all), plus every traversed directory and link, including
+link parents a hop left behind and delete/re-ACL grants on
+the links themselves. The verdict is established from the
 same handle the config was read from, with the parent
 directories held during the walk, so a swapped path cannot
 substitute a different file for the check, and a check that
@@ -916,7 +956,11 @@ symlink at any depth — not only the final component — is
 expanded from its reparse data and rechecked before the next
 component is opened, so an intermediate junction resolving to
 a UNC named-pipe share is refused without ever connecting to
-it. Device-namespace paths, UNC named-pipe shares
+it. A component ending in a dot or space is never silently
+mapped to its stripped sibling: the Go client refuses such
+components in every path form, long-path included, and the
+Python client opens long-path/NT forms literally, so
+`\\?\C:\dir.\config.json` is that directory, not `C:\dir`. Device-namespace paths, UNC named-pipe shares
 (`\\host\pipe\…` and `\\host\IPC$\…` for every host, including
 `localhost`, in plain and long-path form, and reached by
 escaping above a share root), reserved device names (`CON`,

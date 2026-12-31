@@ -550,9 +550,10 @@ class ConfigMigrationTest(unittest.TestCase):
         seen = {}
         real_replace = os.replace
 
-        def replace(src, dst):
-            seen["temp_mode"] = stat.S_IMODE(os.stat(src).st_mode)
-            return real_replace(src, dst)
+        def replace(src, dst, **kw):
+            seen["temp_mode"] = stat.S_IMODE(os.stat(
+                src, dir_fd=kw.get("src_dir_fd")).st_mode)
+            return real_replace(src, dst, **kw)
 
         with mock.patch.object(client.os, "replace", replace):
             self.assertTrue(client._migrate_config(path, dict(old)))
@@ -933,6 +934,345 @@ class ConfigMigrationTest(unittest.TestCase):
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), b"{}\n")
 
+    def test_long_path_literal_identity(self):
+        # A long-path component with a trailing dot or
+        # space is a distinct entry; the candidate opened
+        # must carry the long prefix and the literal name,
+        # never the normalized sibling. An ordinary path
+        # normalizes the way Win32 does.
+        def walk(path):
+            opened = []
+
+            def open_component(parent, prefix, comp, final):
+                candidate = prefix + comp
+                opened.append(candidate)
+                return {"handle": candidate, "reparse": False,
+                        "directory": not final}
+
+            ops = {"open_root": lambda root: "root:" + root,
+                   "open_component": open_component,
+                   "close": lambda handle: None}
+            res = client._traverse_windows_path(
+                path, "C:\\", True, ops)
+            return opened, res
+
+        opened, res = walk(r"\\?\C:\dir.\config.json.")
+        self.assertEqual(opened, [r"\\?\C:\dir.",
+                                  r"\\?\C:\dir.\config.json."])
+        self.assertEqual(res["resolved"],
+                         r"\\?\C:\dir.\config.json.")
+        opened, res = walk(r"\\?\UNC\server\share\dir \config.json")
+        self.assertEqual(
+            opened[-1],
+            r"\\?\UNC\server\share\dir \config.json")
+        opened, res = walk(r"C:\dir.\config.json.")
+        self.assertEqual(opened, [r"C:\dir", r"C:\dir\config.json"])
+        # A lowercase drive letter is the same volume.
+        opened, res = walk(r"c:\dir\config.json")
+        self.assertEqual(opened[-1], r"C:\dir\config.json")
+        # Root-only paths resolve to the root itself.
+        _opened, res = walk("C:\\")
+        self.assertEqual(res["resolved"], "C:\\")
+        self.assertTrue(res["handle_in_dirs"])
+        _opened, res = walk(r"\\server\share")
+        self.assertEqual(res["resolved"], r"\\server\share")
+        # Surrogates and volume-GUID forms are refused in
+        # any case, never truncated or reinterpreted.
+        for path in ("C:\\dir\\config\ud800.json",
+                     r"\\?\Volume{12345678-1234-1234-1234-"
+                     r"123456789abc}\config.json",
+                     r"\\?\volume{12345678-1234-1234-1234-"
+                     r"123456789abc}\config.json"):
+            with self.assertRaises(OSError, msg=path):
+                client._parse_windows_path(path)
+
+    def test_traversal_retains_link_parents(self):
+        # Every directory and link the walk passes through
+        # stays in the result with its access kind, so the
+        # strict verdict covers the link's parent and the
+        # target's parents, not only the final chain.
+        links = {r"C:\broad\link": r"D:\safe\real"}
+
+        def open_component(parent, prefix, comp, final):
+            candidate = prefix + comp
+            if candidate in links:
+                return {"handle": candidate, "reparse": True,
+                        "directory": True,
+                        "target": links[candidate]}
+            return {"handle": candidate, "reparse": False,
+                    "directory": not final}
+
+        ops = {"open_root": lambda root: "root:" + root,
+               "open_component": open_component,
+               "close": lambda handle: None}
+        res = client._traverse_windows_path(
+            r"C:\broad\link\config.json", "C:\\", True, ops)
+        self.assertEqual(res["resolved"],
+                         r"D:\safe\real\config.json")
+        dirs = dict(zip(res["dirs"], res["dir_kinds"]))
+        self.assertEqual(dirs[r"D:\safe\real"],
+                         client._ACE_PARENT)
+        self.assertEqual(dirs[r"D:\safe"],
+                         client._ACE_ANCESTOR)
+        retained = dict(res["retained"])
+        self.assertEqual(retained[r"C:\broad"],
+                         client._ACE_PARENT)
+        self.assertEqual(retained[r"C:\broad\link"],
+                         client._ACE_ANCESTOR)
+        self.assertEqual(retained["root:C:\\"],
+                         client._ACE_ANCESTOR)
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_unix_symlink_ancestor_broad(self):
+        # Real paths: a symlink into a group-writable
+        # ancestor, a group-writable link parent and a
+        # group-writable ancestor are all broad; a sticky
+        # writable ancestor protecting the owner's entries
+        # is not.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+
+            def make_config(directory):
+                os.makedirs(directory)
+                path = os.path.join(directory, "config.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(
+                        {"server": "203.0.113.10",
+                         "psk": "ab" * 32}))
+                os.chmod(path, 0o600)
+                return path
+
+            broad_anc = os.path.join(base, "broad")
+            real = os.path.join(broad_anc, "real")
+            path = make_config(real)
+            os.chmod(real, 0o700)
+            os.chmod(broad_anc, 0o770)
+            self.assertTrue(
+                client._config_broadly_accessible(path))
+            safe = os.path.join(base, "safe")
+            os.makedirs(safe)
+            os.chmod(safe, 0o700)
+            link = os.path.join(safe, "link")
+            os.symlink(real, link)
+            via_link = os.path.join(link, "config.json")
+            self.assertTrue(
+                client._config_broadly_accessible(via_link))
+            with self._clean_env():
+                with mock.patch.dict(
+                        os.environ,
+                        {"SPECTER_STRICT_CONFIG": "1"}):
+                    with self.assertRaises(SystemExit):
+                        client.load_config([via_link])
+
+            safe_real = os.path.join(base, "safe-real")
+            safe_path = make_config(safe_real)
+            os.chmod(safe_real, 0o700)
+            self.assertFalse(
+                client._config_broadly_accessible(safe_path))
+            broad_parent = os.path.join(base, "broad-parent")
+            os.makedirs(broad_parent)
+            os.chmod(broad_parent, 0o770)
+            link2 = os.path.join(broad_parent, "link")
+            os.symlink(safe_real, link2)
+            self.assertTrue(client._config_broadly_accessible(
+                os.path.join(link2, "config.json")))
+
+            sticky = os.path.join(base, "sticky")
+            sticky_real = os.path.join(sticky, "real")
+            sticky_path = make_config(sticky_real)
+            os.chmod(sticky_real, 0o700)
+            os.chmod(sticky, 0o1777)
+            self.assertFalse(
+                client._config_broadly_accessible(sticky_path))
+            link3 = os.path.join(safe, "link3")
+            os.symlink(sticky_real, link3)
+            self.assertFalse(client._config_broadly_accessible(
+                os.path.join(link3, "config.json")))
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_strict_config_env_psk_still_checked(self):
+        # Strict mode validates the config file even when
+        # the PSK comes only from the environment, and
+        # when the environment overrides a file PSK.
+        for body in ({"server": "203.0.113.10"},
+                     {"server": "203.0.113.10",
+                      "psk": "cd" * 32}):
+            path = self._write(json.dumps(body))
+            os.chmod(path, 0o644)
+            with self._clean_env():
+                with mock.patch.dict(os.environ, {
+                        "SPECTER_PSK": "ab" * 32,
+                        "SPECTER_STRICT_CONFIG": "1"}):
+                    with self.assertRaises(SystemExit):
+                        client.load_config([path])
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_dummy_config_broad_parent_refused(self):
+        # A dummy is never left in a replaceable parent:
+        # group/other-writable without the sticky bit, or
+        # reached through a link into one. A sticky parent
+        # protecting the owner's entries is accepted.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            for mode in (0o770, 0o777):
+                directory = os.path.join(
+                    base, "d%o" % mode)
+                os.makedirs(directory)
+                os.chmod(directory, mode)
+                path = os.path.join(directory, "config.json")
+                with self.assertRaises(OSError):
+                    client._create_dummy_config(path, b"{}\n")
+                self.assertFalse(os.path.exists(path))
+            broad = os.path.join(base, "broad")
+            os.makedirs(broad)
+            os.chmod(broad, 0o777)
+            link = os.path.join(base, "link")
+            os.symlink(broad, link)
+            path = os.path.join(link, "config.json")
+            with self.assertRaises(OSError):
+                client._create_dummy_config(path, b"{}\n")
+            self.assertFalse(
+                os.path.exists(os.path.join(broad,
+                                            "config.json")))
+            sticky = os.path.join(base, "sticky")
+            os.makedirs(sticky)
+            os.chmod(sticky, 0o1777)
+            path = os.path.join(sticky, "config.json")
+            wrote, err = client._create_dummy_config(
+                path, b"{}\n")
+            self.assertTrue(wrote)
+            self.assertIsNone(err)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_posix_acl_broad_parse(self):
+        def acl(entries):
+            data = struct.pack("<I", 2)
+            for tag, perm in entries:
+                data += struct.pack("<HHI", tag, perm, 1000)
+            return data
+
+        user_obj, named, group_obj, group, mask, other = \
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+        broad = client._posix_acl_broad
+        self.assertFalse(broad(acl([(user_obj, 6), (mask, 0)]),
+                               False))
+        self.assertTrue(broad(
+            acl([(user_obj, 6), (named, 4), (mask, 4)]), False))
+        # A named grant masked to nothing is not effective.
+        self.assertFalse(broad(
+            acl([(user_obj, 6), (named, 7), (mask, 0)]), False))
+        self.assertTrue(broad(
+            acl([(user_obj, 7), (group, 2), (mask, 7)]), True))
+        self.assertFalse(broad(
+            acl([(user_obj, 7), (group, 5), (mask, 7)]), True))
+        self.assertTrue(broad(
+            acl([(user_obj, 7), (other, 2)]), True))
+        with self.assertRaises(OSError):
+            broad(b"\x02\x00", False)
+        with self.assertRaises(OSError):
+            broad(acl([(0x40, 7)]), False)
+
+    @unittest.skipIf(os.name == "nt", "POSIX ACLs are Unix")
+    def test_posix_acl_live_file_broad(self):
+        # A named-user ACL grant on a real file is broad
+        # even though the owner mode is owner-only.
+        if not hasattr(os, "setxattr"):
+            self.skipTest("no setxattr")
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.chmod(path, 0o600)
+            self.assertFalse(
+                client._config_broadly_accessible(path))
+            data = struct.pack("<I", 2) + b"".join(
+                struct.pack("<HHI", tag, perm, uid)
+                for tag, perm, uid in (
+                    (0x01, 6, 0xFFFFFFFF),
+                    (0x02, 4, 12345),
+                    (0x04, 0, 0xFFFFFFFF),
+                    (0x10, 4, 0xFFFFFFFF),
+                    (0x20, 0, 0xFFFFFFFF)))
+            try:
+                os.setxattr(path, "system.posix_acl_access",
+                            data)
+            except OSError:
+                self.skipTest("POSIX ACLs unsupported here")
+            self.assertTrue(
+                client._config_broadly_accessible(path))
+
+    def test_hostile_config_values_clean_error(self):
+        base = {"server": "203.0.113.10", "psk": "ab" * 32}
+        bad = [
+            {"idle_timeout_sec": 10 ** 400},
+            {"udp_mbps": 10 ** 400},
+            {"udp_mbps": "1_0"}, {"udp_mbps": "nan"},
+            {"udp_mbps": "inf"}, {"port": "1_0"},
+            {"port": "43117x"},
+            {"socks_user": "alice\ud800",
+             "socks_pass": "secret"},
+            {"socks_pass": "secret\ud800",
+             "socks_user": "alice"},
+            {"server": "host name"},
+            {"server": "host\ud800"},
+            {"server": "x" * 300},
+            {"psk": "ab " * 21 + "a"},
+            {"socks_listen": "[::1]extra:1080"},
+            {"socks_listen": "127.0.0.1:1_0"},
+            {"socks_listen": "127.0.0.1: 1080x"},
+        ]
+        for extra in bad:
+            with self.subTest(extra=extra):
+                body = dict(base)
+                body.update(extra)
+                content = json.dumps(body)
+                path = self._write(content)
+                with self._clean_env():
+                    with self.assertRaises(SystemExit):
+                        client.load_config([path])
+                with open(path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), content)
+        path = self._write(json.dumps(base))
+        for env in ({"SPECTER_PORT": "1_0"},
+                    {"SPECTER_UDP_MBPS": "nan"},
+                    {"SPECTER_PSK": "ab " * 21 + "a"},
+                    {"SPECTER_SERVER": "host name"}):
+            with self.subTest(env=env):
+                with self._clean_env():
+                    with mock.patch.dict(os.environ, env):
+                        with self.assertRaises(SystemExit):
+                            client.load_config([path])
+
+    def test_argv_handling(self):
+        for argv in ([""], ["a.json", "b.json"], ["--bogus"],
+                     ["a\x00b.json"], [123]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit):
+                    client.load_config(argv)
+        # After "--" a dash-led name is a path, and a
+        # version flag beside a path is not a command.
+        with self.assertRaises(SystemExit):
+            client.load_config(["--", "-missing.json"])
+        self.assertEqual(client.main(["--version"]), 0)
+        with self.assertRaises(SystemExit):
+            client.main(["-missing.json", "--version"])
+
+    def test_migration_boolean_values_preserved(self):
+        # Explicit false booleans are values, not missing
+        # keys to fill or clean up.
+        old = {"server": "203.0.113.10", "psk": "ab" * 32,
+               "early_reply": False,
+               "allow_insecure_bind": False}
+        path = self._write(json.dumps(old))
+        self.assertTrue(client._migrate_config(path, dict(old)))
+        with open(path, encoding="utf-8") as f:
+            fields = json.load(f)
+        self.assertIs(fields["early_reply"], False)
+        self.assertIs(fields["allow_insecure_bind"], False)
+        self.assertFalse(client._migrate_config(path, fields))
+
     def test_migration_output_too_large_refused(self):
         pad = "x" * (client._CONFIG_MAX_BYTES - 200)
         content = json.dumps(
@@ -1014,23 +1354,38 @@ class ConfigMigrationTest(unittest.TestCase):
 
         # A junction to the pipe namespace resolves to a UNC
         # pipe path, which the device check then refuses.
+        # NT-namespace targets keep literal identity in
+        # long form, whatever the prefix case.
         target = client._parse_reparse_target(
             buffer(0xA0000003, r"\??\UNC\localhost\pipe\evil"),
             r"C:\dir\config.json")
-        self.assertEqual(target, r"\\localhost\pipe\evil")
+        self.assertEqual(
+            target, r"\\?\UNC\localhost\pipe\evil")
         with self.assertRaises(OSError):
             client._reject_windows_device_path(target)
+        target = client._parse_reparse_target(
+            buffer(0xA0000003, r"\??\unc\localhost\pipe\evil"),
+            r"C:\dir\config.json")
+        self.assertEqual(
+            target, r"\\?\UNC\localhost\pipe\evil")
         target = client._parse_reparse_target(
             buffer(0xA000000C, r"\??\C:\dir\CONIN$"),
             r"C:\dir\config.json")
+        self.assertEqual(target, r"\\?\C:\dir\CONIN$")
         with self.assertRaises(OSError):
             client._reject_windows_device_path(target)
+        # A trailing dot in an NT target is part of the
+        # name, not normalization to strip.
+        target = client._parse_reparse_target(
+            buffer(0xA0000003, r"\??\C:\dir.\config.json"),
+            r"C:\link")
+        self.assertEqual(target, r"\\?\C:\dir.\config.json")
+        # Relative and rooted targets are returned as
+        # written for the traversal to splice.
         target = client._parse_reparse_target(
             buffer(0xA000000C, r"real\config.json"),
             r"C:\dir\config.json")
-        self.assertEqual(
-            target.replace("/", "\\"),
-            r"C:\dir\real\config.json")
+        self.assertEqual(target, r"real\config.json")
         with self.assertRaises(OSError):
             client._parse_reparse_target(
                 buffer(0xA0000019, r"C:\dir\config.json"),

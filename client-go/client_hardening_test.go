@@ -237,6 +237,11 @@ func TestRealPathIntermediateSymlinkAndParent(t *testing.T) {
 		t.Skip("Unix path semantics")
 	}
 	dir := t.TempDir()
+	// Isolate the link parent: a group-writable ancestor
+	// is broadly accessible in its own right.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	real := filepath.Join(dir, "real")
 	if err := os.Mkdir(real, 0o700); err != nil {
 		t.Fatal(err)
@@ -384,6 +389,13 @@ func TestTicketLockSymlinkAndBroad(t *testing.T) {
 // file is never overwritten.
 func TestCreateDummyConfigRestricted(t *testing.T) {
 	dir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		// A replaceable parent refuses dummy creation;
+		// isolate the file restriction itself.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	path := filepath.Join(dir, "config.json")
 	wrote, err := createDummyConfig(path, []byte("{}\n"))
 	if err != nil || !wrote {
