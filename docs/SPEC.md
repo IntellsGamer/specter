@@ -679,10 +679,18 @@ leaving it pending. Queued control and data frames are bound to the
 stream incarnation that produced them and are revalidated at
 emission: a frame from a previous incarnation of a reused id is
 dropped, never delivered to the new stream. Retained generation
-state is bounded, but a live pending or stream generation is
-never evicted to make room for churn through other ids; a SYN
-that cannot take a generation is answered SYNFAIL rather than
-displacing a live entry. (A packet already
+state is bounded (4096 entries per trunk on the reference
+server), but a generation is never evicted while its incarnation
+is live or pending, while a queued frame carries it, or while a
+parked frame holds it — gathered batches, session essential-retry
+entries, and send-buffer segments all hold their generation — so
+churn through other ids cannot strand a parked RST, SYNFAIL, or
+DATA/FIN tail; a SYN that cannot take a generation is answered
+SYNFAIL rather than displacing a live or parked entry. An unbound
+essential frame that cannot take a generation at that bound
+carries an identity token (at most 4096) that the next incarnation
+under the id supersedes, so it still goes stale on reuse; past
+the token bound it is dropped and the peer fails by timeout. (A packet already
 sealed into the reliable sequence space retransmits as-is; dropping
 it would leave a permanent sequence hole.) A duplicate SYN for a live or
 pending stream id resets that stream id. A second SYNACK for an
@@ -1166,7 +1174,18 @@ Sender rules:
     the estimate, and partial, Karn, or app-limited trickle
     chunks never reset the discount base, clear the aged
     bound, or refresh the idle clock, so the discount keeps
-    deepening while only trickle arrives. The server
+    deepening while only trickle arrives. On the reference
+    client the accumulation counts app-limited and backlogged
+    valid-RTT bytes alike toward the same 4896, so a mixed
+    pattern seeds or lifts on its backlogged completion
+    instead of splitting into a refresh that never proves;
+    pure app trickle still cannot seed or lift. The seed
+    interval slides over the most recent 4896 counted bytes,
+    so bulk after trickle seeds from its own span, and
+    near-proven accumulation is retained across gaps rather
+    than discarded at a size cliff. Karn-ambiguous spans are
+    excluded from the interval entirely: they count no bytes
+    and do not stretch it. The server
     discounts to a probe rate with the propagation baseline cleared
     so startup gain cannot multiply it. srtt/rttvar/minRTT re-seed
     from fresh samples at both ends.
@@ -1186,10 +1205,16 @@ Sender rules:
     On the reference client, droppable urgent control must also
     leave a retransmit reserve above the essential reserve
     (up to one maximum datagram, scaled to the bucket), and
-    the standalone ACK charge against the pacing bucket is
-    likewise capped at a reserve of at least one maximum
-    datagram, so neither a droppable stream nor an ACK stream
-    can skim refill increments ahead of retransmits or data.
+    droppable first transmissions additionally spend from a
+    share bucket refilling at half the pacing rate (burst
+    clamped to [1280 B, 32 KiB]), so packed droppable control
+    cannot skim the pacing share ahead of data. The standalone
+    ACK charge is capped at a floor of the essential reserve
+    plus the retransmit reserve plus one maximum datagram in
+    the exempt bucket, and at a reserve of at least one
+    maximum datagram in the pacing bucket, so an ACK stream
+    cannot pin either bucket below the droppable WIN gate or
+    starve credit return.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
     and inflight exceeds the estimated BDP, `cwnd` and the rate
     estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,

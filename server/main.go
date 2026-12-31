@@ -2775,10 +2775,29 @@ type muxWriter struct {
 	// own frames fail closed. When every retained entry is
 	// live (or parked in the writer control queues), a new
 	// incarnation cannot take a generation and its SYN fails
-	// honestly instead of displacing a live entry.
+	// honestly instead of displacing a live entry. Frames
+	// parked outside the writer queues (gathered batches,
+	// session essential retry, send-buffer segments) hold a
+	// parkedGen reference instead, so churn cannot evict
+	// their generation while they wait either.
 	sidGen      map[uint32]uint64
 	sidGenOrder []sidGenEntry
 	nextGen     uint64
+	// parkedGen counts parked-frame references per sid
+	// generation. Its own mutex, taken inside w.mu by
+	// eviction and alone by the session actor, so reference
+	// updates never need the writer lock.
+	parkedMu  sync.Mutex
+	parkedGen map[sidGenEntry]int
+	// parkedUnbound is the identity token for an unbound
+	// essential frame that could not take a generation
+	// because the table was full: the next incarnation
+	// under the sid tombstones the token, so the frame
+	// stays stale after that incarnation leaves instead of
+	// relying on occupant checks alone. Bounded by the
+	// generation cap; past it the frame is dropped and the
+	// peer fails by timeout.
+	parkedUnbound map[uint32]*muxPending
 	// liveGen is the generation of the live pending or
 	// stream incarnation under each sid, from SYN until the
 	// pending drops or the stream unregisters. A pending
@@ -2874,12 +2893,34 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 				// supersede this frame permanently,
 				// instead of only while it occupies
 				// the sid. If the generation table
-				// is full of live entries the frame
-				// stays unstamped and occupant
-				// checks alone guard it; displacing
-				// a live generation for an unbound
-				// frame is never the trade.
-				gen, _ = w.assignGenLocked(sid)
+				// is full of live entries, an
+				// identity token stands in for the
+				// stamp: the next incarnation
+				// tombstones it, so the frame stays
+				// stale after that incarnation
+				// leaves. Displacing a live
+				// generation for an unbound frame
+				// is never the trade, and past the
+				// token bound the frame is dropped
+				// and the peer fails by timeout.
+				var ok bool
+				gen, ok = w.assignGenLocked(sid)
+				if !ok {
+					if w.parkedUnbound == nil {
+						w.parkedUnbound = map[uint32]*muxPending{}
+					}
+					token := w.parkedUnbound[sid]
+					if token == nil {
+						if len(w.parkedUnbound) >= incarnationTombstoneCap {
+							w.mu.Unlock()
+							statInc("mux_control_unbound_token_cap_drop")
+							return false
+						}
+						token = &muxPending{id: sid}
+						w.parkedUnbound[sid] = token
+					}
+					pending = token
+				}
 			}
 		}
 	}
@@ -2990,14 +3031,85 @@ func (w *muxWriter) noteEssentialRetryLocked(key essentialKey, frame []byte, str
 	w.essentialRetry[key] = writerEssentialRetry{frame: frame, stream: stream, pending: pending, gen: gen}
 }
 
+// noteParkedGen and releaseParkedGen hold a generation
+// entry against eviction while a stamped frame waits
+// outside the writer queues: gathered in a batch, shed to
+// the session essential retry, or segmented in the send
+// buffer. Every note is paired with exactly one release
+// when the frame is emitted, dropped, or handed to a
+// holder that notes its own reference first.
+func (w *muxWriter) noteParkedGen(sid uint32, gen uint64) {
+	if w == nil || gen == 0 {
+		return
+	}
+	w.parkedMu.Lock()
+	if w.parkedGen == nil {
+		w.parkedGen = map[sidGenEntry]int{}
+	}
+	w.parkedGen[sidGenEntry{sid: sid, gen: gen}]++
+	w.parkedMu.Unlock()
+}
+
+func (w *muxWriter) releaseParkedGen(sid uint32, gen uint64) {
+	if w == nil || gen == 0 {
+		return
+	}
+	w.parkedMu.Lock()
+	key := sidGenEntry{sid: sid, gen: gen}
+	if w.parkedGen[key] <= 1 {
+		delete(w.parkedGen, key)
+	} else {
+		w.parkedGen[key]--
+	}
+	w.parkedMu.Unlock()
+}
+
+// protectFrames notes one parked reference per gathered
+// frame; releaseFrames drops them. A chunk built from
+// protected frames carries the references (muxCtrlChunk
+// parked) and its holder releases them with
+// releaseChunkParked once the frames are emitted, dropped,
+// or re-parked under a new holder.
+func (w *muxWriter) protectFrames(frames []outItem) {
+	for _, f := range frames {
+		if len(f.frame) >= 8 {
+			w.noteParkedGen(binary.BigEndian.Uint32(f.frame[0:4]), f.gen)
+		}
+	}
+}
+
+func (w *muxWriter) releaseFrames(frames []outItem) {
+	for _, f := range frames {
+		if len(f.frame) >= 8 {
+			w.releaseParkedGen(binary.BigEndian.Uint32(f.frame[0:4]), f.gen)
+		}
+	}
+}
+
+func (w *muxWriter) releaseChunkParked(chunk muxCtrlChunk) {
+	if !chunk.parked {
+		return
+	}
+	frames, rest, ok := splitMuxFrames(chunk.data)
+	if !ok || len(rest) > 0 {
+		return
+	}
+	for i, f := range frames {
+		if i < len(chunk.ids) && len(f) >= 8 {
+			w.releaseParkedGen(binary.BigEndian.Uint32(f[0:4]), chunk.ids[i].gen)
+		}
+	}
+}
+
 // assignGenLocked gives sid a fresh incarnation generation,
 // evicting the oldest retained sid entries to stay within
 // the cap. An entry is never evicted while its incarnation
 // is live (pending or stream, registered queue or not) or
 // while a frame stamped with it is parked in the writer
-// control queues: a missing entry fails closed, so evicting
-// either would drop the incarnation's own SYNACK, RST,
-// SYNFAIL, or WIN as stale. Replacing the entry of a sid
+// control queues or holds a parkedGen reference: a missing
+// entry fails closed, so evicting either would drop the
+// incarnation's own SYNACK, RST, SYNFAIL, WIN, or FIN tail
+// as stale. Replacing the entry of a sid
 // already retained needs no room and always succeeds. A new
 // sid with no evictable entry fails, and the caller fails
 // the incarnation honestly rather than displacing a live
@@ -3033,10 +3145,17 @@ func (w *muxWriter) assignGenLocked(sid uint32) (uint64, bool) {
 // evictGenLocked frees retained generation entries, oldest
 // first, until the table is below the cap, skipping live
 // incarnations and generations with frames parked in the
-// writer control queues. It reports whether any entry was
-// freed. Caller holds w.mu.
+// writer control queues or holding a parkedGen reference.
+// It reports whether any entry was freed. Caller holds w.mu.
 func (w *muxWriter) evictGenLocked() bool {
 	parked := map[sidGenEntry]bool{}
+	w.parkedMu.Lock()
+	for e, n := range w.parkedGen {
+		if n > 0 {
+			parked[e] = true
+		}
+	}
+	w.parkedMu.Unlock()
 	for _, cf := range w.control {
 		if cf.gen != 0 && len(cf.frame) >= 8 {
 			parked[sidGenEntry{
@@ -3127,9 +3246,21 @@ func (w *muxWriter) tombstoneLocked(id essentialIdentity) {
 	}
 }
 
+// supersedeUnboundLocked tombstones the identity token of
+// an unbound essential frame parked under sid, so the frame
+// is stale permanently once an incarnation takes the sid.
+// Caller holds w.mu.
+func (w *muxWriter) supersedeUnboundLocked(sid uint32) {
+	if token := w.parkedUnbound[sid]; token != nil {
+		w.tombstoneLocked(essentialIdentity{pending: token})
+		delete(w.parkedUnbound, sid)
+	}
+}
+
 // tombstonePreviousLocked supersedes the previous incarnation
 // identities remembered for sid. Caller holds w.mu.
 func (w *muxWriter) tombstonePreviousLocked(sid uint32) {
+	w.supersedeUnboundLocked(sid)
 	if q := w.lastQueue[sid]; q != nil {
 		w.tombstoneLocked(essentialIdentity{queue: q})
 	}
@@ -3183,6 +3314,7 @@ func (w *muxWriter) notePublished(sid uint32, s *muxStream, p *muxPending) {
 		return
 	}
 	w.mu.Lock()
+	w.supersedeUnboundLocked(sid)
 	if w.lastStream == nil {
 		w.lastStream = map[uint32]*muxStream{}
 	}
@@ -3426,6 +3558,7 @@ func (w *muxWriter) register(sid uint32, q *outQueue) bool {
 			}
 			q.gen = gen
 		}
+		w.supersedeUnboundLocked(sid)
 		if prev := w.lastQueue[sid]; prev != nil && prev != q {
 			w.tombstoneLocked(essentialIdentity{queue: prev})
 		}
@@ -3529,6 +3662,10 @@ func (w *muxWriter) close() {
 	w.essentialRetry = nil
 	w.essentialRetryOrder = nil
 	w.liveGen = nil
+	w.parkedUnbound = nil
+	w.parkedMu.Lock()
+	w.parkedGen = nil
+	w.parkedMu.Unlock()
 	w.mu.Unlock()
 	w.signal()
 }
@@ -4307,9 +4444,12 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 // revalidateFrames drops control frames whose incarnation was
 // replaced between gather and write, under the same locks sid
 // reuse inserts under. The UDP actor revalidates its chunks
-// the same way at emit time.
+// the same way at emit time. The caller holds one parked
+// reference per frame; dropped frames release theirs here,
+// kept frames keep theirs for the next holder.
 func (w *muxWriter) revalidateFrames(frames []outItem) []outItem {
 	var kept []outItem
+	var dropped []outItem
 	var fail []*muxStream
 	w.trunk.mu.Lock()
 	w.mu.Lock()
@@ -4322,12 +4462,14 @@ func (w *muxWriter) revalidateFrames(frames []outItem) []outItem {
 			if kill != nil {
 				fail = append(fail, kill)
 			}
+			dropped = append(dropped, f)
 			continue
 		}
 		kept = append(kept, f)
 	}
 	w.mu.Unlock()
 	w.trunk.mu.Unlock()
+	w.releaseFrames(dropped)
 	for _, stream := range fail {
 		w.trunk.killStream(stream, true)
 	}
@@ -4339,7 +4481,9 @@ func (w *muxWriter) revalidateFrames(frames []outItem) []outItem {
 // surviving frames' identities in order. A pending data batch
 // can sit behind the actor feed gate while its sid is reused;
 // without the identities carried in the chunk, the stale
-// DATA/FIN would be emitted into the new stream.
+// DATA/FIN would be emitted into the new stream. A parked
+// chunk's dropped frames release their parked references;
+// survivors keep theirs.
 func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 	frames, rest, ok := splitMuxFrames(chunk.data)
 	if !ok || len(rest) > 0 {
@@ -4380,12 +4524,15 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 	var kept []byte
 	var keptIDs []essentialIdentity
 	for i, f := range frames {
-		if staleAt[i] {
-			continue
-		}
 		var id essentialIdentity
 		if i < len(chunk.ids) {
 			id = chunk.ids[i]
+		}
+		if staleAt[i] {
+			if chunk.parked && len(f) >= 8 {
+				w.releaseParkedGen(binary.BigEndian.Uint32(f[0:4]), id.gen)
+			}
+			continue
 		}
 		var lb [2]byte
 		binary.BigEndian.PutUint16(lb[:], uint16(len(f)))
@@ -4393,7 +4540,7 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 		kept = append(kept, f...)
 		keptIDs = append(keptIDs, id)
 	}
-	return muxCtrlChunk{data: kept, ids: keptIDs}
+	return muxCtrlChunk{data: kept, ids: keptIDs, parked: chunk.parked}
 }
 
 func (w *muxWriter) run() {
@@ -4493,6 +4640,12 @@ func (w *muxWriter) run() {
 				return
 			}
 		}
+		// Gathered frames leave the writer queues that
+		// guarded their generations from eviction; hold a
+		// parked reference per frame until the batch is
+		// written, handed to the actor as a parked chunk,
+		// or dropped as stale.
+		w.protectFrames(frames)
 		if w.trunk.udpOut != nil {
 			frames = w.revalidateFrames(frames)
 			if len(frames) == 0 {
@@ -4530,7 +4683,7 @@ func (w *muxWriter) run() {
 			}
 			if len(ctrlChunk) > 0 {
 				select {
-				case w.trunk.udpCtrlOut <- muxCtrlChunk{data: ctrlChunk, ids: ctrlIDs}:
+				case w.trunk.udpCtrlOut <- muxCtrlChunk{data: ctrlChunk, ids: ctrlIDs, parked: true}:
 				case <-w.trunk.dead:
 					return
 				}
@@ -4539,8 +4692,11 @@ func (w *muxWriter) run() {
 				}
 			}
 			if len(dataChunk) > 0 && pendingData == nil {
-				pendingData = &muxCtrlChunk{data: dataChunk, ids: dataIDs}
+				pendingData = &muxCtrlChunk{data: dataChunk, ids: dataIDs, parked: true}
 				pendingOnSent = dataOnSent
+			} else if len(dataChunk) > 0 {
+				w.releaseChunkParked(muxCtrlChunk{
+					data: dataChunk, ids: dataIDs, parked: true})
 			}
 			if pendingData != nil {
 				select {
@@ -4568,14 +4724,17 @@ func (w *muxWriter) run() {
 			*buf = w.rec.appendRecord(*buf, recData, f.frame)
 		}
 		if w.rec.exhausted {
+			w.releaseFrames(frames)
 			w.trunk.kill()
 			return
 		}
 		w.trunk.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		if _, err := w.trunk.conn.Write(*buf); err != nil {
+			w.releaseFrames(frames)
 			w.trunk.kill()
 			return
 		}
+		w.releaseFrames(frames)
 		w.trunk.bufTuner.observe(w.trunk.conn, len(*buf), true)
 		for _, f := range frames {
 			if f.onSent != nil {
@@ -5973,7 +6132,9 @@ func (t *muxTrunk) fairShareWindows() (win, out int64) {
 // tried once before shrinking.
 func (t *muxTrunk) admitTopUp(p *muxPending) (win, out int64) {
 	wantWin, wantOut := t.fairShareWindows()
+	t.mu.Lock()
 	baseWin, baseOut := p.winReserved, p.outReserved
+	t.mu.Unlock()
 	if p.reservation != nil {
 		var released bool
 		baseWin, baseOut, released = p.reservation.amounts()
@@ -8652,16 +8813,30 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 	s.lastRTTAt = now
 }
 
+// releaseSendSegment drops a segment's parked reference, if
+// it holds one.
+func (s *udpSession) releaseSendSegment(seg sendSegment) {
+	if seg.parked && s.mux != nil {
+		s.mux.writer.releaseParkedGen(seg.sid, seg.id.gen)
+	}
+}
+
 // appendMuxChunk queues one writer data/control batch into the
 // send buffer with per-frame incarnation identity. Frames whose
 // incarnation was already replaced are dropped here; survivors
 // are rechecked at packetization, since the buffer can wait
 // behind pacing and window limits while a sid is reused.
+// Each segment holds a parked reference for its generation,
+// so sid churn behind a withheld ACK cannot evict the
+// generation and fail the parked DATA/FIN tail closed.
 func (s *udpSession) appendMuxChunk(chunk muxCtrlChunk) {
 	if s.sendSegBytes != len(s.sendBuf) {
 		// Bytes entered the buffer without segment tracking;
 		// cover them as one committed segment so frame
 		// offsets stay aligned with the buffer.
+		for _, seg := range s.sendSegs {
+			s.releaseSendSegment(seg)
+		}
 		s.sendSegs = nil
 		s.sendSegBytes = 0
 		if len(s.sendBuf) > 0 {
@@ -8689,7 +8864,15 @@ func (s *udpSession) appendMuxChunk(chunk muxCtrlChunk) {
 		if i < len(ids) {
 			id = ids[i]
 		}
-		s.sendSegs = append(s.sendSegs, sendSegment{n: 2 + len(f), id: id})
+		seg := sendSegment{n: 2 + len(f), id: id}
+		if len(f) >= 8 {
+			seg.sid = binary.BigEndian.Uint32(f[0:4])
+		}
+		if id.gen != 0 && s.mux != nil {
+			s.mux.writer.noteParkedGen(seg.sid, id.gen)
+			seg.parked = true
+		}
+		s.sendSegs = append(s.sendSegs, seg)
 		s.sendSegBytes += 2 + len(f)
 	}
 }
@@ -8703,6 +8886,9 @@ func (s *udpSession) dropStaleSendSegments(limit int) bool {
 		return false
 	}
 	if s.sendSegBytes > len(s.sendBuf) {
+		for _, seg := range s.sendSegs {
+			s.releaseSendSegment(seg)
+		}
 		s.sendSegs = nil
 		s.sendSegBytes = 0
 		return false
@@ -8738,6 +8924,7 @@ func (s *udpSession) dropStaleSendSegments(limit int) bool {
 	}
 	for i := len(stale) - 1; i >= 0; i-- {
 		sp := stale[i]
+		s.releaseSendSegment(s.sendSegs[sp.idx])
 		s.sendBuf = append(s.sendBuf[:sp.off], s.sendBuf[sp.off+sp.n:]...)
 		s.sendSegs = append(s.sendSegs[:sp.idx], s.sendSegs[sp.idx+1:]...)
 		s.sendSegBytes -= sp.n
@@ -8748,16 +8935,20 @@ func (s *udpSession) dropStaleSendSegments(limit int) bool {
 
 // consumeSendSegments advances segment tracking after n send
 // buffer bytes were packetized. A partially consumed frame is
-// committed: its remainder can no longer be spliced out.
+// committed: its remainder can no longer be spliced out, so
+// its parked reference is released either way.
 func (s *udpSession) consumeSendSegments(n int) {
 	for n > 0 && len(s.sendSegs) > 0 {
 		seg := &s.sendSegs[0]
 		if seg.n > n {
 			seg.n -= n
 			seg.committed = true
+			s.releaseSendSegment(*seg)
+			seg.parked = false
 			s.sendSegBytes -= n
 			return
 		}
+		s.releaseSendSegment(*seg)
 		n -= seg.n
 		s.sendSegBytes -= seg.n
 		s.sendSegs = s.sendSegs[1:]
@@ -9167,9 +9358,13 @@ type essentialIdentity struct {
 
 // muxCtrlChunk is one writer batch (control or data lane)
 // plus the incarnation identity of each frame, in frame order.
+// parked means the chunk holds one parkedGen reference per
+// stamped frame, released by its final holder once the
+// frames are emitted, dropped, or re-parked.
 type muxCtrlChunk struct {
-	data []byte
-	ids  []essentialIdentity
+	data   []byte
+	ids    []essentialIdentity
+	parked bool
 }
 
 // sendSegment is one length-prefixed mux frame inside the
@@ -9178,8 +9373,13 @@ type muxCtrlChunk struct {
 // follow, or the peer's frame stream desynchronizes.
 type sendSegment struct {
 	n         int // bytes still in sendBuf, length prefix included
+	sid       uint32
 	id        essentialIdentity
 	committed bool
+	// parked means the segment holds a parkedGen reference
+	// for its frame, released when the segment is consumed,
+	// committed by partial packetization, or spliced out.
+	parked bool
 }
 
 type essentialKey struct {
@@ -9366,6 +9566,10 @@ type essentialRetryEntry struct {
 	pending *muxPending
 	gen     uint64
 	first   time.Time
+	// parked means the entry holds a parkedGen reference
+	// for its generation, released when the entry leaves
+	// the retry map for any reason.
+	parked bool
 }
 
 // Three essential types per stream slot bounds live entries;
@@ -9383,9 +9587,27 @@ const essentialRetryDeadline = 30 * time.Second
 // SYNACK. Identity comes from the writer chunk, never from a
 // sid lookup at shed time: the sid may have been reused
 // between gather and shed, and looking it up would bind the
-// old frame to the new incarnation.
+// old frame to the new incarnation. Each entry holds a
+// parked reference for its generation: the incarnation is
+// usually already ended, so without it sid churn past the
+// generation cap evicts the entry and the retry fails
+// closed as stale, leaving the peer stream with no close.
 func (s *udpSession) noteEssentialRetry(payload []byte) {
 	s.noteEssentialRetryIDs(payload, nil)
+}
+
+// deleteEssentialRetry removes one retry entry and releases
+// its parked reference. Every removal goes through here so
+// the reference count stays paired with the map.
+func (s *udpSession) deleteEssentialRetry(key essentialKey) {
+	e, ok := s.essentialRetry[key]
+	if !ok {
+		return
+	}
+	delete(s.essentialRetry, key)
+	if e.parked && s.mux != nil {
+		s.mux.writer.releaseParkedGen(key.sid, e.gen)
+	}
 }
 
 func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdentity) {
@@ -9428,7 +9650,7 @@ func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdenti
 				for i, k := range s.essentialRetryOrder {
 					if k.typ == typ {
 						evictEntry := s.essentialRetry[k]
-						delete(s.essentialRetry, k)
+						s.deleteEssentialRetry(k)
 						s.essentialRetryOrder = append(
 							s.essentialRetryOrder[:i], s.essentialRetryOrder[i+1:]...)
 						if typ == muxSYNACK && s.mux != nil &&
@@ -9451,10 +9673,15 @@ func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdenti
 				continue
 			}
 		}
-		s.essentialRetry[key] = essentialRetryEntry{
+		entry := essentialRetryEntry{
 			frame: append([]byte{}, f...), queue: q,
 			stream: stream, pending: pending, gen: id.gen, first: now,
 		}
+		if id.gen != 0 && s.mux != nil {
+			s.mux.writer.noteParkedGen(sid, id.gen)
+			entry.parked = true
+		}
+		s.essentialRetry[key] = entry
 		s.essentialRetryOrder = append(s.essentialRetryOrder, key)
 	}
 }
@@ -9485,7 +9712,7 @@ func (s *udpSession) flushEssentialRetry() {
 				stream: e.stream, pending: e.pending, queue: e.queue, gen: e.gen,
 			})
 			if stale {
-				delete(s.essentialRetry, key)
+				s.deleteEssentialRetry(key)
 				statInc("udp_mux_ctrl_essential_stale_drop")
 				if kill != nil {
 					fail = append(fail, kill)
@@ -9555,7 +9782,7 @@ func (s *udpSession) flushEssentialRetry() {
 			s.mux.writer.mu.Unlock()
 			s.mux.mu.Unlock()
 			if stale {
-				delete(s.essentialRetry, key)
+				s.deleteEssentialRetry(key)
 				statInc("udp_mux_ctrl_essential_stale_drop")
 				if kill != nil {
 					s.mux.killStream(kill, true)
@@ -9563,7 +9790,16 @@ func (s *udpSession) flushEssentialRetry() {
 				continue
 			}
 		}
-		delete(s.essentialRetry, key)
+		// The chunk takes its own parked reference before
+		// the entry releases its one, so the generation
+		// stays guarded across the hand-off; a re-shed
+		// notes a fresh entry reference before the chunk
+		// reference is released.
+		parked := e.gen != 0 && s.mux != nil
+		if parked {
+			s.mux.writer.noteParkedGen(key.sid, e.gen)
+		}
+		s.deleteEssentialRetry(key)
 		flushed++
 		flushedBytes += len(e.frame) + 2
 		var lb [2]byte
@@ -9572,7 +9808,7 @@ func (s *udpSession) flushEssentialRetry() {
 		// queueMuxCtrlChunk re-notes the frame if it sheds
 		// again, with this incarnation identity, preserving
 		// the original deadline through the merge below.
-		s.queueMuxCtrlChunk(muxCtrlChunk{data: chunk, ids: []essentialIdentity{{
+		s.queueMuxCtrlChunk(muxCtrlChunk{data: chunk, parked: parked, ids: []essentialIdentity{{
 			stream: e.stream, pending: e.pending, queue: e.queue, gen: e.gen,
 		}}})
 		if re, ok := s.essentialRetry[key]; ok && re.first.After(e.first) {
@@ -9669,6 +9905,13 @@ func (s *udpSession) queueMuxCtrl(chunk []byte) {
 }
 
 func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
+	// A parked chunk's references cover the frames until
+	// they are emitted, dropped, or re-parked in essential
+	// retry, shed-WIN credit, or send-buffer segments,
+	// each of which notes its own reference first.
+	if mc.parked && s.mux != nil {
+		defer s.mux.writer.releaseChunkParked(mc)
+	}
 	chunk := mc.data
 	if s.finSent {
 		// The peer's cumulative ACK stops at the FIN; a control
@@ -9836,7 +10079,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			// Queued essential state supersedes any retry
 			// entry for the same sid+type+incarnation.
 			if len(f.frame) >= 8 {
-				delete(s.essentialRetry, f.id.key(
+				s.deleteEssentialRetry(f.id.key(
 					binary.BigEndian.Uint32([]byte(f.frame[0:4])), f.frame[4]))
 			}
 		}
@@ -10842,6 +11085,9 @@ func (s *udpSession) run() {
 			s.trySend()
 		case chunk := <-muxCh:
 			s.appendMuxChunk(chunk)
+			if chunk.parked && s.mux != nil {
+				s.mux.writer.releaseChunkParked(chunk)
+			}
 			s.trySend()
 		case chunk := <-s.muxCtrlOut:
 			// Control lane is never feed-gated: queueing it

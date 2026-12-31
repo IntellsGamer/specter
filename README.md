@@ -262,10 +262,11 @@ inside it that ACK volume cannot pin below; droppable WIN/PONG
 may only spend above a one-datagram retransmit reserve, so they
 cannot skim the refill and starve retransmissions. Stream-id
 reuse is generation-checked with bounded tombstones, so a stale
-tail stays stale even after the reusing incarnation exits; a live
-pending or stream generation is never evicted to make room for
-churn, and a SYN that cannot take a generation fails with SYNFAIL
-instead. MUXCTRL is
+tail stays stale even after the reusing incarnation exits; a
+generation is never evicted while live, pending, queued, or
+parked (essential-retry entries and send-buffer tails hold
+theirs), so churn cannot strand a parked RST or FIN, and a SYN
+that cannot take a generation fails with SYNFAIL instead. MUXCTRL is
 FS-keys only; before FS proof, control frames ride the byte
 stream within the early-data bounds. One warm
 session carries every stream, so opening a connection costs a SYN
@@ -291,9 +292,11 @@ baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
 slow start on that signal. Loss still halves the window. The first
 rate seed is bounded against ACK compression (at most 2 MiB/s)
 and needs 4896 bytes of proven delivery (valid RTT samples,
-completed by a non-app-limited sample); tiny, Karn-ambiguous, or
-app-trickle chunks accumulate without resetting the estimate or
-the post-idle discount. Post-idle congestion state ages to a
+completed by a non-app-limited sample); tiny or app-trickle
+chunks accumulate toward that minimum without resetting the
+estimate or the post-idle discount, mixed app-limited and
+backlogged delivery seeds on its backlogged completion, and
+Karn-ambiguous spans count neither bytes nor interval time. Post-idle congestion state ages to a
 small probe window with fresh
 RTT baselines in either CC mode, and retransmit/urgent budgets
 scale with the pacing rate down to one datagram per second, so

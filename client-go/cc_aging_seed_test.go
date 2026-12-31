@@ -959,3 +959,277 @@ func TestCCKarnGapChunksDoNotSeed(t *testing.T) {
 			u.bwEst, u.agedBw, u.agedBase, u.agedSince, u.agedAcked)
 	}
 }
+
+// Mixed app-limited and backlogged delivery is one proven
+// stream: the app-limited bytes count toward the seed
+// accumulation, so repeated cycles seed the estimate in delay
+// mode and lift the aged bound in AIMD mode instead of
+// refreshing the idle clock forever at the aged bound.
+func TestCCMixedAppBackloggedSeedsAndLifts(t *testing.T) {
+	now := time.Now()
+	pkt := udpMaxChunk + udpDataPrefix
+	udpCCDelayCached.Store(true)
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	if u.agedBw != float64(ccProbeWindow)/0.1 {
+		t.Fatalf("aged bound %v, want probe cap", u.agedBw)
+	}
+	u.srtt = 50 * time.Millisecond
+	at := now.Add(11 * time.Second)
+	for cycle := 0; cycle < 2 && u.bwEst == 0; cycle++ {
+		u.backlogByt = 0
+		for i := 0; i < 3; i++ {
+			u.ccSampleLocked(50*time.Millisecond, pkt, at)
+			at = at.Add(time.Second)
+		}
+		u.backlogByt = 1 << 20
+		u.ccSampleLocked(50*time.Millisecond, pkt, at)
+		at = at.Add(time.Second)
+	}
+	if u.bwEst < 1000 || u.bwEst > 1500 {
+		t.Fatalf("mixed app/backlogged seed = %v, want near %v",
+			u.bwEst, float64(pkt))
+	}
+	if u.agedEpisode || u.agedBw != 0 {
+		t.Fatalf("aged bound not lifted after mixed seed: aged=%v episode=%v",
+			u.agedBw, u.agedEpisode)
+	}
+
+	udpCCDelayCached.Store(false)
+	defer udpCCDelayCached.Store(true)
+	a := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 100 * time.Millisecond,
+		bwEst: 50000, bwEstAt: now, lastRTTAt: now}
+	a.ageCCLocked(now.Add(11 * time.Second))
+	aged := a.agedBw
+	a.srtt = 4 * time.Millisecond
+	at = now.Add(12 * time.Second)
+	for i := 0; i < 3; i++ {
+		a.ccSampleLocked(4*time.Millisecond, pkt, at)
+		at = at.Add(time.Second)
+	}
+	a.backlogByt = 1 << 20
+	a.ccSampleLocked(4*time.Millisecond, pkt, at)
+	if a.agedBw <= aged || a.agedBw > 2*aged*1.01 {
+		t.Fatalf("mixed app/backlogged did not lift AIMD bound: %v -> %v",
+			aged, a.agedBw)
+	}
+}
+
+// A full minimum window acked after a long gap is proven
+// delivery, not a demand span to discard: repeated full
+// chunks seed at their spacing rate and lift the aged bound,
+// at sub-second spacing and at spacing near the idle window.
+func TestCCFullChunkGapSeeds(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	for _, gap := range []time.Duration{
+		800 * time.Millisecond, 9 * time.Second, 11 * time.Second,
+	} {
+		u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+			ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+			minRTT: 50 * time.Millisecond, minRTTAt: now,
+			bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+		u.ageCCLocked(now.Add(11 * time.Second))
+		u.srtt = 50 * time.Millisecond
+		for i := 0; i < 4 && u.bwEst == 0; i++ {
+			u.ccSampleLocked(50*time.Millisecond, ccMinWindow,
+				now.Add(11*time.Second+time.Duration(i)*gap))
+		}
+		want := float64(ccMinWindow) / gap.Seconds()
+		if u.bwEst < want*0.8 || u.bwEst > want*1.25 {
+			t.Fatalf("full chunk gap %v seed = %v, want near %v",
+				gap, u.bwEst, want)
+		}
+		if u.agedEpisode || u.agedBw != 0 {
+			t.Fatalf("full chunk gap %v aged bound not lifted: aged=%v episode=%v",
+				gap, u.agedBw, u.agedEpisode)
+		}
+	}
+}
+
+// Near-proven accumulation one byte short of a minimum
+// window is retained across gaps and counts when a
+// backlogged chunk completes it, in both modes, instead of
+// being discarded where a full window would have seeded.
+func TestCCNearProvenAccumulationSurvivesGap(t *testing.T) {
+	now := time.Now()
+	pkt := udpMaxChunk + udpDataPrefix
+	udpCCDelayCached.Store(true)
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	u.srtt = 50 * time.Millisecond
+	at := now.Add(11 * time.Second)
+	for cycle := 0; cycle < 2 && u.bwEst == 0; cycle++ {
+		u.backlogByt = 0
+		u.ccSampleLocked(50*time.Millisecond, ccMinWindow-1, at)
+		at = at.Add(800 * time.Millisecond)
+		u.backlogByt = 1 << 20
+		u.ccSampleLocked(50*time.Millisecond, pkt, at)
+		at = at.Add(800 * time.Millisecond)
+	}
+	want := float64(ccMinWindow-1+pkt) / 1.6
+	if u.bwEst < want*0.8 || u.bwEst > want*1.25 {
+		t.Fatalf("near-proven seed = %v, want near %v", u.bwEst, want)
+	}
+	if u.agedEpisode || u.agedBw != 0 {
+		t.Fatalf("aged bound not lifted after near-proven seed: aged=%v episode=%v",
+			u.agedBw, u.agedEpisode)
+	}
+
+	udpCCDelayCached.Store(false)
+	defer udpCCDelayCached.Store(true)
+	a := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 100 * time.Millisecond,
+		bwEst: 50000, bwEstAt: now, lastRTTAt: now}
+	a.ageCCLocked(now.Add(11 * time.Second))
+	aged := a.agedBw
+	a.srtt = 4 * time.Millisecond
+	a.ccSampleLocked(4*time.Millisecond, ccMinWindow-1,
+		now.Add(12*time.Second))
+	a.backlogByt = 1 << 20
+	a.ccSampleLocked(4*time.Millisecond, pkt,
+		now.Add(12*time.Second+800*time.Millisecond))
+	if a.agedBw <= aged || a.agedBw > 2*aged*1.01 {
+		t.Fatalf("near-proven accumulation did not lift AIMD bound: %v -> %v",
+			aged, a.agedBw)
+	}
+}
+
+// A Karn-ambiguous chunk neither counts its bytes toward the
+// seed nor stretches the seed interval: valid accumulation
+// before a long Karn gap seeds from its own span when valid
+// delivery completes it, instead of collapsing to the
+// gap-diluted rate.
+func TestCCKarnGapExcludedFromSeedInterval(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	pkt := udpMaxChunk + udpDataPrefix
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	u.srtt = 50 * time.Millisecond
+	u.backlogByt = 1 << 20
+	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(11*time.Second))
+	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(12*time.Second))
+	u.ccSampleLocked(50*time.Millisecond, 2*pkt, now.Add(13*time.Second))
+	acked := u.agedAcked
+	u.ccSampleLocked(0, pkt, now.Add(22*time.Second+500*time.Millisecond))
+	if u.bwEst != 0 || u.agedAcked != acked {
+		t.Fatalf("Karn chunk counted toward seed: bwEst=%v agedAcked=%v want %v",
+			u.bwEst, u.agedAcked, acked)
+	}
+	u.ccSampleLocked(50*time.Millisecond, pkt,
+		now.Add(22*time.Second+600*time.Millisecond))
+	if u.bwEst < 2100 || u.bwEst > 2800 {
+		t.Fatalf("seed after Karn gap = %v, want near %v",
+			u.bwEst, float64(ccMinWindow)/2)
+	}
+	if u.agedEpisode || u.agedBw != 0 {
+		t.Fatalf("aged bound not lifted after Karn-gap seed: aged=%v episode=%v",
+			u.agedBw, u.agedEpisode)
+	}
+}
+
+// A packed droppable urgent stream is bounded to a share of
+// the pacing rate, so refill increments also accumulate for
+// new data instead of being skimmed by urgent packets ahead
+// of it in priority order.
+func TestDroppablePackedLeavesDataShare(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	u := testUDPSession(t, modeUDPMux)
+	now := time.Now()
+	u.cwnd, u.ssthresh, u.ceiling = 1<<20, 2<<20, 400e6/8
+	u.rwndRemote = 1 << 20
+	u.bwEst = 20480 // pacing rate 25600 with the probe gain
+	u.minRTT, u.minRTTAt, u.srtt = time.Second, now, time.Second
+	u.lastRTTAt = now
+	u.lastPace = now
+	u.tokens = 0
+	u.exemptTokens = ccExemptBurst(u.paceRateLocked(), u.cwnd)
+	u.exemptLast = now
+	u.mu.Lock()
+	for i := 0; i < 20; i++ {
+		u.allocLocked(&udpPkt{seq: uint64(1 + i),
+			data: make([]byte, udpMaxChunk), urgent: true})
+	}
+	data := &udpPkt{seq: 21, data: make([]byte, udpMaxChunk)}
+	u.allocLocked(data)
+	u.nextSeq = 22
+	u.mu.Unlock()
+	go u.sendLoop()
+	defer u.kill(errors.New("test done"))
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		u.mu.Lock()
+		sent := !data.sentAt.IsZero()
+		u.mu.Unlock()
+		if sent {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("new data starved by packed droppable urgent stream")
+}
+
+// An ACK stream must not pin the exempt bucket at the
+// essential reserve where a droppable WIN packet can never
+// afford its gate: the ACK charge floor leaves room for one
+// droppable packet above the reserves, so credit return
+// progresses between ACKs.
+func TestAckStreamLeavesWinRoom(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	u := testUDPSession(t, modeUDPMux)
+	now := time.Now()
+	u.cwnd, u.ssthresh, u.ceiling = 64<<10, 64<<10, 400e6/8
+	u.rwndRemote = 1 << 20
+	u.bwEst = 100 // pacing at the one-packet floor
+	u.minRTT, u.minRTTAt, u.srtt = 900*time.Millisecond, now, 900*time.Millisecond
+	u.lastRTTAt = now
+	u.lastPace = now
+	rate := u.paceRateLocked()
+	reserve := ccEssentialReserve(ccExemptBurst(rate, u.cwnd))
+	u.tokens = paceBurst(rate)
+	u.exemptTokens = reserve
+	u.exemptLast = now
+	u.mu.Lock()
+	win := &udpPkt{seq: 1, data: make([]byte, 417), urgent: true}
+	u.allocLocked(win)
+	u.nextSeq = 2
+	u.mu.Unlock()
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				u.sendAck()
+			}
+		}
+	}()
+	go u.sendLoop()
+	defer u.kill(errors.New("test done"))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		u.mu.Lock()
+		sent := !win.sentAt.IsZero()
+		u.mu.Unlock()
+		if sent {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("droppable WIN starved by ACK stream pinning exempt bucket")
+}
