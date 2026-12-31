@@ -337,16 +337,20 @@ an ACK is deferred and coalesced for the refill time of the
 actual deficit, and STATUS/RST are dropped (the peer
 re-requests STATUS). While an ACK waits, retransmissions,
 essential and droppable control, and the essential retry
-flush leave the ACK gate (2688 bytes, or 4096 while essential
-frames wait) affordable instead of skimming its refill, and
-progress resumes behind the ACK once it sends. Waiting WIN
+flush leave the ACK charge floor (2560 bytes, or 3968 while
+essential frames wait) affordable instead of skimming below
+it, and an ACK attempted on the wire while a gated lane
+waits serves a turn that releases the reserve for one
+bounded bypass, so the lanes alternate instead of the ACK
+supply pinning the flush budget at zero. Waiting WIN
 credit and a deferred STATUS/RST get the same deadline
 protection on the server: until WIN has served a turn, every
 other lane — essential, droppable, and mixed first transmissions
 and retransmissions of any size, ACK charges included — leaves
 the WIN gate affordable (2560 bytes, or 3968 while essential
-frames wait), and a waiting STATUS/RST keeps its gate (2688
-bytes, or 4096 while essential frames wait) affordable against
+frames wait), and a waiting STATUS/RST keeps its charge floor
+(2560 bytes, or 3968 while essential frames wait, with the
+same served-turn release) affordable against
 the same lanes, so small packets cannot skim every refill
 increment below either gate. A served WIN turn is measured
 against the credit waiting when it was served: credit arriving
@@ -362,7 +366,7 @@ retry queue, whose per-tick flush takes at most a third of
 the bucket cap and leaves each waiting lane's gate affordable
 until that lane is served — 3968 bytes for waiting WIN
 credit, 3840 for a waiting retransmission (gated fast and
-persist attempts included), 4096 for a waiting ACK — so the
+persist attempts included), 3968 for a waiting ACK — so the
 lanes alternate instead of the flush skimming every refill
 increment. Only a WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
@@ -387,7 +391,11 @@ pending WIN credit rotates across stream ids so a share smaller
 than the pending set does not always serve the same streams
 first. A packet carrying WIN/PING/PONG,
 mixed with essential frames or not, charges its whole wire
-length to the droppable share, on the client as on the server.
+length to the droppable share, on the client as on the server
+(the reference client splits essential and droppable frames
+into separate packets before packing, so mixed packets are a
+server-side shape; the client gate still charges any mixed
+packet whole).
 On the client, the oldest waiting WIN packet (first transmission
 or due retransmission, droppable-only or mixed) is protected the
 same way: droppable packets send WIN-first within each lane, and

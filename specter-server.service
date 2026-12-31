@@ -27,7 +27,15 @@ ExecStart=/usr/local/bin/specter-server
 # config there (a writable directory lets the service replace
 # the config; do not make the binary directory writable for an
 # auto-discovered config beside it). Without one, startup warns
-# and continues with in-memory defaults. See server/env.example
+# and continues with in-memory defaults. ReadWritePaths alone
+# is not enough under DynamicUser: the transient user cannot
+# traverse a 0700 root directory or read a 0600 root config,
+# and cannot pre-own files. For a JSON config with this unit,
+# either keep it non-PSK and world-readable in a traversable
+# directory (migration then warns and defaults stay in
+# memory), load it as a credential (-config %d/specter.json
+# with a second LoadCredential), or replace DynamicUser with
+# a static User= that owns /etc/specter. See server/env.example
 # for the keys.
 DynamicUser=yes
 LoadCredential=specter-psk:/etc/specter/psk

@@ -197,7 +197,7 @@ func TestEssentialAndStatusLeaveWaitingGates(t *testing.T) {
 		t.Fatal("skimming essential packet was not held for retry")
 	}
 	// A deferred STATUS holds its gate against ACK charges
-	// and retransmissions.
+	// and its charge floor against retransmissions.
 	s2, _, _ := slowExemptSession(t)
 	s2.peer = &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 9}
 	s2.conn = &captureWriter{}
@@ -211,7 +211,7 @@ func TestEssentialAndStatusLeaveWaitingGates(t *testing.T) {
 	if !s2.statusWaiting {
 		t.Fatal("deferred STATUS did not mark itself waiting")
 	}
-	s2.urgentTokens = s2.statusGate() + 64
+	s2.urgentTokens = ackExemptFloor() + 40
 	s2.urgentLast = time.Now()
 	if ok, _ := s2.chargeExemptGate(128); ok {
 		t.Fatal("ACK charge skimmed the waiting STATUS gate")

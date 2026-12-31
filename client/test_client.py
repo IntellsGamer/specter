@@ -514,7 +514,7 @@ class ConfigMigrationTest(unittest.TestCase):
                 with open(path, encoding="utf-8") as f:
                     self.assertEqual(f.read(), content)
 
-    def test_migration_temp_owner_only_and_mode_preserved(self):
+    def test_migration_temp_owner_only_and_mode_capped(self):
         old = {"server": "203.0.113.10", "psk": "ab" * 32}
         path = self._write(json.dumps(old))
         os.chmod(path, 0o640)
@@ -528,9 +528,10 @@ class ConfigMigrationTest(unittest.TestCase):
         with mock.patch.object(client.os, "replace", replace):
             self.assertTrue(client._migrate_config(path, dict(old)))
         # The temp file holding the PSK was owner-only at rename
-        # time; the final file keeps the original mode.
+        # time; the final mode is capped owner-only, set on the
+        # temp fd before rename, never by pathname after it.
         self.assertEqual(seen["temp_mode"], 0o600)
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_migration_concurrent_edit_not_clobbered(self):
         with tempfile.TemporaryDirectory() as d:

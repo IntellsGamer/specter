@@ -35,7 +35,7 @@ func TestParseRetryExactFormat(t *testing.T) {
 		"wrong type":  func(d []byte) []byte { d[16] = udpData; return d },
 		"nonzero seq": func(d []byte) []byte { d[24] = 1; return d },
 		"expired": func(d []byte) []byte {
-			binary.BigEndian.PutUint32(d[25:29], uint32(time.Now().Unix()-1))
+			binary.BigEndian.PutUint32(d[25:29], uint32(time.Now().Unix()-121))
 			return d
 		},
 		"far future": func(d []byte) []byte {

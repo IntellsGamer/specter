@@ -458,7 +458,7 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	if err != nil || !before.Mode().IsRegular() {
 		return false, errors.New("config is not a regular file; not rewriting")
 	}
-	if cur, err := os.ReadFile(target); err != nil ||
+	if cur, err := readRegularFile(target); err != nil ||
 		!bytes.Equal(cur, data) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
@@ -494,7 +494,7 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		!after.ModTime().Equal(before.ModTime()) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
-	if cur, err := os.ReadFile(target); err != nil ||
+	if cur, err := readRegularFile(target); err != nil ||
 		!bytes.Equal(cur, data) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
@@ -525,7 +525,7 @@ func loadConfig() {
 		if !st.Mode().IsRegular() {
 			log.Fatalf("config %s is not a regular file", cfgPath)
 		}
-		data, err = os.ReadFile(cfgPath)
+		data, err = readRegularFile(cfgPath)
 	} else {
 		err = serr
 	}
@@ -8245,6 +8245,12 @@ func (u *udpSession) sendDG(data []byte) error {
 // different plaintexts never share a key+seq, and reuses the total
 // drawn for the first hello.
 func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []byte) []byte {
+	if len(target) > maxHelloTarget {
+		// Over the longest target form the hello total
+		// would leave the accepted range; fail honestly
+		// instead of drawing an over-cap total.
+		return nil
+	}
 	seq := uint64(0)
 	if cookie != nil {
 		seq = 1
@@ -8271,7 +8277,7 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 		need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 +
 			max(maxHelloTarget, len(target))
 		lo := max(udpHelloMin, need)
-		hi := max(udpHelloMax, need)
+		hi := udpHelloMax
 		h.udpHelloTotal = drawInRange(lo, hi)
 	}
 	// The total stays the same with or without the appended
@@ -8327,7 +8333,11 @@ func parseRetry(dg, sid []byte) ([]byte, bool) {
 	}
 	expiry := int64(binary.BigEndian.Uint32(dg[25:29]))
 	now := time.Now().Unix()
-	if expiry < now || expiry > now+120 {
+	// The server is authoritative for expiry; the client
+	// window only rejects implausible values, with skew
+	// tolerance both ways so a fast client clock cannot
+	// make every cookie unacceptable.
+	if expiry < now-120 || expiry > now+120 {
 		return nil, false
 	}
 	return append([]byte(nil), dg[25:61]...), true
@@ -8377,6 +8387,10 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 		rng: randSeed(),
 	}
 	hello := buildHelloDatagram(h, sid, mode, target, nil)
+	if hello == nil {
+		_ = conn.Close()
+		return nil, errors.New("target too long for UDP hello")
+	}
 	deadline := time.Now().Add(statusTimeout)
 	var cookie []byte
 	var cookieSince time.Time

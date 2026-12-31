@@ -128,10 +128,13 @@ func TestAckStatusRstGatedOnAggregateBucket(t *testing.T) {
 	}
 }
 
-// A waiting ACK holds its gate against retransmissions,
-// essential control, droppable control, and the essential
-// retry flush, so small packets in those lanes cannot
-// skim the refill increments it waits for.
+// A waiting ACK holds its charge floor against
+// retransmissions, essential control, droppable control,
+// and the essential retry flush, so small packets in
+// those lanes cannot skim below the floor it waits
+// above. Reserving the full gate instead made a
+// maximum-size packet need more than the bucket cap and
+// the flush budget zero at the gate.
 func TestAckWaitingReserveAlternation(t *testing.T) {
 	// Retransmission: blocked below the ACK gate reserve,
 	// admitted from a full bucket leaving the gate behind.
@@ -159,7 +162,7 @@ func TestAckWaitingReserveAlternation(t *testing.T) {
 	// leaving the gate affordable.
 	s2, _, q2 := slowExemptSession(t)
 	s2.ackWaiting = true
-	s2.urgentTokens = 2700
+	s2.urgentTokens = 2600
 	s2.urgentLast = time.Now()
 	s2.queueMuxCtrlChunk(chunkOf(
 		[][]byte{muxEncode(3, muxRST, 0, nil)},
@@ -173,22 +176,23 @@ func TestAckWaitingReserveAlternation(t *testing.T) {
 	s3.queueMuxCtrlChunk(chunkOf(
 		[][]byte{muxEncode(3, muxRST, 0, nil)},
 		[]essentialIdentity{{queue: q3, gen: q3.gen}}))
-	if len(s3.unacked) != 1 || s3.urgentTokens < s3.ackGate()-1 {
-		t.Fatalf("essential at full bucket: unacked=%d tokens=%v gate=%v",
-			len(s3.unacked), s3.urgentTokens, s3.ackGate())
+	if len(s3.unacked) != 1 || s3.urgentTokens < ackExemptFloor()-1 {
+		t.Fatalf("essential at full bucket: unacked=%d tokens=%v floor=%v",
+			len(s3.unacked), s3.urgentTokens, ackExemptFloor())
 	}
 
-	// Essential retry flush: at most the tokens above the
-	// ACK gate, one smallest packet from a full bucket.
+	// Essential retry flush: the tokens above the waiting
+	// charge floor, two smallest packets from a full
+	// bucket, leaving the floor affordable.
 	s4, _, _ := slowExemptSession(t)
 	queueEssentialRetry(t, s4, 2)
 	s4.ackWaiting = true
 	s4.flushEssentialRetry()
-	if len(s4.unacked) != 1 || len(s4.essentialRetry) != 1 ||
-		s4.urgentTokens < s4.ackGate()-1 {
-		t.Fatalf("flush behind waiting ACK: unacked=%d retry=%d tokens=%v gate=%v",
+	if len(s4.unacked) != 2 || len(s4.essentialRetry) != 0 ||
+		s4.urgentTokens < ackExemptFloorWaiting()-1 {
+		t.Fatalf("flush behind waiting ACK: unacked=%d retry=%d tokens=%v floor=%v",
 			len(s4.unacked), len(s4.essentialRetry),
-			s4.urgentTokens, s4.ackGate())
+			s4.urgentTokens, ackExemptFloorWaiting())
 	}
 
 	// WIN credit is held behind a waiting ACK and

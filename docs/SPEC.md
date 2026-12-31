@@ -1178,7 +1178,7 @@ Sender rules:
   until that lane is served: 3968 bytes for waiting WIN
   credit, 3840 bytes for a waiting retransmission (a gated
   fast, persist, or tail-probe attempt counts, RTO-due or
-  not), and 4096 bytes for a waiting ACK, so those lanes
+  not), and 3968 bytes for a waiting ACK, so those lanes
   progress in turn. Only a WIN packet attempted on the wire
   serves the WIN turn and only a retransmission serves the
   retransmission turn; a PING/PONG or data send, and a
@@ -1243,16 +1243,19 @@ Sender rules:
   deficit, and STATUS/RST are dropped, the peer
   re-requesting STATUS. While an ACK waits,
   retransmissions, essential and droppable control, and
-  the essential retry flush leave the ACK gate affordable
-  (2688 bytes, or 4096 bytes while essential frames wait),
-  and progress resumes behind the ACK once it sends. Waiting
+  the essential retry flush leave the ACK charge floor
+  affordable (2560 bytes, or 3968 bytes while essential
+  frames wait), and an ACK attempted on the wire while a
+  gated lane waits serves a turn releasing the reserve for
+  one bounded bypass, so the lanes alternate. Waiting
   WIN credit and a deferred STATUS/RST have the same deadline
   protection: until WIN has served a turn, every other lane —
   essential, droppable, and mixed first transmissions and
   retransmissions of any size, ACK charges included — leaves
   the WIN gate affordable (2560 bytes, or 3968 bytes while
   essential frames wait), and a waiting STATUS/RST keeps its
-  gate (2688 bytes, or 4096 bytes while essential frames wait)
+  charge floor (2560 bytes, or 3968 bytes while essential
+  frames wait, with the same served-turn release)
   affordable against the same lanes, so small packets cannot
   skim every refill increment below either gate and neither
   credit return nor the STATUS/RST datagram starves behind a
@@ -1488,7 +1491,10 @@ Sender rules:
     so packed or retransmitted droppable control cannot skim
     the pacing share or the full exempt refill ahead of data.
     A mixed essential-plus-droppable packet charges the share
-    its whole wire length at both endpoints, first transmission
+    its whole wire length at both endpoints (the reference
+    client splits essential and droppable frames before
+    packing, so mixed packets are a server-side shape; its
+    gate still charges any mixed packet whole), first transmission
     and retransmission alike: charging only the droppable
     payload share would let the prefix and padding overhead of
     a small WIN frame ride the essential lane at a fraction of

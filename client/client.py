@@ -187,6 +187,19 @@ def _object_no_duplicates(pairs):
     return obj
 
 
+def _open_regular(path):
+    """Open path without blocking on a FIFO or device swapped
+    in after a stat check; the opened file must be regular."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not statmod.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, encoding="utf-8")
+
+
 def _migrate_config(path, cfg):
     """Rewrite the config file once, filling every missing or null
     defaulted key with its built-in default and preserving the
@@ -214,7 +227,7 @@ def _migrate_config(path, cfg):
         if not statmod.S_ISREG(os.stat(target).st_mode):
             raise OSError("config is not a regular file; "
                           "not rewriting")
-        with open(target, encoding="utf-8") as f:
+        with _open_regular(target) as f:
             before = os.fstat(f.fileno())
             if json.load(f, object_pairs_hook=_object_no_duplicates) != cfg:
                 raise OSError("config changed since it was read; "
@@ -237,6 +250,13 @@ def _migrate_config(path, cfg):
             json.dump(merged, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
+            # Final mode on the temp fd before rename, capped
+            # owner-only like the Go client: a pathname chmod
+            # after rename could widen a swapped-in file.
+            try:
+                os.fchmod(f.fileno(), (mode & 0o600) | 0o400)
+            except (AttributeError, OSError):
+                pass
             os.fsync(f.fileno())
         # Re-check identity and the symlink target immediately
         # before the rename, narrowing the window in which a
@@ -252,14 +272,6 @@ def _migrate_config(path, cfg):
                           "not rewriting")
         os.replace(tmp, target)
         tmp = None
-        # Restore the original mode only after the rename, so the
-        # PSK is never in a temp file with a wider mode. Failure
-        # leaves the safer owner-only mode in place.
-        if mode != 0o600:
-            try:
-                os.chmod(target, mode)
-            except OSError:
-                pass
         try:
             dfd = os.open(os.path.dirname(os.path.abspath(target)),
                           os.O_RDONLY)
@@ -361,7 +373,7 @@ def load_config(argv):
         if not regular:
             _fatal("config file %s is not a regular file." % path)
         try:
-            with open(path, encoding="utf-8") as f:
+            with _open_regular(path) as f:
                 # Reject NaN/Infinity literals: they are not
                 # JSON and would migrate back into the file.
                 cfg = json.load(
@@ -2239,7 +2251,7 @@ class UDPSession:
             return
         expiry = struct.unpack(">I", dg[25:29])[0]
         wall = time.time()
-        if not wall < expiry <= wall + 120:
+        if not wall - 120 <= expiry <= wall + 120:
             return
         cookie = dg[29:61]
         if cookie == b"\x00" * 32:

@@ -250,12 +250,33 @@ func envVal(getenv func(string) (string, bool), name string) string {
 	return v
 }
 
+// openRegularFile opens path without ever blocking on a
+// FIFO or device swapped in after a stat check: the open
+// is non-blocking and the opened file itself must be
+// regular.
+func openRegularFile(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return f, fi, nil
+}
+
 // loadPSKs resolves the PSK source. Environment (including a
 // systemd credential) overrides the config file as a whole: when
 // either environment source is set, the file keys are ignored.
 // Within one source, psk and psk_file are mutually exclusive. A
 // relative config psk_file resolves beside the config file.
-func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir string) ([][]byte, error) {
+func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir string, autoConfig bool) ([][]byte, error) {
 	fileRaw, fileSet := getenv("SPECTER_PSK_FILE")
 	envRaw, envSet := getenv("SPECTER_PSK")
 	file := strings.TrimSpace(fileRaw)
@@ -290,6 +311,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		}
 		file = p
 	}
+	configSourcedFile := false
 	if file == "" && env == "" && fc != nil {
 		filePSK, filePath := "", ""
 		if fc.PSK != nil {
@@ -305,6 +327,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			filePath = filepath.Join(configDir, filePath)
 		}
 		file, env = filePath, filePSK
+		configSourcedFile = filePath != ""
 	} else if file != "" && env != "" {
 		return nil, errors.New("SPECTER_PSK_FILE and SPECTER_PSK are both set; set only one")
 	}
@@ -315,18 +338,9 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		} else if !sfi.Mode().IsRegular() {
 			return nil, fmt.Errorf("PSK file %s is not a regular file", file)
 		}
-		f, err := os.Open(file)
+		f, fi, err := openRegularFile(file)
 		if err != nil {
 			return nil, fmt.Errorf("read PSK file: %w", err)
-		}
-		fi, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return nil, fmt.Errorf("read PSK file: %w", err)
-		}
-		if !fi.Mode().IsRegular() {
-			f.Close()
-			return nil, fmt.Errorf("PSK file %s is not a regular file", file)
 		}
 		// Anyone who can write the PSK file can replace the
 		// credential; that is refused, not warned about.
@@ -337,7 +351,23 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			return nil, fmt.Errorf("PSK file %s is group/world writable (mode %o); chmod 600 it", file, fi.Mode().Perm())
 		}
 		if fi.Mode().Perm()&0o077 != 0 || aclGrants(file, 0o4) {
+			if autoConfig && configSourcedFile {
+				f.Close()
+				return nil, fmt.Errorf("PSK file %s named by an auto-discovered config is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", file, fi.Mode().Perm())
+			}
 			log.Printf("warn: PSK file %s is group/world accessible (mode %o)", file, fi.Mode().Perm())
+		}
+		if autoConfig && configSourcedFile {
+			// The auto-discovery trust boundary covers the
+			// PSK file the config names, wherever it points:
+			// owner, symlink components, and ancestors get
+			// the same checks as the config itself, so an
+			// escaped or planted path cannot supply an
+			// attacker's PSK.
+			if _, err := checkAutoConfig(file); err != nil {
+				f.Close()
+				return nil, err
+			}
 		}
 		b, err := io.ReadAll(io.LimitReader(f, 16385))
 		f.Close()
@@ -521,12 +551,44 @@ func identityOf(fi os.FileInfo) (fileIdentity, bool) {
 // file can be writable by another account while its mode looks
 // private. Entries are masked by the mask entry when present.
 func aclGrants(path string, perm uint16) bool {
-	buf := make([]byte, 4096)
-	n, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
-	if err != nil || n < 4 {
+	buf, err := readACLBytes(path)
+	if err != nil {
+		// An unreadable ACL (including one larger than a
+		// fixed buffer, ERANGE) fails closed: treating it
+		// as no grant let a wide ACL hide behind its size.
+		return true
+	}
+	if len(buf) < 4 {
 		return false
 	}
-	return aclGrantsBytes(buf[:n], perm)
+	return aclGrantsBytes(buf, perm)
+}
+
+// readACLBytes returns the access ACL, sized by a first
+// query so a large ACL is read whole. A missing ACL is
+// (nil, nil); any other error is reported.
+func readACLBytes(path string) ([]byte, error) {
+	n, err := syscall.Getxattr(path, "system.posix_acl_access", nil)
+	if err != nil {
+		if errors.Is(err, syscall.ENODATA) ||
+			errors.Is(err, syscall.EOPNOTSUPP) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+	buf := make([]byte, n)
+	m, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
+	if err != nil {
+		if errors.Is(err, syscall.ENODATA) ||
+			errors.Is(err, syscall.EOPNOTSUPP) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return buf[:m], nil
 }
 
 func aclGrantsBytes(buf []byte, perm uint16) bool {
@@ -561,12 +623,13 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 }
 
 func readACL(path string) []byte {
-	buf := make([]byte, 4096)
-	n, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
-	if err != nil || n <= 0 {
-		return nil
+	buf, err := readACLBytes(path)
+	if err != nil {
+		// A sentinel that cannot be applied, so migration
+		// aborts instead of silently dropping the ACL.
+		return []byte{0}
 	}
-	return append([]byte{}, buf[:n]...)
+	return buf
 }
 
 // pathWritableByOthers reports whether group or others can
@@ -783,7 +846,12 @@ func (lc *loadedConfig) unchanged() bool {
 	if id, ok := identityOf(fi); !ok || id.dev != lc.id.dev || id.ino != lc.id.ino {
 		return false
 	}
-	cur, err := os.ReadFile(lc.path)
+	f, _, err := openRegularFile(lc.path)
+	if err != nil {
+		return false
+	}
+	cur, err := io.ReadAll(io.LimitReader(f, 65537))
+	f.Close()
 	return err == nil && bytes.Equal(cur, lc.orig)
 }
 
@@ -870,13 +938,8 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	if !sfi.Mode().IsRegular() {
 		return nil, fmt.Errorf("config file %s is not a regular file", path)
 	}
-	f, err := os.Open(path)
+	f, fi, err := openRegularFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("config file %s: %w", path, err)
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
 		return nil, fmt.Errorf("config file %s: %w", path, err)
 	}
 	if sid, ok := identityOf(sfi); ok {
@@ -1112,6 +1175,26 @@ func parseConfig(configPath string) config {
 // owned by root or the effective user still protects the
 // entries below it from replacement by others.
 func checkAutoConfig(path string) (fileIdentity, error) {
+	// Every symlink component of the lexical path, the
+	// final link included, must be owned by root or the
+	// effective user: in a sticky world-writable directory
+	// an attacker-owned link to a root-owned config passes
+	// target checks while its owner can repoint it at will.
+	if abs, err := filepath.Abs(path); err == nil {
+		euid := os.Geteuid()
+		for p := abs; ; p = filepath.Dir(p) {
+			if lfi, err := os.Lstat(p); err == nil &&
+				lfi.Mode()&os.ModeSymlink != 0 {
+				if lid, ok := identityOf(lfi); ok &&
+					int(lid.uid) != 0 && int(lid.uid) != euid {
+					return fileIdentity{}, fmt.Errorf("auto-discovered config file %s passes through symlink %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, p, lid.uid, euid)
+				}
+			}
+			if parent := filepath.Dir(p); parent == p {
+				break
+			}
+		}
+	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
@@ -1278,7 +1361,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			log.Printf("warn: config file %s: psk/psk_file overridden by the environment PSK source", path)
 		}
 	}
-	psks, err := loadPSKs(getenv, fc, configDir)
+	psks, err := loadPSKs(getenv, fc, configDir, autoConfig)
 	if err != nil {
 		return c, err
 	}
@@ -8842,6 +8925,18 @@ type udpSession struct {
 	// STATUS gate and the deferred datagram starved behind
 	// traffic it was meant to alternate with.
 	statusWaiting bool
+	// ackServedTurn and statusServedTurn mark a standalone
+	// ACK or STATUS/RST that reached the wire. The next
+	// gated lane may then spend below the charge floor
+	// once: reserving the full ACK gate for every later
+	// ACK made the essential flush budget zero at the cap
+	// floor (tokens at the gate, reserve at the gate) and
+	// a maximum-size WIN packet needed more than the cap,
+	// so both starved behind an ACK supply that never
+	// served a turn. One bounded bypass per served
+	// datagram keeps the lanes alternating.
+	ackServedTurn    bool
+	statusServedTurn bool
 	// retxWaiting holds the seqs whose retransmission
 	// attempt was gated, fast retransmit and persist and
 	// tail probes included. A gated fast retransmission is
@@ -9193,6 +9288,58 @@ func (s *udpSession) statusGate() float64 {
 	return s.ackGate()
 }
 
+// ackReserve is the level gated lanes leave affordable for
+// a waiting ACK: the charge floor, not the full gate. The
+// gate plus a maximum-size packet exceeds the bucket cap
+// floor, so reserving the gate made maximum-size WIN and
+// retransmission packets unreachable while an ACK waited,
+// and the essential flush budget zero at the gate. The
+// floor still guarantees the ACK sends after one smallest
+// packet of refill. A served ACK turn releases the reserve
+// for one bounded bypass.
+func (s *udpSession) ackReserve() float64 {
+	if s.ackWaiting && !s.ackServedTurn {
+		return s.ackChargeFloor()
+	}
+	return 0
+}
+
+// statusReserve is ackReserve for a waiting STATUS/RST.
+func (s *udpSession) statusReserve() float64 {
+	if s.statusWaiting && !s.statusServedTurn {
+		return s.ackChargeFloor()
+	}
+	return 0
+}
+
+// markAckServed records a served ACK turn only when a
+// gated lane was waiting behind it: an ACK flood with no
+// competing lane earns no bypass for lanes arriving later.
+func (s *udpSession) markAckServed() {
+	if s.essentialWaiting || s.winWaiting() ||
+		len(s.retxWaiting) > 0 || s.droppableRetxWaiting {
+		s.ackServedTurn = true
+	}
+}
+
+// markStatusServed is markAckServed for STATUS/RST.
+func (s *udpSession) markStatusServed() {
+	if s.essentialWaiting || s.winWaiting() ||
+		len(s.retxWaiting) > 0 || s.droppableRetxWaiting {
+		s.statusServedTurn = true
+	}
+}
+
+// consumeControlTurns spends served ACK/STATUS turns once a
+// gated lane has spent the bucket to the charge floor:
+// the bypass is one packet, not a standing exemption.
+func (s *udpSession) consumeControlTurns() {
+	if s.urgentTokens <= s.ackChargeFloor() {
+		s.ackServedTurn = false
+		s.statusServedTurn = false
+	}
+}
+
 // winWaitingCredit totals the WIN credit currently waiting:
 // held shed credit, pending writer credit, and WIN frames
 // in the writer control queue. It is the snapshot a served
@@ -9395,7 +9542,7 @@ func (s *udpSession) chargeExemptGate(wireLen int) (bool, float64) {
 	// against ACK charges, mirroring the floor STATUS
 	// leaves for a waiting ACK.
 	floor := 0.0
-	if s.statusWaiting {
+	if s.statusWaiting && !s.statusServedTurn {
 		floor = s.statusGate()
 	}
 	return s.chargeExemptGateAbove(wireLen, floor)
@@ -9464,11 +9611,17 @@ func (s *udpSession) sendACK() {
 		// rate on a collapsed estimate.
 		s.pacerTakeUrgent(len(wire))
 		s.ackWaiting = false
+		s.markAckServed()
 		s.ackCount = 0
 		s.ackDeadline = time.Time{}
 	} else {
 		if !attempted {
 			s.refundExemptGate(len(wire))
+		} else {
+			// The charge is kept on a write error, so
+			// the attempt serves the turn like a WIN
+			// packet attempted on the wire.
+			s.markAckServed()
 		}
 		s.ackWaiting = true
 		if s.ackDeadline.IsZero() {
@@ -9486,7 +9639,7 @@ func (s *udpSession) sendStatus(code byte) {
 	// STATUS and the refill admits the retry. While an ACK
 	// waits, STATUS leaves the ACK gate affordable.
 	floor := 0.0
-	if s.ackWaiting {
+	if s.ackWaiting && !s.ackServedTurn {
 		floor = s.ackGate()
 	}
 	if ok, _ := s.chargeExemptGateAbove(len(wire), floor); !ok {
@@ -9497,8 +9650,12 @@ func (s *udpSession) sendStatus(code byte) {
 	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
 		s.pacerTakeUrgent(len(wire))
 		s.statusWaiting = false
+		s.markStatusServed()
 	} else if !attempted {
 		s.refundExemptGate(len(wire))
+		s.statusWaiting = true
+	} else {
+		s.markStatusServed()
 		s.statusWaiting = true
 	}
 }
@@ -9511,7 +9668,7 @@ func (s *udpSession) sendRST(code byte) {
 	// the peer recovers by timeout or a fresh hello. While
 	// an ACK waits, RST leaves the ACK gate affordable.
 	floor := 0.0
-	if s.ackWaiting {
+	if s.ackWaiting && !s.ackServedTurn {
 		floor = s.ackGate()
 	}
 	if ok, _ := s.chargeExemptGateAbove(len(wire), floor); !ok {
@@ -9522,8 +9679,12 @@ func (s *udpSession) sendRST(code byte) {
 	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
 		s.pacerTakeUrgent(len(wire))
 		s.statusWaiting = false
+		s.markStatusServed()
 	} else if !attempted {
 		s.refundExemptGate(len(wire))
+		s.statusWaiting = true
+	} else {
+		s.markStatusServed()
 		s.statusWaiting = true
 	}
 }
@@ -10915,11 +11076,11 @@ func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool)
 		s.winGate() > reserve {
 		reserve = s.winGate()
 	}
-	if s.ackWaiting && s.ackGate() > reserve {
-		reserve = s.ackGate()
+	if r := s.ackReserve(); r > reserve {
+		reserve = r
 	}
-	if s.statusWaiting && s.statusGate() > reserve {
-		reserve = s.statusGate()
+	if r := s.statusReserve(); r > reserve {
+		reserve = r
 	}
 	if dropCharge == 0 && s.droppableRetxWaiting &&
 		s.droppableRetxGateMax() > reserve {
@@ -11047,6 +11208,7 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 	// no WIN turn, and one that spent below the WIN gate
 	// consumes the WIN bypass it used.
 	s.markRetxServed()
+	s.consumeControlTurns()
 	if pkt.urgent && payloadHasWin(pkt.data) {
 		s.markWinServed()
 	} else {
@@ -12318,11 +12480,11 @@ func (s *udpSession) flushEssentialRetry() {
 		s.droppableRetxGateMax() > reserve {
 		reserve = s.droppableRetxGateMax()
 	}
-	if s.ackWaiting && s.ackGate() > reserve {
-		reserve = s.ackGate()
+	if r := s.ackReserve(); r > reserve {
+		reserve = r
 	}
-	if s.statusWaiting && s.statusGate() > reserve {
-		reserve = s.statusGate()
+	if r := s.statusReserve(); r > reserve {
+		reserve = r
 	}
 	if reserve > 0 {
 		if avail := s.urgentTokens - reserve; avail < budget {
@@ -12403,6 +12565,8 @@ func (s *udpSession) flushEssentialRetry() {
 		// before the wire spends no turn.
 		s.essentialFairServedWin = false
 		s.essentialFairServedRetx = false
+		s.ackServedTurn = false
+		s.statusServedTurn = false
 	}
 	// Rebuild order from survivors.
 	kept := s.essentialRetryOrder[:0]
@@ -12576,17 +12740,17 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		if s.essentialWaiting {
 			dropReserve = droppableReserveWaiting()
 		}
-		if s.ackWaiting && s.ackGate() > dropReserve {
+		if r := s.ackReserve(); r > dropReserve {
 			// A waiting ACK keeps its gate affordable:
 			// droppable progress leaves it behind instead
 			// of skimming the refill increments it waits
 			// for, whatever the packet size. The ACK
 			// sends from that refill and WIN progress
 			// resumes behind it.
-			dropReserve = s.ackGate()
+			dropReserve = r
 		}
-		if s.statusWaiting && s.statusGate() > dropReserve {
-			dropReserve = s.statusGate()
+		if r := s.statusReserve(); r > dropReserve {
+			dropReserve = r
 		}
 		// Once WIN has served its turn, droppable progress
 		// leaves a waiting retransmission gate affordable
@@ -12661,11 +12825,11 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// bounds pass, the whole wire length is
 			// charged to the share bucket below.
 			mixedReserve := float64(udpMaxDatagram)
-			if s.ackWaiting && s.ackGate() > mixedReserve {
-				mixedReserve = s.ackGate()
+			if r := s.ackReserve(); r > mixedReserve {
+				mixedReserve = r
 			}
-			if s.statusWaiting && s.statusGate() > mixedReserve {
-				mixedReserve = s.statusGate()
+			if r := s.statusReserve(); r > mixedReserve {
+				mixedReserve = r
 			}
 			if !payloadHasWin(payload) && s.winWaiting() &&
 				!s.winTurnValid() && s.winGate() > mixedReserve {
@@ -12747,11 +12911,11 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// the refill increments either lane waits
 			// for, whatever their size.
 			essentialReserve := ackExemptFloor()
-			if s.ackWaiting && s.ackGate() > essentialReserve {
-				essentialReserve = s.ackGate()
+			if r := s.ackReserve(); r > essentialReserve {
+				essentialReserve = r
 			}
-			if s.statusWaiting && s.statusGate() > essentialReserve {
-				essentialReserve = s.statusGate()
+			if r := s.statusReserve(); r > essentialReserve {
+				essentialReserve = r
 			}
 			// Small essential packets must not skim below
 			// the waiting WIN gate either: at the floor
@@ -12899,6 +13063,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		}
 		s.pacerTakeUrgent(len(wire))
 		attemptedAny = true
+		if !fromRetry {
+			s.consumeControlTurns()
+		}
 		if payloadHasWin(pkt.data) {
 			// WIN credit attempted on the wire serves
 			// the WIN turn that lets the next retry
@@ -12983,11 +13150,11 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			if s.essentialWaiting {
 				reserve = droppableReserveWaiting()
 			}
-			if s.ackWaiting && s.ackGate() > reserve {
-				reserve = s.ackGate()
+			if r := s.ackReserve(); r > reserve {
+				reserve = r
 			}
-			if s.statusWaiting && s.statusGate() > reserve {
-				reserve = s.statusGate()
+			if r := s.statusReserve(); r > reserve {
+				reserve = r
 			}
 			avail := s.droppableTokens
 			if a := s.urgentTokens - reserve; a < avail {

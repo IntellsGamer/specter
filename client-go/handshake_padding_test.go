@@ -164,7 +164,7 @@ func TestParseRetryForHelloBounds(t *testing.T) {
 		t.Fatal("wrong-sid RETRY accepted")
 	}
 	expired := mk(576)
-	binary.BigEndian.PutUint32(expired[25:29], uint32(time.Now().Unix()-1))
+	binary.BigEndian.PutUint32(expired[25:29], uint32(time.Now().Unix()-121))
 	if _, ok := parseRetryForHello(expired, sid, 1214); ok {
 		t.Fatal("expired RETRY accepted")
 	}
