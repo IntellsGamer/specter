@@ -188,15 +188,16 @@ func TestSlowLinkRecoveryProgresses(t *testing.T) {
 	t.Fatal("slow-link retransmit or urgent packet did not progress")
 }
 
-// Aging applies once per idle episode. A second idle window with
-// no fresh delivery in between must retain the aged estimate and
-// probe window: re-deriving the rate from the cleared estimate
-// (or from cwnd over a lone tiny RTT sample) either drops the
-// bound entirely or inflates pacing by an order of magnitude,
-// and resetting ssthresh re-expands the probe window. The aged
-// bound also caps the first re-seed, and clears once fresh
-// delivery proves a new estimate so a later idle gap ages that
-// estimate normally.
+// A second idle window with no fresh delivery in between must
+// keep discounting the retained pre-idle rate: re-deriving the
+// rate from the cleared estimate (or from cwnd over a lone tiny
+// RTT sample) either drops the bound entirely or inflates
+// pacing by an order of magnitude, freezing the first discount
+// leaves a stale bound standing over a long idle, and resetting
+// ssthresh re-expands the probe window. The aged bound also
+// caps the first re-seed, and clears once fresh delivery proves
+// a new estimate so a later idle gap ages that estimate
+// normally.
 func TestCCSecondIdleWindowRetainsAgedEstimate(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
@@ -216,11 +217,11 @@ func TestCCSecondIdleWindowRetainsAgedEstimate(t *testing.T) {
 		t.Fatalf("aged estimate %v, want in (0, 50000]", aged)
 	}
 	idle.ageCCLocked(now.Add(22 * time.Second))
-	if idle.agedBw != aged {
-		t.Fatalf("second window changed aged estimate: %v -> %v",
+	if idle.agedBw <= 0 || idle.agedBw >= aged {
+		t.Fatalf("second window did not discount further: %v -> %v",
 			aged, idle.agedBw)
 	}
-	if idle.cwnd != probeCwnd || idle.ssthresh != probeSsthresh {
+	if idle.cwnd > probeCwnd || idle.ssthresh > probeSsthresh {
 		t.Fatalf("second window re-expanded probe: cwnd=%v ssthresh=%v",
 			idle.cwnd, idle.ssthresh)
 	}
@@ -236,10 +237,11 @@ func TestCCSecondIdleWindowRetainsAgedEstimate(t *testing.T) {
 	u.ccSampleLocked(5*time.Millisecond, 0, now.Add(11*time.Second))
 	u.ageCCLocked(now.Add(22 * time.Second))
 	u.ageCCLocked(now.Add(33 * time.Second))
-	if u.agedBw != aged {
-		t.Fatalf("later windows changed aged estimate: %v -> %v",
+	if u.agedBw <= 0 || u.agedBw >= aged {
+		t.Fatalf("later windows did not discount further: %v -> %v",
 			aged, u.agedBw)
 	}
+	aged = u.agedBw
 	if rate := u.paceRateLocked(); rate > pace*1.01 {
 		t.Fatalf("later windows pacing jumped: %v -> %v", pace, rate)
 	}
@@ -291,5 +293,197 @@ func TestAckLaneCountedInPacingAccounting(t *testing.T) {
 	if u.tokens != u.exemptTokens {
 		t.Fatalf("ACK charged unevenly: tokens=%v exempt=%v",
 			u.tokens, u.exemptTokens)
+	}
+}
+
+// In AIMD mode normal ACKs each clock less than a minimum
+// window, so the aged bound must accumulate acked bytes across
+// ACKs to lift at all; and one coalesced ACK must not jump
+// pacing from the aged rate to cwnd over a tiny RTT sample.
+// The bound doubles per minimum window proven, at most once
+// per RTT, until it reaches the implied rate and lifts.
+func TestAIMDAgedBoundAccumulatesAndLiftsGradually(t *testing.T) {
+	udpCCDelayCached.Store(false)
+	defer udpCCDelayCached.Store(true)
+	now := time.Now()
+	mk := func() *udpSession {
+		u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+			ceiling: 400e6 / 8, srtt: 100 * time.Millisecond,
+			bwEst: 50000, bwEstAt: now, lastRTTAt: now}
+		u.ageCCLocked(now.Add(11 * time.Second))
+		u.srtt = 4 * time.Millisecond // fresh tiny RTT sample
+		return u
+	}
+
+	// Normal ACKs of two datagrams each accumulate to a
+	// minimum window and double the bound, no more.
+	u := mk()
+	aged := u.agedBw
+	if aged <= 0 || aged > 50000 {
+		t.Fatalf("aged estimate %v, want in (0, 50000]", aged)
+	}
+	half := ccMinWindow / 2
+	u.ccSampleLocked(4*time.Millisecond, half, now.Add(12*time.Second))
+	if u.agedBw != aged {
+		t.Fatalf("half window changed aged bound: %v -> %v", aged, u.agedBw)
+	}
+	u.ccSampleLocked(4*time.Millisecond, half,
+		now.Add(12*time.Second+50*time.Millisecond))
+	if u.agedBw <= aged || u.agedBw > 2*aged*1.01 {
+		t.Fatalf("accumulated ACKs did not double bound: %v -> %v",
+			aged, u.agedBw)
+	}
+	if rate := u.paceRateLocked(); rate > 2*aged*1.01 {
+		t.Fatalf("pacing jumped past twice aged rate: %v (aged %v)",
+			rate, aged)
+	}
+	// Repeated proven windows lift the bound entirely.
+	for i := 0; i < 10 && u.agedBw > 0; i++ {
+		u.ccSampleLocked(4*time.Millisecond, ccMinWindow,
+			now.Add(13*time.Second+time.Duration(i)*50*time.Millisecond))
+	}
+	if u.agedBw != 0 || u.agedEpisode {
+		t.Fatalf("aged bound never lifted: aged=%v episode=%v",
+			u.agedBw, u.agedEpisode)
+	}
+
+	// One coalesced ACK acking far more than a minimum window
+	// earns a single doubling, not an unbounded jump.
+	c := mk()
+	aged = c.agedBw
+	c.ccSampleLocked(4*time.Millisecond, 250000, now.Add(12*time.Second))
+	if rate := c.paceRateLocked(); rate > 2*aged*1.01 {
+		t.Fatalf("coalesced ACK pacing %v, want <= %v", rate, 2*aged)
+	}
+}
+
+// Steady delivery below twice the minimum window per second
+// takes over half a second to accumulate a seed window. It
+// must still seed the estimate instead of being discarded on
+// every cycle while cwnd grows unseeded.
+func TestCCSeedSlowSteadyDelivery(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 64 << 10, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, minRTT: 100 * time.Millisecond,
+		minRTTAt: now, srtt: 100 * time.Millisecond}
+	half := ccMinWindow / 2
+	u.ccSampleLocked(100*time.Millisecond, half, now)
+	// ~8000 B/s: two datagrams acked every ~300ms.
+	u.ccSampleLocked(100*time.Millisecond, half,
+		now.Add(300*time.Millisecond))
+	if u.bwEst != 0 {
+		t.Fatalf("seeded from half a window: %v", u.bwEst)
+	}
+	u.ccSampleLocked(100*time.Millisecond, half,
+		now.Add(600*time.Millisecond))
+	if u.bwEst < 6000 || u.bwEst > 10000 {
+		t.Fatalf("slow steady seed = %v, want near 8000", u.bwEst)
+	}
+
+	// Slower still, the ACK spacing itself exceeds the idle-gap
+	// threshold; repeated substantial chunks still seed.
+	slow := &udpSession{cwnd: 64 << 10, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, minRTT: 50 * time.Millisecond,
+		minRTTAt: now, srtt: 50 * time.Millisecond}
+	for i := 0; i < 4 && slow.bwEst == 0; i++ {
+		slow.ccSampleLocked(50*time.Millisecond, half,
+			now.Add(time.Duration(i)*600*time.Millisecond))
+	}
+	if slow.bwEst < 3000 || slow.bwEst > 5000 {
+		t.Fatalf("gap-spaced seed = %v, want near 4000", slow.bwEst)
+	}
+}
+
+// The idle discount keeps deepening over a long idle from the
+// original pre-idle rate, including past the probe-rate cap
+// that masked the base rate at the first aging.
+func TestCCLongIdleDiscountContinues(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 4 << 20, ssthresh: 8 << 20,
+		ceiling: 400e6 / 8, srtt: 100 * time.Millisecond,
+		minRTT: 100 * time.Millisecond, minRTTAt: now,
+		bwEst: 4900000, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	if u.agedBw != float64(ccProbeWindow)/0.1 {
+		t.Fatalf("first aged bound %v, want probe cap %v",
+			u.agedBw, float64(ccProbeWindow)/0.1)
+	}
+	u.ageCCLocked(now.Add(121 * time.Second))
+	// 4.9M discounted by the capped ten halvings.
+	if want := 4900000.0 / 1024; u.agedBw < want*0.99 || u.agedBw > want*1.01 {
+		t.Fatalf("long-idle aged bound %v, want near %v", u.agedBw, want)
+	}
+	if u.cwnd > ccMinWindow || u.ssthresh > ccMinWindow {
+		t.Fatalf("long-idle probe kept: cwnd=%v ssthresh=%v",
+			u.cwnd, u.ssthresh)
+	}
+	if rate := u.paceRateLocked(); rate > u.agedBw*1.01 {
+		t.Fatalf("long-idle pacing %v above aged %v", rate, u.agedBw)
+	}
+}
+
+// An ACK stream faster than the exempt refill must not pin the
+// aggregate bucket below the essential reserve: the charge is
+// capped there and the excess forgiven, so refill restores
+// essential and retransmit lanes between ACKs.
+func TestAckChargeCappedAtEssentialReserve(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	u := testUDPSession(t, modeUDPMux)
+	now := time.Now()
+	u.mu.Lock()
+	u.cwnd, u.ssthresh, u.ceiling = 64<<10, 64<<10, 400e6/8
+	u.bwEst = 50000
+	u.minRTT, u.minRTTAt, u.srtt = 100*time.Millisecond, now, 100*time.Millisecond
+	rate := u.paceRateLocked()
+	reserve := ccEssentialReserve(ccExemptBurst(rate, u.cwnd))
+	u.tokens, u.exemptTokens = 10000, reserve
+	u.mu.Unlock()
+	for i := 0; i < 50; i++ {
+		u.sendAck()
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.exemptTokens < reserve {
+		t.Fatalf("ACK stream pinned exempt bucket below reserve: %v < %v",
+			u.exemptTokens, reserve)
+	}
+	if !u.exemptAllowedLocked(true, reserve) {
+		t.Fatal("essential lane starved by ACK stream")
+	}
+	// One sender tick of refill puts the retransmit lane back
+	// above the reserve.
+	u.exemptTokens += ccBudgetRate(rate) * 0.005
+	if !u.exemptAllowedLocked(false, reserve) {
+		t.Fatal("retransmit lane starved after refill")
+	}
+}
+
+// Implied-rate math floors the RTT at 10ms: a millisecond
+// sample must not imply a cwnd/RTT rate an order of magnitude
+// above the floored value in either mode or in aging.
+func TestRateSRTTFloor(t *testing.T) {
+	now := time.Now()
+	udpCCDelayCached.Store(false)
+	u := &udpSession{cwnd: ccProbeWindow, ssthresh: ccProbeWindow,
+		ceiling: 400e6 / 8, srtt: time.Millisecond, lastRTTAt: now}
+	if rate, want := u.paceRateLocked(),
+		float64(ccProbeWindow)/0.01; rate > want*1.01 {
+		t.Fatalf("AIMD pacing %v, want <= %v", rate, want)
+	}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	if want := float64(ccProbeWindow) / 0.01; u.agedBw > want {
+		t.Fatalf("AIMD aged bound %v, want <= %v", u.agedBw, want)
+	}
+
+	udpCCDelayCached.Store(true)
+	defer udpCCDelayCached.Store(true)
+	d := &udpSession{cwnd: ccProbeWindow, ssthresh: ccProbeWindow,
+		ceiling: 400e6 / 8, srtt: time.Millisecond,
+		minRTT: time.Millisecond, minRTTAt: now}
+	if rate, want := d.paceRateLocked(),
+		float64(ccProbeWindow)/0.01; rate > want*1.01 {
+		t.Fatalf("delay fallback pacing %v, want <= %v", rate, want)
 	}
 }

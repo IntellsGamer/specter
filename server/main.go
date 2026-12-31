@@ -3048,7 +3048,14 @@ func (w *muxWriter) register(sid uint32, q *outQueue) bool {
 		w.order = append(w.order, sid)
 	}
 	// Pending state bound to a previous incarnation under
-	// this sid dies at reuse, not at the next gather.
+	// this sid dies at reuse, not at the next gather. The
+	// DRR deficit is per-incarnation too: a queue replacing
+	// another under the same sid starts even, instead of
+	// inheriting the old stream's borrowed priority (or
+	// its accumulated credit).
+	if old, exists := w.queues[sid]; exists && old != q {
+		delete(w.deficits, sid)
+	}
 	if id := w.winQueue[sid]; id != nil && id != q {
 		w.clearWinLocked(sid)
 	}
@@ -3922,8 +3929,11 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 	if !ok || len(rest) > 0 {
 		return chunk
 	}
-	var kept []byte
-	var keptIDs []essentialIdentity
+	// First pass only marks stale frames: rebuilding the
+	// chunk unconditionally copies a whole writer batch (up
+	// to 64 KiB) on every revalidation, and a pending batch
+	// is revalidated on every writer loop while it waits.
+	var staleAt []bool
 	var fail []*muxStream
 	w.trunk.mu.Lock()
 	w.mu.Lock()
@@ -3932,24 +3942,40 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 		if i < len(chunk.ids) {
 			id = chunk.ids[i]
 		}
-		stale, kill := w.trunk.ctrlStaleLocked(f, id)
-		if stale {
+		if stale, kill := w.trunk.ctrlStaleLocked(f, id); stale {
 			statInc("mux_data_stale_drop")
+			if staleAt == nil {
+				staleAt = make([]bool, len(frames))
+			}
+			staleAt[i] = true
 			if kill != nil {
 				fail = append(fail, kill)
 			}
+		}
+	}
+	w.mu.Unlock()
+	w.trunk.mu.Unlock()
+	for _, stream := range fail {
+		w.trunk.killStream(stream, true)
+	}
+	if staleAt == nil {
+		return chunk
+	}
+	var kept []byte
+	var keptIDs []essentialIdentity
+	for i, f := range frames {
+		if staleAt[i] {
 			continue
+		}
+		var id essentialIdentity
+		if i < len(chunk.ids) {
+			id = chunk.ids[i]
 		}
 		var lb [2]byte
 		binary.BigEndian.PutUint16(lb[:], uint16(len(f)))
 		kept = append(kept, lb[:]...)
 		kept = append(kept, f...)
 		keptIDs = append(keptIDs, id)
-	}
-	w.mu.Unlock()
-	w.trunk.mu.Unlock()
-	for _, stream := range fail {
-		w.trunk.killStream(stream, true)
 	}
 	return muxCtrlChunk{data: kept, ids: keptIDs}
 }
@@ -4258,6 +4284,15 @@ type muxTrunk struct {
 	lastReclaim        atomic.Int64
 	lastIdleReclaim    atomic.Int64
 	reclaimCursor      atomic.Uint64
+	// Idle and fair reclaim passes rotate independently.
+	// One shared cursor advanced by each pass in turn locks
+	// each pass type onto the same segment whenever the two
+	// advances sum to the stream count: the idle pass always
+	// rescans one half and the fair pass the other, so half
+	// the streams are never examined by the pass that could
+	// reclaim them.
+	reclaimCursorIdle atomic.Uint64
+	reclaimCursorFair atomic.Uint64
 
 	mu              sync.Mutex
 	streams         map[uint32]*muxStream
@@ -4844,6 +4879,14 @@ func (s *muxStream) maybeGrant(force bool) {
 		}
 		if s.targetWin <= s.decayTarget {
 			s.decayTarget = 0
+			// Decay completion resets the autotune
+			// counters: activity accumulated while the
+			// window was shrinking must not immediately
+			// regrow it, or the reservation bounces back
+			// and decay frees nothing for long. Regrowth
+			// needs fresh sustained demand after decay.
+			s.receivedSince = 0
+			s.lastAutotune = time.Now()
 		}
 	}
 	// Autotune: queue drained while sender was pushing hard.
@@ -4857,7 +4900,12 @@ func (s *muxStream) maybeGrant(force bool) {
 	// its decay target never grows: regrowth between
 	// withholding grants would undo the monotonic shrink.
 	if s.decayTarget > 0 && s.targetWin <= s.decayTarget {
+		// Target reached outside the withholding path
+		// (reclaim shrink): same counter reset, so stale
+		// activity cannot regrow the window at once.
 		s.decayTarget = 0
+		s.receivedSince = 0
+		s.lastAutotune = time.Now()
 	}
 	if s.decayTarget == 0 && s.inQ.empty() && s.receivedSince >= s.targetWin/2 &&
 		time.Since(s.lastAutotune) > 100*time.Millisecond &&
@@ -5208,23 +5256,28 @@ func (t *muxTrunk) reclaimWindowsBudget(now time.Time, idleOnly bool, extra int6
 		streams = append(streams, s)
 	}
 	t.mu.Unlock()
-	// Rotate the scan start past the whole window this call
-	// can examine, so a bounded budget reaches every stream
-	// over successive calls instead of rescanning nearly the
-	// same prefix (advancing by one) while the tail keeps its
-	// excess for hundreds of calls.
+	// Rotate the scan start past the streams this call will
+	// examine, so a bounded budget reaches every stream over
+	// successive calls of the same pass type instead of
+	// rescanning nearly the same prefix (advancing by one)
+	// while the tail keeps its excess for hundreds of calls.
+	// The cursor advances by the examined count only: a call
+	// with no budget examines nothing and moves nothing.
 	sort.Slice(streams, func(i, j int) bool { return streams[i].id < streams[j].id })
 	if len(streams) > 1 {
-		window := len(streams)
-		if budget != nil && *budget < window {
-			window = *budget
+		examined := len(streams)
+		if budget != nil && *budget < examined {
+			examined = *budget
 		}
-		if window < 1 {
-			window = 1
+		if examined > 0 {
+			cursor := &t.reclaimCursorFair
+			if idleOnly {
+				cursor = &t.reclaimCursorIdle
+			}
+			start := int(cursor.Add(uint64(examined))-uint64(examined)) % len(streams)
+			rotated := append([]*muxStream{}, streams[start:]...)
+			streams = append(rotated, streams[:start]...)
 		}
-		start := int(t.reclaimCursor.Add(uint64(window))-uint64(window)) % len(streams)
-		rotated := append([]*muxStream{}, streams[start:]...)
-		streams = append(rotated, streams[:start]...)
 	}
 	fairWin := t.fairWindowCap(extra)
 	fairOut := t.fairOutCap(extra)
@@ -5389,24 +5442,46 @@ func (t *muxTrunk) reclaimAdmissionPressure() {
 		trunks = append([]*muxTrunk{t}, rest[:7]...)
 	}
 	// Split the scan budget between the idle and fair passes
-	// and share each pass evenly across candidate trunks
-	// (unused slices carry forward): one trunk with many
-	// non-reclaimable streams otherwise consumed the whole
-	// budget in the idle pass, call after call, and no other
-	// trunk's excess was ever reached.
+	// and share each pass evenly across candidate trunks:
+	// one trunk with many non-reclaimable streams otherwise
+	// consumed the whole budget in the idle pass, call after
+	// call, and no other trunk's excess was ever reached.
+	// Slices a trunk cannot use are redistributed to the
+	// trunks that exhausted theirs, in further rounds, until
+	// the pass budget is spent or every trunk has been fully
+	// scanned: the requesting trunk leads, so without
+	// redistribution it kept the smallest slice (32 streams
+	// beside seven empty trunks) while most of
+	// the budget went unused and admission still failed.
 	for _, pass := range []struct {
 		idleOnly bool
 		extra    int64
 	}{{true, 0}, {false, 1}} {
 		remaining := 256
-		for i, tr := range trunks {
-			slice := remaining / (len(trunks) - i)
-			if slice < 1 {
-				slice = 1
+		active := trunks
+		for remaining > 0 && len(active) > 0 {
+			var exhausted []*muxTrunk
+			for i, tr := range active {
+				if remaining <= 0 {
+					break
+				}
+				slice := remaining / (len(active) - i)
+				if slice < 1 {
+					slice = 1
+				}
+				budget := slice
+				tr.reclaimWindowsBudget(now, pass.idleOnly, pass.extra, &budget)
+				remaining -= slice - budget
+				if budget == 0 {
+					// The slice ran out; this trunk may
+					// hold unscanned streams and takes
+					// part in redistribution. A trunk
+					// returning budget scanned all of
+					// its streams and drops out.
+					exhausted = append(exhausted, tr)
+				}
 			}
-			budget := slice
-			tr.reclaimWindowsBudget(now, pass.idleOnly, pass.extra, &budget)
-			remaining -= slice - budget
+			active = exhausted
 		}
 	}
 }
@@ -6826,6 +6901,35 @@ func (s *udpSession) nextCtrlSeq(typ byte) uint64 {
 	return uint64(typ)<<56 | s.ctrlSeq
 }
 
+// chargeExemptCapped counts one ungated control datagram
+// (standalone ACK, STATUS, RST) in the shared pacing-exempt
+// bucket, capped at the tokens above a one-datagram reserve
+// and forgiving the excess. These datagrams are never
+// blocked by the bucket: ACKs clock the peer, and STATUS/RST
+// carry session state, while the global and aggregate
+// control buckets in sendControl bound their total rate.
+// Charging them in full with a forgiven debt floor let a
+// sustained ACK stream pin the bucket at that floor, below
+// the essential-control reserve, so essential frames shed
+// to retry and retransmissions (which need positive tokens)
+// starved for as long as the ACK stream lasted. Capped at
+// the reserve, the charge still bounds the other lanes
+// around ordinary ACK volume, the essential reserve below
+// zero stays untouched, and one maximum datagram of
+// positive tokens always remains for a retransmission.
+// The cap also bounds the cost of a dropped attempt and
+// its retry: neither can push the bucket below the reserve.
+func (s *udpSession) chargeExemptCapped(wireLen int) {
+	s.urgentRefill(time.Now())
+	charge := s.urgentTokens - udpMaxDatagram
+	if charge > float64(wireLen) {
+		charge = float64(wireLen)
+	}
+	if charge > 0 {
+		s.urgentTokens -= charge
+	}
+}
+
 func (s *udpSession) sendACK() {
 	ackNext, sack, rwnd := s.ackFields()
 	d := make([]byte, 24)
@@ -6839,14 +6943,8 @@ func (s *udpSession) sendACK() {
 	// the global/control egress buckets in sendControl):
 	// uncounted, an ACK flood rode free while
 	// retransmissions and urgent control each spent a full
-	// bucket beside it. ACKs are never blocked by the
-	// bucket; the charge bounds the other exempt lanes
-	// around them.
-	s.urgentRefill(time.Now())
-	s.urgentTokens -= float64(len(wire))
-	if floor := -2 * s.urgentDebtBound(); s.urgentTokens < floor {
-		s.urgentTokens = floor
-	}
+	// bucket beside it.
+	s.chargeExemptCapped(len(wire))
 	if s.sendControl(wire, s.peer) {
 		s.ackCount = 0
 		s.ackDeadline = time.Time{}
@@ -6856,11 +6954,18 @@ func (s *udpSession) sendACK() {
 }
 
 func (s *udpSession) sendStatus(code byte) {
-	s.sendControl(s.sealDatagram(&s.sk.s2c, udpSTATUS, s.nextCtrlSeq(udpSTATUS), []byte{code}), s.peer)
+	wire := s.sealDatagram(&s.sk.s2c, udpSTATUS, s.nextCtrlSeq(udpSTATUS), []byte{code})
+	// Counted in the shared exempt bucket like ACKs: STATUS
+	// re-sends bypassing it rode free beside a full bucket
+	// of retransmissions and urgent control.
+	s.chargeExemptCapped(len(wire))
+	s.sendControl(wire, s.peer)
 }
 
 func (s *udpSession) sendRST(code byte) {
-	s.sendControl(s.sealDatagram(&s.sk.s2c, udpRST, s.nextCtrlSeq(udpRST), []byte{code}), s.peer)
+	wire := s.sealDatagram(&s.sk.s2c, udpRST, s.nextCtrlSeq(udpRST), []byte{code})
+	s.chargeExemptCapped(len(wire))
+	s.sendControl(wire, s.peer)
 }
 
 // close tears the session down exactly once. The CAS guard (rather
@@ -8590,8 +8695,8 @@ func (id essentialIdentity) key(sid uint32, typ byte) essentialKey {
 	return essentialKey{sid: sid, typ: typ, stream: id.stream, pending: id.pending, queue: id.queue}
 }
 
-// ctrlStaleLocked reports whether a control frame's incarnation
-// is no longer the one registered under its sid. Caller holds
+// ctrlStaleLocked reports whether a frame's incarnation has
+// been replaced under its sid. Caller holds
 // trunk.mu and writer.mu, so the check is atomic with sid reuse
 // (creation and publication insert under trunk.mu). A SYNACK
 // whose stream is still live but whose queue identity no longer
@@ -8625,7 +8730,26 @@ func (t *muxTrunk) ctrlStaleLocked(frame []byte, id essentialIdentity) (bool, *m
 		return t.writer.essentialStaleLocked(sid, id.stream, id.pending), nil
 	case muxWIN, muxDATA, muxFIN:
 		if id.queue != nil {
-			return t.writer.queues[sid] != id.queue, nil
+			if q := t.writer.queues[sid]; q != nil {
+				return q != id.queue, nil
+			}
+			// The queue is unregistered. That alone is not
+			// staleness: normal completion unregisters the
+			// queue once the gathered DATA/FIN tail leaves
+			// it, while the tail still waits in the writer
+			// pending batch or the session send buffer.
+			// Dropping the tail here loses the FIN with no
+			// RST in its place and the peer hangs. The
+			// frame is stale only when a new incarnation
+			// has taken the sid: a live stream bound to a
+			// different queue, or a pending stream. A live
+			// stream whose own queue this is (identity
+			// known from queue creation, before or after
+			// writer registration) is the same incarnation.
+			if s := t.streams[sid]; s != nil {
+				return s.outQ != id.queue, nil
+			}
+			return t.pending[sid] != nil, nil
 		}
 		if id.stream != nil {
 			return t.streams[sid] != id.stream || t.pending[sid] != nil, nil
@@ -8657,8 +8781,9 @@ func (s *udpSession) revalidateCtrlPayload(payload []byte, ids []essentialIdenti
 	if !ok || len(rest) > 0 {
 		return payload, ids
 	}
-	var kept []byte
-	var keptIDs []essentialIdentity
+	// Mark first, rebuild only when something is stale:
+	// the common case copies nothing.
+	var staleAt []bool
 	var fail []*muxStream
 	s.mux.mu.Lock()
 	s.mux.writer.mu.Lock()
@@ -8667,24 +8792,40 @@ func (s *udpSession) revalidateCtrlPayload(payload []byte, ids []essentialIdenti
 		if i < len(ids) {
 			id = ids[i]
 		}
-		stale, kill := s.mux.ctrlStaleLocked(f, id)
-		if stale {
+		if stale, kill := s.mux.ctrlStaleLocked(f, id); stale {
 			statInc("udp_mux_ctrl_stale_drop")
+			if staleAt == nil {
+				staleAt = make([]bool, len(frames))
+			}
+			staleAt[i] = true
 			if kill != nil {
 				fail = append(fail, kill)
 			}
+		}
+	}
+	s.mux.writer.mu.Unlock()
+	s.mux.mu.Unlock()
+	for _, stream := range fail {
+		s.mux.killStream(stream, true)
+	}
+	if staleAt == nil {
+		return payload, ids
+	}
+	var kept []byte
+	var keptIDs []essentialIdentity
+	for i, f := range frames {
+		if staleAt[i] {
 			continue
+		}
+		var id essentialIdentity
+		if i < len(ids) {
+			id = ids[i]
 		}
 		var lb [2]byte
 		binary.BigEndian.PutUint16(lb[:], uint16(len(f)))
 		kept = append(kept, lb[:]...)
 		kept = append(kept, f...)
 		keptIDs = append(keptIDs, id)
-	}
-	s.mux.writer.mu.Unlock()
-	s.mux.mu.Unlock()
-	for _, stream := range fail {
-		s.mux.killStream(stream, true)
 	}
 	return kept, keptIDs
 }
@@ -9147,11 +9288,27 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 		// Charge order: amplification, global, pacer. On an
 		// amplification or global drop the packet stays unacked
 		// and the retransmit timer sends it; sentAt stays zero
-		// so it is due immediately.
+		// so it is due immediately. The exempt charge above is
+		// refunded on those pre-wire drops: the packet was
+		// never attempted, and its retransmission charges
+		// again when it goes out, so keeping the first charge
+		// bills one wire packet twice and can pin the bucket
+		// below the gate its own retry must pass. A write
+		// error keeps the charge, like the pacer debt below:
+		// the packet was attempted and holds its place in
+		// the essential reserve accounting.
+		refundExempt := func() {
+			s.urgentTokens += float64(wireLen)
+			if cap := s.urgentTokenCap(); s.urgentTokens > cap {
+				s.urgentTokens = cap
+			}
+		}
 		if !s.ampOK(len(wire)) {
+			refundExempt()
 			return true
 		}
 		if !udpGlobalBucket.tryTake(len(wire)) {
+			refundExempt()
 			return true
 		}
 		s.pacerTakeUrgent(len(wire))

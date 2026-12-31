@@ -3619,9 +3619,15 @@ type udpSession struct {
 	bwEst       float64       // bytes/sec, ACK delivery-rate estimate
 	bwEstAt     time.Time     // when bwEst last rose to a new peak
 	agedBw      float64       // discounted pre-idle rate; bounds the post-idle probe until bwEst re-seeds
+	agedBase    float64       // pre-discount rate the aged bound derives from
+	agedSince   time.Time     // start of the idle span the discount measures
+	agedAcked   int           // fresh acked bytes toward lifting the aged bound
+	agedLiftAt  time.Time     // last aged-bound increase
 	agedEpisode bool          // idle aging already applied; retained until fresh delivery re-seeds
 	rateBytes   int           // acked bytes accumulated for the next estimate
 	rateSince   time.Time
+	rateLastAt  time.Time // last acked-byte sample in the rate interval
+	rateGapSeed int       // consecutive long-gap acked chunks before seeding
 	lastDelayAt time.Time // last RTT-inflation cwnd cut
 	lastLossAt  time.Time // last lossEventLocked, to avoid compounding cuts
 	lastRTTAt   time.Time // when the last fresh RTT sample landed
@@ -4083,6 +4089,69 @@ func (u *udpSession) ccBwEstLocked() float64 {
 	return bw
 }
 
+// rateSRTT floors an RTT used for implied-rate math. A
+// millisecond-scale sample otherwise implies a cwnd/RTT rate
+// orders of magnitude above the path, and every bound scaled
+// from it inherits the inflation.
+const rateSRTTFloor = 10 * time.Millisecond
+
+func rateSRTT(rtt time.Duration) time.Duration {
+	if rtt < rateSRTTFloor {
+		return rateSRTTFloor
+	}
+	return rtt
+}
+
+// clearAgedLocked ends an idle-aging episode.
+func (u *udpSession) clearAgedLocked() {
+	u.agedBw = 0
+	u.agedBase = 0
+	u.agedSince = time.Time{}
+	u.agedAcked = 0
+	u.agedLiftAt = time.Time{}
+	u.agedEpisode = false
+}
+
+// agedDiscountLocked discounts a pre-idle rate by idle length:
+// halved per idle window past the first, capped at the probe
+// rate and the configured ceiling.
+func (u *udpSession) agedDiscountLocked(base float64, idle time.Duration) float64 {
+	if base <= 0 {
+		return 0
+	}
+	halvings := float64(idle-ccMinRTTWindow) / float64(ccMinRTTWindow)
+	if halvings < 0 {
+		halvings = 0
+	}
+	if halvings > 10 {
+		halvings = 10
+	}
+	aged := base / math.Pow(2, halvings)
+	if cap := float64(ccProbeWindow) / 0.1; aged > cap {
+		aged = cap
+	}
+	if u.ceiling > 0 && aged > u.ceiling {
+		aged = u.ceiling
+	}
+	return aged
+}
+
+// agedProbeLocked is the probe window for an aged rate: 100ms
+// of it, bounded to [ccMinWindow, ccProbeWindow].
+func agedProbeLocked(aged float64) float64 {
+	probe := float64(ccProbeWindow)
+	if aged > 0 {
+		probe = aged * 0.1
+		if probe < ccMinWindow {
+			probe = ccMinWindow
+		}
+		if probe > ccProbeWindow {
+			probe = ccProbeWindow
+		}
+	}
+	return probe
+}
+
 // ageCCLocked drops congestion state proven stale by a long gap
 // with no RTT sample: route and bottleneck may both have changed
 // while idle, and pacing/caps from the old estimate would dump a
@@ -4095,12 +4164,14 @@ func (u *udpSession) ccBwEstLocked() float64 {
 // 100ms of the aged rate, pacing follows it until the estimate
 // re-seeds from fresh delivery, and the RTT baseline (srtt,
 // rttvar, minRTT) is cleared so no stale propagation delay
-// steers pacing, queueing detection, or the RTO. Aging applies
-// once per idle episode: further idle windows before fresh
-// delivery re-seeds the estimate retain the aged bound instead
-// of re-deriving it from cleared state. Reports whether aging
-// happened, so a fresh sample in the same call can re-seed srtt
-// from itself instead of blending with the stale value.
+// steers pacing, queueing detection, or the RTO. Further idle
+// windows before fresh delivery re-seeds the estimate keep
+// discounting the retained pre-idle rate by the total idle
+// span instead of re-deriving it from cleared state, so the
+// bound neither freezes at the first discount nor jumps.
+// Reports whether aging happened, so a fresh sample in the
+// same call can re-seed srtt from itself instead of blending
+// with the stale value.
 func (u *udpSession) ageCCLocked(now time.Time) bool {
 	if u.lastRTTAt.IsZero() || now.Sub(u.lastRTTAt) <= ccMinRTTWindow {
 		return false
@@ -4108,15 +4179,32 @@ func (u *udpSession) ageCCLocked(now time.Time) bool {
 	if u.agedEpisode && u.ccBwEstLocked() <= 0 {
 		// Aging already applied for this idle episode and no
 		// fresh delivery has re-seeded the estimate since.
-		// Re-aging would derive the rate from the cleared
-		// estimate, dropping the aged bound, or from cwnd
-		// over a lone RTT sample, inflating it; either way
-		// pacing and the probe window jump. Retain the aged
-		// estimate, probe window, and seed bound, and clear
-		// only the RTT baseline and delivery interval that
-		// went stale over this further gap.
+		// Re-deriving the rate from the cleared estimate
+		// would drop the aged bound, and deriving it from
+		// cwnd over a lone RTT sample would inflate it.
+		// Instead the retained pre-idle rate is discounted
+		// by the total idle span: the bound only shrinks
+		// as the path stays unobserved, and the probe
+		// window shrinks with it.
+		if u.agedBase > 0 && !u.agedSince.IsZero() {
+			if aged := u.agedDiscountLocked(u.agedBase,
+				now.Sub(u.agedSince)); aged < u.agedBw {
+				u.agedBw = aged
+			}
+			probe := agedProbeLocked(u.agedBw)
+			if u.cwnd > probe {
+				u.cwnd = probe
+			}
+			if u.ssthresh > probe {
+				u.ssthresh = probe
+			}
+		}
+		u.agedAcked = 0
+		u.agedLiftAt = now
 		u.rateBytes = 0
 		u.rateSince = time.Time{}
+		u.rateLastAt = time.Time{}
+		u.rateGapSeed = 0
 		u.srtt = 0
 		u.rttvar = 0
 		u.minRTT = 0
@@ -4134,42 +4222,24 @@ func (u *udpSession) ageCCLocked(now time.Time) bool {
 		return true
 	}
 	idle := now.Sub(u.lastRTTAt)
-	aged := u.ccBwEstLocked()
-	if aged <= 0 && u.srtt > 0 && u.cwnd > 0 {
-		aged = u.cwnd / u.srtt.Seconds()
+	base := u.ccBwEstLocked()
+	if base <= 0 && u.srtt > 0 && u.cwnd > 0 {
+		base = u.cwnd / rateSRTT(u.srtt).Seconds()
 	}
-	if aged > 0 {
-		// Halve per idle window past the first: the longer
-		// the path went unobserved, the less the old rate
-		// says about it.
-		halvings := float64(idle-ccMinRTTWindow) / float64(ccMinRTTWindow)
-		if halvings > 10 {
-			halvings = 10
-		}
-		aged /= math.Pow(2, halvings)
-		if cap := float64(ccProbeWindow) / 0.1; aged > cap {
-			aged = cap
-		}
-		if u.ceiling > 0 && aged > u.ceiling {
-			aged = u.ceiling
-		}
-	}
+	aged := u.agedDiscountLocked(base, idle)
 	u.agedBw = aged
+	u.agedBase = base
+	u.agedSince = u.lastRTTAt
+	u.agedAcked = 0
+	u.agedLiftAt = now
 	u.agedEpisode = true
 	u.bwEst = 0
 	u.bwEstAt = time.Time{}
 	u.rateBytes = 0
 	u.rateSince = time.Time{}
-	probe := float64(ccProbeWindow)
-	if aged > 0 {
-		probe = aged * 0.1
-		if probe < ccMinWindow {
-			probe = ccMinWindow
-		}
-		if probe > ccProbeWindow {
-			probe = ccProbeWindow
-		}
-	}
+	u.rateLastAt = time.Time{}
+	u.rateGapSeed = 0
+	probe := agedProbeLocked(aged)
 	if u.cwnd > probe {
 		u.cwnd = probe
 	}
@@ -4193,6 +4263,40 @@ func (u *udpSession) ageCCLocked(now time.Time) bool {
 	return true
 }
 
+// ccSeedCapLocked bounds the first delivery-rate estimate:
+// sustained delivery cannot exceed roughly the window clocked
+// by the RTT, so a compressed first ACK burst must not seed
+// the estimate far above cwnd/RTT (with headroom for
+// slow-start growth during the interval), nor above an
+// absolute seed cap when the RTT is tiny, nor far above the
+// aged bound before delivery proves it. The doubling bound on
+// later samples then lets a genuinely fast link raise the
+// estimate within a few intervals.
+func (u *udpSession) ccSeedCapLocked(rtt time.Duration, now time.Time) float64 {
+	effRTT := u.srtt
+	if rtt > effRTT {
+		effRTT = rtt
+	}
+	if effRTT <= 0 {
+		effRTT = u.ccMinRTTAtLocked(now)
+	}
+	if effRTT <= 0 {
+		effRTT = 100 * time.Millisecond
+	}
+	window := u.cwnd
+	if window < ccMinWindow {
+		window = ccMinWindow
+	}
+	seedCap := 2 * window / rateSRTT(effRTT).Seconds()
+	if seedCap > ccSeedMaxRate {
+		seedCap = ccSeedMaxRate
+	}
+	if u.agedBw > 0 && seedCap > 2*u.agedBw {
+		seedCap = 2 * u.agedBw
+	}
+	return seedCap
+}
+
 // ccSampleLocked folds one RTT sample (0 when none, e.g. Karn) and
 // the bytes acked since the last call into the delay-based state.
 // Called with u.mu held.
@@ -4209,13 +4313,51 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		}
 	}
 	if !udpCCDelay() {
-		// AIMD has no delivery estimate to re-seed; the aged
-		// probe bound lifts once a minimum window of fresh
-		// delivery is acked, after which cwnd/srtt pacing and
-		// slow-start growth govern again.
-		if ackedBytes >= ccMinWindow {
-			u.agedBw = 0
-			u.agedEpisode = false
+		// AIMD has no delivery estimate to re-seed, so fresh
+		// delivery lifts the aged probe bound gradually:
+		// acked bytes accumulate across ACKs (a normal ACK
+		// clocks less than a minimum window), and each
+		// minimum window proven, at most once per RTT,
+		// doubles the bound. Dropping the bound on the
+		// first minimum window would let one coalesced ACK
+		// jump pacing from the aged rate to cwnd over a
+		// tiny RTT sample; doubling keeps pacing within
+		// twice the proven bound until it reaches the
+		// implied cwnd/RTT rate, where it lifts entirely.
+		if u.agedEpisode && ackedBytes > 0 {
+			u.agedAcked += ackedBytes
+			spacing := rateSRTT(u.srtt)
+			if u.agedAcked >= ccMinWindow &&
+				(u.agedLiftAt.IsZero() ||
+					now.Sub(u.agedLiftAt) >= spacing) {
+				u.agedAcked = 0
+				u.agedLiftAt = now
+				if u.agedBw <= 0 {
+					u.clearAgedLocked()
+				} else {
+					u.agedBw *= 2
+					if probe := agedProbeLocked(u.agedBw); u.ssthresh < probe {
+						u.ssthresh = probe
+					}
+					effRTT := u.srtt
+					if effRTT <= 0 {
+						effRTT = 100 * time.Millisecond
+					}
+					implied := u.cwnd / rateSRTT(effRTT).Seconds()
+					if u.agedBw >= implied ||
+						(u.ceiling > 0 && u.agedBw >= u.ceiling) {
+						u.clearAgedLocked()
+					} else {
+						u.agedBase = u.agedBw
+						u.agedSince = now
+					}
+				}
+			} else if u.agedBw > 0 {
+				// Partial delivery restarts the idle
+				// discount from the current bound.
+				u.agedBase = u.agedBw
+				u.agedSince = now
+			}
 		}
 		return
 	}
@@ -4235,31 +4377,72 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 	// Delivery-rate estimate over intervals of at least 5ms so ACK
 	// compression on fast links does not produce wild spikes.
 	if ackedBytes > 0 {
+		if u.agedEpisode && u.agedBw > 0 {
+			// Partial delivery restarts the idle discount
+			// from the current bound.
+			u.agedBase = u.agedBw
+			u.agedSince = now
+		}
 		if u.rateSince.IsZero() {
 			// Seed the interval; these bytes were delivered over
 			// an unknown prior interval and must not be counted.
 			u.rateSince = now
+			u.rateLastAt = now
+		} else if u.bwEst == 0 &&
+			now.Sub(u.rateLastAt) > max(4*u.srtt, 500*time.Millisecond) {
+			// Bytes acked after a long gap were delivered
+			// over an unknown span: a minimum window
+			// spanning an idle gap measures demand, not
+			// capacity, and seeding from it collapses
+			// pacing to the trickle rate. Restart the
+			// interval from this sample. Steady delivery
+			// on a slow link, where each ACK follows the
+			// previous promptly but a minimum window
+			// takes over half a second to accumulate,
+			// still seeds below instead of being
+			// discarded on every cycle. When even the
+			// ACK spacing exceeds the gap threshold,
+			// repeated substantial chunks are steady
+			// delivery too: the second such chunk seeds
+			// from its own bytes over the gap, capped
+			// like any seed, instead of restarting
+			// forever.
+			gap := now.Sub(u.rateLastAt)
+			u.rateBytes = 0
+			u.rateSince = now
+			u.rateLastAt = now
+			if ackedBytes >= ccMinWindow/2 {
+				u.rateGapSeed++
+			} else {
+				u.rateGapSeed = 0
+			}
+			if u.rateGapSeed >= 2 {
+				u.rateGapSeed = 0
+				inst := float64(ackedBytes) / gap.Seconds()
+				if u.ceiling > 0 && inst > u.ceiling {
+					inst = u.ceiling
+				}
+				if seedCap := u.ccSeedCapLocked(rtt, now); inst > seedCap {
+					inst = seedCap
+				}
+				u.bwEst = inst
+				u.bwEstAt = now
+			}
 		} else {
 			u.rateBytes += ackedBytes
+			u.rateLastAt = now
 		}
 		// A tiny window must not seed the first estimate: a control
 		// frame acked on an idle session measures demand, not
 		// capacity. Keep accumulating until the window holds a
-		// minimum window of bytes. A minimum window accumulated
-		// over a long idle span is demand too: seeding from it
-		// collapses pacing to the trickle rate, and the doubling
-		// cap on upward tracking then takes many intervals to
-		// recover, so such a window is discarded and restarted.
-		if iv := now.Sub(u.rateSince); u.bwEst == 0 &&
-			u.rateBytes >= ccMinWindow && iv > max(4*u.srtt, 500*time.Millisecond) {
-			u.rateBytes = 0
-			u.rateSince = now
-		} else if iv >= 5*time.Millisecond &&
+		// minimum window of bytes.
+		if iv := now.Sub(u.rateSince); iv >= 5*time.Millisecond &&
 			(u.bwEst > 0 || u.rateBytes >= ccMinWindow) {
 			inst := float64(u.rateBytes) / iv.Seconds()
 			acked := u.rateBytes
 			u.rateBytes = 0
 			u.rateSince = now
+			u.rateLastAt = now
 			// ACK-compression sanity: a burst of ACKs released
 			// together measures the burst, not the bottleneck.
 			// The sample cannot exceed the ceiling and cannot
@@ -4273,51 +4456,19 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				inst = 2 * u.bwEst
 			}
 			if u.bwEst == 0 {
-				// Seed sanity: sustained delivery cannot exceed
-				// roughly the window clocked by the RTT, so a
-				// compressed first ACK burst must not seed the
-				// estimate far above cwnd/srtt (with headroom
-				// for slow-start growth during the interval),
-				// nor above an absolute seed cap when the RTT
-				// is tiny. The doubling bound above then lets
-				// a genuinely fast link raise the estimate
-				// within a few intervals.
-				effRTT := u.srtt
-				if rtt > effRTT {
-					effRTT = rtt
-				}
-				if effRTT <= 0 {
-					effRTT = u.ccMinRTTAtLocked(now)
-				}
-				if effRTT <= 0 {
-					effRTT = 100 * time.Millisecond
-				}
-				window := u.cwnd
-				if window < ccMinWindow {
-					window = ccMinWindow
-				}
-				seedCap := 2 * window / effRTT.Seconds()
-				if seedCap > ccSeedMaxRate {
-					seedCap = ccSeedMaxRate
-				}
-				// The aged bound persists across the idle
-				// episode and caps the re-seed the same way
-				// the doubling bound caps later growth: a
-				// tiny first RTT would otherwise let the
-				// window/RTT cap seed pacing far above the
-				// aged rate before delivery proves it.
-				if u.agedBw > 0 && seedCap > 2*u.agedBw {
-					seedCap = 2 * u.agedBw
-				}
-				if inst > seedCap {
+				if seedCap := u.ccSeedCapLocked(rtt, now); inst > seedCap {
 					inst = seedCap
 				}
 			}
 			switch {
-			case iv > 4*u.srtt && iv > 500*time.Millisecond:
+			case u.bwEst > 0 && iv > 4*u.srtt && iv > 500*time.Millisecond:
 				// Interval spans a stall/idle gap in either
 				// direction: discard, it measures neither
-				// capacity nor its absence.
+				// capacity nor its absence. The first seed
+				// is exempt: steady slow delivery takes
+				// this long to accumulate a minimum
+				// window, and discarding it leaves the
+				// estimate unseeded while cwnd grows.
 			case inst < u.bwEst && acked < ccMinWindow &&
 				u.inflightByt+u.backlogByt < ccMinWindow:
 				// App-limited: too little was in flight for
@@ -4362,8 +4513,7 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 	if u.bwEst > 0 {
 		// Fresh delivery has re-seeded the estimate; the
 		// aged probe bound no longer applies.
-		u.agedBw = 0
-		u.agedEpisode = false
+		u.clearAgedLocked()
 	}
 	minRTT := u.ccMinRTTAtLocked(now)
 	if u.srtt == 0 || minRTT == 0 || !u.ccQueueingAtLocked(now) {
@@ -4504,7 +4654,7 @@ func (u *udpSession) paceRateLocked() float64 {
 		if effRTT <= 0 {
 			effRTT = 100 * time.Millisecond
 		}
-		if r := u.cwnd / effRTT.Seconds(); r < rate {
+		if r := u.cwnd / rateSRTT(effRTT).Seconds(); r < rate {
 			rate = r
 		}
 	} else if bw := u.ccBwEstLocked(); bw > 0 {
@@ -4525,7 +4675,7 @@ func (u *udpSession) paceRateLocked() float64 {
 			rate = u.agedBw
 		}
 	} else if minRTT := u.ccMinRTTLocked(); minRTT > 0 {
-		if r := u.cwnd / minRTT.Seconds(); r < rate {
+		if r := u.cwnd / rateSRTT(minRTT).Seconds(); r < rate {
 			rate = r
 		}
 	} else {
@@ -4875,17 +5025,27 @@ func (u *udpSession) sendAck() {
 		// traffic, so charge the datagram to both token
 		// buckets like an exempt packet. The ACK itself is
 		// never gated on the buckets (credit return must
-		// progress), and debt is clamped at the same floor
-		// as exempt packets so an ACK stream cannot starve
-		// later traffic beyond a bounded refill.
+		// progress). Pacer debt is clamped at the same
+		// floor as exempt packets. The exempt charge is
+		// capped at the essential reserve, with any excess
+		// forgiven: an ACK stream faster than the exempt
+		// refill (bulk download against a small outbound
+		// estimate) would otherwise pin the bucket below
+		// the reserve and starve essential control and
+		// retransmits, whose refill the ACKs keep
+		// consuming. Forgiving the excess lets refill
+		// restore those lanes between ACKs.
 		rate := u.paceRateLocked()
 		u.tokens -= float64(len(dg))
 		if floor := ccDebtFloor(rate); u.tokens < floor {
 			u.tokens = floor
 		}
-		u.exemptTokens -= float64(len(dg))
-		if floor := ccDebtFloor(rate); u.exemptTokens < floor {
-			u.exemptTokens = floor
+		reserve := ccEssentialReserve(ccExemptBurst(rate, u.cwnd))
+		if u.exemptTokens > reserve {
+			u.exemptTokens -= float64(len(dg))
+			if u.exemptTokens < reserve {
+				u.exemptTokens = reserve
+			}
 		}
 	} else if !u.dead {
 		// The ACK never reached the wire; keep it pending so the

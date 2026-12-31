@@ -255,8 +255,10 @@ emission, so a reused stream id never receives stale state and
 overflow never kills the trunk; an undeliverable SYNACK fails its
 stream honestly instead of leaving a zombie, and WIN credit is held
 until its SYNACK is emitted. Pacing-exempt lanes (control,
-retransmissions, standalone ACKs) share one aggregate budget at
-the pacing rate with an essential reserve inside it. MUXCTRL is
+retransmissions, standalone ACKs, server STATUS/RST) share one
+aggregate budget on the server refilling at 1.25× the effective
+rate estimate (floored at 1280 B/s) with an essential reserve
+inside it that ACK volume cannot pin below. MUXCTRL is
 FS-keys only; before FS proof, control frames ride the byte
 stream within the early-data bounds. One warm
 session carries every stream, so opening a connection costs a SYN

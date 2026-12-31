@@ -1034,14 +1034,24 @@ Sender rules:
 - Unacknowledged data is capped at 2 MiB and 1024 datagrams;
   backpressure is applied to the local stream when full.
 - Retransmissions are byte-identical (Section 5.1). Pacing-exempt
-  traffic (retransmissions, out-of-band control, and standalone
-  ACKs) draws from one aggregate token bucket refilling at the
-  pacing rate, so combined exempt lanes cannot exceed it;
-  essential control holds a reserve inside that bound that
-  droppable control and retransmissions may not spend. The pacer
+  traffic (retransmissions, out-of-band control, standalone
+  ACKs, and server STATUS/RST datagrams) draws from one
+  aggregate token bucket, so combined exempt lanes cannot
+  exceed it; essential control holds a reserve inside that
+  bound that droppable control and retransmissions may not
+  spend. Reference-server numbers: the bucket refills at
+  1.25× the effective rate estimate, floored at one maximum
+  datagram per second (1280 B/s), with a rate-scaled burst
+  cap of [2 datagrams, 64 KiB]. Ungated ACK/STATUS/RST
+  datagrams are charged only down to a one-datagram reserve
+  and the excess is forgiven, so an ACK stream cannot pin
+  the bucket below the essential reserve or starve
+  retransmissions. The pacer
   budgets full wire length including header, tag, and padding.
-  Before any rate estimate exists, the exempt budget is
-  initial-window sized and refills at the probe rate. Implied
+  Before any rate estimate exists, the server exempt budget
+  is 16 KiB (essential debt bound 8 KiB) and refills at the
+  probe rate: 1.25 × the 16 KiB initial window over the 1 s
+  initial RTO, 20 KiB/s. Implied
   `cwnd / srtt` rates floor `srtt` at 10 ms, so a millisecond
   timestamp sample cannot inflate pacing or exempt-bucket
   scaling on a slow path.
@@ -1076,8 +1086,9 @@ Sender rules:
   The send window is the minimum of congestion window, peer `rwnd`,
   the unacknowledged cap, and (in delay mode, below) the inflight
   cap. Sending is paced by a token bucket checked before each write,
-  at a rate no greater than the configured ceiling, with burst
-  bounded to about 10 ms of rate, clamped to [8 KiB, 64 KiB].
+  at a rate no greater than the configured ceiling. Reference-server
+  burst: about 5 ms of rate clamped to [2 datagrams, 256 KiB] in
+  delay mode; about 10 ms clamped to [1280 B, 64 KiB] in AIMD mode.
 - Congestion control beyond the rules above is
   implementation-defined: it is not negotiated on the wire, peers
   must interoperate regardless of each other's algorithm, and no
@@ -1115,21 +1126,39 @@ Sender rules:
     Burst is about 5 ms of rate (server) or 10 ms (client), clamped
     to [2 datagrams, 256 KiB]. The first rate-estimate seed is bounded
     against ACK compression (reference client: at most twice the
-    current window per effective RTT, and at most 2 MiB/s; server
-    seed likewise at most 2 MiB/s), then grows
-    by the usual per-interval bound. After an idle gap both
-    reference endpoints age congestion state in either CC mode:
-    cwnd and ssthresh reset to a 64 KiB probe window, the rate
-    estimate is cleared (client) or discounted to a probe rate with
-    the propagation baseline cleared so startup gain cannot
-    multiply it (server), and srtt/rttvar/minRTT re-seed from fresh
-    samples.
+    current window per effective RTT floored at 10 ms, and at most
+    2 MiB/s; server seed likewise at most 2 MiB/s), then grows
+    by the usual per-interval bound. Slow but steady delivery still
+    seeds: the reference client keys seed discard on the gap between
+    acknowledged chunks rather than total accumulation time, and
+    repeated substantial chunks spaced beyond the gap threshold seed
+    from chunk size over gap, capped like any seed. After an idle
+    gap both reference endpoints age congestion state in either CC
+    mode: the reference client discounts the aged rate bound by
+    halving per 10 s of idle past the first 10 s (at most 10
+    halvings), measured from the original idle start so repeated
+    idle windows keep discounting rather than freezing; cwnd and
+    ssthresh reset to a probe window of 100 ms of the aged rate
+    clamped to [4896 bytes, 64 KiB], pacing stays bounded by the
+    aged rate, and the bound doubles per 4896 acknowledged bytes
+    proven, at most once per RTT, until it reaches the implied
+    cwnd/RTT rate (RTT floored at 10 ms) or the ceiling. The server
+    discounts to a probe rate with the propagation baseline cleared
+    so startup gain cannot multiply it. srtt/rttvar/minRTT re-seed
+    from fresh samples at both ends.
     The shared pacing-exempt token bucket (retransmissions,
-    urgent control, standalone ACKs) refills at the pacing rate
-    (floored at one datagram per second) with a rate-scaled
-    burst bounded to [2 datagrams, 64 KiB], so recovery
-    progresses on slow links without fixed floors overrunning
-    them and the exempt lanes cannot sum past the bound.
+    urgent control, standalone ACKs, server STATUS/RST)
+    refills on the reference server at 1.25× the effective
+    rate estimate (floored at one maximum datagram per
+    second, 1280 B/s; 20 KiB/s probe refill before any
+    estimate) with a rate-scaled burst bounded to
+    [2 datagrams, 64 KiB] (16 KiB before any estimate), so
+    recovery progresses on slow links without fixed floors
+    overrunning them and the exempt lanes cannot sum past
+    the bound. Standalone ACK, STATUS, and RST charges against
+    the bucket are capped at the essential reserve with the
+    excess forgiven, so ACK volume cannot pin the bucket below
+    the reserve and starve essential control or retransmits.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
     and inflight exceeds the estimated BDP, `cwnd` and the rate
     estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
@@ -1146,7 +1175,8 @@ Sender rules:
   With `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) the delay
   estimates, inflight cap and delay cut are disabled and pacing is
   bounded by `cwnd / srtt` with burst about 10 ms of rate clamped
-  to [8 KiB, 64 KiB]: the legacy loss-only behavior. Each endpoint
+  to [1280 B, 64 KiB] on the reference server: the legacy
+  loss-only behavior. Each endpoint
   selects its own mode for what it sends. Delay mode applies to
   every reliable-UDP session (udp-stream, udp-mux, and the datagram
   carrier's reliable side where present).
