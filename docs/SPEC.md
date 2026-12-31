@@ -1226,11 +1226,13 @@ Sender rules:
   standalone lane can be skimmed past repeatedly; and
   every gated retransmission episode ages in parallel,
   byte-weighted by competing packets attempted on the
-  wire, one contribution per packet. After 2048 competing
-  bytes served against its episode (sixteen smallest
-  packets, or two maximum packets) a packet is
-  protection-eligible, so a whole gated pool becomes
-  eligible within that one bounded volume. Protected
+  wire, one contribution per packet: each packet
+  contributes its wire length in 128-byte units, rounded
+  up. After sixteen units served against its episode
+  (sixteen smallest packets, two maximum packets, or a
+  mix crossing sixteen units at a different byte total)
+  a packet is protection-eligible, so a whole gated pool
+  becomes eligible within that one bounded volume. Protected
   turns serialize in gated order, one packet at a time,
   each with its aggregate gate lowered to its wire length
   plus the smallest packet, sequence-order and share gates
@@ -1244,7 +1246,24 @@ Sender rules:
   of it first, 512 bytes, rising to 2048 while WIN credit
   or essential retry waits unserved, so sustained rates
   remain refill-bound and the bypassed lanes share the
-  refill with the drain. The ACK/STATUS
+  refill with the drain. Credit owed a WIN first turn,
+  held shed credit and re-granted pending credit alike,
+  is distinct from a WIN frame a protected packet itself
+  carries, and that owed packet interleaves ahead of the
+  next protected turn instead of waiting out the ration:
+  it needs one smallest packet of share credit past the
+  balance a protected turn leaves, so a WIN-carrying pool
+  taking a turn whenever the balance repaid reset it
+  short of that gate on every cycle. The interleave
+  releases when the owed packet sends, when no credit
+  waits for it, on a sent FIN, or at the full urgent
+  bound, where no WIN packet can queue until
+  acknowledgements drain volume. A waiting ACK or STATUS
+  reserve against that one owed packet is capped at the
+  level it can reach under the bucket cap, since both
+  standalone needs can sit at the cap while essential
+  frames wait and re-arm each other ahead of it. The
+  ACK/STATUS
   served turn is owned by the gated lanes it releases
   (WIN credit and retransmissions): every other lane
   leaves the full need affordable and never spends that

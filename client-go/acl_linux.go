@@ -79,7 +79,7 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 // it sits on a filesystem whose ACLs mode bits cannot
 // bound or whose type is unknown.
 func dirACLAccessBeyondOwnerHeld(f *os.File,
-	pathOnly bool, perm uint16) bool {
+	pathOnly, parent bool, perm uint16) bool {
 	if pathOnly {
 		var st syscall.Statfs_t
 		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||

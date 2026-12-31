@@ -316,6 +316,16 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return invalid()
 		}
+		if (key == "socks_user" || key == "socks_pass") &&
+			len(s) > 255 {
+			// The SOCKS5 username/password subnegotiation
+			// carries each credential in a one-byte
+			// length field, so a longer credential can
+			// never be presented; carrying it forward
+			// would leave authentication that no client
+			// can pass.
+			return invalid()
+		}
 		return raw, nil
 	case "transport", "mux", "udp_cc":
 		var s string
@@ -568,6 +578,27 @@ func configAccessProblem(path string, present bool,
 	return "", false
 }
 
+// validateSocksCredentials refuses a credential the
+// SOCKS5 username/password subnegotiation cannot carry:
+// each length is one byte, so a credential over 255
+// bytes (padding included, counted in bytes rather than
+// characters) can never be presented by a client, and
+// accepting it would report authentication on a
+// non-loopback bind that nobody can actually pass.
+func validateSocksCredentials(user, pass string) error {
+	if len(user) > 255 {
+		return errors.New(
+			"socks_user exceeds 255 bytes, the most " +
+				"SOCKS5 authentication can carry")
+	}
+	if len(pass) > 255 {
+		return errors.New(
+			"socks_pass exceeds 255 bytes, the most " +
+				"SOCKS5 authentication can carry")
+	}
+	return nil
+}
+
 func loadConfig() {
 	// SPECTER_STRICT_CONFIG is a security knob: anything
 	// other than 0 or 1 is fatal instead of silently
@@ -756,6 +787,10 @@ func loadConfig() {
 	if cfg.SocksUser != "" && cfg.SocksPass == "" {
 		log.Fatal("socks_user set with empty socks_pass")
 	}
+	if err := validateSocksCredentials(
+		cfg.SocksUser, cfg.SocksPass); err != nil {
+		log.Fatal(err)
+	}
 	if cfg.ServerIP != "" && net.ParseIP(cfg.ServerIP) == nil {
 		log.Fatal("server_ip must be an IP literal")
 	}
@@ -900,8 +935,11 @@ func loadTicket(transport, mode byte) []byte {
 	// A cache readable beyond its owner has already exposed
 	// its tickets; they are not presented from it. The
 	// next save replaces it with a restricted file holding
-	// only this process's fresh entries.
-	read, err := readRegularFileFull(ticketFile(), 64<<10, false)
+	// only this process's fresh entries. The parent chain
+	// counts as well: a cache in a directory someone else
+	// can replace entries in may be a link they planted,
+	// and its target is not presented from either.
+	read, err := readRegularFileFull(ticketFile(), 64<<10, true)
 	if err != nil || read.broad || read.checkErr != nil {
 		return make([]byte, 24)
 	}
@@ -1107,8 +1145,27 @@ func ticketTarget() (string, bool) {
 // this process's entries.
 func writeTicketFile(snapshot map[string][]byte) bool {
 	for attempt := 0; attempt < 3; attempt++ {
+		// A parent chain someone else can replace
+		// entries in refuses the save outright, before
+		// the cache link is followed, a lock file is
+		// created, or a temp file is planted: in such
+		// a directory the cache name may be a link
+		// planted at a victim file, and replacing its
+		// target would overwrite that file with the
+		// ticket cache. The link's own parent chain
+		// and the resolved target's are both checked,
+		// so a narrow target directory does not excuse
+		// a replaceable link, or the reverse.
+		if broad, err := parentChainBroadlyAccessible(
+			ticketFile()); err != nil || broad {
+			return false
+		}
 		target, ok := ticketTarget()
 		if !ok {
+			return false
+		}
+		if broad, err := parentChainBroadlyAccessible(
+			target); err != nil || broad {
 			return false
 		}
 		// The parent identity is captured before the
@@ -1152,10 +1209,23 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 
 func writeTicketFileLocked(snapshot map[string][]byte,
 	target string, bound parentIdentity) bool {
+	// Rechecked under the lock: a parent that became
+	// replaceable since the pre-lock check refuses the
+	// save instead of publishing through it. This also
+	// covers the absent-cache case, where there is no
+	// file verdict to carry the parent verdict.
+	if broad, err := parentChainBroadlyAccessible(
+		ticketFile()); err != nil || broad {
+		return false
+	}
+	if broad, err := parentChainBroadlyAccessible(
+		target); err != nil || broad {
+		return false
+	}
 	m := map[string]string{}
 	var before os.FileInfo
 	var beforeData []byte
-	read, err := readRegularFileFull(target, 64<<10, false)
+	read, err := readRegularFileFull(target, 64<<10, true)
 	if err == nil {
 		if json.Unmarshal(read.data, &m) != nil || m == nil {
 			return false
@@ -1217,8 +1287,16 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	// dirty flag set for a later save to merge again. A
 	// change inside the final window before the rename
 	// can still be lost, as with config migration.
+	if broad, err := parentChainBroadlyAccessible(
+		ticketFile()); err != nil || broad {
+		return false
+	}
+	if broad, err := parentChainBroadlyAccessible(
+		target); err != nil || broad {
+		return false
+	}
 	if before != nil {
-		cur, err := readRegularFileFull(target, 64<<10, false)
+		cur, err := readRegularFileFull(target, 64<<10, true)
 		if err != nil || !bytes.Equal(cur.data, beforeData) ||
 			!os.SameFile(before, cur.info) ||
 			cur.info.Size() != before.Size() ||

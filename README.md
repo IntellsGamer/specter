@@ -404,9 +404,12 @@ byte-weighted by competing packets attempted on the wire
 admissions, essential first sends, one contribution per
 packet, all refill-bounded, so supply attempts alone
 cannot inflate the count and maximum-size supply cannot
-stretch eligibility past the threshold volume. After
-2048 competing bytes served against its episode (sixteen
-smallest packets, or two maximum packets) a packet is
+stretch eligibility past the threshold volume. Each
+competing packet contributes its wire length in
+128-byte units, rounded up, and after sixteen units
+served against its episode — sixteen smallest packets,
+two maximum packets, or a mix crossing sixteen units
+at a different byte total — a packet is
 protection-eligible, so a whole gated pool becomes
 eligible within that one bounded volume instead of one
 aging phase per packet. Eligibility spends nothing:
@@ -426,7 +429,24 @@ unserved — so the pool drain and the lanes it bypasses
 share the refill instead of the drain taking all of it,
 and a maximum-size packet cannot be passed forever by
 small lanes fitting their lower gates while sustained
-rates stay refill-bound. Only a
+rates stay refill-bound. Credit owed a WIN first turn
+is distinct from a WIN frame a protected packet itself
+carries, held shed credit and re-granted pending
+credit alike, and that owed packet interleaves ahead
+of the next protected turn instead of waiting out the
+ration: it needs one smallest packet of share credit
+past the balance a protected turn leaves, so a
+WIN-carrying pool taking a turn whenever the balance
+repaid reset it short of that gate on every cycle.
+The interleave releases when the owed packet sends,
+when no credit waits for it, on a sent FIN, or at the
+full urgent bound, where no WIN packet can queue
+until acknowledgements drain volume. A waiting ACK or
+STATUS reserve against that one owed packet is capped
+at the level it can reach under the bucket cap, since
+both standalone needs can sit at the cap while
+essential frames wait and re-arm each other ahead of
+it. Only a
 WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
 retransmission turn; a PING/PONG or data send, and a packet
@@ -655,14 +675,19 @@ an ACL grant to a named user or group — is refused however it
 was named: anyone who can write it could disable private-range
 blocking or swap the PSK. The same refusal applies on a
 filesystem whose ACLs do not map onto the POSIX mask and
-other mode bits, such as NFS or CIFS/SMB, openable or not: a
-clean mode and a clean POSIX ACL xattr cannot prove that an
-unmapped ACL grant does not allow group or others to read or
-write the file, so the check fails closed. The cost is
-deliberate: a config or PSK file on such a filesystem is
-refused even when its grants are in fact private, and must
-move to a local filesystem (or arrive as a systemd
-credential) instead. An auto-discovered file must pass
+other mode bits — NFS, CIFS/SMB, FUSE and virtiofs, 9p, ZFS,
+NTFS, and foreign filesystems with a synthesized mode — on a
+filesystem type not known to map its ACLs that way, and where
+the ACL interface is unsupported outside a filesystem with no
+ACL mechanism at all, openable or not: a clean mode and a clean
+POSIX ACL xattr cannot prove that an unmapped ACL grant does
+not allow group or others to read or write the file, so the
+check fails closed. The availability cost is deliberate: a
+config or PSK file on such a filesystem, an unknown type
+included, is refused even when its grants are in fact private,
+and must move to a known local filesystem (or arrive as a
+systemd credential) instead; naming it with `-config`
+explicitly does not bypass this refusal. An auto-discovered file must pass
 more: the resolved file must be regular, owned by root or the
 server user, not group/world-writable by mode or ACL, and mode
 0600 (no group/world access by mode or ACL) when it contains a
@@ -676,17 +701,18 @@ group/other write bit, such as mode 0711, cannot replace
 entries and passes, while a write-and-execute ancestor that
 cannot be opened for reading, such as mode 0733, is refused,
 an ancestor on a filesystem whose ACLs do not map onto the
-POSIX mask and other mode bits, such as NFS or CIFS/SMB,
-fails the check closed whatever its mode bits show, openable
-or not and sticky or not, and a directory that cannot be stat'ed
-fails the check closed), and the file identity is
+POSIX mask and other mode bits, or of an unknown type, fails
+the check closed whatever its mode bits show, openable
+or not and sticky or not, and a directory that cannot be opened
+or stat'ed fails the check closed), and the file identity is
 re-checked after loading so a symlink swapped mid-read is
 refused. A dangling symlink beside the binary is treated as a
 discovered config and refused loudly, never silently skipped
 as if no file existed. Pass `-config` explicitly to use a file
-that fails the auto-discovery ownership, directory, or
-PSK-access checks; the group/world-writable refusal applies
-either way.
+that fails the auto-discovery ownership, ancestor-directory, or
+PSK-access checks — those checks scope to auto-discovery — but
+the group/world-writable and unverifiable-filesystem refusals
+apply to the config and PSK files themselves either way.
 
 Environment variables override config file values, key by key;
 an environment variable set to an empty value is fatal rather
@@ -717,7 +743,10 @@ member of the file's group). A complete file is left untouched,
 and a file that fails to parse or validate is never rewritten.
 Migration rechecks the file's identity and contents immediately
 before the rename and refuses to overwrite a file that changed
-since it was read; there is no portable atomic
+since it was read, and an aborted rewrite removes its
+temporary file only while that pathname still names the
+temporary inode it created, never a replacement swapped in
+under the same name. There is no portable atomic
 compare-and-rename, so a change inside that final window can
 still be lost — a bounded residual, narrowed to the moment
 before the rename.
@@ -805,10 +834,10 @@ write beside the binary or into a root-owned `/etc/specter`, so it
 warns and the defaults stay in memory; the unit file's comments
 cover the options for running with a JSON config. The
 fail-closed ACL checks apply under `DynamicUser` unchanged: a
-config or PSK file on NFS or CIFS/SMB is refused even when
-root-owned and mode 0600, because its grants cannot be
-proven private, while the `LoadCredential` PSK on the
-credentials tmpfs is unaffected.
+config or PSK file on an unverifiable or unknown filesystem
+type is refused even when root-owned and mode 0600, because
+its grants cannot be proven private, while the
+`LoadCredential` PSK on the credentials tmpfs is unaffected.
 
 ### Server hardening notes
 
@@ -889,10 +918,10 @@ world-writable config (`SPECTER_STRICT_CONFIG=1` makes it
 fatal; the variable accepts only `0` or `1`). The check runs
 on every platform and covers more than readability: on Unix,
 group/other access bits and ACL grants (POSIX ACLs on Linux
-and extended ACLs on macOS in the Python client — a macOS
-ACL grant beyond the mode bits is a residual the Go
-client's verdict does not cover, though it traverses
-execute-only ancestors search-only; a filesystem whose
+and extended ACLs on macOS in both clients, read from the
+held handle; a non-local, ignore-ownership, or
+non-APFS/HFS macOS volume fails closed, and both clients
+traverse execute-only ancestors search-only; a filesystem whose
 ACLs mode bits cannot bound, such as NFS/CIFS, FUSE,
 virtiofs, 9p, ZFS, NTFS or a filesystem with a synthesized
 mode, an unknown filesystem type in the Go client, and an
@@ -1093,6 +1122,8 @@ the server unresolved and resolved there.)
 - **Auth and bind.** With `socks_user` set, only username/password auth is
   accepted; setting `socks_pass` without `socks_user` (or an empty
   password) is a fatal config error, never silently unauthenticated.
+  Either credential over 255 bytes (the RFC 1929 length limit) is
+  likewise fatal at load.
   Binding SOCKS to a non-loopback address without auth is
   refused unless `allow_insecure_bind` is set — an open SOCKS proxy
   hands your PSK-backed egress to anyone who can reach it.

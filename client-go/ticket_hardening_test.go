@@ -301,3 +301,75 @@ func TestTicketLockHardlinkRefused(t *testing.T) {
 			fi.Mode().Perm())
 	}
 }
+
+// A ticket cache in a parent directory someone else can
+// replace entries in is neither presented from nor
+// saved through: a planted cache link at a victim file
+// in a narrow directory does not get the victim
+// overwritten, and no cache, lock or temp file is
+// created in the broad parent either.
+func TestTicketBroadParentSymlinkVictimRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits are Unix")
+	}
+	setupTicketCache(t)
+	dir := filepath.Dir(ticketFile())
+	victimDir := t.TempDir()
+	victim := filepath.Join(victimDir, "victim.json")
+	if err := os.WriteFile(victim, []byte("{}"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, ticketFile()); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	saveTicket(freshTicket(0x66), 1, 2)
+	data, err := os.ReadFile(victim)
+	if err != nil || string(data) != "{}" {
+		t.Fatalf("victim overwritten through broad "+
+			"parent link: %q %v", data, err)
+	}
+	entries, err := os.ReadDir(victimDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("lock or temp planted beside victim: %v",
+			entries)
+	}
+	// A ticket already in the victim file is not
+	// presented through the broad parent either.
+	stored := map[string]string{
+		ticketKey(1, 2): base64.StdEncoding.EncodeToString(
+			freshTicket(0x77)),
+	}
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(victim, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ticketMu.Lock()
+	ticketMem = map[string][]byte{}
+	ticketDirty = false
+	ticketMu.Unlock()
+	if got := loadTicket(1, 2); !bytes.Equal(got,
+		make([]byte, 24)) {
+		t.Fatalf("ticket presented through broad parent: %x",
+			got)
+	}
+	// With no cache at all, the broad parent still
+	// refuses creation.
+	if err := os.Remove(ticketFile()); err != nil {
+		t.Fatal(err)
+	}
+	saveTicket(freshTicket(0x11), 1, 3)
+	if _, err := os.Lstat(ticketFile()); !os.IsNotExist(err) {
+		t.Fatalf("cache created in broad parent: %v", err)
+	}
+}

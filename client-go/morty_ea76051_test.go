@@ -78,7 +78,15 @@ func setupTicketCache(t *testing.T) {
 	})
 	psk = bytes.Repeat([]byte{0xab}, 32)
 	cfg = Config{Server: "127.0.0.1", Port: 43117, IdleTimeoutSec: 180}
-	cfgPath = filepath.Join(t.TempDir(), "config.json")
+	dir := t.TempDir()
+	// The cache parent must not be replaceable beyond
+	// its owner, as a restricted config directory is;
+	// a group-writable temp directory would refuse
+	// every save.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath = filepath.Join(dir, "config.json")
 }
 
 func readTicketFile(t *testing.T) map[string]string {

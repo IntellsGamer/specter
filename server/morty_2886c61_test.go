@@ -287,10 +287,13 @@ func TestOwedSynackHalfBoundFlushBounded(t *testing.T) {
 // An openable directory or file on a filesystem whose
 // ACLs do not map onto the POSIX mask and other mode
 // bits fails closed for both write and read grants: the
-// POSIX ACL xattr does not describe NFS or CIFS/SMB
+// POSIX ACL xattr does not describe NFS, CIFS/SMB, FUSE
+// or virtiofs, 9p, ZFS, NTFS, or unknown-filesystem
 // grants, so a clean mode and a clean xattr cannot prove
-// that group or others lack access. The filesystem type
-// is substituted because the test host has no such mount.
+// that group or others lack access. An execute-only
+// directory on such a filesystem fails closed too. The
+// filesystem type is substituted because the test host
+// has no such mount.
 func TestACLUnmappedOpenableFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "specter-server.json")
@@ -313,36 +316,62 @@ func TestACLUnmappedOpenableFailsClosed(t *testing.T) {
 	f.Close()
 
 	old := fileFSType
-	fileFSType = func(*os.File) (int64, error) {
-		return 0x6969, nil // NFS
-	}
 	t.Cleanup(func() { fileFSType = old })
-	if !dirWritableByOthers(dir) {
-		t.Fatal("openable NFS directory reported safe")
-	}
-	if err := os.Chmod(dir, os.ModeSticky|0o777); err != nil {
-		t.Fatal(err)
-	}
 	defer os.Chmod(dir, 0o700)
-	if !dirWritableByOthers(dir) {
-		t.Fatal("sticky NFS directory reported safe")
-	}
-	f, err = os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if !aclGrantsFile(f, 0o2) || !aclGrantsFile(f, 0o4) {
-		t.Fatal("NFS file grants not failed closed for write and read")
-	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !pathWritableByOthers(path, fi) {
-		t.Fatal("NFS config path reported not writable by others")
-	}
-	if _, err := loadFileConfig(path); err == nil {
-		t.Fatal("config on NFS filesystem loaded despite unprovable ACL")
+	for _, typ := range []int64{
+		0x6969,     // NFS
+		0x65735546, // FUSE and virtiofs
+		0x01021997, // 9p
+		0x2fc12fc1, // ZFS
+		0x5346544e, // NTFS
+		0xdeadbeef, // unknown
+	} {
+		fileFSType = func(*os.File) (int64, error) {
+			return typ, nil
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !dirWritableByOthers(dir) {
+			t.Fatalf("openable directory on filesystem %#x reported safe", typ)
+		}
+		if err := os.Chmod(dir, os.ModeSticky|0o777); err != nil {
+			t.Fatal(err)
+		}
+		if !dirWritableByOthers(dir) {
+			t.Fatalf("sticky directory on filesystem %#x reported safe", typ)
+		}
+		for _, mode := range []os.FileMode{0o711, 0o300} {
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			if !dirWritableByOthers(dir) {
+				t.Fatalf("execute-only directory mode %o on filesystem %#x reported safe",
+					mode, typ)
+			}
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f, err = os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grants := aclGrantsFile(f, 0o2) &&
+			aclGrantsFile(f, 0o4)
+		f.Close()
+		if !grants {
+			t.Fatalf("file grants on filesystem %#x not failed closed for write and read", typ)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pathWritableByOthers(path, fi) {
+			t.Fatalf("config path on filesystem %#x reported not writable by others", typ)
+		}
+		if _, err := loadFileConfig(path); err == nil {
+			t.Fatalf("config on filesystem %#x loaded despite unprovable ACL", typ)
+		}
 	}
 }

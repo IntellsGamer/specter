@@ -515,9 +515,29 @@ func traverseWinDir(dir string) (*winTraversalResult, error) {
 }
 
 // parentIdentityOfHandle identifies the file or
-// directory a handle names, by volume and file index.
+// directory a handle names. The FileIdInfo form carries
+// a 64-bit volume serial number and a 128-bit file
+// identifier, so two volumes that share the legacy
+// 32-bit serial number, or two files whose legacy
+// 64-bit index collides on a filesystem with wider
+// identifiers, do not compare equal. A filesystem that
+// cannot answer FileIdInfo falls back to the legacy
+// volume serial and file index, tagged so the two forms
+// never compare equal to each other.
 func parentIdentityOfHandle(h windows.Handle) (
 	parentIdentity, error) {
+	var buf [24]byte
+	if err := windows.GetFileInformationByHandleEx(h,
+		windows.FileIdInfo, &buf[0],
+		uint32(len(buf))); err == nil {
+		return parentIdentity{
+			a:  binary.LittleEndian.Uint64(buf[0:8]),
+			b:  binary.LittleEndian.Uint64(buf[8:16]),
+			c:  binary.LittleEndian.Uint64(buf[16:24]),
+			d:  1,
+			ok: true,
+		}, nil
+	}
 	info, err := winHandleInfo(h)
 	if err != nil {
 		return parentIdentity{}, err
@@ -526,6 +546,7 @@ func parentIdentityOfHandle(h windows.Handle) (
 		a: uint64(info.VolumeSerialNumber),
 		b: uint64(info.FileIndexHigh)<<32 |
 			uint64(info.FileIndexLow),
+		d:  2,
 		ok: true,
 	}, nil
 }
@@ -562,7 +583,14 @@ func captureParentIdentity(path string) (parentIdentity, error) {
 // cannot be renamed or replaced by a junction while
 // held.
 type heldTemp struct {
-	file      *os.File
+	file *os.File
+	// scrub is a reopened handle held from creation,
+	// so cleanup can empty the created file even after
+	// its name was swapped or moved and path cleanup
+	// can no longer reach it by name. It is closed
+	// across publish, whose opens it would otherwise
+	// block, and reopened to scrub on publish failure.
+	scrub     *os.File
 	name      string
 	info      os.FileInfo
 	dirRes    *winTraversalResult
@@ -572,9 +600,33 @@ type heldTemp struct {
 	released  bool
 }
 
+// scrubCreated empties the created file through the
+// scrub handle held since creation, reopening it by
+// verified identity when publish closed it. A temp
+// name swapped or moved before cleanup leaves the
+// created file somewhere path cleanup cannot reach;
+// emptying it by handle keeps its bytes from surviving
+// there, and a hard link planted to it is emptied
+// with it.
+func (t *heldTemp) scrubCreated() {
+	if t.scrub == nil {
+		scrub, err := reopenWinScrub(t.name, t.info)
+		if err != nil {
+			return
+		}
+		t.scrub = scrub
+	}
+	_ = setBasicAttrsHandle(
+		windows.Handle(t.scrub.Fd()),
+		windows.FILE_ATTRIBUTE_NORMAL)
+	_ = t.scrub.Truncate(0)
+	_ = t.scrub.Sync()
+}
+
 // removeUnpublished deletes the temp file by handle,
 // only while its path still names the created file
-// under the held parent. A published temp is left
+// under the held parent, and empties the created file
+// by handle either way. A published temp is left
 // alone: its name is the target now, or a file planted
 // since.
 func (t *heldTemp) removeUnpublished() {
@@ -582,6 +634,7 @@ func (t *heldTemp) removeUnpublished() {
 		return
 	}
 	t.cleaned = true
+	t.scrubCreated()
 	removeTempFileBound(t.name, t.info, t.parentID)
 }
 
@@ -594,6 +647,7 @@ func (t *heldTemp) deleteCreated() {
 		return
 	}
 	t.cleaned = true
+	t.scrubCreated()
 	deleteCreatedFile(t.file)
 }
 
@@ -602,10 +656,51 @@ func (t *heldTemp) deleteCreated() {
 // not close the temp file itself.
 func (t *heldTemp) cleanup() {
 	t.removeUnpublished()
+	if t.scrub != nil {
+		_ = t.scrub.Close()
+		t.scrub = nil
+	}
 	if !t.released {
 		t.released = true
 		closeWinResult(t.dirRes, false)
 	}
+}
+
+// reopenWinScrub reopens a created file by name with
+// full sharing, verified against the created identity,
+// so the scrub handle stays usable after the original
+// is closed for publish without its sharing mode
+// blocking the publish or verification opens. A
+// duplicate handle would inherit the creation sharing
+// mode of none and block both.
+func reopenWinScrub(name string,
+	info os.FileInfo) (*os.File, error) {
+	h, err := winCreateFile(name,
+		windows.FILE_GENERIC_READ|
+			windows.FILE_GENERIC_WRITE|windows.DELETE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
+			windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|
+			windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateWinRegular(h, name); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), name)
+	st, err := f.Stat()
+	if err != nil || !os.SameFile(info, st) {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New(
+			"created file changed since it was created")
+	}
+	return f, nil
 }
 
 // createTempWithSecurity creates a temp file in dir with
@@ -648,10 +743,18 @@ func createTempWithSecurity(dir, prefix string,
 		}
 		name := winJoin(dirRes.resolved,
 			prefix+hex.EncodeToString(random[:])+".tmp")
+		// Sharing is full so the scrub handle can be
+		// reopened and publish can verify the file
+		// while it is held; the security descriptor
+		// applied at creation, not the sharing mode,
+		// is what keeps other accounts out.
 		h, err := winCreateFile(name,
 			windows.FILE_GENERIC_READ|
 				windows.FILE_GENERIC_WRITE|windows.DELETE,
-			0, sd, windows.CREATE_NEW,
+			windows.FILE_SHARE_READ|
+				windows.FILE_SHARE_WRITE|
+				windows.FILE_SHARE_DELETE,
+			sd, windows.CREATE_NEW,
 			createFlags|windows.FILE_FLAG_BACKUP_SEMANTICS)
 		if errors.Is(err, windows.ERROR_FILE_EXISTS) ||
 			errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
@@ -672,8 +775,15 @@ func createTempWithSecurity(dir, prefix string,
 			closeWinResult(dirRes, false)
 			return nil, err
 		}
+		scrub, err := reopenWinScrub(name, info)
+		if err != nil {
+			deleteCreatedFile(f)
+			_ = f.Close()
+			closeWinResult(dirRes, false)
+			return nil, err
+		}
 		return &heldTemp{
-			file: f, name: name, info: info,
+			file: f, scrub: scrub, name: name, info: info,
 			dirRes: dirRes, parentID: parentID,
 		}, nil
 	}
@@ -706,24 +816,23 @@ func setBasicAttrsHandle(h windows.Handle, attrs uint32) error {
 }
 
 // sameWinHandle reports whether two handles name the
-// same file or directory, by volume and file index.
+// same file or directory, by the same volume and file
+// identity parentIdentityOfHandle captures.
 func sameWinHandle(a, b any) bool {
 	ha, oka := a.(windows.Handle)
 	hb, okb := b.(windows.Handle)
 	if !oka || !okb || ha == 0 || hb == 0 {
 		return false
 	}
-	ia, err := winHandleInfo(ha)
+	ia, err := parentIdentityOfHandle(ha)
 	if err != nil {
 		return false
 	}
-	ib, err := winHandleInfo(hb)
+	ib, err := parentIdentityOfHandle(hb)
 	if err != nil {
 		return false
 	}
-	return ia.VolumeSerialNumber == ib.VolumeSerialNumber &&
-		ia.FileIndexHigh == ib.FileIndexHigh &&
-		ia.FileIndexLow == ib.FileIndexLow
+	return ia.equal(ib)
 }
 
 // deleteCreatedFile unlinks a file this process created
@@ -972,10 +1081,17 @@ func createDummyConfig(path string,
 				"restrict it before creating a config there")
 	}
 	full := winJoin(dirRes.resolved, name)
+	// Sharing is full so the scrub handle can be
+	// reopened and the final verification can open the
+	// path while it is held; the owner-only descriptor
+	// applied at creation is what keeps other accounts
+	// out.
 	h, err := winCreateFile(full,
 		windows.FILE_GENERIC_READ|
 			windows.FILE_GENERIC_WRITE|windows.DELETE,
-		0, sd, windows.CREATE_NEW,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
+			windows.FILE_SHARE_DELETE,
+		sd, windows.CREATE_NEW,
 		windows.FILE_ATTRIBUTE_NORMAL|
 			windows.FILE_FLAG_BACKUP_SEMANTICS)
 	if err != nil {
@@ -983,15 +1099,32 @@ func createDummyConfig(path string,
 	}
 	f := os.NewFile(uintptr(h), full)
 	info, statErr := f.Stat()
+	// A reopened scrub handle stays held across the
+	// close and final path verification, so a dummy
+	// whose path was swapped in between can still be
+	// emptied by handle instead of surviving under
+	// another name.
+	var scrub *os.File
+	var scrubErr error
+	if statErr == nil && info != nil {
+		scrub, scrubErr = reopenWinScrub(full, info)
+	}
 	// Every failure after creation removes the created
 	// file by handle while it is still held, so no
 	// unverified or unrestricted dummy is left behind
 	// and cleanup cannot be redirected by a swapped
 	// path.
 	fail := func(err error) (bool, error) {
+		_ = f.Truncate(0)
 		deleteCreatedFile(f)
 		_ = f.Close()
+		if scrub != nil {
+			_ = scrub.Close()
+		}
 		return false, err
+	}
+	if scrubErr != nil {
+		return fail(scrubErr)
 	}
 	if statErr != nil || info == nil {
 		// Without the created identity the path
@@ -1020,6 +1153,9 @@ func createDummyConfig(path string,
 			"dummy config could not be restricted to the owner"))
 	}
 	if err := f.Close(); err != nil {
+		_ = scrub.Truncate(0)
+		_ = scrub.Sync()
+		_ = scrub.Close()
 		removeTempFile(full, info)
 		return false, err
 	}
@@ -1036,6 +1172,9 @@ func createDummyConfig(path string,
 		followFinal: false,
 	})
 	if err != nil {
+		_ = scrub.Truncate(0)
+		_ = scrub.Sync()
+		_ = scrub.Close()
 		removeTempFile(full, info)
 		return false, err
 	}
@@ -1043,10 +1182,15 @@ func createDummyConfig(path string,
 	if err := verifyWinIdentity(res, full, info); err != nil {
 		// Remove only the created file, and only while
 		// its path still names it; a swapped path is
-		// left alone.
+		// left alone, and the created file is emptied
+		// by handle wherever it was moved to.
+		_ = scrub.Truncate(0)
+		_ = scrub.Sync()
+		_ = scrub.Close()
 		removeTempFile(full, info)
 		return false, err
 	}
+	_ = scrub.Close()
 	return true, nil
 }
 
@@ -1172,7 +1316,41 @@ func verifyHeldParent(t *heldTemp, target string,
 	return nil
 }
 
-// replaceMigratedFile publishes the migration temp file
+// publishWin runs a publish with the scrub handle
+// closed, so its sharing mode cannot block the publish
+// opens or the replace itself, and empties the created
+// file by reopened verified identity when the publish
+// fails, so a temp swapped or moved during the attempt
+// does not keep its bytes.
+func (t *heldTemp) publishWin(fn func() error) error {
+	if t.scrub != nil {
+		_ = t.scrub.Close()
+		t.scrub = nil
+	}
+	err := fn()
+	if err != nil && !t.published {
+		t.scrubCreated()
+	}
+	return err
+}
+
+func replaceMigratedFile(t *heldTemp, target string,
+	tmpInfo, targetInfo os.FileInfo) error {
+	return t.publishWin(func() error {
+		return replaceMigratedFileWin(t, target,
+			tmpInfo, targetInfo)
+	})
+}
+
+func publishTicketTemp(t *heldTemp, target string,
+	tmpInfo, targetInfo os.FileInfo) error {
+	return t.publishWin(func() error {
+		return publishTicketTempWin(t, target,
+			tmpInfo, targetInfo)
+	})
+}
+
+// replaceMigratedFileWin publishes the migration temp file
 // over the config file with ReplaceFile, which merges
 // the original file's attributes and ACLs onto the
 // replacement. Both paths are walked and identity-checked
@@ -1184,7 +1362,7 @@ func verifyHeldParent(t *heldTemp, target string,
 // paths, so the held directory handles are what bind
 // those paths to the checked directories for its
 // duration.
-func replaceMigratedFile(t *heldTemp, target string,
+func replaceMigratedFileWin(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
 	if t.published || t.released {
 		return errors.New("temp file already published")
@@ -1235,7 +1413,7 @@ func replaceMigratedFile(t *heldTemp, target string,
 	return nil
 }
 
-// publishTicketTemp renames the ticket temp file over the
+// publishTicketTempWin renames the ticket temp file over the
 // cache file by handle, relative to the parent directory
 // held since temp creation, after identity-checking the
 // temp file (and the existing cache, when there is one)
@@ -1245,7 +1423,7 @@ func replaceMigratedFile(t *heldTemp, target string,
 // directory, is refused instead of being renamed into
 // place. A cache in a drive or share root publishes
 // relative to the held root handle the same way.
-func publishTicketTemp(t *heldTemp, target string,
+func publishTicketTempWin(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
 	if t.published || t.released {
 		return errors.New("temp file already published")
@@ -1529,6 +1707,30 @@ func traversalBroadlyAccessible(res *winTraversalResult,
 	broad, err := handleBroadlyAccessible(h, aceAccessFile, sid)
 	if err != nil || broad || !includeParent {
 		return broad, err
+	}
+	return traversalDirsBroadlyAccessible(res, sid)
+}
+
+// parentChainBroadlyAccessible checks every directory
+// traversed to reach the parent of path from held
+// handles: the parent itself under the parent rules,
+// ancestors under the replacement rules, and traversed
+// links under the link rules. The final component is
+// not opened, so an absent file is judged by the
+// directory it would be created in, and a final link is
+// judged by the directory holding the link; a caller
+// that follows the link checks the resolved target's
+// chain as well.
+func parentChainBroadlyAccessible(path string) (bool, error) {
+	dir, _ := winParentDir(path)
+	res, err := traverseWinDir(dir)
+	if err != nil {
+		return false, err
+	}
+	defer closeWinResult(res, false)
+	sid, err := currentUserSID()
+	if err != nil {
+		return false, err
 	}
 	return traversalDirsBroadlyAccessible(res, sid)
 }

@@ -24,7 +24,7 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 }
 
 func dirACLAccessBeyondOwnerHeld(f *os.File,
-	pathOnly bool, perm uint16) bool {
+	pathOnly, parent bool, perm uint16) bool {
 	return false
 }
 

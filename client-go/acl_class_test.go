@@ -121,3 +121,103 @@ func TestParentIdentityEqual(t *testing.T) {
 		t.Fatal("distinct or uncaptured identities matched")
 	}
 }
+
+// A parent identity distinguishes the wider identity
+// words and the form they were captured in, so a legacy
+// volume-serial identity never matches a FileIdInfo one.
+func TestParentIdentityWideWords(t *testing.T) {
+	a := parentIdentity{a: 1, b: 2, c: 3, d: 1, ok: true}
+	if a.equal(parentIdentity{a: 1, b: 2, c: 4, d: 1,
+		ok: true}) ||
+		a.equal(parentIdentity{a: 1, b: 2, c: 3, d: 2,
+			ok: true}) {
+		t.Fatal("wide identity words ignored")
+	}
+}
+
+// The Darwin ACL record parser grants only on permit
+// entries beyond the owner: deny-only and owner entries
+// pass, inherit-only entries do not apply to the object
+// itself, an add-file grant counts for a parent but not
+// for an ancestor, a delete-child grant counts for
+// both, and a malformed record fails closed.
+func TestDarwinACLGrants(t *testing.T) {
+	build := func(aces ...[3]uint32) []byte {
+		// Each ace is guid seed, flags, rights. The
+		// owner guid is seed 1 repeated.
+		buf := make([]byte, 44+len(aces)*24)
+		put32 := func(off int, v uint32) {
+			buf[off] = byte(v)
+			buf[off+1] = byte(v >> 8)
+			buf[off+2] = byte(v >> 16)
+			buf[off+3] = byte(v >> 24)
+		}
+		put32(0, 0x012cc16d)
+		for i := 0; i < 16; i++ {
+			buf[4+i] = 1
+		}
+		put32(36, uint32(len(aces)))
+		for i, ace := range aces {
+			base := 44 + i*24
+			for j := 0; j < 16; j++ {
+				buf[base+j] = byte(ace[0])
+			}
+			put32(base+16, ace[1])
+			put32(base+20, ace[2])
+		}
+		return buf
+	}
+	const (
+		permit      = 0x10000000
+		deny        = 0x20000000
+		onlyInherit = 1 << 8
+		readData    = 1 << 1
+		addFile     = 1 << 2
+		deleteChild = 1 << 6
+	)
+	noACL := build()
+	noACL[36], noACL[37], noACL[38], noACL[39] =
+		0xff, 0xff, 0xff, 0xff
+	cases := []struct {
+		name   string
+		buf    []byte
+		perm   uint16
+		isDir  bool
+		parent bool
+		want   bool
+	}{
+		{"no acl", noACL, 0o7, false, true, false},
+		{"empty", build(), 0o7, false, true, false},
+		{"deny only", build([3]uint32{2, deny,
+			readData | addFile | deleteChild}),
+			0o7, true, true, false},
+		{"owner permit", build([3]uint32{1, permit,
+			readData}), 0o7, false, true, false},
+		{"other read", build([3]uint32{2, permit,
+			readData}), 0o7, false, true, true},
+		{"other read, write perm", build(
+			[3]uint32{2, permit, readData}),
+			0o2, false, true, false},
+		{"inherit only", build([3]uint32{2,
+			permit | onlyInherit, readData}),
+			0o7, false, true, false},
+		{"add file parent", build([3]uint32{2,
+			permit, addFile}), 0o2, true, true, true},
+		{"add file ancestor", build([3]uint32{2,
+			permit, addFile}), 0o2, true, false, false},
+		{"delete child ancestor", build(
+			[3]uint32{2, permit, deleteChild}),
+			0o2, true, false, true},
+		{"unknown kind", build([3]uint32{2, 0,
+			readData}), 0o7, false, true, true},
+		{"malformed", []byte{1, 2, 3},
+			0o7, false, true, true},
+	}
+	for _, c := range cases {
+		if got := darwinACLGrants(c.buf, c.perm,
+			c.isDir, c.parent); got != c.want {
+			t.Errorf("%s: got %v want %v",
+				c.name, got, c.want)
+		}
+	}
+}

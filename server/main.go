@@ -334,11 +334,6 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 	}
 	var raw string
 	if file != "" {
-		if sfi, err := os.Stat(file); err != nil {
-			return nil, fmt.Errorf("read PSK file: %w", err)
-		} else if !sfi.Mode().IsRegular() {
-			return nil, fmt.Errorf("PSK file %s is not a regular file", file)
-		}
 		f, fi, err := openRegularFile(file)
 		if err != nil {
 			return nil, fmt.Errorf("read PSK file: %w", err)
@@ -709,33 +704,6 @@ func aclGrantsIdentity(path string, id fileIdentity, perm uint16) bool {
 	return aclGrantsFile(f, perm)
 }
 
-// readACLBytes returns the access ACL, sized by a first
-// query so a large ACL is read whole. A missing ACL is
-// (nil, nil); any other error is reported.
-func readACLBytes(path string) ([]byte, error) {
-	n, err := syscall.Getxattr(path, "system.posix_acl_access", nil)
-	if err != nil {
-		if errors.Is(err, syscall.ENODATA) ||
-			errors.Is(err, syscall.EOPNOTSUPP) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if n <= 0 {
-		return nil, nil
-	}
-	buf := make([]byte, n)
-	m, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
-	if err != nil {
-		if errors.Is(err, syscall.ENODATA) ||
-			errors.Is(err, syscall.EOPNOTSUPP) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return buf[:m], nil
-}
-
 func aclGrantsBytes(buf []byte, perm uint16) bool {
 	if len(buf) < 4 {
 		return false
@@ -767,25 +735,19 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 	return false
 }
 
-func readACL(path string) []byte {
-	buf, err := readACLBytes(path)
-	if err != nil {
-		// A sentinel that cannot be applied, so migration
-		// aborts instead of silently dropping the ACL.
-		return []byte{0}
-	}
-	return buf
-}
-
-// readACLBytesFile is readACLBytes on an open file, so the
-// ACL read names the inode that was opened rather than
-// whatever a swapped pathname resolves to afterwards.
+// readACLBytesFile returns the access ACL of an open
+// file, sized by a first query so a large ACL is read
+// whole, so the ACL read names the inode that was
+// opened rather than whatever a swapped pathname
+// resolves to afterwards. A missing ACL is (nil, nil);
+// an unsupported ACL interface is reported, since only
+// the filesystem class says whether that proves there
+// is no grant beyond the mode bits.
 func readACLBytesFile(f *os.File) ([]byte, error) {
 	n, err := unix.Fgetxattr(int(f.Fd()),
 		"system.posix_acl_access", nil)
 	if err != nil {
-		if errors.Is(err, syscall.ENODATA) ||
-			errors.Is(err, syscall.EOPNOTSUPP) {
+		if errors.Is(err, syscall.ENODATA) {
 			return nil, nil
 		}
 		return nil, err
@@ -797,8 +759,7 @@ func readACLBytesFile(f *os.File) ([]byte, error) {
 	m, err := unix.Fgetxattr(int(f.Fd()),
 		"system.posix_acl_access", buf)
 	if err != nil {
-		if errors.Is(err, syscall.ENODATA) ||
-			errors.Is(err, syscall.EOPNOTSUPP) {
+		if errors.Is(err, syscall.ENODATA) {
 			return nil, nil
 		}
 		return nil, err
@@ -812,13 +773,18 @@ func aclGrantsFile(f *os.File, perm uint16) bool {
 	// xattr does not describe the grants that apply, so
 	// a clean mode and a clean xattr cannot prove that
 	// group or others lack the permission. Fail closed
-	// for read and write alike, openable or not.
-	if fileACLUnmapped(f) {
+	// for read and write alike, openable or not. An
+	// unsupported ACL interface proves no grant only
+	// on a filesystem with no ACL mechanism at all; on
+	// a mapped filesystem it was expected to answer.
+	class, ok := fileACLClass(f)
+	if !ok || class == fsACLUnverifiable {
 		return true
 	}
 	buf, err := readACLBytesFile(f)
 	if err != nil {
-		return true
+		return !(class == fsACLModeOnly &&
+			errors.Is(err, syscall.EOPNOTSUPP))
 	}
 	if len(buf) < 4 {
 		return false
@@ -827,8 +793,19 @@ func aclGrantsFile(f *os.File, perm uint16) bool {
 }
 
 func readACLFile(f *os.File) []byte {
+	class, ok := fileACLClass(f)
+	if !ok || class == fsACLUnverifiable {
+		// A sentinel that cannot be applied, so migration
+		// aborts instead of silently dropping an ACL it
+		// cannot read.
+		return []byte{0}
+	}
 	buf, err := readACLBytesFile(f)
 	if err != nil {
+		if class == fsACLModeOnly &&
+			errors.Is(err, syscall.EOPNOTSUPP) {
+			return nil
+		}
 		return []byte{0}
 	}
 	return buf
@@ -864,20 +841,95 @@ func pathWritableByOthers(path string, fi os.FileInfo) bool {
 	return aclGrantsIdentity(path, id, 0o2)
 }
 
-// aclUnmappedFSType reports whether a filesystem type
-// carries ACLs that do not map onto the POSIX mask and
-// other mode bits: NFS and CIFS/SMB ACL grants can allow
-// reading or writing a file or directory whose mode bits
-// show no group or other access, and the POSIX ACL xattr
-// does not describe them. Mode bits alone cannot clear
-// such a file or directory.
-func aclUnmappedFSType(typ int64) bool {
+// Filesystem ACL classes for the Linux statfs type. A
+// mapped filesystem describes every ACL grant through
+// the POSIX access ACL xattr bounded by the mask and
+// other mode bits. A mode-only filesystem has no ACL
+// grants beyond its mode bits. Everything else is
+// unverifiable: its ACLs either do not map onto the
+// POSIX mask and other bits (a grant there can allow
+// access a private-looking mode denies, and the POSIX
+// ACL xattr does not describe it), or the type is not
+// known to map, so a clean mode cannot prove the file
+// is private and the verdict fails closed.
+const (
+	fsACLUnverifiable = iota
+	fsACLMapped
+	fsACLModeOnly
+)
+
+func fsACLClass(typ int64) int {
 	switch typ {
-	case unix.NFS_SUPER_MAGIC, unix.CIFS_SUPER_MAGIC,
-		unix.SMB2_SUPER_MAGIC, unix.SMB_SUPER_MAGIC:
-		return true
+	case 0xEF53, // ext2/ext3/ext4
+		0x58465342, // XFS
+		0x9123683E, // Btrfs
+		0x01021994, // tmpfs
+		0xF2F52010, // F2FS
+		0x794C7630, // overlayfs: ACL xattr passes through
+		// to the upper filesystem, and an upper that
+		// cannot answer it fails closed below; an
+		// upper whose unmapped ACL the overlay does
+		// not surface is a residual this cannot see
+		0x3153464A, // JFS
+		0x52654973, // ReiserFS
+		0x3434,     // NILFS2
+		0x24051905, // UBIFS
+		0x72B6,     // JFFS2
+		0x7461636F, // OCFS2
+		0x01161970, // GFS2
+		0x00C36400, // CephFS
+		0x0BD00BD0, // Lustre
+		0xCA451A4E: // bcachefs
+		return fsACLMapped
+	case 0x858458F6, // ramfs
+		0x73717368, // SquashFS
+		0xE0F5E1E2, // EROFS
+		0x28CD3D45, // cramfs
+		0x7275,     // romfs
+		0x9660:     // ISO9660
+		// No ACL grants beyond the mode bits: ramfs
+		// has no ACLs, and the read-only images carry
+		// only the mode they were built with.
+		return fsACLModeOnly
+	case 0x6969, // NFS
+		0xFF534D42, // CIFS
+		0xFE534D42, // SMB2
+		0x517B,     // SMB
+		0x65735546, // FUSE, and virtiofs, which shares
+		// the FUSE statfs type: the server decides
+		// what the mode bits and xattrs mean
+		0x01021997, // 9p (v9fs)
+		0x2FC12FC1, // ZFS: NFSv4-style ACLs unless the
+		// dataset is in POSIX ACL mode, which statfs
+		// cannot distinguish
+		0x5346544E, // NTFS
+		0x7366746E, // NTFS3
+		0x4D44,     // VFAT
+		0x2011BAB0, // exFAT
+		0x15013346, // UDF
+		0x4244,     // HFS
+		0x482B,     // HFS+
+		0x5346414F, // AFS
+		0x6B414653, // AFS (alternate)
+		0x73757245, // Coda
+		0x564C,     // NCP
+		0xF15F,     // eCryptfs: the lower filesystem
+		// decides, as with overlayfs, without the
+		// xattr passthrough that bounds it there
+		0x786F4256, // VirtualBox shared folders
+		0xBACBACBC: // VMware shared folders
+		return fsACLUnverifiable
 	}
-	return false
+	// An unlisted type is not known to map its ACLs
+	// onto the POSIX mask and other bits.
+	return fsACLUnverifiable
+}
+
+// aclUnmappedFSType reports whether a filesystem type
+// is unverifiable for ACL purposes, so mode bits alone
+// cannot clear a file or directory on it.
+func aclUnmappedFSType(typ int64) bool {
+	return fsACLClass(typ) == fsACLUnverifiable
 }
 
 // fileFSType returns the filesystem type of an open file.
@@ -889,26 +941,58 @@ var fileFSType = func(f *os.File) (int64, error) {
 	return int64(st.Type), nil
 }
 
+// fileACLClass returns the ACL class of an open file's
+// filesystem. A statfs failure reports no class, and
+// callers fail closed on it.
+func fileACLClass(f *os.File) (int, bool) {
+	typ, err := fileFSType(f)
+	if err != nil {
+		return fsACLUnverifiable, false
+	}
+	return fsACLClass(typ), true
+}
+
 // fileACLUnmapped reports whether an open file sits on a
 // filesystem whose ACLs mode bits cannot bound. A statfs
 // failure fails closed.
 func fileACLUnmapped(f *os.File) bool {
-	typ, err := fileFSType(f)
-	if err != nil {
-		return true
-	}
-	return aclUnmappedFSType(typ)
+	class, ok := fileACLClass(f)
+	return !ok || class == fsACLUnverifiable
 }
 
-// dirACLUnmapped reports whether dir sits on a filesystem
-// whose ACLs mode bits cannot bound. A statfs failure
-// fails closed.
-func dirACLUnmapped(dir string) bool {
-	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
-		return true
+// openDirForCheck opens dir for identity, mode, owner,
+// and filesystem checks. A readable directory gets a
+// real descriptor, which also answers ACL reads. An
+// execute-only directory refuses that open, so it is
+// opened by path descriptor instead: that names the
+// same inode for stat and statfs without granting
+// read access, and its mode bits bound any POSIX ACL
+// grant, so no ACL read is needed on that path. The
+// second result reports whether ACL reads are possible
+// on the descriptor.
+func openDirForCheck(dir string) (*os.File, os.FileInfo,
+	bool, error) {
+	f, err := os.Open(dir)
+	if err == nil {
+		fi, serr := f.Stat()
+		if serr != nil {
+			f.Close()
+			return nil, nil, false, serr
+		}
+		return f, fi, true, nil
 	}
-	return aclUnmappedFSType(int64(st.Type))
+	fd, oerr := unix.Open(dir,
+		unix.O_PATH|unix.O_CLOEXEC, 0)
+	if oerr != nil {
+		return nil, nil, false, err
+	}
+	f = os.NewFile(uintptr(fd), dir)
+	fi, serr := f.Stat()
+	if serr != nil {
+		f.Close()
+		return nil, nil, false, serr
+	}
+	return f, fi, false, nil
 }
 
 // dirWritableByOthers reports whether group or others can
@@ -931,35 +1015,43 @@ func dirACLUnmapped(dir string) bool {
 // unmapped ACL grant cannot replace entries. Anything
 // that cannot even be stat'ed fails closed.
 func dirWritableByOthers(dir string) bool {
-	// Check the opened directory, not the pathname: a
-	// swap between stat and ACL read must not validate a
-	// clean replacement for a writable directory.
-	f, err := os.Open(dir)
-	if err != nil {
-		fi, serr := os.Stat(dir)
-		if serr != nil || !fi.IsDir() {
-			return true
+	_, writable := checkDir(dir)
+	return writable
+}
+
+// checkDir returns the opened directory's file info and
+// whether group or others can replace entries in it,
+// judged on that one inode: a swap between a pathname
+// stat and an ACL read must not validate a clean
+// replacement for a writable directory, and an owner
+// check against the returned info names the directory
+// the writable verdict came from. Anything that cannot
+// be opened or stat'ed fails closed with no info.
+func checkDir(dir string) (os.FileInfo, bool) {
+	f, fi, aclReadable, err := openDirForCheck(dir)
+	if err != nil || !fi.IsDir() {
+		if f != nil {
+			f.Close()
 		}
-		if dirACLUnmapped(dir) {
-			return true
-		}
-		if fi.Mode()&os.ModeSticky != 0 {
-			return false
-		}
-		return fi.Mode().Perm()&0o022 != 0
+		return nil, true
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.IsDir() {
-		return true
-	}
 	if fileACLUnmapped(f) {
-		return true
+		return fi, true
 	}
 	if fi.Mode()&os.ModeSticky != 0 {
-		return false
+		return fi, false
 	}
-	return fi.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2)
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fi, true
+	}
+	if !aclReadable {
+		// Execute-only: the mode bits bound any POSIX
+		// ACL grant, and an unverifiable filesystem
+		// already failed closed above.
+		return fi, false
+	}
+	return fi, aclGrantsFile(f, 0o2)
 }
 
 // rewriteConfigFile atomically replaces path with data,
@@ -977,7 +1069,36 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 		return err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	// The temp file's identity comes from its own
+	// descriptor. Cleanup removes the pathname only
+	// while it still names that inode and only before
+	// the rename: an unconditional pathname removal
+	// after a successful rename, or after the name was
+	// swapped, deletes a file this rewrite never made.
+	tfi, err := tmp.Stat()
+	if err != nil {
+		tmp.Close()
+		return err
+	}
+	tmpID, tmpIDOK := identityOf(tfi)
+	if !tmpIDOK {
+		tmp.Close()
+		return errors.New("preserve config identity: temp file identity unavailable")
+	}
+	renamed := false
+	defer func() {
+		if renamed {
+			return
+		}
+		fi, err := os.Lstat(tmpName)
+		if err != nil {
+			return
+		}
+		if fid, ok := identityOf(fi); ok &&
+			fid.dev == tmpID.dev && fid.ino == tmpID.ino {
+			os.Remove(tmpName)
+		}
+	}()
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
@@ -999,12 +1120,15 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 			return fmt.Errorf("preserve config group: %w", err)
 		}
 	}
-	if tfi, err := tmp.Stat(); err == nil {
-		if tid, ok := identityOf(tfi); ok && tid.gid != id.gid &&
-			(aclHasGroupEntry(acl) || mode&0o070 != 0) {
-			tmp.Close()
-			return errors.New("preserve config group: group changed")
-		}
+	if tfi, err := tmp.Stat(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("preserve config group: %w", err)
+	} else if tid, ok := identityOf(tfi); !ok ||
+		tid.dev != tmpID.dev || tid.ino != tmpID.ino ||
+		(tid.gid != id.gid &&
+			(aclHasGroupEntry(acl) || mode&0o070 != 0)) {
+		tmp.Close()
+		return errors.New("preserve config group: group changed")
 	}
 	if acl != nil {
 		if err := unix.Fsetxattr(int(tmp.Fd()),
@@ -1020,10 +1144,15 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 		// readers the original did not have.
 		if err := unix.Fremovexattr(int(tmp.Fd()),
 			"system.posix_acl_access"); err != nil &&
-			!errors.Is(err, syscall.ENODATA) &&
-			!errors.Is(err, syscall.EOPNOTSUPP) {
-			tmp.Close()
-			return fmt.Errorf("clear inherited config ACL: %w", err)
+			!errors.Is(err, syscall.ENODATA) {
+			// Unsupported proves there is no inherited
+			// ACL only where no ACL mechanism exists.
+			class, ok := fileACLClass(tmp)
+			if !ok || class != fsACLModeOnly ||
+				!errors.Is(err, syscall.EOPNOTSUPP) {
+				tmp.Close()
+				return fmt.Errorf("clear inherited config ACL: %w", err)
+			}
 		}
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -1040,10 +1169,18 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 	if verify != nil && !verify() {
 		return errors.New("config file changed since it was read")
 	}
+	// Open the directory before the rename so the sync
+	// afterwards names the directory the rename was
+	// issued against, not a pathname swapped since.
+	d, derr := os.Open(dir)
 	if err := os.Rename(tmpName, path); err != nil {
+		if derr == nil {
+			d.Close()
+		}
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
+	renamed = true
+	if derr == nil {
 		d.Sync()
 		d.Close()
 	}
@@ -1178,27 +1315,20 @@ type loadedConfig struct {
 // revert a mode, owner, or ACL change made after the load
 // back to the stale values captured then.
 func (lc *loadedConfig) unchanged() bool {
-	fi, err := os.Stat(lc.path)
-	if err != nil {
-		return false
-	}
-	if id, ok := identityOf(fi); !ok || id != lc.id {
-		return false
-	}
-	if fi.Mode().Perm() != lc.mode {
-		return false
-	}
 	f, ofi, err := openRegularFile(lc.path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	// The opened file itself must be the loaded inode:
-	// a pathname swapped between the stat above and
-	// this open would otherwise compare the
-	// replacement's content and ACL against the loaded
-	// values and could pass on identical bytes.
+	// Identity and mode come from the opened file: a
+	// pathname stat could name a replacement swapped
+	// in after the open, and comparing its mode or
+	// content against the loaded values could pass on
+	// identical bytes.
 	if id, ok := identityOf(ofi); !ok || id != lc.id {
+		return false
+	}
+	if ofi.Mode().Perm() != lc.mode {
 		return false
 	}
 	if !bytes.Equal(readACLFile(f), lc.acl) {
@@ -1209,13 +1339,22 @@ func (lc *loadedConfig) unchanged() bool {
 		return false
 	}
 	// ACL, mode, and identity again after the content
-	// read: a change landing during it must not leave
-	// migration applying the stale captured values.
+	// read, from the opened file: a change landing
+	// during it must not leave migration applying the
+	// stale captured values.
 	if !bytes.Equal(readACLFile(f), lc.acl) {
 		return false
 	}
-	fi, err = os.Stat(lc.path)
+	fi, err := f.Stat()
 	if err != nil || fi.Mode().Perm() != lc.mode {
+		return false
+	}
+	if id, ok := identityOf(fi); !ok || id != lc.id {
+		return false
+	}
+	// The rename target must still name that inode.
+	fi, err = os.Stat(lc.path)
+	if err != nil {
 		return false
 	}
 	id, ok := identityOf(fi)
@@ -1296,28 +1435,13 @@ func (lc *loadedConfig) migrate() {
 // are filled with defaults in memory; the caller migrates the
 // file on disk once validation succeeds.
 func loadFileConfig(path string) (*loadedConfig, error) {
-	// Stat before opening so a FIFO or device is refused
-	// instead of blocking the open.
-	sfi, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("config file %s: %w", path, err)
-	}
-	if !sfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("config file %s is not a regular file", path)
-	}
+	// The opened file itself is checked regular without
+	// blocking on a FIFO or device; no pathname stat
+	// precedes it, so no check names a different inode
+	// than the one read.
 	f, fi, err := openRegularFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("config file %s: %w", path, err)
-	}
-	if sid, ok := identityOf(sfi); ok {
-		if fid, ok := identityOf(fi); !ok || sid.dev != fid.dev || sid.ino != fid.ino {
-			f.Close()
-			return nil, fmt.Errorf("config file %s changed while it was being opened", path)
-		}
-	}
-	if !fi.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("config file %s is not a regular file", path)
 	}
 	// Anyone who can write the config can set
 	// block_private=false or swap the PSK, so a config
@@ -1336,7 +1460,8 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	rewritePath := path
 	noMigrate := !idOK
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		if rfi, err := os.Stat(resolved); err == nil {
+		if rf, rfi, err := openRegularFile(resolved); err == nil {
+			rf.Close()
 			if rid, ok := identityOf(rfi); ok && rid.dev == id.dev && rid.ino == id.ino {
 				rewritePath = resolved
 			} else {
@@ -1622,8 +1747,11 @@ func resolveCheckedSymlinksParents(path string) (string,
 			current = candidate
 			continue
 		}
-		if lid, ok := identityOf(lfi); ok &&
-			int(lid.uid) != 0 && int(lid.uid) != euid {
+		lid, ok := identityOf(lfi)
+		if !ok {
+			return "", nil, fmt.Errorf("passes through symlink %s whose identity is unavailable; pass -config explicitly to use it", candidate)
+		}
+		if int(lid.uid) != 0 && int(lid.uid) != euid {
 			return "", nil, fmt.Errorf("passes through symlink %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", candidate, lid.uid, euid)
 		}
 		links++
@@ -1649,21 +1777,28 @@ func checkAutoConfig(path string) (fileIdentity, error) {
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
 	}
-	fi, err := os.Stat(resolved)
+	// Owner, mode, and ACL are judged on the opened
+	// file, so a pathname swapped after a stat cannot
+	// substitute a clean replacement for the checks.
+	rf, fi, err := openRegularFile(resolved)
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
 	}
-	if !fi.Mode().IsRegular() {
-		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is not a regular file", path)
-	}
 	id, idOK := identityOf(fi)
 	euid := os.Geteuid()
-	if idOK && int(id.uid) != 0 && int(id.uid) != euid {
+	if !idOK {
+		rf.Close()
+		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s identity unavailable; pass -config explicitly to use it", path)
+	}
+	if int(id.uid) != 0 && int(id.uid) != euid {
+		rf.Close()
 		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, id.uid, euid)
 	}
-	if pathWritableByOthers(resolved, fi) {
+	if fi.Mode().Perm()&0o022 != 0 || aclGrantsFile(rf, 0o2) {
+		rf.Close()
 		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
 	}
+	rf.Close()
 	starts := append([]string{filepath.Dir(path),
 		filepath.Dir(resolved)}, linkParents...)
 	for _, start := range starts {
@@ -1672,15 +1807,20 @@ func checkAutoConfig(path string) (fileIdentity, error) {
 			return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
 		}
 		for {
-			dfi, err := os.Stat(dir)
-			if err != nil {
-				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
+			// Owner and writable verdicts come from
+			// the same opened directory inode.
+			dfi, writable := checkDir(dir)
+			if dfi == nil {
+				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under directory %s that cannot be checked; pass -config explicitly to use it", path, dir)
 			}
-			if did, ok := identityOf(dfi); ok &&
-				int(did.uid) != 0 && int(did.uid) != euid {
+			did, ok := identityOf(dfi)
+			if !ok {
+				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under directory %s whose identity is unavailable; pass -config explicitly to use it", path, dir)
+			}
+			if int(did.uid) != 0 && int(did.uid) != euid {
 				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under directory %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, dir, did.uid, euid)
 			}
-			if dirWritableByOthers(dir) {
+			if writable {
 				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under group/world-writable directory %s; pass -config explicitly to use it", path, dir)
 			}
 			parent := filepath.Dir(dir)
@@ -1749,16 +1889,18 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			// closed instead of validating the
 			// replacement's clean bits against the PSK
 			// actually read.
-			fi, err := os.Stat(path)
+			pf, fi, err := openRegularFile(path)
 			if err != nil {
 				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
 			}
 			id, ok := identityOf(fi)
+			mode := fi.Mode().Perm()
+			grants := aclGrantsFile(pf, 0o4)
+			pf.Close()
 			if !ok || id != lc.id {
 				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
 			}
-			mode := fi.Mode().Perm()
-			if mode&0o077 != 0 || aclGrantsIdentity(path, lc.id, 0o4) {
+			if mode&0o077 != 0 || grants {
 				return c, fmt.Errorf("auto-discovered config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", path, mode)
 			}
 		}
@@ -10038,10 +10180,12 @@ func (s *udpSession) noteEssentialFlushLatch() {
 // age-protected, in units of one smallest packet
 // (retxAgeUnitBytes). One competing packet attempted
 // on the wire contributes its wire length in units,
-// rounded up, so the threshold is a bound on competing
-// bytes served rather than on serve count: sixteen
-// smallest packets, or two maximum packets, age every
-// gated episode to protection. Competing serves are
+// rounded up, so the threshold is sixteen units of
+// competing volume rather than a serve count or a fixed
+// byte total: sixteen smallest packets, two maximum
+// packets, or a mix crossing sixteen units at a
+// different byte total age every gated episode to
+// protection. Competing serves are
 // charged to the aggregate bucket, so that volume is
 // refill-bounded however the supply is packed, and a
 // gated pool becomes eligible within the refill time
@@ -10222,8 +10366,29 @@ func (s *udpSession) noteProtectedCompetingServe(wireLen int) {
 // part of what elicits the acknowledgements that
 // drain it. A WIN frame the protected packet itself
 // carries serves the WIN lane, so waiting WIN credit
-// alone does not hold that packet.
+// alone does not hold that packet. Credit owed a WIN
+// first turn is distinct from that frame, held shed
+// credit and re-granted pending credit alike: the
+// owed packet needs a smallest packet of share credit
+// past the balance a protected turn leaves, so a
+// WIN-carrying pool taking a turn whenever the share
+// balance reached zero reset it one smallest packet
+// short of that gate on every cycle and the owed
+// credit never sent. The owed turn therefore
+// interleaves ahead of the next protected turn,
+// outside the competing ration, whose serves can be
+// spent from accumulated aggregate tokens before the
+// share refill affords the owed packet. It releases
+// when the owed packet sends, when no credit waits
+// for it, on a sent FIN, or when urgent volume is at
+// the full bound and no WIN packet can queue until
+// acknowledgements drain it.
 func (s *udpSession) protectedTurnHeld(hasWin bool) bool {
+	if s.winFirstTurnOwed() && s.winWaiting() &&
+		!s.finSent && s.urgentPkts < urgentMaxPkts &&
+		s.urgentByt+paddedWireLen(24) <= urgentMaxByt {
+		return true
+	}
 	if !s.protectedRationArmed ||
 		s.protectedCompetingBytes >=
 			protectedTurnCompetingMaxBytes {
@@ -10309,6 +10474,28 @@ func (s *udpSession) owedWinReserve() float64 {
 		return udpMaxDatagram + ackExemptFloor()
 	}
 	return 0
+}
+
+// owedWinStandaloneReserve caps a waiting ACK or
+// STATUS reserve against the packet carrying the owed
+// WIN first turn at the level that packet can reach
+// under the bucket cap. Both standalone needs can sit
+// at the cap while essential frames wait, so leaving
+// either affordable in full made even a smallest owed
+// packet unreachable, and ACK and STATUS supply
+// re-armed each other's reserve before the owed
+// packet could take the turn a serve released. The
+// cap is one packet per owed episode: the standalone
+// lane refills to its need behind it.
+func (s *udpSession) owedWinStandaloneReserve(
+	reserve float64, wireLen int, owed bool) float64 {
+	if owed {
+		if cap := s.urgentTokenCap() -
+			float64(wireLen); reserve > cap {
+			return cap
+		}
+	}
+	return reserve
 }
 
 // syncControlTurns clears served ACK/STATUS turns once no
@@ -14297,11 +14484,13 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// refill is below the aggregate refill, so tokens
 		// still accumulate to a larger essential gate
 		// between WIN packets.
+		owedWin := s.owedWinPacket(payload)
 		dropReserve := float64(udpMaxDatagram)
 		if s.essentialWaiting {
 			dropReserve = droppableReserveWaiting()
 		}
-		if r := s.ackReserve(); r > dropReserve {
+		if r := s.owedWinStandaloneReserve(
+			s.ackReserve(), wireLen, owedWin); r > dropReserve {
 			// A waiting ACK keeps its gate affordable:
 			// droppable progress leaves it behind instead
 			// of skimming the refill increments it waits
@@ -14310,7 +14499,8 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// resumes behind it.
 			dropReserve = r
 		}
-		if r := s.statusReserve(); r > dropReserve {
+		if r := s.owedWinStandaloneReserve(
+			s.statusReserve(), wireLen, owedWin); r > dropReserve {
 			dropReserve = r
 		}
 		if r := s.protectedRetxReserve(); r > dropReserve {
@@ -14366,7 +14556,6 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		retxHold := s.droppableRetxWaiting &&
 			(!payloadHasWin(payload) || s.droppableRetxWinServed) &&
 			!(payloadHasWin(payload) && s.winFirstTurnOwed())
-		owedWin := s.owedWinPacket(payload)
 		if !owedWin {
 			if r := s.flushDebtReserve(); r > dropReserve {
 				dropReserve = r
@@ -14499,7 +14688,10 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// bounds pass, the whole wire length is
 			// charged to the share bucket below.
 			mixedReserve := float64(udpMaxDatagram)
-			ackRes, statusRes := s.ackReserve(), s.statusReserve()
+			ackRes := s.owedWinStandaloneReserve(
+				s.ackReserve(), wireLen, owedWin)
+			statusRes := s.owedWinStandaloneReserve(
+				s.statusReserve(), wireLen, owedWin)
 			if !payloadHasWin(payload) {
 				ackRes = s.ackReserveEssential()
 				statusRes = s.statusReserveEssential()
@@ -14624,7 +14816,10 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// the refill increments either lane waits
 			// for, whatever their size.
 			essentialReserve := ackExemptFloor()
-			ackResE, statusResE := s.ackReserve(), s.statusReserve()
+			ackResE := s.owedWinStandaloneReserve(
+				s.ackReserve(), wireLen, owedWin)
+			statusResE := s.owedWinStandaloneReserve(
+				s.statusReserve(), wireLen, owedWin)
 			if !payloadHasWin(payload) {
 				ackResE = s.ackReserveEssential()
 				statusResE = s.statusReserveEssential()

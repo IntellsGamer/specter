@@ -3,29 +3,96 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
+	"runtime"
+	"strings"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-// On macOS the mode and owner checks are the access
-// verdict. macOS ACLs are not inspected: an ACL can
-// grant a named user or group access that the mode bits
-// do not show, and there is no interface available here
-// to read it from a held handle, so such a grant is a
-// residual the verdict does not cover. A config, ticket
-// cache or lock file whose only protection against a
-// named grant is its mode is judged private here even
-// when a macOS ACL grants that access.
+// aclAccessBeyondOwner reports whether the macOS ACL on
+// the open file or directory grants perm (4 read,
+// 2 write, 1 execute) beyond the owner. The ACL is read
+// from the held handle with fgetattrlist
+// ATTR_CMN_EXTENDED_SECURITY, which returns the
+// kauth_filesec record, so the verdict is bound to the
+// inode that was opened and works without cgo. A
+// filesystem that does not carry macOS ACLs with
+// ownership intact (anything but a local APFS or HFS
+// volume without ignore-ownership), an ACL that cannot
+// be read, or a malformed record fails closed: the
+// caller treats the object as accessible beyond its
+// owner, which refuses a temp, lock or dummy creation,
+// drops a ticket cache, and makes a config broadly
+// accessible (fatal under strict mode).
 func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
-	return false
+	fi, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	return darwinACLAccessBeyondOwner(f, perm,
+		fi.IsDir(), true)
 }
 
 func dirACLAccessBeyondOwnerHeld(f *os.File,
-	pathOnly bool, perm uint16) bool {
-	return false
+	pathOnly, parent bool, perm uint16) bool {
+	// A search-only handle is tried like any other:
+	// fgetattrlist needs no read access to the
+	// directory contents, and a failure fails closed
+	// rather than judging by mode bits an ACL grant
+	// can widen.
+	return darwinACLAccessBeyondOwner(f, perm, true, parent)
+}
+
+func darwinACLAccessBeyondOwner(f *os.File, perm uint16,
+	isDir, parent bool) bool {
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &fs); err != nil {
+		return true
+	}
+	kind := strings.TrimRight(
+		string(fs.Fstypename[:]), "\x00")
+	if (kind != "apfs" && kind != "hfs") ||
+		fs.Flags&unix.MNT_LOCAL == 0 ||
+		fs.Flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+		return true
+	}
+	// uint32 total length, an attrreference (offset and
+	// size), then the kauth_filesec record: a 44-byte
+	// header and at most 128 entries of 24 bytes.
+	buf := make([]byte, 12+44+128*24)
+	attrs := unix.Attrlist{
+		Bitmapcount: unix.ATTR_BIT_MAP_COUNT,
+		Commonattr:  unix.ATTR_CMN_EXTENDED_SECURITY,
+	}
+	_, _, errno := syscall.Syscall6(
+		unix.SYS_FGETATTRLIST, f.Fd(),
+		uintptr(unsafe.Pointer(&attrs)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)), 0, 0)
+	runtime.KeepAlive(f)
+	if errno != 0 {
+		return true
+	}
+	total := int(binary.NativeEndian.Uint32(buf[0:4]))
+	start := 4 + int(binary.NativeEndian.Uint32(buf[4:8]))
+	size := int(binary.NativeEndian.Uint32(buf[8:12]))
+	if total < 12 || total > len(buf) || start < 12 ||
+		size < 0 || start+size > total {
+		return true
+	}
+	if size == 0 {
+		// On a volume verified above to carry ACLs,
+		// an empty extended-security attribute is an
+		// absent ACL, not an unreadable one.
+		return false
+	}
+	return darwinACLGrants(buf[start:start+size], perm,
+		isDir, parent)
 }
 
 // openHeldDirAt opens the directory named by name under
@@ -35,8 +102,8 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 // directory that cannot be opened for reading is held
 // search-only instead, which still binds traversal,
 // identity and rename to that inode; its mode and owner
-// are judged from the held handle, and its ACL is the
-// residual above.
+// are judged from the held handle, and its ACL from the
+// same handle as above.
 func openHeldDirAt(parentFd int, name string) (
 	*os.File, bool, error) {
 	flags := os.O_RDONLY | syscall.O_DIRECTORY |

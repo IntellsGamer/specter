@@ -481,3 +481,73 @@ func TestTempSwapRefused(t *testing.T) {
 		t.Fatalf("swapped temp reached target: %v", err)
 	}
 }
+
+// A temp file moved to another name before cleanup is
+// emptied by the descriptor held since creation, so its
+// bytes do not survive cleanup under the new name, and
+// a file planted at the temp name is left alone.
+func TestTempSwapCleanupScrubsMovedFile(t *testing.T) {
+	dir := t.TempDir()
+	tmp, err := createTicketTemp(dir, parentIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmp.file.Write(
+		[]byte("ticket-bytes")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(dir, "moved.tmp")
+	if err := os.Rename(tmp.name, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp.name,
+		[]byte("planted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmp.cleanup()
+	data, err := os.ReadFile(moved)
+	if err != nil || len(data) != 0 {
+		t.Fatalf("moved temp not emptied: %q %v",
+			data, err)
+	}
+	data, err = os.ReadFile(tmp.name)
+	if err != nil || string(data) != "planted" {
+		t.Fatalf("planted file touched: %q %v", data, err)
+	}
+}
+
+// A SOCKS credential is bounded by the one-byte length
+// field of the authentication subnegotiation, counted
+// in bytes: 255 bytes pass, 256 fail, including padding
+// and multibyte characters.
+func TestSocksCredentialLengthBound(t *testing.T) {
+	if err := validateSocksCredentials(
+		strings.Repeat("u", 255),
+		strings.Repeat("p", 255)); err != nil {
+		t.Fatalf("255-byte credentials refused: %v", err)
+	}
+	if err := validateSocksCredentials(
+		strings.Repeat("u", 256), "p"); err == nil {
+		t.Fatal("256-byte user accepted")
+	}
+	if err := validateSocksCredentials(
+		"u", strings.Repeat("p", 255)+" "); err == nil {
+		t.Fatal("padded 256-byte pass accepted")
+	}
+	if err := validateSocksCredentials(
+		strings.Repeat("é", 128), "p"); err == nil {
+		t.Fatal("256-byte multibyte user accepted")
+	}
+	if _, err := normalizeConfigValue("socks_pass",
+		[]byte(strconvQuote(strings.Repeat("p", 256)))); err == nil {
+		t.Fatal("migration carried a 256-byte pass")
+	}
+}
+
+func strconvQuote(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
+}

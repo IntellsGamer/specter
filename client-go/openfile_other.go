@@ -98,8 +98,13 @@ type unixDirCheck struct {
 	dir                *os.File
 	pathOnly           bool
 	childOwnerInsecure bool
-	key                [2]uint64
-	hasKey             bool
+	// parent is set for the directory entries are
+	// planted beside the final component, as opposed
+	// to an ancestor that only has to resist
+	// replacement of the child directory on the path.
+	parent bool
+	key    [2]uint64
+	hasKey bool
 }
 
 type unixWalk struct {
@@ -155,7 +160,7 @@ func (w *unixWalk) broadlyAccessible() (bool, error) {
 			return true, nil
 		}
 		if dirACLAccessBeyondOwnerHeld(check.dir,
-			check.pathOnly, 0o2) {
+			check.pathOnly, check.parent, 0o2) {
 			return true, nil
 		}
 	}
@@ -239,7 +244,7 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 	w.held = append(w.held, root)
 	current, currentPathOnly := root, rootPathOnly
 	record := func(dir *os.File, pathOnly bool,
-		childInsecure bool) {
+		childInsecure, parent bool) {
 		var key [2]uint64
 		hasKey := false
 		if fi, err := dir.Stat(); err == nil {
@@ -252,12 +257,15 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 				w.checks[i].childOwnerInsecure =
 					w.checks[i].childOwnerInsecure ||
 						childInsecure
+				w.checks[i].parent =
+					w.checks[i].parent || parent
 				return
 			}
 		}
 		w.checks = append(w.checks, unixDirCheck{
 			dir: dir, pathOnly: pathOnly,
 			childOwnerInsecure: childInsecure,
+			parent:             parent,
 			key:                key, hasKey: hasKey,
 		})
 	}
@@ -310,7 +318,8 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 				// recorded with a trusted child
 				// owner, for a file about to be
 				// created there.
-				record(current, currentPathOnly, false)
+				record(current, currentPathOnly,
+					false, true)
 				if mode == walkParent ||
 					mode == walkChain {
 					w.parent = current
@@ -323,9 +332,18 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 			return nil, &os.PathError{Op: "open",
 				Path: path, Err: err}
 		}
-		record(current, currentPathOnly,
-			ownerInsecureUID(st.Uid))
 		kind := uint32(st.Mode) & unix.S_IFMT
+		// The directory holding the final component
+		// is the parent, unless that component is a
+		// link being followed: replacing the link
+		// needs delete rights there, while planting
+		// entries beside the target is judged at
+		// the target's own parent.
+		record(current, currentPathOnly,
+			ownerInsecureUID(st.Uid),
+			last && mode != walkDir &&
+				!(kind == unix.S_IFLNK &&
+					mode != walkParent))
 		if kind == unix.S_IFLNK &&
 			!(last && mode == walkParent) {
 			links++
@@ -575,7 +593,12 @@ func captureParentIdentity(path string) (parentIdentity, error) {
 // cleanup onto a file planted in that directory, even
 // a hard link to the temp file itself.
 type heldTemp struct {
-	file      *os.File
+	file *os.File
+	// scrub is a duplicate descriptor held from
+	// creation, so cleanup can empty the created file
+	// even after its entry was swapped or moved and
+	// unlink by name can no longer reach it.
+	scrub     *os.File
 	name      string
 	base      string
 	parent    *os.File
@@ -587,15 +610,33 @@ type heldTemp struct {
 	released  bool
 }
 
+// scrubCreated empties the created file through the
+// duplicate descriptor held since creation. A temp
+// entry swapped or moved before cleanup leaves the
+// created file somewhere unlink by name cannot reach;
+// emptying it by descriptor keeps its bytes from
+// surviving there, and a hard link planted to it is
+// emptied with it.
+func (t *heldTemp) scrubCreated() {
+	if t.scrub == nil {
+		return
+	}
+	_ = t.scrub.Truncate(0)
+	_ = t.scrub.Sync()
+}
+
 // removeUnpublished unlinks the temp entry under the
 // held parent, only while that entry still names the
-// created file. A published temp is left alone: its
-// name is the target now, or a file planted since.
+// created file, and empties the created file by
+// descriptor either way. A published temp is left
+// alone: its name is the target now, or a file planted
+// since.
 func (t *heldTemp) removeUnpublished() {
 	if t.published || t.cleaned {
 		return
 	}
 	t.cleaned = true
+	t.scrubCreated()
 	var st unix.Stat_t
 	if err := unix.Fstatat(int(t.parent.Fd()), t.base,
 		&st, unix.AT_SYMLINK_NOFOLLOW); err == nil &&
@@ -617,6 +658,10 @@ func (t *heldTemp) deleteCreated() {
 // not close the temp file itself.
 func (t *heldTemp) cleanup() {
 	t.removeUnpublished()
+	if t.scrub != nil {
+		_ = t.scrub.Close()
+		t.scrub = nil
+	}
 	if !t.released {
 		t.released = true
 		t.walk.close()
@@ -681,24 +726,49 @@ func createRestrictedTemp(dir, prefix string,
 			lexicalJoin(dir, name))
 		var created unix.Stat_t
 		createdErr := unix.Fstat(fd, &created)
+		createdID := statIdentity(&created)
+		createdKnown := createdErr == nil
+		if !createdKnown {
+			// The identity is what cleanup and publish
+			// bind to, so a failed fstat falls back to
+			// stat through the same descriptor rather
+			// than abandoning the created file.
+			if fi, err := tmp.Stat(); err == nil {
+				createdID, createdKnown =
+					fileIdentity(fi)
+			}
+		}
+		var scrub *os.File
 		removeCreated := func() {
-			if createdErr == nil {
+			if createdKnown {
 				var st unix.Stat_t
 				if err := unix.Fstatat(int(w.file.Fd()),
 					name, &st,
 					unix.AT_SYMLINK_NOFOLLOW); err == nil &&
-					statIdentity(&st) ==
-						statIdentity(&created) {
+					statIdentity(&st) == createdID {
 					_ = unix.Unlinkat(
 						int(w.file.Fd()), name, 0)
 				}
 			}
+			// With no identity the entry cannot be
+			// unlinked safely by name in a directory
+			// someone else may write to; the file is
+			// still empty at this point, and emptying
+			// it by descriptor keeps it that way.
+			_ = tmp.Truncate(0)
+			if scrub != nil {
+				_ = scrub.Close()
+			}
 			_ = tmp.Close()
 			w.close()
 		}
-		if createdErr != nil {
+		if !createdKnown {
 			removeCreated()
-			return nil, createdErr
+			if createdErr != nil {
+				return nil, createdErr
+			}
+			return nil, errors.New(
+				"temp file identity unavailable")
 		}
 		if err := tmp.Chmod(mode); err != nil {
 			removeCreated()
@@ -716,10 +786,18 @@ func createRestrictedTemp(dir, prefix string,
 			return nil, errors.New(
 				"temp file cannot be restricted to the owner")
 		}
+		scrubFd, err := unix.FcntlInt(uintptr(fd),
+			unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			removeCreated()
+			return nil, err
+		}
+		scrub = os.NewFile(uintptr(scrubFd), tmp.Name())
 		return &heldTemp{
-			file: tmp, name: tmp.Name(), base: name,
-			parent: w.file, parentID: parentID,
-			createdID: statIdentity(&created), walk: w,
+			file: tmp, scrub: scrub, name: tmp.Name(),
+			base: name, parent: w.file,
+			parentID: parentID, createdID: createdID,
+			walk: w,
 		}, nil
 	}
 	w.close()
@@ -799,22 +877,46 @@ func createDummyConfig(path string,
 	f := os.NewFile(uintptr(fd), path)
 	var created unix.Stat_t
 	createdErr := unix.Fstat(fd, &created)
+	createdID := statIdentity(&created)
+	createdKnown := createdErr == nil
+	if !createdKnown {
+		if fi, err := f.Stat(); err == nil {
+			createdID, createdKnown = fileIdentity(fi)
+		}
+	}
 	removeCreated := func() {
+		// Empty by descriptor first, so a created file
+		// moved to another name before removal does
+		// not survive with the dummy content in it.
+		_ = f.Truncate(0)
+		_ = f.Sync()
 		_ = f.Close()
-		if createdErr != nil {
+		if !createdKnown {
+			// The parent chain was verified narrow
+			// above, so no other account could have
+			// swapped the entry; unlinking by name
+			// under the held parent removes the
+			// created file instead of leaving an
+			// empty dummy that blocks the next run.
+			_ = unix.Unlinkat(int(w.parent.Fd()),
+				w.name, 0)
 			return
 		}
 		var st unix.Stat_t
 		if err := unix.Fstatat(int(w.parent.Fd()), w.name,
 			&st, unix.AT_SYMLINK_NOFOLLOW); err == nil &&
-			statIdentity(&st) == statIdentity(&created) {
+			statIdentity(&st) == createdID {
 			_ = unix.Unlinkat(int(w.parent.Fd()),
 				w.name, 0)
 		}
 	}
-	if createdErr != nil {
+	if !createdKnown {
 		removeCreated()
-		return false, createdErr
+		if createdErr != nil {
+			return false, createdErr
+		}
+		return false, errors.New(
+			"dummy config identity unavailable")
 	}
 	if err := f.Chmod(0600); err != nil {
 		removeCreated()
@@ -838,28 +940,35 @@ func createDummyConfig(path string,
 		removeCreated()
 		return false, err
 	}
-	if err := f.Close(); err != nil {
-		removeCreated()
-		return false, err
-	}
 	// The entry under the held parent must still name
 	// the created file; a swapped entry is refused and
-	// the created file removed rather than reporting a
-	// dummy the user would fill through a swapped path.
-	// Removal is by entry identity under the held
-	// parent, so a created file moved to another name
-	// before this check cannot be unlinked by name; it
-	// holds only the dummy content, and the refusal
-	// keeps the user from putting a PSK into either
-	// file through this path.
+	// the created file emptied and removed rather than
+	// reporting a dummy the user would fill through a
+	// swapped path. The descriptor stays open across
+	// the check so the emptying reaches the created
+	// file even when it was moved to another name.
 	var st unix.Stat_t
 	if err := unix.Fstatat(int(w.parent.Fd()), w.name, &st,
 		unix.AT_SYMLINK_NOFOLLOW); err != nil ||
 		uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG ||
-		statIdentity(&st) != statIdentity(&created) {
+		statIdentity(&st) != createdID {
 		removeCreated()
 		return false, errors.New(
 			"dummy config parent changed since it was checked")
+	}
+	if err := f.Close(); err != nil {
+		// The descriptor may already be closed by the
+		// failed close; removal by entry identity
+		// under the held parent still applies.
+		var st unix.Stat_t
+		if err := unix.Fstatat(int(w.parent.Fd()),
+			w.name, &st,
+			unix.AT_SYMLINK_NOFOLLOW); err == nil &&
+			statIdentity(&st) == createdID {
+			_ = unix.Unlinkat(int(w.parent.Fd()),
+				w.name, 0)
+		}
+		return false, err
 	}
 	return true, nil
 }

@@ -670,13 +670,29 @@ def _is_broad_sid(sid):
         sid.endswith("-513") or sid.endswith("-515"))
 
 
+# DACL entry types that grant nothing themselves: deny,
+# audit and alarm entries, and the system entries that
+# label or restrict rather than grant. A type outside
+# this set and the allow set has unknown semantics, so
+# a relevant mask on one is treated as a grant to an
+# unidentified trustee; an empty entry (no relevant
+# mask) grants nothing whatever its type.
+_ACE_NON_GRANTING_TYPES = frozenset((
+    1, 2, 3, 6, 7, 8, 10, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21))
+_ACE_ALLOW_TYPES = frozenset((0, 5, 9, 11))
+
+
 def _ace_grants_broad_read(ace_type, mask, sid):
     """True when one DACL entry grants file-data read
-    access to a broad group."""
-    if ace_type not in (0, 5, 9, 11):
-        return False
+    access to a broad group, or carries a read mask
+    under a type whose semantics are unknown."""
     read_bits = 0x00000001 | 0x80000000 | 0x10000000
-    return bool(mask & read_bits) and _is_broad_sid(sid)
+    if not mask & read_bits:
+        return False
+    if ace_type in _ACE_ALLOW_TYPES:
+        return _is_broad_sid(sid)
+    return ace_type not in _ACE_NON_GRANTING_TYPES
 
 
 def _trusted_sid(sid, current_sid):
@@ -722,10 +738,12 @@ def _ace_grants_insecure_access(ace_type, ace_flags, mask,
     user or a privileged principal: broad groups and a
     specific other user or group alike, covering write,
     delete, WRITE_DAC and WRITE_OWNER as well as read.
-    Only allow entries applying to the object itself count;
-    deny entries are not netted against them. An
-    unidentified trustee is treated as insecure."""
-    if ace_type not in (0, 5, 9, 11):
+    Only entries applying to the object itself count;
+    deny entries are not netted against allow entries.
+    An unidentified trustee, and an entry type whose
+    semantics are unknown, are treated as insecure when
+    the mask carries relevant access."""
+    if ace_type in _ACE_NON_GRANTING_TYPES:
         return False
     if ace_flags & 0x08:  # INHERIT_ONLY_ACE
         return False
@@ -755,6 +773,8 @@ def _ace_grants_insecure_access(ace_type, ace_flags, mask,
                 | 0x10000000 | 0x40000000 | 0x80000000)
     if not mask & bits:
         return False
+    if ace_type not in _ACE_ALLOW_TYPES:
+        return True
     return not sid or not _trusted_sid(sid, current_sid)
 
 
@@ -825,6 +845,7 @@ def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
             raise ValueError("bad ACE size")
         mask = struct.unpack_from("<I", sd, offset + 4)[0]
         sid_offset = offset + 8
+        sid = None
         if ace_type in (5, 11):
             if ace_size < 12:
                 raise ValueError("short object ACE")
@@ -834,9 +855,20 @@ def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
                 sid_offset += 16
             if flags & 0x2:
                 sid_offset += 16
+            # Flag bits beyond the two GUID-presence bits
+            # change where the SID sits in ways this
+            # parser does not model; the trustee stays
+            # unidentified rather than misparsed.
+            if flags & ~0x3:
+                sid_offset = offset + ace_size
         # The SID must fit inside its own entry, not spill
-        # into the next one.
-        sid = _sid_string(sd, sid_offset, offset + ace_size)
+        # into the next one. An entry too short to hold
+        # one is an unidentified trustee, not a parse
+        # failure, and grants nothing when its mask is
+        # empty of relevant access.
+        if sid_offset < offset + ace_size:
+            sid = _sid_string(
+                sd, sid_offset, offset + ace_size)
         if _ace_grants_insecure_access(
                 ace_type, ace_flags, mask, sid,
                 current_sid, kind):
@@ -1488,16 +1520,27 @@ def _win_set_basic_attrs(handle, attrs):
 
 
 def _win_create_temp_with_security(directory, prefix,
-                                   sd_value, create_flags):
+                                   sd_value, create_flags,
+                                   expected_parent=None):
     """Create a temp file in directory with the given
     security descriptor applied at creation. The directory
     is walked component by component and held while the
     temp file is created under it, so an intermediate
     junction to a pipe share is refused and a verified
-    directory cannot be swapped mid-creation. Returns
-    (handle, tmp_path)."""
+    directory cannot be swapped mid-creation. When
+    expected_parent is given, the walked directory must
+    still be that directory: the same path spelling can
+    reach a different directory holding a hard link to
+    the file being rewritten. Returns (handle, tmp_path)."""
     dir_res = _win_traverse_dir(directory)
     try:
+        if expected_parent is not None \
+                and _win_handle_identity(
+                    dir_res["handle"])[:2] \
+                != tuple(expected_parent):
+            raise OSError(
+                "config parent directory changed since "
+                "it was read; not rewriting")
         for _attempt in range(100):
             tmp_path = _win_join(
                 dir_res["resolved"],
@@ -1538,7 +1581,8 @@ def _win_handle_identity(handle):
             (info.index_high << 32) | info.index_low, 0, 0)
 
 
-def _win_create_migrated_temp(target, ident):
+def _win_create_migrated_temp(target, ident,
+                             parent_ident=None):
     """Create the migration temp file carrying the verified
     config file's owner, group, DACL and mandatory label
     from the moment it is created, so config bytes are
@@ -1563,6 +1607,12 @@ def _win_create_migrated_temp(target, ident):
         if _win_stat_handle(src_handle) != ident:
             raise OSError("config changed since it was read; "
                           "not rewriting")
+        if parent_ident is None \
+                or _win_handle_identity(res["parent"])[:2] \
+                != tuple(parent_ident):
+            raise OSError(
+                "config parent directory changed since "
+                "it was read; not rewriting")
         attrs = _win_file_attributes(src_handle).attrs
         create_flags, basic_attrs, sparse = \
             _windows_attr_plan(attrs)
@@ -1593,7 +1643,8 @@ def _win_create_migrated_temp(target, ident):
                 src_handle, _ACE_FILE, sid)
             parent = res["dir_paths"][-1]
             handle, tmp_path = _win_create_temp_with_security(
-                parent, ".config-", sd.value, create_flags)
+                parent, ".config-", sd.value, create_flags,
+                expected_parent=parent_ident)
             tmp_ident = None
             try:
                 tmp_ident = _win_handle_identity(handle)
@@ -1652,20 +1703,28 @@ def _win_verify_identity(res, path, ident):
 
 
 def _win_replace_file(tmp_path, target, tmp_ident=None,
-                      target_ident=None):
+                      target_ident=None, parent_ident=None,
+                      published=None):
     """Publish the migration temp file over the config file
     with ReplaceFile, which merges the original file's
     attributes and ACLs onto the replacement. Both paths
     are walked and identity-checked first, the temp file
     and its target must sit in the same held directory,
-    and the verified directories are held without delete
-    sharing across the publish, so an intermediate
-    junction cannot be swapped in between the check and
-    the replace and a repointed parent link cannot rename
-    the temp file into a directory it was never created
-    in. The published entry is identity-checked again
+    the directory the config was read from when
+    parent_ident is given, and the verified directories
+    are held without delete sharing across the publish,
+    so an intermediate junction cannot be swapped in
+    between the check and the replace and a repointed
+    parent link cannot rename the temp file into a
+    directory it was never created in, nor publish over
+    a hard link to the same inode in another directory.
+    The published entry is identity-checked again
     afterwards, so a swap inside the final window is
-    reported instead of silently accepted. The
+    reported instead of silently accepted; published,
+    when a list is given, records that the replace
+    itself happened before that check, so the caller
+    does not run temp cleanup against an entry planted
+    at the temp name after publishing. The
     merge-error-ignore flags are not used."""
     kernel32, _advapi32, _user32 = _win_dlls()
     tmp_res = _win_traverse(
@@ -1680,7 +1739,11 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
                 target_res, target, target_ident)
             if _win_handle_identity(tmp_res["parent"])[:2] \
                     != _win_handle_identity(
-                        target_res["parent"])[:2]:
+                        target_res["parent"])[:2] \
+                    or (parent_ident is not None
+                        and _win_handle_identity(
+                            target_res["parent"])[:2]
+                        != tuple(parent_ident)):
                 raise OSError(
                     "temp file parent changed since it "
                     "was written; not rewriting")
@@ -1693,14 +1756,16 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
                     _win_long_path_form(tmp_res["resolved"]),
                     None, 0, None, None):
                 raise _win_error()
-            published = _win_traverse(
+            if published is not None:
+                published.append(True)
+            published_res = _win_traverse(
                 target_res["resolved"],
                 0x80 | 0x20000, follow_final=False)
             try:
                 _win_verify_identity(
-                    published, target, tmp_ident)
+                    published_res, target, tmp_ident)
             finally:
-                _win_close_result(published)
+                _win_close_result(published_res)
         finally:
             _win_close_result(target_res)
     finally:
@@ -1856,7 +1921,13 @@ def _posix_acl_broad(data, write_only):
         if tag == 0x10:  # the mask itself grants nothing
             continue
         if tag not in (0x02, 0x04, 0x08, 0x20):
-            raise OSError("cannot parse file ACL")
+            # An entry type this parser does not model
+            # grants nothing when its permission bits are
+            # empty; with bits set its effect cannot be
+            # bounded here.
+            if perm & 0o7:
+                raise OSError("cannot parse file ACL")
+            continue
         effective = perm
         if mask is not None and tag != 0x20:  # ACL_OTHER
             effective &= mask
@@ -2024,8 +2095,11 @@ def _darwin_acl_broad(fd, write_only, st=None):
     extended ACL. Mode bits do not bound these grants, so
     an allow entry for anyone but the file owner is
     broad; an inherit-only entry does not apply to the
-    object itself. An ACL that cannot be read or parsed
-    raises OSError so the caller can fail closed."""
+    object itself. No extended ACL at all is the normal
+    state of a file that was never given one and is not
+    broad. An ACL that cannot be read or parsed for any
+    other reason raises OSError so the caller can fail
+    closed."""
     global _darwin_acl_lib, _darwin_acl_unavailable
     if fd is None or isinstance(fd, bool) \
             or not isinstance(fd, int) or fd < 0:
@@ -2103,6 +2177,13 @@ def _darwin_acl_broad(fd, write_only, st=None):
     # ACL_TYPE_EXTENDED
     acl = lib.acl_get_fd_np(fd, 256)
     if not acl:
+        # ENOENT here means the object has no extended
+        # ACL, the ordinary state of a config file that
+        # was never given one; mode and owner checks
+        # elsewhere still apply. Any other error means
+        # the ACL state is unknown and fails closed.
+        if ctypes.get_errno() == errno.ENOENT:
+            return False
         fail()
     try:
         entry_id = 0  # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY
@@ -2125,8 +2206,6 @@ def _darwin_acl_broad(fd, write_only, st=None):
                 fail()
             if tag.value == 2:  # ACL_EXTENDED_DENY
                 continue
-            if tag.value != 1:  # ACL_EXTENDED_ALLOW
-                raise OSError("cannot parse file ACL")
             flagset = ctypes.c_void_p()
             if lib.acl_get_flagset_np(
                     entry, ctypes.byref(flagset)) != 0 \
@@ -2161,7 +2240,12 @@ def _darwin_acl_broad(fd, write_only, st=None):
                 if granted:
                     perms.add(perm)
             if not _darwin_acl_allow_broad(perms, write_only):
+                # An entry type this parser does not model
+                # grants nothing when none of its relevant
+                # permissions are set.
                 continue
+            if tag.value != 1:  # ACL_EXTENDED_ALLOW
+                raise OSError("cannot parse file ACL")
             qualifier = lib.acl_get_qualifier(entry)
             if not qualifier:
                 return True  # unidentified trustee
@@ -2309,6 +2393,27 @@ def _unix_file_broad(fd, st):
     return _unix_acl_broad(fd, False, st)
 
 
+def _fd_identity(fd):
+    """(device, inode) of an open fd. When fstat itself
+    fails, the fd is statted through its proc or dev
+    entry, which names the same open file, so cleanup
+    of a file whose identity could not be recorded the
+    usual way can still tell the created entry from a
+    swapped one instead of leaving it behind."""
+    try:
+        st = os.fstat(fd)
+        return st.st_dev, st.st_ino
+    except OSError:
+        pass
+    for prefix in ("/proc/self/fd/", "/dev/fd/"):
+        try:
+            st = os.stat(prefix + str(fd))
+            return st.st_dev, st.st_ino
+        except OSError:
+            continue
+    raise OSError("cannot establish file identity")
+
+
 def _unix_traverse(path, mode):
     """Walk a Unix path one component at a time through
     directory fds, expanding every symlink from its own
@@ -2426,6 +2531,17 @@ def _unix_traverse(path, mode):
                         raise OSError(
                             "not a regular file: %s" % path)
                     evaluate(_unix_file_broad, fd, opened)
+                    # The directory this entry was opened
+                    # from, recorded before the walk closes
+                    # it: a hard link to the same inode in
+                    # a different directory passes every
+                    # file-identity check, so callers that
+                    # later rewrite the entry bind to this
+                    # parent as well.
+                    try:
+                        parent_ident = _fd_identity(stack[-1])
+                    except OSError:
+                        parent_ident = None
                 except BaseException:
                     os.close(fd)
                     raise
@@ -2434,7 +2550,8 @@ def _unix_traverse(path, mode):
                 stack = []
                 return {"fd": fd, "name": comp, "st": opened,
                         "broad": broad,
-                        "check_error": check_err}
+                        "check_error": check_err,
+                        "parent_ident": parent_ident}
             if not statmod.S_ISDIR(st.st_mode):
                 raise OSError("not a directory: %s" % path)
             fd, execute_only = _unix_open_dir(
@@ -2564,12 +2681,20 @@ def _unix_traverse_fallback(path, mode):
         except OSError as e:
             if check_err is None:
                 check_err = e
+        try:
+            parent_st = os.stat(
+                os.path.dirname(os.path.realpath(path)))
+            parent_ident = (parent_st.st_dev,
+                            parent_st.st_ino)
+        except OSError:
+            parent_ident = None
     except BaseException:
         os.close(fd)
         raise
     return {"fd": fd, "name": os.path.basename(path),
             "st": st, "broad": broad,
-            "check_error": check_err}
+            "check_error": check_err,
+            "parent_ident": parent_ident}
 
 
 def _parent_chain_broadly_accessible(path):
@@ -2613,14 +2738,20 @@ def _open_regular(path):
                      encoding="utf-8")
 
 
-def _read_config_bytes(path):
+def _read_config_bytes(path, parent_ident=None):
     """Read the config file through the regular-file opener,
     bounded at the same limit the Go client uses, and
     establish the broad-access verdict from the same
     handle (and held parent directories on Windows), so a
     swapped path cannot substitute a different file for
     the check. Returns (data, fstat, broad, check_error);
-    check_error is None when the verdict was established."""
+    check_error is None when the verdict was established.
+    When parent_ident is a list, the identity of the
+    directory the entry was opened from is appended to
+    it (None when it could not be established), so a
+    later rewrite can bind to that parent and not only
+    to the file inode, which a hard link elsewhere
+    shares."""
     broad = False
     check_err = None
     res = None
@@ -2632,6 +2763,13 @@ def _read_config_bytes(path):
             degraded=degraded)
         try:
             _win_validate_regular(res["handle"], path)
+            if parent_ident is not None:
+                try:
+                    parent_ident.append(
+                        _win_handle_identity(
+                            res["parent"])[:2])
+                except OSError:
+                    parent_ident.append(None)
             fd = msvcrt.open_osfhandle(
                 res["handle"],
                 os.O_RDONLY | getattr(os, "O_BINARY", 0))
@@ -2646,6 +2784,9 @@ def _read_config_bytes(path):
         fd = walked["fd"]
         broad = walked["broad"]
         check_err = walked["check_error"]
+        if parent_ident is not None:
+            parent_ident.append(
+                walked.get("parent_ident"))
     try:
         st = os.fstat(fd)
         if not statmod.S_ISREG(st.st_mode):
@@ -2766,14 +2907,27 @@ def _migrate_config(path, cfg):
     # creation), and migration is refused when that cannot
     # be done.
     target = _resolve_config_target(path)
+    parent_out = []
     try:
         data, before, _broad, _check_err = \
-            _read_config_bytes(target)
+            _read_config_bytes(target, parent_out)
         if _parse_config_bytes(data) != cfg:
             raise OSError("config changed since it was read; "
                           "not rewriting")
     except (ValueError, RecursionError, UnicodeDecodeError):
         raise OSError("config changed since it was read; not rewriting")
+    # The rewrite binds to the directory the config was
+    # read from as well as to the file itself: file
+    # identity alone is shared by every hard link to the
+    # inode, so a parent path that flips to another
+    # directory holding such a link would otherwise pass
+    # every check and publish there, leaving the entry
+    # that was read unmigrated.
+    parent_ident = parent_out[0] if parent_out else None
+    if parent_ident is None:
+        raise OSError(
+            "config parent directory identity could not "
+            "be verified; not rewriting")
     if os.name != "nt":
         geteuid = getattr(os, "geteuid", None)
         if geteuid is not None and before.st_uid != geteuid():
@@ -2793,17 +2947,26 @@ def _migrate_config(path, cfg):
     basic_attrs = None
     parent_fd = None
     final_name = None
+    published = []
     try:
         if os.name == "nt":
             fd, tmp, basic_attrs, tmp_ident = \
-                _win_create_migrated_temp(target, ident)
+                _win_create_migrated_temp(
+                    target, ident, parent_ident)
         else:
             # The temp file is created and renamed through
             # the held parent directory fd, so a swapped
-            # parent path cannot redirect it.
+            # parent path cannot redirect it, and that fd
+            # must be the directory the config was read
+            # from, not a flipped parent holding a hard
+            # link to the same inode.
             walked = _unix_traverse(target, "parent")
             parent_fd = walked["fd"]
             final_name = walked["name"]
+            if _fd_identity(parent_fd) != tuple(parent_ident):
+                raise OSError(
+                    "config parent directory changed since "
+                    "it was read; not rewriting")
             for _attempt in range(100):
                 tmp = ".config-%s.tmp" % secrets.token_hex(8)
                 try:
@@ -2818,14 +2981,30 @@ def _migrate_config(path, cfg):
                     continue
             else:
                 raise OSError("cannot create temp file")
+            # Record the temp identity before anything
+            # else can fail, so cleanup can remove exactly
+            # this entry on every failure path; when the
+            # fstat itself fails the identity is recovered
+            # through the fd entry before re-raising.
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                try:
+                    tmp_ident = _fd_identity(fd) + (0, 0)
+                except OSError:
+                    tmp_ident = None
+                raise
+            tmp_ident = (st.st_dev, st.st_ino,
+                         st.st_mtime_ns, st.st_size)
             # Keep the temp file owner-only while it holds
             # the PSK, whatever the final mode is, and
             # verify mode, owner and ACL on the fd before
             # any content is written.
             os.fchmod(fd, 0o600)
             st = os.fstat(fd)
-            tmp_ident = (st.st_dev, st.st_ino,
-                         st.st_mtime_ns, st.st_size)
+            if (st.st_dev, st.st_ino) != tmp_ident[:2]:
+                raise OSError(
+                    "temp file changed since it was created")
             if _unix_file_broad(fd, st):
                 raise OSError(
                     "config temp file cannot be restricted "
@@ -2857,12 +3036,17 @@ def _migrate_config(path, cfg):
         # symlink could be clobbered. A change inside the
         # final window can still be lost; no portable
         # atomic compare-and-rename exists.
+        now_parent = []
         try:
-            now_data, now, _b, _e = _read_config_bytes(target)
+            now_data, now, _b, _e = _read_config_bytes(
+                target, now_parent)
             unchanged = (
                 now_data == data
                 and (now.st_dev, now.st_ino, now.st_mtime_ns,
                      now.st_size) == ident
+                and now_parent
+                and now_parent[0] is not None
+                and tuple(now_parent[0]) == tuple(parent_ident)
                 and _resolve_config_target(path) == target)
         except OSError:
             unchanged = False
@@ -2870,7 +3054,15 @@ def _migrate_config(path, cfg):
             raise OSError("config changed since it was read; "
                           "not rewriting")
         if os.name == "nt":
-            _win_replace_file(tmp, target, tmp_ident, ident)
+            _win_replace_file(
+                tmp, target, tmp_ident, ident,
+                parent_ident=parent_ident,
+                published=published)
+            if published:
+                # The temp entry no longer exists as a
+                # temp file; anything later planted at
+                # its name is not cleanup's to remove.
+                tmp = None
         else:
             # The temp entry must still name the file that
             # was written and the final entry the file that
@@ -2890,6 +3082,14 @@ def _migrate_config(path, cfg):
                               "not rewriting")
             os.replace(tmp, final_name, src_dir_fd=parent_fd,
                        dst_dir_fd=parent_fd)
+            # Publishing consumed the temp entry. Clear
+            # it before verifying, so a swap reported by
+            # the check below does not send cleanup after
+            # an entry planted at the temp name in the
+            # meantime, hard link to the published file
+            # included.
+            tmp = None
+            published.append(True)
             # The published entry must be the file that
             # was written; a swap inside the final window
             # is reported instead of silently accepted.
@@ -2919,7 +3119,7 @@ def _migrate_config(path, cfg):
                 os.close(fd)
             except OSError:
                 pass
-        if tmp is not None:
+        if tmp is not None and not published:
             if os.name == "nt":
                 _win_remove_temp(tmp, tmp_ident)
             else:
@@ -3090,8 +3290,12 @@ def _create_dummy_config(target, content):
                     security=sd.value)
                 ident = None
                 try:
-                    _win_validate_regular(handle, target)
+                    # Identity first, so every later
+                    # failure can remove exactly this
+                    # entry; a failure to record it still
+                    # removes by handle below.
                     ident = _win_handle_identity(handle)
+                    _win_validate_regular(handle, target)
                     if _win_stat_handle(handle)[:2] \
                             != ident[:2]:
                         raise OSError(
@@ -3168,7 +3372,18 @@ def _create_dummy_config(target, content):
         ident = None
         closed = False
         try:
-            st = os.fstat(fd)
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                # Recover the identity through the fd
+                # entry so the cleanup below removes the
+                # dummy that was just created instead of
+                # leaving it behind unidentified.
+                try:
+                    ident = _fd_identity(fd)
+                except OSError:
+                    ident = None
+                raise
             ident = (st.st_dev, st.st_ino)
             if not statmod.S_ISREG(st.st_mode):
                 raise OSError(
@@ -3196,8 +3411,8 @@ def _create_dummy_config(target, content):
                 raise OSError(
                     "dummy config cannot be restricted "
                     "to the owner")
-            os.close(fd)
             closed = True
+            os.close(fd)
             # The entry must still name the file that was
             # created and verified; a swapped entry is
             # refused and left alone, never unlinked or
@@ -3211,6 +3426,11 @@ def _create_dummy_config(target, content):
                     "dummy config identity could not be "
                     "verified")
         except BaseException:
+            if ident is None and not closed:
+                try:
+                    ident = _fd_identity(fd)
+                except OSError:
+                    ident = None
             if not closed:
                 os.close(fd)
             if ident is not None:

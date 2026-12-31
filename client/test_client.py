@@ -849,6 +849,46 @@ class ConfigMigrationTest(unittest.TestCase):
             + user[:4]
         self.assertTrue(broad(
             descriptor([truncated, ace(0, 0x1, user)]), me))
+        # An entry type whose semantics are unknown is
+        # not a free pass: with a relevant mask it is
+        # broad whoever it names, with an empty mask it
+        # grants nothing, and inherit-only still does
+        # not apply to the object. Known deny, audit and
+        # label entries grant nothing themselves.
+        self.assertTrue(broad(
+            descriptor([ace(99, 0x1, user)]), me))
+        self.assertTrue(broad(
+            descriptor([ace(4, 0x1, user)]), me))
+        self.assertFalse(broad(
+            descriptor([ace(99, 0, everyone)]), me))
+        self.assertFalse(broad(
+            descriptor([ace(99, 0x1, everyone,
+                            flags=0x8)]), me))
+        for ace_type in (1, 2, 6, 10, 12, 17, 18, 19,
+                         20, 21):
+            self.assertFalse(broad(
+                descriptor([ace(ace_type, 0x10000000,
+                                everyone)]), me))
+        # An empty entry, too short to hold a SID, is an
+        # unidentified trustee when its mask grants and
+        # nothing when it does not.
+        def empty_ace(ace_type, mask):
+            return struct.pack("<BBHI", ace_type, 0, 8, mask)
+
+        self.assertTrue(broad(
+            descriptor([empty_ace(0, 0x1)]), me))
+        self.assertTrue(broad(
+            descriptor([empty_ace(99, 0x1)]), me))
+        self.assertFalse(broad(
+            descriptor([empty_ace(0, 0)]), me))
+        self.assertFalse(broad(
+            descriptor([empty_ace(99, 0)]), me))
+        # Object-entry flag bits beyond the GUID-presence
+        # bits leave the trustee unidentified rather than
+        # parsed from the wrong offset.
+        object_ace = struct.pack(
+            "<BBHII", 5, 0, 12 + len(user), 0x1, 0x4) + user
+        self.assertTrue(broad(descriptor([object_ace]), me))
 
     def test_traversal_intermediate_junction_to_pipe(self):
         # An intermediate junction to a UNC pipe share is
@@ -1453,6 +1493,11 @@ class ConfigMigrationTest(unittest.TestCase):
             broad(b"\x02\x00", False)
         with self.assertRaises(OSError):
             broad(acl([(0x40, 7)]), False)
+        # An unknown entry type with empty permissions
+        # grants nothing; with bits set it cannot be
+        # bounded and raises above.
+        self.assertFalse(broad(
+            acl([(user_obj, 6), (0x40, 0)]), False))
 
     @unittest.skipIf(os.name == "nt", "POSIX ACLs are Unix")
     def test_posix_acl_live_file_broad(self):
@@ -1706,6 +1751,97 @@ class ConfigMigrationTest(unittest.TestCase):
             client._darwin_acl_lib = (ctypes, FakeLib())
             self.assertFalse(
                 client._darwin_acl_broad(3, False, st))
+        finally:
+            client._darwin_acl_lib, \
+                client._darwin_acl_unavailable = saved
+
+    def test_darwin_no_acl_is_normal(self):
+        # A file with no extended ACL is the ordinary
+        # state of a config that was never given one:
+        # acl_get_fd_np reports it as ENOENT and the
+        # verdict is not broad, while any other error
+        # still fails closed. An entry of unknown type
+        # grants nothing with empty permissions and
+        # raises with a relevant grant.
+        import ctypes
+        import errno as errno_mod
+
+        class FakeLib:
+            def __init__(self, err=None, tag=99, perm=0):
+                self.err = err
+                self.tag = tag
+                self.perm = perm
+                self.entries = 0
+
+            def acl_get_fd_np(self, fd, acl_type):
+                if self.err is not None:
+                    ctypes.set_errno(self.err)
+                    return None
+                return 4242
+
+            def acl_get_entry(self, acl, entry_id, entry_p):
+                self.entries += 1
+                if self.entries > 1:
+                    return 0
+                ctypes.cast(
+                    entry_p,
+                    ctypes.POINTER(ctypes.c_void_p))[0] = 12345
+                return 1
+
+            def acl_get_tag_type(self, entry, tag_p):
+                ctypes.cast(
+                    tag_p,
+                    ctypes.POINTER(ctypes.c_int))[0] = self.tag
+                return 0
+
+            def acl_get_flagset_np(self, entry, flagset_p):
+                ctypes.cast(
+                    flagset_p,
+                    ctypes.POINTER(ctypes.c_void_p))[0] = 999
+                return 0
+
+            def acl_get_flag_np(self, flagset, flag):
+                return 0
+
+            def acl_get_permset(self, entry, permset_p):
+                ctypes.cast(
+                    permset_p,
+                    ctypes.POINTER(ctypes.c_void_p))[0] = 888
+                return 0
+
+            def acl_get_perm_np(self, permset, perm):
+                return 1 if perm == self.perm else 0
+
+            def acl_get_qualifier(self, entry):
+                return None
+
+            def acl_free(self, ptr):
+                return 0
+
+            def mbr_uid_to_uuid(self, uid, buf):
+                return 0
+
+        st = mock.Mock(st_uid=501)
+        saved = (client._darwin_acl_lib,
+                 client._darwin_acl_unavailable)
+        try:
+            client._darwin_acl_unavailable = False
+            client._darwin_acl_lib = (
+                ctypes, FakeLib(err=errno_mod.ENOENT))
+            self.assertFalse(
+                client._darwin_acl_broad(3, False, st))
+            client._darwin_acl_lib = (
+                ctypes, FakeLib(err=errno_mod.EIO))
+            with self.assertRaises(OSError):
+                client._darwin_acl_broad(3, False, st)
+            client._darwin_acl_lib = (ctypes, FakeLib())
+            self.assertFalse(
+                client._darwin_acl_broad(3, False, st))
+            client._darwin_acl_lib = (
+                ctypes,
+                FakeLib(perm=client._DARWIN_ACL_READ))
+            with self.assertRaises(OSError):
+                client._darwin_acl_broad(3, False, st)
         finally:
             client._darwin_acl_lib, \
                 client._darwin_acl_unavailable = saved
@@ -2022,6 +2158,215 @@ class ConfigMigrationTest(unittest.TestCase):
                     side_effect=swapping_replace):
                 with self.assertRaises(OSError):
                     client._migrate_config(path, dict(cfg))
+
+    @unittest.skipIf(os.name == "nt", "hard links are Unix")
+    def test_migration_parent_flip_hardlink_refused(self):
+        # The parent directory is replaced by another
+        # directory holding a hard link to the same
+        # config inode after the config is read. File
+        # identity and contents still match, so only the
+        # parent binding refuses publishing into the
+        # flipped directory and leaving the read entry
+        # unmigrated.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            dir_a = os.path.join(base, "a")
+            dir_b = os.path.join(base, "b")
+            os.mkdir(dir_a)
+            os.mkdir(dir_b)
+            cfg = {"server": "203.0.113.10",
+                   "psk": "ab" * 32}
+            content = json.dumps(cfg)
+            path = os.path.join(dir_a, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.chmod(path, 0o600)
+            try:
+                os.link(path, os.path.join(dir_b,
+                                           "config.json"))
+            except OSError:
+                self.skipTest("no hard links")
+            real_read = client._read_config_bytes
+            flipped = []
+
+            def flipping_read(target, parent_ident=None):
+                result = real_read(target, parent_ident)
+                if not flipped:
+                    flipped.append(True)
+                    os.rename(dir_a,
+                              os.path.join(base, "a-old"))
+                    os.rename(dir_b, dir_a)
+                return result
+
+            with mock.patch.object(
+                    client, "_read_config_bytes",
+                    side_effect=flipping_read):
+                with self.assertRaises(OSError):
+                    client._migrate_config(path, dict(cfg))
+            # Neither entry was rewritten and no temp
+            # file was left in the flipped directory.
+            for entry in (path, os.path.join(
+                    base, "a-old", "config.json")):
+                with open(entry, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), content)
+            self.assertEqual(os.listdir(dir_a),
+                             ["config.json"])
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_migration_publish_swap_temp_not_cleaned(self):
+        # After publishing, an entry planted at the temp
+        # name (here a hard link to the published file)
+        # is not temp cleanup's to remove, even when the
+        # post-publish swap check then fails.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            cfg = {"server": "203.0.113.10",
+                   "psk": "ab" * 32}
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            os.chmod(path, 0o600)
+            real_replace = os.replace
+
+            def swapping_replace(src, dst, src_dir_fd=None,
+                                 dst_dir_fd=None):
+                real_replace(src, dst,
+                             src_dir_fd=src_dir_fd,
+                             dst_dir_fd=dst_dir_fd)
+                os.link(dst, src, src_dir_fd=dst_dir_fd,
+                        dst_dir_fd=src_dir_fd)
+                os.unlink(dst, dir_fd=dst_dir_fd)
+                fd = os.open(
+                    dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o644, dir_fd=dst_dir_fd)
+                try:
+                    os.write(fd, b"swapped")
+                finally:
+                    os.close(fd)
+
+            with mock.patch.object(
+                    os, "replace",
+                    side_effect=swapping_replace):
+                with self.assertRaises(OSError):
+                    client._migrate_config(path, dict(cfg))
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "swapped")
+            temps = [name for name in os.listdir(base)
+                     if name.endswith(".tmp")]
+            self.assertEqual(len(temps), 1)
+            with open(os.path.join(base, temps[0]),
+                      encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["port"], 43117)
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_dummy_fstat_failure_not_left(self):
+        # When the fstat that records the dummy identity
+        # fails, the identity is recovered through the fd
+        # and the created dummy is removed, not left.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            real_fstat = os.fstat
+            failed = []
+
+            def failing_fstat(fd):
+                st = real_fstat(fd)
+                if stat.S_ISREG(st.st_mode) and not failed:
+                    failed.append(True)
+                    raise OSError("fstat failed")
+                return st
+
+            with mock.patch.object(
+                    os, "fstat", side_effect=failing_fstat):
+                with self.assertRaises(OSError):
+                    client._create_dummy_config(path, b"{}\n")
+            self.assertTrue(failed)
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(os.listdir(base), [])
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_migration_temp_fstat_failure_not_left(self):
+        # The same recovery covers the migration temp
+        # file: a failed identity fstat leaves neither
+        # the temp file nor a rewritten config.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            cfg = {"server": "203.0.113.10",
+                   "psk": "ab" * 32}
+            content = json.dumps(cfg)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.chmod(path, 0o600)
+            real_fstat = os.fstat
+            regular = []
+
+            def failing_fstat(fd):
+                st = real_fstat(fd)
+                if stat.S_ISREG(st.st_mode):
+                    regular.append(fd)
+                    # First regular fstat is the config
+                    # read; the temp identity is next.
+                    if len(regular) == 2:
+                        raise OSError("fstat failed")
+                return st
+
+            with mock.patch.object(
+                    os, "fstat", side_effect=failing_fstat):
+                with self.assertRaises(OSError):
+                    client._migrate_config(path, dict(cfg))
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), content)
+            self.assertEqual(os.listdir(base),
+                             ["config.json"])
+
+    def test_socks_padded_credential_rejected(self):
+        # Credentials compare exactly: a 255-byte
+        # credential authenticates, and the same
+        # credential padded out to 255 bytes with NULs
+        # or spaces does not.
+        old_cfg = client.CFG
+
+        def auth(cfg_user, cfg_pass, user, password):
+            cfg = client.Config()
+            cfg.socks_user = cfg_user
+            cfg.socks_pass = cfg_pass
+            cfg.idle_timeout = 10
+            client.CFG = cfg
+            server, peer = socket.socketpair()
+            thread = threading.Thread(
+                target=client.handle, args=(server, peer),
+                daemon=True)
+            thread.start()
+            try:
+                peer.settimeout(5)
+                peer.sendall(b"\x05\x01\x02")
+                self.assertEqual(client.recvn(peer, 2),
+                                 b"\x05\x02")
+                peer.sendall(
+                    b"\x01" + bytes((len(user),)) + user
+                    + bytes((len(password),)) + password)
+                return client.recvn(peer, 2)
+            finally:
+                peer.close()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+
+        try:
+            self.assertEqual(
+                auth("u" * 255, "p" * 255,
+                     b"u" * 255, b"p" * 255),
+                b"\x01\x00")
+            self.assertEqual(
+                auth("alice", "secret",
+                     b"alice" + b"\x00" * 250, b"secret"),
+                b"\x01\x01")
+            self.assertEqual(
+                auth("alice", "secret", b"alice",
+                     b"secret" + b" " * 249),
+                b"\x01\x01")
+        finally:
+            client.CFG = old_cfg
 
     def test_ticket_expiry(self):
         def ticket(age):

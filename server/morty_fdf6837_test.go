@@ -308,15 +308,28 @@ func TestAckStatusRstWriteErrorServesNoTurn(t *testing.T) {
 	}
 }
 
-// Filesystems whose ACLs do not map onto the POSIX mask
-// and other mode bits are recognized so the execute-only
-// directory fallback can fail closed on them.
+// Filesystem types whose ACLs cannot be inspected fail
+// closed: the unmapped network and foreign filesystems,
+// FUSE and virtiofs, 9p, ZFS and NTFS, and any type not
+// known to map its ACLs onto the POSIX mask and other
+// mode bits. Mapped filesystems answer through the POSIX
+// ACL xattr, and mode-only filesystems have no ACL
+// grants beyond the mode.
 func TestACLUnmappedFSTypes(t *testing.T) {
 	for _, typ := range []int64{
 		0x6969,     // NFS
 		0xff534d42, // CIFS
 		0xfe534d42, // SMB2
 		0x517b,     // SMB
+		0x65735546, // FUSE and virtiofs
+		0x01021997, // 9p
+		0x2fc12fc1, // ZFS
+		0x5346544e, // NTFS
+		0x7366746e, // NTFS3
+		0x4d44,     // VFAT
+		0x2011bab0, // exFAT
+		0xdeadbeef, // unknown
+		0,          // unknown
 	} {
 		if !aclUnmappedFSType(typ) {
 			t.Fatalf("filesystem type %#x not treated as ACL-unmapped", typ)
@@ -327,9 +340,19 @@ func TestACLUnmappedFSTypes(t *testing.T) {
 		0x01021994, // tmpfs
 		0x58465342, // XFS
 		0x9123683e, // Btrfs
+		0xf2f52010, // F2FS
+		0x794c7630, // overlayfs
+		0x858458f6, // ramfs, mode-only
+		0x73717368, // SquashFS, mode-only
+		0xe0f5e1e2, // EROFS, mode-only
+		0x9660,     // ISO9660, mode-only
 	} {
 		if aclUnmappedFSType(typ) {
 			t.Fatalf("filesystem type %#x treated as ACL-unmapped", typ)
 		}
+	}
+	if fsACLClass(0x858458f6) != fsACLModeOnly ||
+		fsACLClass(0xef53) != fsACLMapped {
+		t.Fatal("mapped and mode-only classes conflated")
 	}
 }

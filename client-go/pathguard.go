@@ -33,12 +33,13 @@ type regularFileRead struct {
 // another directory is refused instead of followed. The
 // zero value is no identity captured yet.
 type parentIdentity struct {
-	a, b uint64
-	ok   bool
+	a, b, c, d uint64
+	ok         bool
 }
 
 func (p parentIdentity) equal(q parentIdentity) bool {
-	return p.ok && q.ok && p.a == q.a && p.b == q.b
+	return p.ok && q.ok && p.a == q.a && p.b == q.b &&
+		p.c == q.c && p.d == q.d
 }
 
 // Filesystem ACL classes for the Linux statfs type. A
@@ -558,6 +559,120 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 			if p&perm != 0 {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// darwinACLGrants reports whether a kauth_filesec record
+// (the ATTR_CMN_EXTENDED_SECURITY payload) grants perm
+// (4 read, 2 write, 1 execute) beyond the owner. Only
+// permit entries count: deny entries grant nothing, and
+// audit or alarm entries grant nothing either, so a
+// deny-only ACL on a system directory does not make
+// every path under it broadly accessible. An entry for
+// the owner GUID itself is not beyond the owner. An
+// inherit-only entry does not apply to the object
+// itself. For a directory, parent selects the rights
+// that plant or replace entries beside the final
+// component; an ancestor only needs the rights that
+// delete or replace the child directory on the path, so
+// an add-file grant on a volume root does not fail
+// every path under it. A malformed record fails closed.
+// The record is native-endian; the supported Darwin
+// architectures are little-endian.
+func darwinACLGrants(buf []byte, perm uint16,
+	isDir, parent bool) bool {
+	const (
+		headerSize  = 44
+		aceSize     = 24
+		magic       = 0x012cc16d
+		noACL       = 0xffffffff
+		kindMask    = 0xf0000000
+		kindPermit  = 0x10000000
+		kindDeny    = 0x20000000
+		kindAudit   = 0x30000000
+		kindAlarm   = 0x40000000
+		onlyInherit = 1 << 8
+	)
+	if len(buf) < headerSize ||
+		binary.LittleEndian.Uint32(buf[0:4]) != magic {
+		return true
+	}
+	count := binary.LittleEndian.Uint32(buf[36:40])
+	if count == noACL {
+		return len(buf) != headerSize
+	}
+	if count > 128 ||
+		len(buf) != headerSize+int(count)*aceSize {
+		return true
+	}
+	owner := buf[4:20]
+	ownerKnown := false
+	for _, b := range owner {
+		if b != 0 {
+			ownerKnown = true
+			break
+		}
+	}
+	// Rights bits, from the vnode action numbering the
+	// ACL rights share.
+	const (
+		rightReadData        = 1 << 1
+		rightWriteData       = 1 << 2 // add-file on a directory
+		rightExecute         = 1 << 3 // search on a directory
+		rightDelete          = 1 << 4
+		rightAppendData      = 1 << 5 // add-subdirectory
+		rightDeleteChild     = 1 << 6
+		rightWriteAttributes = 1 << 8
+		rightWriteExtAttrs   = 1 << 10
+		rightWriteSecurity   = 1 << 12
+		rightTakeOwnership   = 1 << 13
+	)
+	var rights uint32
+	if perm&0o4 != 0 {
+		rights |= rightReadData
+	}
+	if perm&0o1 != 0 {
+		rights |= rightExecute
+	}
+	if perm&0o2 != 0 {
+		switch {
+		case !isDir:
+			rights |= rightWriteData | rightAppendData |
+				rightDelete | rightWriteAttributes |
+				rightWriteExtAttrs | rightWriteSecurity |
+				rightTakeOwnership
+		case parent:
+			rights |= rightWriteData | rightAppendData |
+				rightDeleteChild | rightDelete |
+				rightWriteAttributes | rightWriteExtAttrs |
+				rightWriteSecurity | rightTakeOwnership
+		default:
+			rights |= rightDeleteChild | rightDelete |
+				rightWriteSecurity | rightTakeOwnership
+		}
+	}
+	for i := 0; i < int(count); i++ {
+		ace := buf[headerSize+i*aceSize:]
+		flags := binary.LittleEndian.Uint32(ace[16:20])
+		switch flags & kindMask {
+		case kindPermit:
+		case kindDeny, kindAudit, kindAlarm:
+			continue
+		default:
+			return true
+		}
+		if flags&onlyInherit != 0 {
+			continue
+		}
+		if ownerKnown &&
+			string(ace[0:16]) == string(owner) {
+			continue
+		}
+		if binary.LittleEndian.Uint32(ace[20:24])&
+			rights != 0 {
+			return true
 		}
 	}
 	return false
