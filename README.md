@@ -262,7 +262,10 @@ inside it that ACK volume cannot pin below; droppable WIN/PONG
 may only spend above a one-datagram retransmit reserve, so they
 cannot skim the refill and starve retransmissions. Stream-id
 reuse is generation-checked with bounded tombstones, so a stale
-tail stays stale even after the reusing incarnation exits. MUXCTRL is
+tail stays stale even after the reusing incarnation exits; a live
+pending or stream generation is never evicted to make room for
+churn, and a SYN that cannot take a generation fails with SYNFAIL
+instead. MUXCTRL is
 FS-keys only; before FS proof, control frames ride the byte
 stream within the early-data bounds. One warm
 session carries every stream, so opening a connection costs a SYN

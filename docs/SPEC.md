@@ -678,7 +678,11 @@ delivered fails the stream honestly (RST and cleanup) rather than
 leaving it pending. Queued control and data frames are bound to the
 stream incarnation that produced them and are revalidated at
 emission: a frame from a previous incarnation of a reused id is
-dropped, never delivered to the new stream. (A packet already
+dropped, never delivered to the new stream. Retained generation
+state is bounded, but a live pending or stream generation is
+never evicted to make room for churn through other ids; a SYN
+that cannot take a generation is answered SYNFAIL rather than
+displacing a live entry. (A packet already
 sealed into the reliable sequence space retransmits as-is; dropping
 it would leave a permanent sequence hole.) A duplicate SYN for a live or
 pending stream id resets that stream id. A second SYNACK for an
@@ -1051,7 +1055,10 @@ Sender rules:
   one-maximum-datagram (1280-byte) retransmit reserve, so a
   steady droppable stream cannot skim refill increments
   below retransmission size; shed WIN credit is held for
-  re-grant. The pacer
+  re-grant. The same bound applies when droppable frames are
+  packed with essential frames: the droppable frames are shed
+  and the essential frames proceed alone, so packing cannot
+  bypass the reserve. The pacer
   budgets full wire length including header, tag, and padding.
   Before any rate estimate exists, the server exempt budget
   is 16 KiB (essential debt bound 8 KiB) and refills at the
@@ -1134,10 +1141,10 @@ Sender rules:
     current window per effective RTT floored at 10 ms, and at most
     2 MiB/s; server seed likewise at most 2 MiB/s), then grows
     by the usual per-interval bound. Slow but steady delivery still
-    seeds: the reference client keys seed discard on the gap between
-    acknowledged chunks rather than total accumulation time, and
-    repeated substantial chunks spaced beyond the gap threshold seed
-    from chunk size over gap, capped like any seed. After an idle
+    seeds: the reference client accumulates proven acknowledged
+    bytes across ACK gaps (each gap at most the 10 s idle window)
+    whatever the chunk size, and seeds from those bytes over the
+    bounded accumulation interval, capped like any seed. After an idle
     gap both reference endpoints age congestion state in either CC
     mode: the reference client discounts the aged rate bound by
     halving per 10 s of idle past the first 10 s (at most 10
@@ -1148,16 +1155,18 @@ Sender rules:
     aged rate, and the bound doubles per 4896 acknowledged bytes
     proven, at most once per RTT, until it reaches the implied
     cwnd/RTT rate (RTT floored at 10 ms) or the ceiling. Proven
-    delivery, for seeding, lifting, and resetting the discount
+    delivery, for seeding (at startup and after idle alike),
+    lifting, and resetting the discount
     base alike, is at least 4896 bytes acknowledged with valid
     RTT samples (Karn-ambiguous or SACK-only chunks never count)
     completed by a non-app-limited sample — app-limited meaning
-    an acknowledged chunk under 2448 bytes with inflight plus
-    backlog also under 2448 bytes. Tiny chunks from a backlogged
+    an acknowledged chunk under 4896 bytes with inflight plus
+    backlog under 2448 bytes. Tiny chunks from a backlogged
     sender accumulate toward the minimum instead of resetting
     the estimate, and partial, Karn, or app-limited trickle
-    chunks never reset the discount base or clear the aged
-    bound. The server
+    chunks never reset the discount base, clear the aged
+    bound, or refresh the idle clock, so the discount keeps
+    deepening while only trickle arrives. The server
     discounts to a probe rate with the propagation baseline cleared
     so startup gain cannot multiply it. srtt/rttvar/minRTT re-seed
     from fresh samples at both ends.
@@ -1174,6 +1183,13 @@ Sender rules:
     the bucket are capped at the essential reserve with the
     excess forgiven, so ACK volume cannot pin the bucket below
     the reserve and starve essential control or retransmits.
+    On the reference client, droppable urgent control must also
+    leave a retransmit reserve above the essential reserve
+    (up to one maximum datagram, scaled to the bucket), and
+    the standalone ACK charge against the pacing bucket is
+    likewise capped at a reserve of at least one maximum
+    datagram, so neither a droppable stream nor an ACK stream
+    can skim refill increments ahead of retransmits or data.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
     and inflight exceeds the estimated BDP, `cwnd` and the rate
     estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
