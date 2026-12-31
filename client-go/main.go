@@ -1409,14 +1409,14 @@ func (s *muxStream) Read(p []byte) (int, error) {
 					dead := s.dead
 					s.mu.Unlock()
 					if g > 0 && !dead {
-						s.trunk.sendWIN(s.id, uint32(g))
+						s.trunk.sendWINFor(s.id, uint32(g), s)
 					}
 				})
 			}
 			dead := s.dead
 			s.mu.Unlock()
 			if grant > 0 && !dead {
-				s.trunk.sendWIN(s.id, uint32(grant))
+				s.trunk.sendWINFor(s.id, uint32(grant), s)
 			}
 			return n, nil
 		}
@@ -1595,6 +1595,22 @@ func (s *muxStream) pushInbound(data []byte, fin bool) bool {
 	return true
 }
 
+// ctrlItem is one queued control frame with its incarnation
+// identity. stream is the stream the frame belongs to;
+// absent marks a frame created when no stream existed under
+// the sid. The writer drops the frame if the sid has been
+// reused since, so a parked RST cannot kill a new attempt.
+type ctrlItem struct {
+	frame  []byte
+	stream *muxStream
+	absent bool
+}
+
+type winEntry struct {
+	credit uint64
+	stream *muxStream
+}
+
 type muxTrunk struct {
 	conn    net.Conn // TCP carrier; nil for UDP mux
 	br      *bufio.Reader
@@ -1611,9 +1627,9 @@ type muxTrunk struct {
 	nextID   uint32
 
 	queued         atomic.Int64
-	control        chan []byte
+	control        chan ctrlItem
 	controlMu      sync.Mutex // serializes reserve check + enqueue
-	rstPending     map[uint32]bool
+	rstPending     map[uint32]ctrlItem
 	wake           chan struct{}
 	dead           atomic.Bool
 	lastMeaningful atomic.Int64
@@ -1621,7 +1637,7 @@ type muxTrunk struct {
 	lastPing       atomic.Int64
 
 	winMu      sync.Mutex
-	winPending map[uint32]uint64
+	winPending map[uint32]winEntry
 
 	rstMu     sync.Mutex
 	rstWindow time.Time
@@ -1702,6 +1718,15 @@ const (
 // are atomic under controlMu so concurrent senders cannot all pass the
 // check at 95/96 and consume the essential reserve.
 func (t *muxTrunk) sendControl(frame []byte) bool {
+	return t.sendControlItem(ctrlItem{frame: frame})
+}
+
+func (t *muxTrunk) sendControlFor(frame []byte, stream *muxStream) bool {
+	return t.sendControlItem(ctrlItem{frame: frame, stream: stream})
+}
+
+func (t *muxTrunk) sendControlItem(item ctrlItem) bool {
+	frame := item.frame
 	if t.dead.Load() {
 		return false
 	}
@@ -1713,7 +1738,7 @@ func (t *muxTrunk) sendControl(frame []byte) bool {
 		return false
 	}
 	select {
-	case t.control <- frame:
+	case t.control <- item:
 		t.controlMu.Unlock()
 		t.wakeWriter()
 		return true
@@ -1731,56 +1756,114 @@ func (t *muxTrunk) sendControl(frame []byte) bool {
 // lingering with no reset ever sent.
 const rstPendingCap = 8192
 
-// sendRST queues a stream reset, or parks it in rstPending for the
-// writer to emit as soon as queue space frees. A dropped RST is never
-// silently forgotten.
+// sendRST queues a reset for whatever incarnation currently
+// holds sid, capturing its identity now; with no stream it
+// records the absence. Either way the writer drops it if the
+// sid is reused before emission.
 func (t *muxTrunk) sendRST(sid uint32) {
+	t.mu.Lock()
+	stream := t.streams[sid]
+	t.mu.Unlock()
+	t.sendRSTItem(ctrlItem{
+		frame:  muxFrame(sid, muxRST, 0, nil),
+		stream: stream, absent: stream == nil,
+	})
+}
+
+func (t *muxTrunk) sendRSTFor(s *muxStream) {
+	t.sendRSTItem(ctrlItem{frame: muxFrame(s.id, muxRST, 0, nil), stream: s})
+}
+
+// sendRSTItem queues a stream reset, or parks it in
+// rstPending for the writer to emit as soon as queue space
+// frees. A dropped RST is never silently forgotten, and a
+// parked RST keeps its incarnation identity.
+func (t *muxTrunk) sendRSTItem(item ctrlItem) {
 	if t.dead.Load() {
 		return
 	}
-	if t.sendControl(muxFrame(sid, muxRST, 0, nil)) {
+	if t.sendControlItem(item) {
 		return
 	}
+	sid := binary.BigEndian.Uint32(item.frame[0:4])
 	t.controlMu.Lock()
 	if t.rstPending == nil {
-		t.rstPending = map[uint32]bool{}
+		t.rstPending = map[uint32]ctrlItem{}
 	}
-	if len(t.rstPending) >= rstPendingCap && !t.rstPending[sid] {
+	if _, exists := t.rstPending[sid]; len(t.rstPending) >= rstPendingCap && !exists {
 		t.controlMu.Unlock()
 		logf(logWarn, "mux RST backlog overflow, killing trunk")
 		t.kill()
 		return
 	}
-	t.rstPending[sid] = true
+	t.rstPending[sid] = item
 	t.controlMu.Unlock()
 	t.wakeWriter()
 }
 
 // takePendingRSTs drains parked RSTs for the writer loop.
-func (t *muxTrunk) takePendingRSTs() [][]byte {
+func (t *muxTrunk) takePendingRSTs() []ctrlItem {
 	t.controlMu.Lock()
 	defer t.controlMu.Unlock()
 	if len(t.rstPending) == 0 {
 		return nil
 	}
-	frames := make([][]byte, 0, len(t.rstPending))
-	for sid := range t.rstPending {
-		frames = append(frames, muxFrame(sid, muxRST, 0, nil))
+	frames := make([]ctrlItem, 0, len(t.rstPending))
+	for _, item := range t.rstPending {
+		frames = append(frames, item)
 	}
-	t.rstPending = map[uint32]bool{}
+	t.rstPending = map[uint32]ctrlItem{}
 	return frames
 }
 
+// ctrlStale reports whether a queued control frame's
+// incarnation has been replaced by sid reuse.
+func (t *muxTrunk) ctrlStale(item ctrlItem) bool {
+	f := item.frame
+	if len(f) < muxFrameHdr {
+		return false
+	}
+	sid := binary.BigEndian.Uint32(f[0:4])
+	t.mu.Lock()
+	cur := t.streams[sid]
+	t.mu.Unlock()
+	switch f[4] {
+	case muxSYN:
+		return item.stream != nil && cur != item.stream
+	case muxRST:
+		if item.absent {
+			return cur != nil
+		}
+		return item.stream != nil && cur != nil && cur != item.stream
+	case muxWIN:
+		return item.stream != nil && cur != item.stream
+	}
+	return false
+}
+
 func (t *muxTrunk) sendWIN(sid uint32, credit uint32) {
+	t.sendWINFor(sid, credit, nil)
+}
+
+func (t *muxTrunk) sendWINFor(sid uint32, credit uint32, stream *muxStream) {
 	if credit == 0 || t.dead.Load() {
 		return
 	}
 	t.winMu.Lock()
-	v := t.winPending[sid] + uint64(credit)
-	if v > muxMaxCredit {
-		v = muxMaxCredit
+	if t.winPending == nil {
+		t.winPending = map[uint32]winEntry{}
 	}
-	t.winPending[sid] = v
+	e := t.winPending[sid]
+	if e.stream != stream {
+		// Credit earned by a previous incarnation must not
+		// merge into the new stream's entry.
+		e = winEntry{stream: stream}
+	}
+	e.credit += uint64(credit)
+	if e.credit > muxMaxCredit {
+		e.credit = muxMaxCredit
+	}
+	t.winPending[sid] = e
 	t.winMu.Unlock()
 	t.wakeWriter()
 }
@@ -1804,7 +1887,7 @@ func (t *muxTrunk) kill() {
 	t.order = nil
 	t.mu.Unlock()
 	t.winMu.Lock()
-	t.winPending = map[uint32]uint64{}
+	t.winPending = map[uint32]winEntry{}
 	t.winMu.Unlock()
 	t.controlMu.Lock()
 	t.rstPending = nil
@@ -1854,7 +1937,7 @@ func (t *muxTrunk) killStream(s *muxStream, sendRST bool) {
 	t.removeStream(s)
 	wasLive := s.killLocal(1)
 	if sendRST && wasLive && !t.dead.Load() {
-		t.sendRST(s.id)
+		t.sendRSTFor(s)
 	}
 }
 
@@ -2078,7 +2161,7 @@ func (t *muxTrunk) writerLoop() {
 	if t.ks != nil {
 		defer t.ks.retireFS()
 	}
-	var pendingControl [][]byte
+	var pendingControl []ctrlItem
 	var pendingData []byte
 	var pendingFin []*muxStream
 	tuner := trunkBufTuner{write: true, level: trunkBufMin}
@@ -2088,7 +2171,8 @@ func (t *muxTrunk) writerLoop() {
 		// data pacing) while data stays paced. Frame order within
 		// the byte stream is preserved: control is written first,
 		// as before.
-		var batch, ctrlBatch [][]byte
+		var batch [][]byte
+		var ctrlBatch []ctrlItem
 		batchBytes := 0
 		var finStreams []*muxStream
 		// Is stream data waiting? That bounds the control share.
@@ -2130,13 +2214,14 @@ func (t *muxTrunk) writerLoop() {
 			}
 		}
 		ctrlBytes := 0
-		sealFrame := func(frame []byte) {
+		sealItem := func(item ctrlItem) {
+			frame := item.frame
 			// UDPDG is datagram payload, not control: it stays
 			// in the paced data lane so an ASSOCIATE flood
 			// cannot bypass congestion control.
 			if len(frame) >= muxFrameHdr && frame[4] != muxDATA &&
 				frame[4] != muxFIN && frame[4] != muxUDPDG {
-				ctrlBatch = append(ctrlBatch, frame)
+				ctrlBatch = append(ctrlBatch, item)
 			} else {
 				batch = append(batch, frame)
 			}
@@ -2148,6 +2233,7 @@ func (t *muxTrunk) writerLoop() {
 				t.lastActivity.Store(time.Now().UnixNano())
 			}
 		}
+		sealFrame := func(frame []byte) { sealItem(ctrlItem{frame: frame}) }
 		// Parked RSTs (control queue was full when they were issued)
 		// go first so resets are not starved by datagram floods.
 		if rsts := t.takePendingRSTs(); len(rsts) > 0 {
@@ -2166,12 +2252,13 @@ func (t *muxTrunk) writerLoop() {
 		}
 	drained:
 		{
-			var essential, dg [][]byte
-			for _, f := range pendingControl {
+			var essential, dg []ctrlItem
+			for _, item := range pendingControl {
+				f := item.frame
 				if len(f) >= muxFrameHdr && f[4] == muxUDPDG {
-					dg = append(dg, f)
+					dg = append(dg, item)
 				} else {
-					essential = append(essential, f)
+					essential = append(essential, item)
 				}
 			}
 			pendingControl = append(essential, dg...)
@@ -2186,12 +2273,14 @@ func (t *muxTrunk) writerLoop() {
 		dgBytes := 0
 		// Control frames, bounded share; leftovers stay queued.
 		for {
-			var f []byte
-			if len(pendingControl) > 0 {
-				f = pendingControl[0]
-			}
-			if f == nil {
+			if len(pendingControl) == 0 {
 				break
+			}
+			item := pendingControl[0]
+			f := item.frame
+			if t.ctrlStale(item) {
+				pendingControl = pendingControl[1:]
+				continue
 			}
 			if len(f) >= muxFrameHdr && f[4] == muxUDPDG &&
 				dgBytes > 0 && dgBytes+len(f) > dgBudget {
@@ -2199,23 +2288,16 @@ func (t *muxTrunk) writerLoop() {
 			}
 			if len(f) >= muxFrameHdr && f[4] == muxWIN && len(f) == muxFrameHdr+4 {
 				sid := binary.BigEndian.Uint32(f[0:4])
-				t.sendWIN(sid, binary.BigEndian.Uint32(f[muxFrameHdr:]))
-				if len(pendingControl) > 0 {
-					pendingControl = pendingControl[1:]
-				}
+				t.sendWINFor(sid, binary.BigEndian.Uint32(f[muxFrameHdr:]), item.stream)
+				pendingControl = pendingControl[1:]
 				continue
 			}
 			est := sealedRecordLen(modeMux, len(f))
 			if ctrlBytes > 0 && (ctrlBytes+est > ctrlBudget || batchBytes+est > batchCap) {
-				if len(pendingControl) == 0 {
-					pendingControl = append(pendingControl, f)
-				}
 				break
 			}
-			if len(pendingControl) > 0 {
-				pendingControl = pendingControl[1:]
-			}
-			sealFrame(f)
+			pendingControl = pendingControl[1:]
+			sealItem(item)
 			ctrlBytes += est
 			if len(f) >= muxFrameHdr && f[4] == muxUDPDG {
 				dgBytes += len(f)
@@ -2247,18 +2329,24 @@ func (t *muxTrunk) writerLoop() {
 				break
 			}
 			t.winMu.Lock()
-			c := t.winPending[sid]
+			e := t.winPending[sid]
+			delete(t.winPending, sid)
+			t.winMu.Unlock()
+			c := e.credit
 			if c > muxMaxCredit {
 				c = muxMaxCredit
 			}
-			delete(t.winPending, sid)
-			t.winMu.Unlock()
 			if c == 0 {
+				continue
+			}
+			item := ctrlItem{frame: muxFrame(sid, muxWIN, 0, nil), stream: e.stream}
+			if t.ctrlStale(item) {
 				continue
 			}
 			var d [4]byte
 			binary.BigEndian.PutUint32(d[:], uint32(c))
-			sealFrame(muxFrame(sid, muxWIN, 0, d[:]))
+			item.frame = muxFrame(sid, muxWIN, 0, d[:])
+			sealItem(item)
 			ctrlBytes += est
 		}
 		// Deficit round-robin over the persistent stream order,
@@ -2463,13 +2551,14 @@ func (t *muxTrunk) writerLoop() {
 				// PONG may be shed under urgent pressure (WIN
 				// credit is re-queued, never lost).
 				var essential, droppable []byte
-				var droppableFrames [][]byte
-				for _, frame := range ctrlBatch {
+				var droppableFrames []ctrlItem
+				for _, item := range ctrlBatch {
+					frame := item.frame
 					if frame[4] == muxSYN || frame[4] == muxRST {
 						essential = appendMuxFrame(essential, frame)
 					} else {
 						droppable = appendMuxFrame(droppable, frame)
-						droppableFrames = append(droppableFrames, frame)
+						droppableFrames = append(droppableFrames, item)
 					}
 				}
 				if len(essential) > 0 {
@@ -2530,7 +2619,11 @@ func (t *muxTrunk) writerLoop() {
 			}
 		} else {
 			wire := make([]byte, 0, batchCap)
-			for _, frame := range append(ctrlBatch, batch...) {
+			frames := make([][]byte, 0, len(ctrlBatch)+len(batch))
+			for _, item := range ctrlBatch {
+				frames = append(frames, item.frame)
+			}
+			for _, frame := range append(frames, batch...) {
 				if t.sendSeq >= seqCeiling {
 					t.kill()
 					return
@@ -2985,9 +3078,9 @@ func createTrunk() (*muxTrunk, error) {
 		conn: c, br: br, ks: h.ks,
 		streams:    map[uint32]*muxStream{},
 		nextID:     binary.BigEndian.Uint32(idb[:]) | 1,
-		control:    make(chan []byte, controlQueueCap),
+		control:    make(chan ctrlItem, controlQueueCap),
 		wake:       make(chan struct{}, 1),
-		winPending: map[uint32]uint64{},
+		winPending: map[uint32]winEntry{},
 		dgSinks:    map[dgSink]bool{},
 		dgByDest:   map[string]dgDestEntry{},
 		rng:        randSeed(),
@@ -3025,9 +3118,9 @@ func createUDPTrunk() (*muxTrunk, error) {
 		udp:        u,
 		streams:    map[uint32]*muxStream{},
 		nextID:     binary.BigEndian.Uint32(idb[:]) | 1,
-		control:    make(chan []byte, controlQueueCap),
+		control:    make(chan ctrlItem, controlQueueCap),
 		wake:       make(chan struct{}, 1),
-		winPending: map[uint32]uint64{},
+		winPending: map[uint32]winEntry{},
 		dgSinks:    map[dgSink]bool{},
 		dgByDest:   map[string]dgDestEntry{},
 		rng:        randSeed(),
@@ -3229,7 +3322,7 @@ func (t *muxTrunk) openStream(target []byte, wait bool) (*muxStream, error) {
 	t.streams[id] = s
 	t.order = append(t.order, id)
 	t.mu.Unlock()
-	if !t.sendControl(muxFrame(id, muxSYN, 0, target)) {
+	if !t.sendControlFor(muxFrame(id, muxSYN, 0, target), s) {
 		// SYN could not be queued: fail only this open (the caller
 		// retries on another trunk), never the whole trunk.
 		t.killStream(s, false)
@@ -3417,10 +3510,12 @@ type udpSession struct {
 	// retransmits. A per-pass byte budget is not a rate limit:
 	// wake-triggered passes can run back to back and dump the
 	// whole bound into a slow modem queue at once.
-	urgentTokens float64
-	urgentLast   time.Time
-	retxTokens   float64
-	retxLast     time.Time
+	urgentTokens    float64
+	urgentLast      time.Time
+	essentialTokens float64
+	retxTokens      float64
+	retxLast        time.Time
+	lastTailProbe   time.Time
 
 	// Delay-based congestion state (see ccSampleLocked).
 	minRTT      time.Duration // min RTT in the current window
@@ -3819,7 +3914,7 @@ const (
 	// compressed ACK burst can make the first interval look far
 	// faster than the bottleneck; later samples may still double
 	// the estimate per interval, so a fast link is found quickly.
-	ccSeedMaxRate = 8 << 20
+	ccSeedMaxRate = 2 << 20
 )
 
 // ccMinRTTLocked is the effective propagation baseline.
@@ -3910,9 +4005,9 @@ func (u *udpSession) ageCCLocked(now time.Time) bool {
 // the bytes acked since the last call into the delay-based state.
 // Called with u.mu held.
 func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.Time) {
-	if !udpCCDelay() {
-		return
-	}
+	// Aging and lastRTTAt run in both modes: AIMD cwnd is
+	// equally stale after idle, and without lastRTTAt the
+	// send loop's aging never fires in AIMD mode.
 	aged := u.ageCCLocked(now)
 	if rtt > 0 {
 		u.lastRTTAt = now
@@ -3920,6 +4015,11 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 			u.srtt = rtt
 			u.rttvar = rtt / 2
 		}
+	}
+	if !udpCCDelay() {
+		return
+	}
+	if rtt > 0 {
 		if u.minRTTAt.IsZero() || now.Sub(u.minRTTAt) > 2*ccMinRTTWindow {
 			// First sample, or the baseline went stale over an
 			// idle gap: re-seed from this sample alone.
@@ -4967,15 +5067,23 @@ func (u *udpSession) sendLoop() {
 		// Droppable urgent control refills over time at the pacing
 		// rate (floored at one packet per second, so credit
 		// return never stalls outright), with a pacing-sized
-		// burst. Essential SYN/RST bypass it.
+		// burst. Essential SYN/RST use a parallel bucket with
+		// a bounded debt floor: they queue rather than shed,
+		// but a SYN/RST flood cannot bypass rate bounds
+		// entirely on a slow link.
 		urgentRate := ccBudgetRate(rate)
 		urgentBurst := paceBurst(rate)
 		if u.urgentLast.IsZero() {
 			u.urgentTokens = urgentBurst
+			u.essentialTokens = urgentBurst
 		} else {
 			u.urgentTokens += urgentRate * now.Sub(u.urgentLast).Seconds()
 			if u.urgentTokens > urgentBurst {
 				u.urgentTokens = urgentBurst
+			}
+			u.essentialTokens += urgentRate * now.Sub(u.urgentLast).Seconds()
+			if u.essentialTokens > urgentBurst {
+				u.essentialTokens = urgentBurst
 			}
 		}
 		u.urgentLast = now
@@ -5060,7 +5168,8 @@ func (u *udpSession) sendLoop() {
 		var tailProbe *udpPkt
 		if len(toSend) == 0 && len(u.unacked) == 1 && oldest != nil &&
 			!oldest.sentAt.IsZero() && u.rwndRemote > 0 && u.srtt > 0 &&
-			now.Sub(oldest.sentAt) > 2*u.srtt {
+			now.Sub(oldest.sentAt) > 2*u.srtt &&
+			now.Sub(u.lastTailProbe) > rto {
 			tailProbe = oldest
 			toSend = append(toSend, oldest)
 		}
@@ -5083,9 +5192,18 @@ func (u *udpSession) sendLoop() {
 				u.urgentTokens <= 0 {
 				continue
 			}
+			if p.urgent && p.sentAt.IsZero() && p.essential &&
+				u.essentialTokens <= -urgentBurst {
+				// Essential debt bound: the packet stays
+				// queued for the next tick, never shed.
+				continue
+			}
 			if !p.sentAt.IsZero() && p != tailProbe && u.retxTokens <= 0 {
 				// Retransmit budget exhausted for now; the flag
 				// and RTO state stay, the next tick retries.
+				continue
+			}
+			if p == tailProbe && u.retxTokens <= -retxBurst {
 				continue
 			}
 			if p.sealed == nil {
@@ -5128,7 +5246,10 @@ func (u *udpSession) sendLoop() {
 			if p.urgent && p.sentAt.IsZero() && !p.essential {
 				u.urgentTokens -= float64(len(p.sealed))
 			}
-			if !p.sentAt.IsZero() && p != tailProbe {
+			if p.urgent && p.sentAt.IsZero() && p.essential {
+				u.essentialTokens -= float64(len(p.sealed))
+			}
+			if !p.sentAt.IsZero() {
 				u.retxTokens -= float64(len(p.sealed))
 			}
 			delete(u.retxNow, p.seq)
@@ -5136,6 +5257,7 @@ func (u *udpSession) sendLoop() {
 				u.lastPersist = now
 			}
 			if p == tailProbe {
+				u.lastTailProbe = now
 				u.lossEventLocked()
 			}
 			item := sendItem{p: p, dg: p.sealed, first: p.sentAt.IsZero(),
@@ -5189,6 +5311,9 @@ func (u *udpSession) sendLoop() {
 				u.tokens += float64(len(item.dg))
 				if item.first && p.urgent && !p.essential {
 					u.urgentTokens += float64(len(item.dg))
+				}
+				if item.first && p.urgent && p.essential {
+					u.essentialTokens += float64(len(item.dg))
 				}
 				if !item.first {
 					u.retxTokens += float64(len(item.dg))
@@ -5374,13 +5499,14 @@ func (u *udpSession) WriteUrgent(p []byte) (int, error) {
 // after the queued byte offset (length-prefixed sizes) to the
 // coalescing map. Frames inside the queued prefix were accepted
 // by WriteUrgent and must not be granted again.
-func (t *muxTrunk) requeueWinFrames(ctrlBatch [][]byte, queued int) {
+func (t *muxTrunk) requeueWinFrames(ctrlBatch []ctrlItem, queued int) {
 	off := 0
-	for _, frame := range ctrlBatch {
+	for _, item := range ctrlBatch {
+		frame := item.frame
 		encLen := len(frame) + 2
 		if off >= queued && frame[4] == muxWIN && len(frame) == muxFrameHdr+4 {
 			sid := binary.BigEndian.Uint32(frame[0:4])
-			t.sendWIN(sid, binary.BigEndian.Uint32(frame[muxFrameHdr:]))
+			t.sendWINFor(sid, binary.BigEndian.Uint32(frame[muxFrameHdr:]), item.stream)
 		}
 		off += encLen
 	}

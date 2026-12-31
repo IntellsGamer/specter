@@ -391,7 +391,7 @@ func TestCCCollapsedEstimateRecovers(t *testing.T) {
 	}
 	// Pacing floor.
 	s3 := &udpSession{estRate: 306, minRTT: 150 * time.Millisecond, srtt: 150 * time.Millisecond}
-	if r := s3.pacerRate(); r < 8<<10 {
-		t.Fatalf("pacerRate %v below floor", r)
+	if r := s3.pacerRate(); r < udpMaxDatagram {
+		t.Fatalf("pacerRate %v below one-datagram floor", r)
 	}
 }

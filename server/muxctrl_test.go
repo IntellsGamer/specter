@@ -15,7 +15,7 @@ func muxCtrlSession(t *testing.T) (*udpSession, *muxTrunk) {
 	t.Cleanup(func() { conn.Close() })
 	s.mode = modeUDPMux
 	s.muxOut = make(chan []byte, 16)
-	s.muxCtrlOut = make(chan []byte, 16)
+	s.muxCtrlOut = make(chan muxCtrlChunk, 16)
 	trunk := &muxTrunk{
 		sk: s.sk, streams: map[uint32]*muxStream{},
 		pending: map[uint32]*muxPending{},
@@ -269,7 +269,7 @@ func TestMuxWriterPartition(t *testing.T) {
 	for ctrlChunk == nil || dataChunk == nil {
 		select {
 		case c := <-s.muxCtrlOut:
-			ctrlChunk = append(ctrlChunk, c...)
+			ctrlChunk = append(ctrlChunk, c.data...)
 		case c := <-s.muxOut:
 			dataChunk = append(dataChunk, c...)
 		case <-deadline:

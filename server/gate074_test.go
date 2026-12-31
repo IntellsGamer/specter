@@ -106,8 +106,12 @@ func TestInitialWindowAdmission(t *testing.T) {
 	if total > autotuneWinBudget {
 		t.Fatalf("admitted windows sum %d past budget %d", total, autotuneWinBudget)
 	}
-	if admitted != 16 {
-		t.Fatalf("admitted %d fair-share windows, want 16", admitted)
+	// Growth stops at the future-minimum headroom, then
+	// minimum admissions consume it: more than the old 16
+	// fair-share windows fit, and the 17th stream is not
+	// refused while headroom remains.
+	if admitted <= 16 {
+		t.Fatalf("admitted %d windows, want >16 with headroom", admitted)
 	}
 	if _, ok := trunk.admitInitialWindow(); ok {
 		t.Fatal("admission succeeded with budget exhausted")

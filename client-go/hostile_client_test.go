@@ -227,8 +227,8 @@ func TestAppLimitedNoDecay(t *testing.T) {
 // M6: ASSOCIATE registration on a dead trunk fails and notifies once.
 func TestDeadTrunkAssociate(t *testing.T) {
 	tr := &muxTrunk{streams: map[uint32]*muxStream{},
-		control: make(chan []byte, 16), wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}, dgSinks: map[dgSink]bool{},
+		control: make(chan ctrlItem, 16), wake: make(chan struct{}, 1),
+		winPending: map[uint32]winEntry{}, dgSinks: map[dgSink]bool{},
 		dgByDest: map[string]dgDestEntry{}}
 	tr.kill()
 	dead := 0
@@ -373,8 +373,8 @@ func TestTrunkKillReentrant(t *testing.T) {
 	u := testUDPSession(t, modeUDPMux)
 	s := &muxStream{id: 1, changed: make(chan struct{}), openRes: make(chan byte, 1)}
 	tr := &muxTrunk{udp: u, streams: map[uint32]*muxStream{1: s}, order: []uint32{1},
-		control: make(chan []byte, 16), wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}, dgSinks: map[dgSink]bool{},
+		control: make(chan ctrlItem, 16), wake: make(chan struct{}, 1),
+		winPending: map[uint32]winEntry{}, dgSinks: map[dgSink]bool{},
 		dgByDest: map[string]dgDestEntry{}}
 	s.trunk = tr
 	dead := 0
@@ -492,8 +492,8 @@ func TestFreshStreamBound(t *testing.T) {
 	streams[99] = bulk
 	order = append(order, 99)
 	tr := &muxTrunk{udp: u, streams: streams, order: order,
-		control: make(chan []byte, controlQueueCap), wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}, dgSinks: map[dgSink]bool{},
+		control: make(chan ctrlItem, controlQueueCap), wake: make(chan struct{}, 1),
+		winPending: map[uint32]winEntry{}, dgSinks: map[dgSink]bool{},
 		dgByDest: map[string]dgDestEntry{}, rng: 1}
 	for _, s := range streams {
 		s.trunk = tr
@@ -522,15 +522,15 @@ func TestWriterDataRoomAndSynPriority(t *testing.T) {
 		sentFrames: 5, outQ: [][]byte{make([]byte, 8192)}, outBytes: 8192,
 		openRes: make(chan byte, 1)}
 	tr := &muxTrunk{udp: u, streams: map[uint32]*muxStream{1: bulk}, order: []uint32{1},
-		control: make(chan []byte, controlQueueCap), wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}, dgSinks: map[dgSink]bool{},
+		control: make(chan ctrlItem, controlQueueCap), wake: make(chan struct{}, 1),
+		winPending: map[uint32]winEntry{}, dgSinks: map[dgSink]bool{},
 		dgByDest: map[string]dgDestEntry{}, rng: 1}
 	bulk.trunk = tr
 	// UDPDG flood, then a SYN behind it.
 	for i := 0; i < 40; i++ {
-		tr.control <- muxFrame(9, muxUDPDG, 0, make([]byte, 1200))
+		tr.control <- ctrlItem{frame: muxFrame(9, muxUDPDG, 0, make([]byte, 1200))}
 	}
-	tr.control <- muxFrame(3, muxSYN, 0, []byte{1, 127, 0, 0, 1, 0, 80})
+	tr.control <- ctrlItem{frame: muxFrame(3, muxSYN, 0, []byte{1, 127, 0, 0, 1, 0, 80})}
 	go tr.writerLoop()
 	defer tr.kill()
 	deadline := time.Now().Add(3 * time.Second)

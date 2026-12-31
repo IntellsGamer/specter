@@ -723,11 +723,22 @@ initial window and fair shares of those budgets across trunk, address,
 and global demand (divisor floors 16 / 16 / 48 inbound, 8 / 32 / 64
 outbound), and autotune growth is capped at the current fair share, so
 a stream that starts first cannot take the whole budget while others
-are pending. Under admission pressure the server reclaims only
+are pending. Initial top-ups, autotune growth, and outbound regrowth
+may not consume a future-minimum headroom (reference: 32 minimum
+stream slots at address/global scope, and at trunk scope while that
+many stream slots remain), so early streams at their fair share
+cannot make a later stream's 64 KiB minimum fail. A large autotuned
+window whose sender uses only a small slice of it decays by
+withholding earned-but-ungranted credit toward the promised floor,
+and idle windows decay without waiting for admission pressure.
+Under admission pressure the server reclaims only
 earned-but-ungranted credit and outbound queue space above queued
-bytes, across trunks for the same address and globally; credit already
+bytes, from the requesting trunk and same-address trunks only
+(bounded, rotating, rate-limited scans; other tenants are never
+stripped for one address's failed SYN); credit already
 granted to a sender is never revoked, and outbound caps regrow with
-activity. Address migration moves reservations, queued-byte charges,
+activity. SYNFAIL emission is rate-bounded per trunk (reference:
+100/s); excess failed SYNs fail by client timeout. Address migration moves reservations, queued-byte charges,
 and demand atomically under the admission lock, or not at all when the
 destination address is over budget. Growth is granted as
 extra WIN credit on top of exact-consumed grants. Autotune is a
@@ -1080,10 +1091,15 @@ Sender rules:
     Burst is about 5 ms of rate (server) or 10 ms (client), clamped
     to [2 datagrams, 256 KiB]. The first rate-estimate seed is bounded
     against ACK compression (reference client: at most twice the
-    current window per effective RTT, and at most 8 MiB/s), then grows
-    by the usual per-interval bound. After an idle gap the reference
-    client ages congestion state: cwnd and ssthresh reset to a 64 KiB
-    probe window and srtt/rttvar/minRTT re-seed from fresh samples.
+    current window per effective RTT, and at most 2 MiB/s; server
+    seed likewise at most 2 MiB/s), then grows
+    by the usual per-interval bound. After an idle gap both
+    reference endpoints age congestion state in either CC mode:
+    cwnd and ssthresh reset to a 64 KiB probe window, the rate
+    estimate is cleared (client) or discounted to a probe rate with
+    the propagation baseline cleared so startup gain cannot
+    multiply it (server), and srtt/rttvar/minRTT re-seed from fresh
+    samples.
     Retransmission and urgent-control token budgets refill at the
     pacing rate (floored at one datagram per second) with bursts of
     about 50 ms of rate bounded to [2 datagrams, 256 KiB], so recovery
@@ -1251,7 +1267,13 @@ delivered, if the stream id has been reused, and shed WIN credit is
 re-granted only after any held SYNACK for that stream), and
 retransmit due MUXCTRL ahead of due data. In the reference server,
 essential stream state bypasses the writer's control-gather spacing
-behind pending data; WIN/PONG gathers remain spaced and share-bounded. A sender does not
+behind pending data, with a reserved WIN/PONG share riding the same
+gather so sustained essential traffic cannot starve credit return
+or keepalive replies; essential retry flush is bounded per tick in
+shed order. Essential coalescing and in-flight duplicate
+suppression are incarnation-specific on both endpoints, and queued
+or parked client SYN/RST/WIN frames carry incarnation identity so
+a reused stream id never receives stale state. A sender does not
 sequence MUXCTRL after its FIN: the peer's cumulative ACK stops at
 the FIN, so such a packet could never be acknowledged.
 

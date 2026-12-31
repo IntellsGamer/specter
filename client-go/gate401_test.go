@@ -49,7 +49,7 @@ func TestParseRetryExactFormat(t *testing.T) {
 }
 
 func TestSendControlDatagramReserve(t *testing.T) {
-	trunk := &muxTrunk{control: make(chan []byte, controlQueueCap), wake: make(chan struct{}, 1)}
+	trunk := &muxTrunk{control: make(chan ctrlItem, controlQueueCap), wake: make(chan struct{}, 1)}
 	dg := muxFrame(0, muxUDPDG, 0, []byte{1})
 	for i := 0; i < controlDGMaxFill; i++ {
 		if !trunk.sendControl(dg) {
@@ -68,7 +68,7 @@ func TestSendControlDatagramReserve(t *testing.T) {
 	}
 	// Fill completely: further frames drop, trunk stays alive.
 	for len(trunk.control) < controlQueueCap {
-		trunk.control <- dg
+		trunk.control <- ctrlItem{frame: dg}
 	}
 	if trunk.sendControl(muxFrame(1, muxSYN, 0, nil)) {
 		t.Fatal("SYN queued past capacity")
@@ -96,13 +96,13 @@ func TestPoolCreatingReservesSlots(t *testing.T) {
 }
 
 func TestSendControlReserveConcurrent(t *testing.T) {
-	trunk := &muxTrunk{control: make(chan []byte, controlQueueCap), wake: make(chan struct{}, 1)}
+	trunk := &muxTrunk{control: make(chan ctrlItem, controlQueueCap), wake: make(chan struct{}, 1)}
 	// Pre-fill to one below the droppable limit, then race many
 	// droppable senders: exactly one may take the last droppable
 	// slot, and the essential reserve must survive intact.
 	dg := muxFrame(0, muxUDPDG, 0, []byte{1})
 	for i := 0; i < controlDGMaxFill-1; i++ {
-		trunk.control <- dg
+		trunk.control <- ctrlItem{frame: dg}
 	}
 	const senders = 64
 	var wg sync.WaitGroup
@@ -147,9 +147,9 @@ func TestSendControlReserveConcurrent(t *testing.T) {
 }
 
 func TestSendRSTParkedWhenQueueFull(t *testing.T) {
-	trunk := &muxTrunk{control: make(chan []byte, controlQueueCap), wake: make(chan struct{}, 1)}
+	trunk := &muxTrunk{control: make(chan ctrlItem, controlQueueCap), wake: make(chan struct{}, 1)}
 	for len(trunk.control) < controlQueueCap {
-		trunk.control <- muxFrame(0, muxUDPDG, 0, []byte{1})
+		trunk.control <- ctrlItem{frame: muxFrame(0, muxUDPDG, 0, []byte{1})}
 	}
 	trunk.sendRST(42)
 	trunk.sendRST(42) // duplicate parks once
@@ -159,7 +159,8 @@ func TestSendRSTParkedWhenQueueFull(t *testing.T) {
 		t.Fatalf("parked RSTs = %d, want 2", len(frames))
 	}
 	seen := map[uint32]bool{}
-	for _, f := range frames {
+	for _, item := range frames {
+		f := item.frame
 		if f[4] != muxRST {
 			t.Fatalf("parked frame type %d, want RST", f[4])
 		}

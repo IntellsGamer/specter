@@ -59,7 +59,7 @@ func TestAckNextRemoteUrgentPoison(t *testing.T) {
 // the unqueued frames' credit; accepted WINs are not granted twice.
 func TestWinRequeuePartial(t *testing.T) {
 	tr := &muxTrunk{wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}}
+		winPending: map[uint32]winEntry{}}
 	win := func(sid uint32, credit uint32) []byte {
 		var d [4]byte
 		d[0] = byte(credit >> 24)
@@ -68,20 +68,20 @@ func TestWinRequeuePartial(t *testing.T) {
 		d[3] = byte(credit)
 		return muxFrame(sid, muxWIN, 0, d[:])
 	}
-	frames := [][]byte{win(1, 1000), win(2, 2000), win(1, 4000)}
+	frames := []ctrlItem{{frame: win(1, 1000)}, {frame: win(2, 2000)}, {frame: win(1, 4000)}}
 	// First frame (12 bytes framed, 14 length-prefixed) queued.
 	tr.requeueWinFrames(frames, 14)
-	if got := tr.winPending[1]; got != 4000 {
+	if got := tr.winPending[1].credit; got != 4000 {
 		t.Fatalf("sid1 requeued %d, want 4000 (accepted 1000 not duplicated)", got)
 	}
-	if got := tr.winPending[2]; got != 2000 {
+	if got := tr.winPending[2].credit; got != 2000 {
 		t.Fatalf("sid2 requeued %d, want 2000", got)
 	}
 	// Nothing queued: everything returns.
 	tr2 := &muxTrunk{wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}}
+		winPending: map[uint32]winEntry{}}
 	tr2.requeueWinFrames(frames, 0)
-	if tr2.winPending[1] != 5000 || tr2.winPending[2] != 2000 {
+	if tr2.winPending[1].credit != 5000 || tr2.winPending[2].credit != 2000 {
 		t.Fatalf("full requeue wrong: %v", tr2.winPending)
 	}
 }

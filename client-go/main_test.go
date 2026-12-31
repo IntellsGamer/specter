@@ -191,8 +191,8 @@ func TestPythonVectors(t *testing.T) {
 
 func TestMuxQueueAccounting(t *testing.T) {
 	trunk := &muxTrunk{streams: map[uint32]*muxStream{},
-		control: make(chan []byte, 128), wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}}
+		control: make(chan ctrlItem, 128), wake: make(chan struct{}, 1),
+		winPending: map[uint32]winEntry{}}
 	s := &muxStream{trunk: trunk, id: 1, changed: make(chan struct{}),
 		recvTgt: muxInitWin, openRes: make(chan byte, 1)}
 	if !s.pushInbound([]byte("abc"), false) || !s.pushInbound([]byte("de"), true) {
@@ -279,8 +279,8 @@ func TestFullRecordPadZero(t *testing.T) {
 // is preserved; malformed SYNACK is rejected.
 func TestSynackHandling(t *testing.T) {
 	trunk := &muxTrunk{streams: map[uint32]*muxStream{},
-		control: make(chan []byte, 128), wake: make(chan struct{}, 1),
-		winPending: map[uint32]uint64{}}
+		control: make(chan ctrlItem, 128), wake: make(chan struct{}, 1),
+		winPending: map[uint32]winEntry{}}
 	s := &muxStream{trunk: trunk, id: 7, changed: make(chan struct{}),
 		recvTgt: muxInitWin, openRes: make(chan byte, 1), credit: 5000}
 	var d [4]byte
@@ -314,8 +314,8 @@ func TestTeardownFlush(t *testing.T) {
 	client, server := net.Pipe()
 	trunk := &muxTrunk{
 		conn: client, ks: ks,
-		streams: map[uint32]*muxStream{}, control: make(chan []byte, 128),
-		wake: make(chan struct{}, 1), winPending: map[uint32]uint64{},
+		streams: map[uint32]*muxStream{}, control: make(chan ctrlItem, 128),
+		wake: make(chan struct{}, 1), winPending: map[uint32]winEntry{},
 		dgSinks: map[dgSink]bool{}, dgByDest: map[string]dgDestEntry{},
 		rng: 7, nextID: 1,
 	}

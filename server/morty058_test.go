@@ -183,16 +183,19 @@ func TestAutotuneOutstandingBudget(t *testing.T) {
 	if s.targetWin != muxInitWindow {
 		t.Fatalf("autotune grew past outstanding budget: %d", s.targetWin)
 	}
-	// Half a window of budget left: growth limited to it.
-	trunk.grantedWin.Store(autotuneWinBudget - (512 << 10))
+	// Half a window of growth-usable budget left (inside
+	// the future-minimum headroom does not count): growth
+	// limited to it.
+	usable := int64(autotuneWinBudget) - 32*minInitialWin
+	trunk.grantedWin.Store(usable - (512 << 10))
 	s2 := mkStream(2)
 	s2.maybeGrant(true)
 	if s2.targetWin != muxInitWindow+(512<<10) {
 		t.Fatalf("autotune growth not limited to budget: %d", s2.targetWin)
 	}
-	if trunk.grantedWin.Load() != autotuneWinBudget {
-		t.Fatalf("grantedWin=%d, want budget %d",
-			trunk.grantedWin.Load(), autotuneWinBudget)
+	if trunk.grantedWin.Load() != usable {
+		t.Fatalf("grantedWin=%d, want usable budget %d",
+			trunk.grantedWin.Load(), usable)
 	}
 }
 

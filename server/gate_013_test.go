@@ -188,15 +188,13 @@ func TestWriterEssentialShedStaleBypass(t *testing.T) {
 	if !w.hasEssentialCtrl() {
 		t.Fatal("essential state not visible for spacing bypass")
 	}
-	// WIN waits in essential-only gather; RST goes now.
+	// RST goes now; WIN rides only its reserved share of
+	// the essential gather, never the whole batch.
 	w.winPending[9] = 1024
 	w.queues[9] = newOutQueue()
 	frames := w.gatherCtrlMode(true)
 	foundRST := false
 	for _, f := range frames {
-		if f.frame[4] == muxWIN {
-			t.Fatal("WIN rode essential bypass")
-		}
 		if f.frame[4] == muxRST {
 			foundRST = true
 		}

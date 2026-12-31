@@ -275,10 +275,14 @@ queue stands, at or below the estimate while one does, so the queue
 drains), and cuts window and estimate when RTT inflates past the
 baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
 slow start on that signal. Loss still halves the window. The first
-rate seed is bounded against ACK compression, post-idle congestion
-state ages to a small probe window with fresh RTT baselines, and
-retransmit/urgent budgets scale with the pacing rate down to one
-datagram per second, so fixed floors never flood a slow link. This is all
+rate seed is bounded against ACK compression (at most 2 MiB/s),
+post-idle congestion state ages to a small probe window with fresh
+RTT baselines in either CC mode, and retransmit/urgent budgets
+scale with the pacing rate down to one datagram per second, so
+fixed floors never flood a slow link. Server admission reserves
+future-minimum headroom that initial top-ups and autotune cannot
+consume, so early streams cannot starve later minimum windows, and
+trickle/idle autotuned windows decay. This is all
 per session: N udp-mux trunks run N independent controllers, so on a
 very slow link use few trunks (`mux_trunks: 1` or `2`).
 `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
