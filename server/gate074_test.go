@@ -47,7 +47,7 @@ func TestBulkSingleFrameGuarantee(t *testing.T) {
 	}
 }
 
-// MED: essential urgent control is debt-bounded and duplicates
+// Essential urgent control is reserve-gated and duplicates
 // coalesce; ACK-withholding overflow sheds instead of closing
 // the session.
 func TestEssentialUrgentBoundedNoKill(t *testing.T) {
@@ -65,12 +65,13 @@ func TestEssentialUrgentBoundedNoKill(t *testing.T) {
 	if len(s.unacked) != 1 {
 		t.Fatal("duplicate essential RST queued again")
 	}
-	// Past the debt bound essential frames shed, session lives.
+	// Below the reserve gate essential frames shed,
+	// session lives.
 	s.urgentTokens = -urgentMaxByt
 	rst4 := muxEncode(4, muxRST, 0, nil)
 	s.queueMuxCtrl(ctrlPayload(rst4)[24:])
 	if len(s.unacked) != 1 {
-		t.Fatal("essential RST queued past debt bound")
+		t.Fatal("essential RST queued below reserve gate")
 	}
 	if s.closedFlag.Load() {
 		t.Fatal("essential shed closed the session")

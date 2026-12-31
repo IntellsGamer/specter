@@ -192,8 +192,9 @@ func TestPreEstimateUrgentFloorsScale(t *testing.T) {
 	if cap := s.urgentTokenCap(); cap > 16<<10 {
 		t.Fatalf("pre-estimate urgent cap=%v", cap)
 	}
-	if bound := s.urgentDebtBound(); bound > 8<<10 {
-		t.Fatalf("pre-estimate urgent debt bound=%v", bound)
+	if gate := ackExemptFloor() + udpMaxDatagram; gate > s.urgentTokenCap() {
+		t.Fatalf("pre-estimate essential gate=%v above cap=%v",
+			gate, s.urgentTokenCap())
 	}
 	for i := 0; i < 100; i++ {
 		s.pacerTakeUrgent(udpMaxDatagram)

@@ -291,8 +291,9 @@ func TestDroppableShareBound(t *testing.T) {
 	if s.shedWin[3].credit == 0 {
 		t.Fatal("share-shed WIN credit not held")
 	}
-	// Mixed packet with the share empty: the RST proceeds,
-	// the WIN sheds and its credit is held.
+	// Mixed packet with the share empty: the WIN sheds
+	// and its credit is held, and the RST proceeds alone
+	// once refill reaches its reserve gate.
 	s.droppableTokens = 0
 	s.droppableLast = time.Now()
 	before := len(s.unacked)
@@ -304,11 +305,13 @@ func TestDroppableShareBound(t *testing.T) {
 		},
 		[]essentialIdentity{{queue: q, gen: q.gen}, {queue: q, gen: q.gen}})
 	s.queueMuxCtrlChunk(mixed)
-	if len(s.unacked) != before+1 {
-		t.Fatal("essential frame blocked by empty droppable share")
-	}
 	if s.shedWin[3].credit <= creditBefore {
 		t.Fatal("mixed-packet WIN credit not held")
+	}
+	s.urgentLast = time.Now().Add(-time.Second)
+	s.flushEssentialRetry()
+	if len(s.unacked) != before+1 {
+		t.Fatal("essential frame blocked by empty droppable share")
 	}
 	// The share refills at half the effective rate: after a
 	// second the bucket is full again and WIN flows.

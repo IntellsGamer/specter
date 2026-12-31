@@ -264,8 +264,9 @@ func TestMixedDroppableEssentialBypass(t *testing.T) {
 	}
 
 	// Tokens at exactly the retransmit reserve: the WIN is
-	// shed and held, the RST proceeds alone, and the reserve
-	// is not skimmed by the droppable frame.
+	// shed and held, the RST sheds to retry below its own
+	// reserve gate, and the reserve is not skimmed by
+	// either frame. Refill then queues the RST alone.
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
@@ -278,8 +279,21 @@ func TestMixedDroppableEssentialBypass(t *testing.T) {
 	s.queueMuxCtrlChunk(chunkOf(
 		[][]byte{win, muxEncode(5, muxRST, 0, nil)},
 		[]essentialIdentity{winID, {}}))
+	if len(s.unacked) != before {
+		t.Fatalf("mixed payload emitted %d packets below reserve gates",
+			len(s.unacked)-before)
+	}
+	if s.shedWin[3].credit != 65536 {
+		t.Fatalf("shed WIN credit=%d, want held 65536",
+			s.shedWin[3].credit)
+	}
+	if s.urgentTokens < udpMaxDatagram {
+		t.Fatalf("mixed payload spent the reserve: %v", s.urgentTokens)
+	}
+	s.urgentLast = time.Now().Add(-5 * time.Second)
+	s.flushEssentialRetry()
 	if len(s.unacked) != before+1 {
-		t.Fatalf("essential frame emitted %d packets",
+		t.Fatalf("essential frame emitted %d packets after refill",
 			len(s.unacked)-before)
 	}
 	for seq, pkt := range s.unacked {
@@ -291,11 +305,7 @@ func TestMixedDroppableEssentialBypass(t *testing.T) {
 			t.Fatalf("droppable frame rode essential lane: %v", types)
 		}
 	}
-	if s.shedWin[3].credit != 65536 {
-		t.Fatalf("shed WIN credit=%d, want held 65536",
-			s.shedWin[3].credit)
-	}
-	if s.urgentTokens <= 0 {
-		t.Fatalf("mixed payload drove tokens to %v", s.urgentTokens)
+	if s.urgentTokens < ackExemptFloor() {
+		t.Fatalf("essential frame spent the reserve: %v", s.urgentTokens)
 	}
 }

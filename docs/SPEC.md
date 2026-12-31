@@ -1055,46 +1055,47 @@ Sender rules:
   traffic (retransmissions, out-of-band control, standalone
   ACKs, and server STATUS/RST datagrams) draws from one
   aggregate token bucket, so combined exempt lanes cannot
-  exceed it; essential control holds a reserve inside that
-  bound that droppable control and retransmissions may not
-  spend. Reference-server numbers: the bucket refills at
-  two thirds of the effective rate estimate, floored at two
-  thirds of one maximum datagram per second (about 853 B/s),
+  exceed it. Reference-server numbers: the bucket refills at
+  two thirds of the effective rate estimate, floored at
+  853 B/s (two thirds of one maximum datagram per second),
   leaving at least a third of the effective rate to
   accumulate for new data, with a rate-scaled burst cap of
-  [3840 bytes, 64 KiB]. Ungated ACK/STATUS/RST
-  datagrams are charged only down to a floor of the
-  one-maximum-datagram (1280-byte) retransmit reserve plus
-  one maximum droppable packet (2560 bytes total, with the
-  essential reserve below zero untouched) and the excess is
-  forgiven, so an ACK stream cannot pin the bucket below
-  the essential reserve, the droppable WIN gate, or
-  retransmission size. Droppable control (WIN/PONG) is
-  admitted only when tokens cover its wire length plus that
-  same retransmit reserve and its share bucket covers the
-  packet; the share bucket refills at half the effective
-  rate estimate with burst clamped to [1280 B, 32 KiB], so
-  a steady droppable stream cannot skim refill increments
-  below retransmission size or run ahead of data at the
-  full exempt refill rate; shed WIN credit is held for
-  re-grant. The same bounds apply to droppable
-  retransmissions and when droppable frames are packed with
-  essential frames: on a first transmission the droppable
-  frames are shed and the essential frames proceed alone,
-  and a mixed retransmission waits for the bounded refill
-  rather than shedding, so packing and retransmission
-  cannot bypass the reserve or the share. Retransmissions
-  likewise leave one maximum datagram above their wire
-  length, so fast retransmit cannot skim the droppable WIN
-  gate. The pacer
-  budgets full wire length including header, tag, and padding.
-  Before any rate estimate exists, the server exempt budget
-  is 16 KiB (essential debt bound 8 KiB) and refills at two
-  thirds of the probe rate: two thirds of the 16 KiB
-  initial window over the 1 s initial RTO, about
+  [3840 bytes, 64 KiB]. Essential control is admitted only
+  when tokens cover its wire length plus 2560 bytes, and
+  never drives the bucket negative; below that gate it sheds
+  to the bounded retry queue. While essential frames wait
+  there, droppable control (WIN/PONG) is admitted only when
+  tokens cover its wire length plus 2688 bytes (2560 plus
+  the 128-byte smallest essential packet), retransmissions
+  only when tokens cover their wire length plus 2560 bytes,
+  and the ACK/STATUS/RST charge floor below rises to
+  3840 bytes, so refill reaches the essential gate instead
+  of being skimmed by the other lanes. Otherwise droppable
+  control and retransmissions leave 1280 bytes (one maximum
+  datagram) above their wire length. Droppable control also
+  spends from a share bucket refilling at half the effective
+  rate estimate, floored at 640 B/s, with burst clamped to
+  [1280 B, 32 KiB]; any packet carrying WIN/PONG frames,
+  droppable-only or mixed with essential frames, first
+  transmission or retransmission, is charged its whole wire
+  length to that share bucket. On a first transmission that
+  fails the droppable bounds (or while a droppable
+  retransmission or shed essential frame waits) the WIN/PONG
+  frames are shed, WIN credit held for re-grant, and the
+  essential frames proceed alone; a mixed retransmission
+  waits for the bounded refill rather than shedding.
+  Ungated ACK (128 bytes on the wire) and STATUS/RST
+  (64 bytes) datagrams are charged only the tokens above a
+  2560-byte floor (3840 bytes while essential frames wait),
+  with the excess forgiven, so their volume cannot pin the
+  bucket below the gated lanes. The pacer budgets full wire
+  length including header, tag, and padding. Before any rate
+  estimate exists, the server exempt budget is 16 KiB and
+  refills at two thirds of the probe rate: two thirds of
+  the 16 KiB initial window over the 1 s initial RTO, about
   10.7 KiB/s. The burst cap floor of 3840 bytes keeps the
-  ACK charge floor one maximum datagram below a full
-  bucket, so ACK charges are never identically zero at
+  charge floor one maximum datagram below a full bucket,
+  so ACK/STATUS/RST charges are never identically zero at
   slow rates. Implied
   `cwnd / srtt` rates floor `srtt` at 10 ms, so a millisecond
   timestamp sample cannot inflate pacing or exempt-bucket
@@ -1172,11 +1173,26 @@ Sender rules:
     against ACK compression at both reference endpoints (at most
     twice the current window per effective RTT floored at 10 ms,
     and at most 2 MiB/s), then grows
-    by the usual per-interval bound. Slow but steady delivery still
+    by the usual per-interval bound. Its numerator is one proven
+    minimum window however large the completing chunk: on the
+    reference client `min(rateBytes, 4896)` over the accumulation
+    interval, on the reference server `min(counted, 4800)` over
+    its interval, so a coalesced chunk cannot scale the seed with
+    its size. Slow but steady delivery still
     seeds: both reference endpoints accumulate proven acknowledged
     bytes across ACK gaps (each gap at most the 10 s idle window)
     whatever the chunk size, and seed from those bytes over the
-    bounded accumulation interval, capped like any seed. After an idle
+    bounded accumulation interval, capped like any seed. On the
+    reference client, a seed completing below half the aged rate
+    bound (`inst < agedBw/2`) with less than 4896 bytes still
+    held (inflight plus backlog) does not seed at all: the aged
+    bound and the counted interval are retained, pacing stays at
+    the aged bound, and the idle discount keeps running, until a
+    completion with a full window held or at a rate near the
+    bound seeds from the retained span. The AIMD aged-bound lift
+    retains the bound the same way: an accumulation arriving
+    below half the aged bound with less than 4896 bytes held
+    does not double it. After an idle
     gap both reference endpoints age congestion state in either CC
     mode: the reference client discounts the aged rate bound by
     halving per 10 s of idle past the first 10 s (at most 10
@@ -1234,9 +1250,16 @@ Sender rules:
     backlog under 2400 bytes), the interval sliding over the
     most recent 4800 counted bytes and the interval-starting
     chunk uncounted; an app-limited chunk after a gap over
-    max(4×srtt, 500 ms) or a lone minimum window after such a
-    gap with nothing behind it restarts the interval instead
-    of seeding at the demand or idle rate; its Karn anchor
+    max(4×srtt, 500 ms), and a completing chunk after such a
+    gap whose interval was anchored or filled by unbacklogged
+    delivery or is dominated by the gap (the gap longer than
+    the span accumulated before it), restart the interval
+    instead of seeding at the collapsed demand or idle rate —
+    backlog behind the completing chunk does not rescue such
+    an interval, while proven accumulation whose span the gap
+    does not dominate, such as spacing between backlogged
+    minimum windows, is retained and seeds across the gap;
+    its Karn anchor
     is bounded at the shifted original anchor until 4800
     proven post-pause bytes are counted, and app-limited
     bytes neither clear that bound nor seed. Once seeded, SACK
@@ -1249,53 +1272,72 @@ Sender rules:
     The shared pacing-exempt token bucket (retransmissions,
     urgent control, standalone ACKs, server STATUS/RST)
     refills on the reference server at two thirds of the
-    effective rate estimate (floored at two thirds of one
-    maximum datagram per second, about 853 B/s; about
-    10.7 KiB/s probe refill before any estimate) with a
+    effective rate estimate, floored at 853 B/s (about
+    10.7 KiB/s probe refill before any estimate), with a
     rate-scaled burst bounded to [3840 bytes, 64 KiB]
     (16 KiB before any estimate), so recovery progresses
     on slow links without fixed floors overrunning them,
     at least a third of the effective rate accumulates for
     new data, and the exempt lanes cannot sum past the
-    bound. Standalone ACK, STATUS, and RST charges against
-    the server bucket are capped at a floor of the retransmit
-    reserve plus one maximum droppable packet (2560 bytes,
-    essential reserve below zero untouched) with the excess
-    forgiven, so ACK volume cannot pin the bucket below the
-    droppable WIN gate and starve credit return, essential
-    control, or retransmits. Droppable urgent control must
-    also leave a retransmit reserve (reference client: above
-    the essential reserve, up to one maximum datagram scaled
-    to the bucket; reference server: one maximum datagram),
-    and droppable transmissions at both endpoints, first
-    transmissions and retransmissions alike, additionally
+    bound. The server gates and charge floors are as above:
+    essential wire length plus 2560 bytes and never negative;
+    while essential frames wait in retry, droppable wire
+    length plus 2688 bytes, retransmit wire length plus
+    2560 bytes, and the ACK (128 bytes) / STATUS/RST
+    (64 bytes) charge capped above a 3840-byte floor instead
+    of 2560 bytes. Droppable transmissions at both endpoints,
+    first transmissions and retransmissions alike, additionally
     spend from a share bucket (burst clamped to
-    [1280 B, 32 KiB]) refilling at half the pacing rate on
-    the client and half the effective rate estimate on the
-    server, so packed or retransmitted droppable control
-    cannot skim the pacing share or the full exempt refill
-    ahead of data; mixed essential-plus-droppable packets
-    charge the share for their droppable payload at both
-    endpoints. Retransmissions leave the droppable gate
-    affordable in return (reference server: one maximum
-    datagram above the wire length; reference client fast
-    retransmit: the ACK charge floor), so recovery cannot
-    starve credit return.
+    [1280 B, 32 KiB]) refilling at half the rate — half the
+    effective rate estimate floored at 640 B/s on the server,
+    half the pacing rate floored at 612 B/s on the client —
+    so packed or retransmitted droppable control cannot skim
+    the pacing share or the full exempt refill ahead of data.
+    A mixed essential-plus-droppable packet charges the share
+    its whole wire length on the server and its droppable
+    proportion of the wire length on the client.
     On the reference client the shared exempt bucket refills
-    at two thirds of the pacing rate (floored at two thirds
-    of one maximum datagram per second), so essential and
-    droppable control plus retransmits together cannot
-    consume every pacing refill increment and at least a
-    third of each refill accumulates for new data; the
-    droppable share above is half the pacing rate, leaving
-    at least a sixth of the pacing rate within the exempt
-    share for essential control and retransmits. The client
-    standalone ACK charge is capped at a floor of the
-    essential reserve plus the retransmit reserve plus one
-    maximum datagram in the exempt bucket, and at a reserve
-    of at least one maximum datagram in the pacing bucket,
-    so an ACK stream cannot pin either bucket below the
-    droppable WIN gate or starve credit return.
+    at two thirds of the pacing rate, floored at 816 B/s, and
+    the droppable share at half the pacing rate, leaving at
+    least a sixth of the pacing rate within the exempt share
+    for essential control and retransmits. Droppable control
+    leaves the essential reserve plus a retransmit reserve
+    (up to one maximum datagram, scaled to the bucket) behind,
+    unless the bucket is full. While a share-affordable
+    droppable packet waits, every retransmission — fast, RTO,
+    tail-probe, and essential alike — leaves the droppable
+    floor behind: the essential reserve plus the retransmit
+    reserve plus one maximum datagram, 3116 bytes at the floor
+    rate (1224 + 612 + 1280); a droppable send then serves
+    that reserve, and the next retransmission may spend past
+    the floor once, so the lanes alternate instead of one
+    starving behind the other (at the floor rate the floor
+    exceeds the whole bucket, so the droppable packet sends
+    from a full bucket first). A first essential transmission
+    may overdraw the bucket to at most the essential reserve
+    below empty (tokens minus wire length at least
+    `-reserve`; the reserve is half the burst clamped to
+    [1224 bytes, 32 KiB]), but while a droppable,
+    retransmission, or data packet waits unserved it must
+    instead leave that lane's gate affordable — the droppable
+    floor for a share-affordable droppable packet, above the
+    essential reserve otherwise — and a send in a waiting lane
+    serves the turn that lets essential control overdraw once.
+    The client standalone ACK is 128 bytes on the wire and is
+    charged to both the pacing bucket and the exempt bucket
+    down to empty in each, never into debt. A lone ACK, with
+    no competing lane waiting, is not bucket-bounded at all:
+    only ACK scheduling (every second data datagram or 10 ms,
+    immediate on gap, duplicate, or FIN) bounds it, so the
+    two-thirds exempt share does not include lone ACKs. While
+    a competing lane waits, an ACK whose charge would spend
+    the exempt bucket below the droppable floor, or the
+    pacing bucket below one maximum datagram with data
+    waiting, is deferred and coalesced, capped so credit
+    return always progresses: with an exempt lane competing
+    the cap is the droppable floor over the exempt refill
+    rate, at most 2 s — 2 s at the floor rate, 75 ms at a
+    102400 B/s pacing rate.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
     and inflight exceeds the estimated BDP, `cwnd` and the rate
     estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
@@ -1447,7 +1489,8 @@ FS-only: it is never sent or accepted under early keys, so control
 frames generated before FS proof (an early SYNACK or SYNFAIL) ride
 the byte stream as early DATA within the Section 5.4 bounds, and
 the sender switches to MUXCTRL once FS proof lands. Senders exempt
-MUXCTRL from pacing and the inflight window on bounded token debt,
+MUXCTRL from pacing and the inflight window within the aggregate
+pacing-exempt budget of Section 9.4,
 with unacknowledged MUXCTRL volume bounded (reference: 128
 datagrams / 64 KiB; at the bound, droppable frames such as WIN and
 PONG are shed or coalesced, WIN credit is held for re-grant, and

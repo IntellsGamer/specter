@@ -223,8 +223,8 @@ func TestTrickleDecayPersistsWhenActive(t *testing.T) {
 
 // Retransmissions, urgent control, and standalone ACKs draw
 // from one exempt bucket: spending it in one lane blocks the
-// others, essential control alone may use the reserve, and
-// ACKs are counted.
+// others, essential control spends only above the reserve
+// floor, and ACKs are counted.
 func TestExemptBucketSharedAcrossLanes(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -258,20 +258,30 @@ func TestExemptBucketSharedAcrossLanes(t *testing.T) {
 	if len(s.unacked) != 0 || s.shedWin[3].credit != 65536 {
 		t.Fatal("droppable urgent spent past the shared bucket")
 	}
-	// Essential control may use the reserve below zero, and
-	// that debt then blocks retransmissions.
+	// Essential control below its reserve gate sheds to
+	// retry instead of driving the bucket negative, and
+	// queues once refill reaches the gate, leaving the
+	// reserve behind for retransmissions.
 	s.urgentTokens = 0
 	s.urgentLast = time.Now()
 	rst := muxEncode(3, muxRST, 0, nil)
 	s.queueMuxCtrlChunk(chunkOf([][]byte{rst}, []essentialIdentity{{queue: q}}))
+	if len(s.unacked) != 0 || len(s.essentialRetry) != 1 {
+		t.Fatal("essential control queued below its reserve gate")
+	}
+	if s.urgentTokens < 0 {
+		t.Fatalf("essential shed drove bucket negative: %v", s.urgentTokens)
+	}
+	s.urgentLast = time.Now().Add(-time.Second)
+	s.flushEssentialRetry()
 	if len(s.unacked) != 1 {
-		t.Fatal("essential control blocked from its reserve")
+		t.Fatal("essential control not queued after refill")
 	}
-	if s.urgentTokens >= 0 {
-		t.Fatalf("essential reserve not charged: %v", s.urgentTokens)
+	if s.urgentTokens < ackExemptFloor() {
+		t.Fatalf("essential spent the reserve: %v", s.urgentTokens)
 	}
-	if s.retxAllow(time.Now(), udpMaxDatagram) {
-		t.Fatal("retransmit spent the essential reserve")
+	if !s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("retransmit blocked behind essential reserve")
 	}
 	// Standalone ACKs are counted in the same bucket.
 	udpControlBucket.mu.Lock()

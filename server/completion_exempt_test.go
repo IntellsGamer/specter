@@ -182,10 +182,11 @@ func refillControlBucket() {
 }
 
 // A sustained ACK stream cannot pin the shared exempt
-// bucket below the essential reserve: the capped charge
-// leaves one datagram of positive tokens for retransmits
-// and the whole essential reserve below zero untouched.
-// STATUS and RST are counted in the same bucket.
+// bucket below the reserve floor: the capped charge
+// leaves the floor intact for WIN credit return and
+// retransmits, and rises while essential frames wait so
+// they reach their gate. STATUS and RST are counted in
+// the same bucket.
 func TestAckFloodDoesNotPinExemptBucket(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -209,12 +210,27 @@ func TestAckFloodDoesNotPinExemptBucket(t *testing.T) {
 	if !s.retxAllow(time.Now(), udpMaxDatagram) {
 		t.Fatal("retransmit starved after ACK flood")
 	}
-	// Essential control still queues from its reserve.
+	// Essential control sheds to retry at the floor, and
+	// the ACK charge floor rises while it waits, so the
+	// ACK stream cannot consume the refill increments it
+	// needs to reach its gate.
 	q := newOutQueue()
 	trunk.writer.register(3, q)
 	defer q.drain()
 	rst := muxEncode(3, muxRST, 0, nil)
 	s.queueMuxCtrlChunk(chunkOf([][]byte{rst}, []essentialIdentity{{queue: q}}))
+	if len(s.unacked) != 0 || len(s.essentialRetry) != 1 {
+		t.Fatal("essential control queued below its reserve gate")
+	}
+	for i := 0; i < 50; i++ {
+		s.urgentLast = time.Now().Add(-10 * time.Millisecond)
+		s.sendACK()
+	}
+	if s.urgentTokens < ackExemptFloor()+udpMaxDatagram-1 {
+		t.Fatalf("ACK stream pinned bucket below essential gate: %v",
+			s.urgentTokens)
+	}
+	s.flushEssentialRetry()
 	if len(s.unacked) != 1 {
 		t.Fatal("essential control starved after ACK flood")
 	}

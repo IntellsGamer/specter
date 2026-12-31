@@ -83,13 +83,15 @@ func TestSeedCapBindsCompressedBurst(t *testing.T) {
 
 	s := seedAckSession()
 	s.cwnd = ccMinInflight
+	s.srtt = 200 * time.Millisecond
 	ackSeedChunk(s, 1200, true, 100<<10)
 	shiftAckWin(s, 50*time.Millisecond)
 	ackSeedChunk(s, 2*ccMinInflight, true, 100<<10)
-	// Uncapped sample: 9600 bytes over 50ms. Cap: twice
-	// the window over the 100ms RTT.
-	if s.estRate < 100_000 || s.estRate > 140_000 {
-		t.Fatalf("compressed burst seeded %v, want the ~120k cap", s.estRate)
+	// Numerator-capped sample: 4800 bytes over 50ms.
+	// Seed cap: twice the grown window over the ~177ms
+	// RTT.
+	if s.estRate < 60_000 || s.estRate > 75_000 {
+		t.Fatalf("compressed burst seeded %v, want the ~68k cap", s.estRate)
 	}
 	if cap := s.ccSeedCap(100 * time.Millisecond); s.estRate > cap+1 {
 		t.Fatalf("seed %v above cap %v", s.estRate, cap)
@@ -130,8 +132,11 @@ func TestExemptRefillShareAndSlowFloors(t *testing.T) {
 	if got, want := s.droppableBurst(), 1280.0; got != want {
 		t.Fatalf("slow droppable burst = %v, want %v", got, want)
 	}
-	if got, want := s.urgentDebtBound(), 1280.0; got != want {
-		t.Fatalf("slow essential debt bound = %v, want %v", got, want)
+	// Essential control spends only above the ACK floor,
+	// so its gate for a maximum-size packet is the floor
+	// plus one maximum datagram, exactly the slow cap.
+	if got, want := ackExemptFloor()+udpMaxDatagram, 3840.0; got != want {
+		t.Fatalf("slow essential gate = %v, want %v", got, want)
 	}
 	s.estRate = 90_000
 	if got, want := s.urgentRefillRate(), 60_000.0; got != want {
@@ -255,8 +260,10 @@ func TestDroppableRetransmitShareGate(t *testing.T) {
 	}
 
 	// Mixed essential+droppable retransmission: the
-	// droppable payload share gates it, and the
-	// aggregate reserve gate applies on top.
+	// whole wire length gates it in the share bucket,
+	// and the aggregate reserve gate applies on top.
+	// Share tokens covering only the droppable payload
+	// bytes do not admit it.
 	mixed := chunkOf(
 		[][]byte{
 			muxEncode(3, muxRST, 0, nil),
@@ -278,6 +285,13 @@ func TestDroppableRetransmitShareGate(t *testing.T) {
 	}
 	s.droppableTokens = 100
 	s.droppableLast = time.Now()
+	s.urgentTokens = s.urgentTokenCap()
+	s.urgentLast = time.Now()
+	if s.retransmit(mpkt) {
+		t.Fatal("mixed retransmit admitted on droppable payload share alone")
+	}
+	s.droppableTokens = 200
+	s.droppableLast = time.Now()
 	s.urgentTokens = udpMaxDatagram // packet plus reserve not covered
 	s.urgentLast = time.Now()
 	if s.retransmit(mpkt) {
@@ -286,20 +300,22 @@ func TestDroppableRetransmitShareGate(t *testing.T) {
 	s.urgentTokens = 128 + udpMaxDatagram
 	s.urgentLast = time.Now()
 	dropCharge, ok = s.retransmitGate(mpkt)
-	if !ok || dropCharge != 14 {
+	if !ok || dropCharge != 128 {
 		t.Fatalf("mixed retransmit gate = %d, %v", dropCharge, ok)
 	}
 	s.chargeRetransmit(mpkt, dropCharge)
-	if s.droppableTokens > 100-10 {
-		t.Fatalf("mixed retransmit droppable payload not charged: %v", s.droppableTokens)
+	if s.droppableTokens > 200-120 {
+		t.Fatalf("mixed retransmit wire length not charged: %v", s.droppableTokens)
 	}
 	if s.urgentTokens < udpMaxDatagram-100 {
 		t.Fatalf("mixed retransmit spent the reserve: %v", s.urgentTokens)
 	}
 }
 
-// A mixed first transmission charges its droppable
-// payload bytes to the share bucket, and revalidation
+// A mixed first transmission charges its whole wire
+// length to the share bucket: share tokens covering only
+// the droppable payload bytes shed the WIN frame and let
+// the essential frame proceed alone. Revalidation
 // dropping the essential frames as stale cannot turn it
 // into an ungated droppable packet.
 func TestMixedDroppableShareChargeAndStaleEssential(t *testing.T) {
@@ -316,27 +332,48 @@ func TestMixedDroppableShareChargeAndStaleEssential(t *testing.T) {
 	trunk.writer.register(3, q)
 	defer q.drain()
 
-	s.urgentTokens = s.urgentTokenCap()
-	s.urgentLast = time.Now()
-	s.droppableTokens = 100
-	s.droppableLast = time.Now()
-	s.queueMuxCtrlChunk(chunkOf(
+	mixed := chunkOf(
 		[][]byte{
 			muxEncode(3, muxRST, 0, nil),
 			muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0}),
 		},
-		[]essentialIdentity{{queue: q, gen: q.gen}, {queue: q, gen: q.gen}}))
+		[]essentialIdentity{{queue: q, gen: q.gen}, {queue: q, gen: q.gen}})
+	s.urgentTokens = s.urgentTokenCap()
+	s.urgentLast = time.Now()
+	s.droppableTokens = 100
+	s.droppableLast = time.Now()
+	s.queueMuxCtrlChunk(mixed)
 	if len(s.unacked) != 1 {
-		t.Fatal("mixed packet not emitted with share available")
+		t.Fatal("essential frame not emitted alone below wire share")
 	}
-	if s.droppableTokens > 92 || s.droppableTokens < 80 {
-		t.Fatalf("mixed droppable payload charge = %v tokens left, want ~86",
+	if s.shedWin[3].credit == 0 {
+		t.Fatal("WIN shed below wire share not held")
+	}
+	if s.droppableTokens < 95 {
+		t.Fatalf("shed WIN charged share: %v", s.droppableTokens)
+	}
+	// Share covering the whole wire length admits the
+	// mixed packet and charges all of it.
+	s.unacked = map[uint64]*udpPkt{}
+	s.essentialInFlight = nil
+	s.urgentPkts, s.urgentByt = 0, 0
+	s.shedWin = nil
+	s.urgentTokens = s.urgentTokenCap()
+	s.urgentLast = time.Now()
+	s.droppableTokens = 200
+	s.droppableLast = time.Now()
+	s.queueMuxCtrlChunk(mixed)
+	if len(s.unacked) != 1 {
+		t.Fatal("mixed packet not emitted with wire share available")
+	}
+	if s.droppableTokens > 80 || s.droppableTokens < 65 {
+		t.Fatalf("mixed wire charge = %v tokens left, want ~72",
 			s.droppableTokens)
 	}
 
 	// The essential frame is stale at emit time, leaving
 	// a droppable packet whose whole wire length exceeds
-	// the share the mixed payload charge fit in.
+	// the available share.
 	s.unacked = map[uint64]*udpPkt{}
 	s.urgentPkts, s.urgentByt = 0, 0
 	s.shedWin = nil
@@ -411,5 +448,282 @@ func TestRetransmitLeavesWinReserve(t *testing.T) {
 	// refill above the reserve instead of spending it.
 	if s.retxAllow(time.Now(), udpMaxDatagram) {
 		t.Fatal("retransmission spent the droppable reserve")
+	}
+}
+
+// A resume chunk far larger than the minimum window seeds
+// from one window over the interval, not from the chunk
+// size: counting the whole chunk scales the seed with
+// however much happened to be acked at once.
+func TestSeedKarnResumeChunkNumeratorCapped(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+
+	s := seedAckSession()
+	ackSeedChunk(s, 1224, true, 100<<10)
+	shiftAckWin(s, 3*time.Second)
+	ackSeedChunk(s, 1224, true, 100<<10)
+	shiftAckWin(s, 3*time.Second)
+	ackSeedChunk(s, 1224, true, 100<<10)
+	ackSeedChunk(s, 1224, false, 100<<10)
+	shiftAckWin(s, 15*time.Second)
+	ackSeedChunk(s, 32768, true, 100<<10)
+	if s.estRate < 700 || s.estRate > 900 {
+		t.Fatalf("seed after large resume chunk = %v, want ~800", s.estRate)
+	}
+	if rate := s.pacerRate(); rate > 3000 {
+		t.Fatalf("pacing after large resume chunk = %v, want near seed", rate)
+	}
+
+	// The same cap binds a plain bunched first window.
+	bulk := seedAckSession()
+	ackSeedChunk(bulk, 1200, true, 100<<10)
+	shiftAckWin(bulk, 100*time.Millisecond)
+	ackSeedChunk(bulk, 32768, true, 100<<10)
+	if bulk.estRate < 40_000 || bulk.estRate > 55_000 {
+		t.Fatalf("bunched chunk seeded %v, want ~48k", bulk.estRate)
+	}
+}
+
+// App-limited accumulation followed by a long idle gap and
+// a full-window completion does not seed at the idle
+// rate, whatever backlog stands behind the completion:
+// the completion starts a fresh interval and the next
+// proven window seeds at its spacing. The same holds for
+// a small completing chunk and for a Karn bound aged by
+// app-limited delivery and the wait.
+func TestSeedIdleAppCompletionDoesNotCollapse(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+
+	for _, behind := range []int{0, ccMinInflight/2 - 1, ccMinInflight / 2, 100 << 10} {
+		s := seedAckSession()
+		ackSeedChunk(s, 1200, true, 0)
+		ackSeedChunk(s, 2400, true, 0)
+		shiftAckWin(s, 26*time.Second)
+		ackSeedChunk(s, ccMinInflight, true, behind)
+		if s.estRate != 0 {
+			t.Fatalf("behind=%d: idle completion seeded %v",
+				behind, s.estRate)
+		}
+		if rate := s.pacerRate(); rate <= udpMaxDatagram {
+			t.Fatalf("behind=%d: pacing collapsed to floor %v",
+				behind, rate)
+		}
+		shiftAckWin(s, 100*time.Millisecond)
+		ackSeedChunk(s, ccMinInflight, true, 100<<10)
+		if s.estRate < 40_000 || s.estRate > 55_000 {
+			t.Fatalf("behind=%d: next window seeded %v, want ~48k",
+				behind, s.estRate)
+		}
+	}
+
+	// A small completing chunk on app-limited accumulation.
+	small := seedAckSession()
+	ackSeedChunk(small, 1200, true, 0)
+	ackSeedChunk(small, 3600, true, 0)
+	shiftAckWin(small, 26*time.Second)
+	ackSeedChunk(small, 1200, true, 100<<10)
+	if small.estRate != 0 {
+		t.Fatalf("small idle completion seeded %v", small.estRate)
+	}
+
+	// A Karn bound aged by app-limited bytes and a wait:
+	// the completion neither seeds at the idle rate nor
+	// clears the bound into a collapsed estimate.
+	karn := seedAckSession()
+	ackSeedChunk(karn, 1224, true, 100<<10)
+	shiftAckWin(karn, 3*time.Second)
+	ackSeedChunk(karn, 1224, true, 100<<10)
+	shiftAckWin(karn, 3*time.Second)
+	ackSeedChunk(karn, 1224, true, 100<<10)
+	ackSeedChunk(karn, 1224, false, 100<<10)
+	shiftAckWin(karn, 15*time.Second)
+	ackSeedChunk(karn, 1224, true, 0)
+	ackSeedChunk(karn, 1224, true, 0)
+	if karn.ackWinKarnBound.IsZero() {
+		t.Fatal("app-limited bytes cleared the Karn bound early")
+	}
+	shiftAckWin(karn, 26*time.Second)
+	ackSeedChunk(karn, ccMinInflight, true, 100<<10)
+	if karn.estRate != 0 {
+		t.Fatalf("aged-bound idle completion seeded %v", karn.estRate)
+	}
+	shiftAckWin(karn, 100*time.Millisecond)
+	ackSeedChunk(karn, ccMinInflight, true, 100<<10)
+	if karn.estRate < 40_000 || karn.estRate > 55_000 {
+		t.Fatalf("next window after aged bound seeded %v, want ~48k",
+			karn.estRate)
+	}
+}
+
+// A packed mixed packet charges the whole wire length to
+// the droppable share: share tokens covering the
+// droppable payload bytes but not the wire length shed
+// the WIN frames and let the essential frame proceed
+// alone, and a full share charges every wire byte.
+func TestMixedPackedShareChargeWireBytes(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+
+	s, trunk := muxCtrlSession(t)
+	s.nextSeq = 1
+	s.validated = true
+	s.fsProven = true
+	s.estRate = 5000
+	q := newOutQueue()
+	trunk.writer.register(3, q)
+	defer q.drain()
+
+	var frames [][]byte
+	var ids []essentialIdentity
+	for i := 0; i < 85; i++ {
+		frames = append(frames,
+			muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0}))
+		ids = append(ids, essentialIdentity{queue: q, gen: q.gen})
+	}
+	frames = append(frames, muxEncode(4, muxRST, 0, nil))
+	ids = append(ids, essentialIdentity{})
+	packed := chunkOf(frames, ids)
+	if len(packed.data) != udpDataMax {
+		t.Fatalf("packed payload = %d, want %d", len(packed.data), udpDataMax)
+	}
+
+	s.urgentTokens = s.urgentTokenCap()
+	s.urgentLast = time.Now()
+	s.droppableTokens = 1200
+	s.droppableLast = time.Now()
+	s.queueMuxCtrlChunk(packed)
+	if len(s.unacked) != 1 {
+		t.Fatal("essential frame not emitted alone below wire share")
+	}
+	for _, pkt := range s.unacked {
+		if droppablePayloadBytes(pkt.data) != 0 {
+			t.Fatal("WIN frames rode mixed packet below wire share")
+		}
+	}
+	if s.shedWin[3].credit == 0 {
+		t.Fatal("packed WIN credit not held")
+	}
+	if s.droppableTokens < 1195 {
+		t.Fatalf("shed packed WIN charged share: %v", s.droppableTokens)
+	}
+
+	s.unacked = map[uint64]*udpPkt{}
+	s.essentialInFlight = nil
+	s.urgentPkts, s.urgentByt = 0, 0
+	s.shedWin = nil
+	s.urgentTokens = s.urgentTokenCap()
+	s.urgentLast = time.Now()
+	s.droppableTokens = udpMaxDatagram
+	s.droppableLast = time.Now()
+	s.queueMuxCtrlChunk(packed)
+	if len(s.unacked) != 1 {
+		t.Fatal("packed mixed packet not emitted with wire share")
+	}
+	if s.droppableTokens > 5 {
+		t.Fatalf("packed mixed wire charge left %v share tokens",
+			s.droppableTokens)
+	}
+}
+
+// Essential churn cannot drive the exempt bucket negative
+// or stall the other lanes: essential packets leave the
+// reserve floor behind, shed to retry below their gate
+// while WIN credit waits held, and refill then admits
+// retransmission, essential, and WIN progress in turn.
+func TestEssentialChurnLeavesWinAndRetxProgress(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+
+	s, trunk := muxCtrlSession(t)
+	s.nextSeq = 1
+	s.validated = true
+	s.fsProven = true
+	s.estRate = 1000
+	q := newOutQueue()
+	trunk.writer.register(3, q)
+	defer q.drain()
+	win := chunkOf(
+		[][]byte{muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0})},
+		[]essentialIdentity{{queue: q, gen: q.gen}})
+
+	s.urgentTokens = s.urgentTokenCap()
+	s.urgentLast = time.Now()
+	s.droppableTokens = s.droppableBurst()
+	s.droppableLast = time.Now()
+	queued := 0
+	for i := 0; i < 40; i++ {
+		s.urgentLast = time.Now().Add(-100 * time.Millisecond)
+		before := len(s.unacked)
+		s.queueMuxCtrlChunk(chunkOf(
+			[][]byte{muxEncode(uint32(100+i), muxRST, 0, nil)},
+			[]essentialIdentity{{}}))
+		if s.urgentTokens < 0 {
+			t.Fatalf("essential churn drove tokens negative: %v",
+				s.urgentTokens)
+		}
+		if len(s.unacked) > before {
+			queued++
+			if s.urgentTokens < ackExemptFloor()-1 {
+				t.Fatalf("essential spent the reserve: %v",
+					s.urgentTokens)
+			}
+		}
+	}
+	if queued == 0 || len(s.essentialRetry) == 0 {
+		t.Fatalf("churn queued=%d retry=%d, want both",
+			queued, len(s.essentialRetry))
+	}
+	// WIN waits held while essential frames are in retry
+	// and tokens are below the essential gate, instead of
+	// skimming the refill they need; from tokens above
+	// that gate it progresses without spending it.
+	before := len(s.unacked)
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != before || s.shedWin[3].credit == 0 {
+		t.Fatal("WIN skimmed refill ahead of waiting essential frames")
+	}
+	s.urgentLast = time.Now().Add(-time.Second)
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != before+1 {
+		t.Fatal("WIN blocked above the essential gate")
+	}
+	if s.urgentTokens < ackExemptFloor()+128-1 {
+		t.Fatalf("WIN spent the essential gate: %v", s.urgentTokens)
+	}
+	before = len(s.unacked)
+	// A retransmission still progresses on refill, leaving
+	// the full floor behind for the waiting essential gate.
+	s.urgentLast = time.Now().Add(-2 * time.Second)
+	if !s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("retransmission starved by essential churn")
+	}
+	s.urgentTokens -= udpMaxDatagram
+	if s.urgentTokens < ackExemptFloor()-1 {
+		t.Fatalf("retransmission spent the essential floor: %v",
+			s.urgentTokens)
+	}
+	// Refill queues a waiting essential frame, then WIN
+	// credit return and another retransmission follow.
+	s.urgentLast = time.Now().Add(-time.Second)
+	s.flushEssentialRetry()
+	if len(s.unacked) <= before {
+		t.Fatal("waiting essential frame not queued after refill")
+	}
+	before = len(s.unacked)
+	s.droppableTokens = s.droppableBurst()
+	s.droppableLast = time.Now()
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != before+1 {
+		t.Fatal("WIN starved after essential churn")
+	}
+	s.urgentLast = time.Now().Add(-200 * time.Millisecond)
+	if !s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("retransmission starved after WIN progress")
 	}
 }

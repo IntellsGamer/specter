@@ -131,8 +131,9 @@ func TestShedWinCreditRequeued(t *testing.T) {
 	}
 }
 
-// MED: droppable urgent traffic is rate-bounded per pass, not
-// only by unacked volume; essential control still queues.
+// Droppable urgent traffic is rate-bounded per pass, not
+// only by unacked volume; essential control sheds to retry
+// below its reserve gate and queues after refill.
 func TestUrgentRateBucketShedsDroppable(t *testing.T) {
 	s, trunk := muxCtrlSession(t)
 	s.nextSeq = 1
@@ -153,8 +154,13 @@ func TestUrgentRateBucketShedsDroppable(t *testing.T) {
 	}
 	rst := muxEncode(3, muxRST, 0, nil)
 	s.queueMuxCtrl(ctrlPayload(rst)[24:])
+	if len(s.unacked) != 0 || len(s.essentialRetry) != 1 {
+		t.Fatal("essential RST queued below its reserve gate")
+	}
+	s.urgentLast = time.Now().Add(-5 * time.Second)
+	s.flushEssentialRetry()
 	if len(s.unacked) != 1 {
-		t.Fatal("essential RST blocked by urgent rate bucket")
+		t.Fatal("essential RST blocked after refill")
 	}
 }
 

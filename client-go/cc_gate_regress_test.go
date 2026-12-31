@@ -122,12 +122,13 @@ func TestCCKarnPauseAnchorBounded(t *testing.T) {
 			u.agedBw, u.agedEpisode)
 	}
 
-	// A repeated full window seeds at its spacing rate from
-	// the counted bytes alone.
+	// A repeated full window from a backlogged sender seeds
+	// at its spacing rate from the counted bytes alone.
 	pure := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
 		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
 		minRTT: 50 * time.Millisecond, minRTTAt: now,
-		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now,
+		backlogByt: 1 << 20}
 	pure.ageCCLocked(now.Add(11 * time.Second))
 	pure.srtt = 50 * time.Millisecond
 	pure.ccSampleLocked(50*time.Millisecond, ccMinWindow,
@@ -141,14 +142,15 @@ func TestCCKarnPauseAnchorBounded(t *testing.T) {
 	}
 }
 
-// Proven delivery is a minimum window of counted bytes
-// completed by a chunk that is not app-limited. A completing
-// chunk one byte of backlog below the app-limited threshold
-// is app-limited and seeds nothing, however much counted
-// accumulation stands behind it; the accumulation is
-// retained, so a following backlogged chunk seeds at almost
-// the same rate as completion at the threshold. The AIMD
-// lift follows the same rule.
+// Demand-spaced accumulation seeds nothing on either side
+// of the app-limited backlog threshold: below it the
+// completing chunk is app-limited, and at it the measured
+// rate is far below the aged bound with less than a full
+// window held, so the aged bound is retained instead of
+// collapsing to the demand rate. The accumulation is
+// retained on both sides, so a following backlogged chunk
+// seeds at almost the same rate either way. The AIMD lift
+// follows the same rule.
 func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	now := time.Now()
 	pkt := udpMaxChunk + udpDataPrefix
@@ -173,8 +175,9 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	at.backlogByt = ccSeedChunk
 	at.ccSampleLocked(50*time.Millisecond, pkt,
 		now.Add(20*time.Second+900*time.Millisecond))
-	if at.bwEst < 450 || at.bwEst > 550 {
-		t.Fatalf("seed at backlog threshold = %v, want near 494", at.bwEst)
+	if at.bwEst != 0 || !at.agedEpisode {
+		t.Fatalf("demand completion at backlog threshold seeded or cleared aged bound: bwEst=%v episode=%v",
+			at.bwEst, at.agedEpisode)
 	}
 
 	below := mk()
@@ -185,14 +188,17 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 		t.Fatalf("app-limited completing chunk seeded: bwEst=%v episode=%v",
 			below.bwEst, below.agedEpisode)
 	}
-	// The accumulation survives: a backlogged chunk
-	// completes the seed at near the threshold rate.
-	below.backlogByt = 1 << 20
-	below.ccSampleLocked(50*time.Millisecond, 100,
-		now.Add(21*time.Second))
-	if below.bwEst < 400 || below.bwEst > 600 {
-		t.Fatalf("seed after app-limited completion = %v, want near %v",
-			below.bwEst, at.bwEst)
+	// The accumulation survives on both sides: a
+	// backlogged chunk completes the seed at near the
+	// same rate either way.
+	for _, u := range []*udpSession{at, below} {
+		u.backlogByt = 1 << 20
+		u.ccSampleLocked(50*time.Millisecond, 100,
+			now.Add(21*time.Second))
+		if u.bwEst < 400 || u.bwEst > 600 {
+			t.Fatalf("seed after demand completion = %v, want near 494",
+				u.bwEst)
+		}
 	}
 
 	none := mk()
@@ -225,8 +231,8 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	liftAt.backlogByt = ccSeedChunk
 	liftAt.ccSampleLocked(4*time.Millisecond, pkt,
 		now.Add(16*time.Second))
-	if liftAt.agedBw <= aged {
-		t.Fatalf("no AIMD lift at backlog threshold: %v -> %v",
+	if liftAt.agedBw != aged {
+		t.Fatalf("demand completion lifted AIMD bound at backlog threshold: %v -> %v",
 			aged, liftAt.agedBw)
 	}
 	liftBelow := mkAIMD()
@@ -237,13 +243,14 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 		t.Fatalf("app-limited completing chunk lifted AIMD bound: %v -> %v",
 			aged, liftBelow.agedBw)
 	}
-	liftBelow.backlogByt = 1 << 20
-	liftBelow.ccSampleLocked(4*time.Millisecond, pkt,
-		now.Add(17*time.Second))
-	if liftBelow.agedBw <= aged ||
-		liftBelow.agedBw > liftAt.agedBw*1.01 {
-		t.Fatalf("AIMD lift after app-limited completion = %v, want near %v",
-			liftBelow.agedBw, liftAt.agedBw)
+	for _, u := range []*udpSession{liftAt, liftBelow} {
+		u.backlogByt = 1 << 20
+		u.ccSampleLocked(4*time.Millisecond, pkt,
+			now.Add(17*time.Second))
+		if u.agedBw <= aged || u.agedBw > 2*aged*1.01 {
+			t.Fatalf("AIMD lift after demand completion = %v, want near %v",
+				u.agedBw, 2*aged)
+		}
 	}
 }
 

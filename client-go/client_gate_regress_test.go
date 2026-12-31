@@ -46,7 +46,7 @@ func TestCCKarnBoundRetainedThroughCrossingChunk(t *testing.T) {
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, 1000,
 		now.Add(26*time.Second+200*time.Millisecond))
-	if want := 6000 / 9.2; u.bwEst < want*0.8 || u.bwEst > want*1.25 {
+	if want := float64(ccMinWindow) / 9.2; u.bwEst < want*0.8 || u.bwEst > want*1.25 {
 		t.Fatalf("crossing-chunk seed = %v, want near %v", u.bwEst, want)
 	}
 	if u.agedEpisode || u.agedBw != 0 {
@@ -79,7 +79,7 @@ func TestCCKarnBoundRetainedThroughCrossingChunk(t *testing.T) {
 	s.backlogByt = 1 << 20
 	s.ccSampleLocked(50*time.Millisecond, 12288,
 		now.Add(15*time.Second+250*time.Millisecond))
-	if want := 12288 / 9.25; s.bwEst < want*0.8 || s.bwEst > want*1.25 {
+	if want := float64(ccMinWindow) / 9.25; s.bwEst < want*0.8 || s.bwEst > want*1.25 {
 		t.Fatalf("startup resume seed = %v, want near %v", s.bwEst, want)
 	}
 }

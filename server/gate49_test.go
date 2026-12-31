@@ -236,8 +236,8 @@ func TestSlowLinkFloorsAndPostIdle(t *testing.T) {
 	if cap := s.urgentTokenCap(); cap > 8<<10 {
 		t.Fatalf("slow urgent cap=%v", cap)
 	}
-	if bound := s.urgentDebtBound(); bound > 8<<10 {
-		t.Fatalf("slow urgent debt bound=%v", bound)
+	if gate := ackExemptFloor() + udpMaxDatagram; gate > s.urgentTokenCap() {
+		t.Fatalf("slow essential gate=%v above cap=%v", gate, s.urgentTokenCap())
 	}
 	s.ageCCOnIdle(time.Now())
 	if s.ssthresh > 64<<10 || s.cwnd > 64<<10 {

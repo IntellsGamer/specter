@@ -81,15 +81,18 @@ func TestCCBwEstSeedBounded(t *testing.T) {
 		t.Fatalf("slow-path seed = %v, want in (0, %v]", slow.bwEst, cap)
 	}
 
-	// Fast path: the absolute seed cap binds first, then the
-	// estimate doubles per interval toward the real rate.
+	// Fast path: the seed numerator counts at most one
+	// proven window over the 5ms interval, below the
+	// absolute seed cap, then the estimate doubles per
+	// interval toward the real rate.
 	fast := &udpSession{cwnd: 64 << 10, ssthresh: 2 << 20, ceiling: 400e6 / 8,
 		minRTT: 10 * time.Millisecond, minRTTAt: now,
 		srtt: 10 * time.Millisecond}
 	fast.ccSampleLocked(10*time.Millisecond, 100, now)
 	fast.ccSampleLocked(10*time.Millisecond, 1<<20, now.Add(5*time.Millisecond))
-	if fast.bwEst != ccSeedMaxRate {
-		t.Fatalf("fast-path seed = %v, want seed cap %v", fast.bwEst, float64(ccSeedMaxRate))
+	if want := float64(ccMinWindow) / 0.005; fast.bwEst != want {
+		t.Fatalf("fast-path seed = %v, want proven-window numerator %v",
+			fast.bwEst, want)
 	}
 	seed := fast.bwEst
 	for i := 1; i <= 2; i++ {
@@ -440,11 +443,13 @@ func TestCCLongIdleDiscountContinues(t *testing.T) {
 	}
 }
 
-// An ACK stream faster than the exempt refill must not pin the
-// aggregate bucket below the essential reserve: the charge is
-// capped there and the excess forgiven, so refill restores
-// essential and retransmit lanes between ACKs.
-func TestAckChargeCappedAtEssentialReserve(t *testing.T) {
+// An ACK stream is charged to the aggregate bucket down to
+// empty and never into debt, so the accounting is nonzero
+// at slow rates where the droppable floor exceeds the whole
+// bucket. Essential control can still spend its bounded
+// overdraw from empty, and refill restores the retransmit
+// lane above the reserve.
+func TestAckChargeBoundedAtEmpty(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	u := testUDPSession(t, modeUDPMux)
 	now := time.Now()
@@ -461,16 +466,16 @@ func TestAckChargeCappedAtEssentialReserve(t *testing.T) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.exemptTokens < reserve {
-		t.Fatalf("ACK stream pinned exempt bucket below reserve: %v < %v",
-			u.exemptTokens, reserve)
+	if u.exemptTokens != 0 {
+		t.Fatalf("ACK stream exempt bucket = %v, want charged to empty",
+			u.exemptTokens)
 	}
 	if !u.exemptAllowedLocked(true, reserve) {
 		t.Fatal("essential lane starved by ACK stream")
 	}
-	// One sender tick of refill puts the retransmit lane back
-	// above the reserve.
-	u.exemptTokens += ccBudgetRate(rate) * 0.005
+	// Refill to the reserve puts the retransmit lane back
+	// above it.
+	u.exemptTokens += ccBudgetRate(rate) * 0.05
 	if !u.exemptAllowedLocked(false, reserve) {
 		t.Fatal("retransmit lane starved after refill")
 	}
@@ -746,7 +751,13 @@ func TestCCTinyChunkGapAccumulatesToSeed(t *testing.T) {
 			u.ccSampleLocked(50*time.Millisecond, tc.chunk,
 				now.Add(11*time.Second+time.Duration(i)*tc.gap))
 		}
-		want := float64(tc.chunk) / tc.gap.Seconds()
+		// The seed numerator counts at most one proven
+		// window, so a chunk size that overshoots the
+		// window seeds below the spacing rate and the
+		// estimate doubles from there.
+		chunks := (ccMinWindow + tc.chunk - 1) / tc.chunk
+		want := float64(ccMinWindow) /
+			(float64(chunks) * tc.gap.Seconds())
 		if u.bwEst < want*0.8 || u.bwEst > want*1.25 {
 			t.Fatalf("chunk %d gap %v seed = %v, want near %v",
 				tc.chunk, tc.gap, u.bwEst, want)
@@ -923,10 +934,10 @@ func TestDroppableUrgentLeavesRetransmitReserve(t *testing.T) {
 	t.Fatal("RTO retransmit starved by droppable urgent skim")
 }
 
-// An ACK stream must not pin the pacing bucket below a
-// data packet: the pacing charge is capped at the reserve,
-// with the excess forgiven, like the exempt charge.
-func TestAckChargeCappedInPacingBucket(t *testing.T) {
+// The pacing charge is bounded at empty like the exempt
+// charge, never into debt, and refill at the pacing rate
+// restores a data packet.
+func TestAckChargeBoundedInPacingBucket(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	u := testUDPSession(t, modeUDPMux)
 	now := time.Now()
@@ -942,8 +953,13 @@ func TestAckChargeCappedInPacingBucket(t *testing.T) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.tokens != 0 {
+		t.Fatalf("ACK stream pacing bucket = %v, want charged to empty",
+			u.tokens)
+	}
+	u.tokens += u.paceRateLocked() * 1.1
 	if u.tokens < udpMaxTotal {
-		t.Fatalf("ACK stream pinned pacing bucket below a data packet: %v",
+		t.Fatalf("pacing refill did not restore a data packet: %v",
 			u.tokens)
 	}
 }
@@ -1032,22 +1048,46 @@ func TestCCMixedAppBackloggedSeedsAndLifts(t *testing.T) {
 	}
 }
 
-// A full minimum window acked after a long gap is proven
-// delivery, not a demand span to discard: repeated full
-// chunks seed at their spacing rate and lift the aged bound,
-// at sub-second spacing and at spacing near the idle window.
+// A full minimum window acked after a long gap with
+// nothing held behind it is demand spacing, not capacity
+// proof: it retains the aged bound instead of seeding a
+// collapsed estimate and clearing the bound. The same
+// chunks from a backlogged sender seed at their spacing
+// rate and lift the bound, at sub-second spacing and at
+// spacing near the idle window.
 func TestCCFullChunkGapSeeds(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
 	for _, gap := range []time.Duration{
 		800 * time.Millisecond, 9 * time.Second, 11 * time.Second,
 	} {
-		u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
-			ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
-			minRTT: 50 * time.Millisecond, minRTTAt: now,
-			bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
-		u.ageCCLocked(now.Add(11 * time.Second))
-		u.srtt = 50 * time.Millisecond
+		mk := func(backlog int) *udpSession {
+			u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+				ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+				minRTT: 50 * time.Millisecond, minRTTAt: now,
+				bwEst: 5e6, bwEstAt: now, lastRTTAt: now,
+				backlogByt: backlog}
+			u.ageCCLocked(now.Add(11 * time.Second))
+			u.srtt = 50 * time.Millisecond
+			return u
+		}
+		demand := mk(0)
+		aged := demand.agedBw
+		for i := 0; i < 4; i++ {
+			demand.ccSampleLocked(50*time.Millisecond, ccMinWindow,
+				now.Add(11*time.Second+time.Duration(i)*gap))
+		}
+		if demand.bwEst != 0 || !demand.agedEpisode ||
+			demand.agedBw <= 0 || demand.agedBw > aged {
+			t.Fatalf("full chunk gap %v demand seeded or cleared aged bound: bwEst=%v aged=%v episode=%v",
+				gap, demand.bwEst, demand.agedBw, demand.agedEpisode)
+		}
+		if rate := demand.paceRateLocked(); rate < demand.agedBw*0.99 {
+			t.Fatalf("full chunk gap %v demand pacing %v below aged %v",
+				gap, rate, demand.agedBw)
+		}
+
+		u := mk(1 << 20)
 		for i := 0; i < 4 && u.bwEst == 0; i++ {
 			u.ccSampleLocked(50*time.Millisecond, ccMinWindow,
 				now.Add(11*time.Second+time.Duration(i)*gap))

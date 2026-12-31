@@ -3630,6 +3630,18 @@ type udpSession struct {
 	droppableTokens float64
 	droppableLast   time.Time
 	lastTailProbe   time.Time
+	// Alternation state for the exempt lanes: a droppable
+	// packet sent while a retransmit waits lets that
+	// retransmit spend past the droppable reserve once,
+	// and a droppable, retransmit, or data packet sent
+	// while essential control waits lets essential control
+	// overdraw once. Without alternation a continuous
+	// stream in one lane either skims every refill
+	// increment ahead of the others or, once the reserve
+	// gate blocks it, starves behind an endless queue in
+	// the lane it was protecting.
+	droppableReserveServed bool
+	essentialFairServed    bool
 
 	// Delay-based congestion state (see ccSampleLocked).
 	minRTT      time.Duration // min RTT in the current window
@@ -3641,6 +3653,7 @@ type udpSession struct {
 	agedBase    float64       // pre-discount rate the aged bound derives from
 	agedSince   time.Time     // start of the idle span the discount measures
 	agedAcked   int           // fresh acked bytes toward lifting the aged bound
+	agedAckedAt time.Time     // first chunk of the current aged accumulation
 	agedLiftAt  time.Time     // last aged-bound increase from proven delivery
 	agedEpisode bool          // idle aging already applied; retained until fresh delivery re-seeds
 	rateBytes   int           // acked bytes accumulated for the next estimate
@@ -3671,6 +3684,7 @@ type udpSession struct {
 	lastRTTAt     time.Time // when the last fresh RTT sample landed
 
 	ackDue       time.Time
+	ackFirstDue  time.Time // first time the pending ACK became due
 	ackPending   bool
 	dataSinceAck int
 	lastEchoTs   uint32
@@ -4151,6 +4165,7 @@ func (u *udpSession) clearAgedLocked() {
 	u.agedBase = 0
 	u.agedSince = time.Time{}
 	u.agedAcked = 0
+	u.agedAckedAt = time.Time{}
 	u.agedLiftAt = time.Time{}
 	u.agedEpisode = false
 }
@@ -4297,6 +4312,7 @@ func (u *udpSession) ageCCLocked(now time.Time) bool {
 	u.agedBase = base
 	u.agedSince = u.lastRTTAt
 	u.agedAcked = 0
+	u.agedAckedAt = time.Time{}
 	// Aging is not a lift: leave the lift-spacing clock
 	// clear so the first proven window can lift at once,
 	// including one arriving in the call that ages.
@@ -4442,14 +4458,43 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		// call that restamps the spacing clock.
 		if u.agedEpisode && ackedBytes > 0 {
 			if rtt > 0 {
+				if u.agedAcked == 0 {
+					u.agedAckedAt = now
+				}
 				u.agedAcked += ackedBytes
+				if u.agedAcked > 2*ccMinWindow {
+					u.agedAcked = 2 * ccMinWindow
+				}
 			}
 			spacing := rateSRTT(u.srtt)
 			if rtt > 0 && !appLimited &&
 				u.agedAcked >= ccMinWindow &&
 				(u.agedLiftAt.IsZero() ||
 					now.Sub(u.agedLiftAt) >= spacing) {
+				// Accumulation that arrived far below
+				// the aged bound without a full window
+				// still held behind it measures demand
+				// spacing, not capacity: retain the
+				// bound instead of doubling it, matching
+				// the delay-mode seed floor for the same
+				// pattern. A full window held behind the
+				// completing chunk is backlogged proof
+				// and lifts as before.
+				held := u.inflightByt + u.backlogByt
+				if u.agedBw > 0 && held < ccMinWindow &&
+					!u.agedAckedAt.IsZero() &&
+					now.After(u.agedAckedAt) &&
+					float64(u.agedAcked)/
+						now.Sub(u.agedAckedAt).Seconds() <
+						u.agedBw/2 {
+					u.agedLiftAt = now
+					if !u.agedSince.IsZero() {
+						u.lastRTTAt = u.agedSince
+					}
+					return
+				}
 				u.agedAcked = 0
+				u.agedAckedAt = time.Time{}
 				u.agedLiftAt = now
 				if u.agedBw <= 0 {
 					u.clearAgedLocked()
@@ -4510,7 +4555,13 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		// stall-spanning samples from decaying it.
 		agedSeed := u.agedEpisode && u.bwEst == 0
 		if u.agedEpisode && rtt > 0 {
+			if u.agedAcked == 0 {
+				u.agedAckedAt = now
+			}
 			u.agedAcked += ackedBytes
+			if u.agedAcked > 2*ccMinWindow {
+				u.agedAcked = 2 * ccMinWindow
+			}
 		}
 		seeding := u.bwEst == 0
 		provenSeed := rtt > 0 && !appLimited &&
@@ -4543,6 +4594,7 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 			// be counted.
 			u.resetRateIntervalLocked(now, ackedBytes)
 		case seeding && ackedBytes >= ccMinWindow &&
+			!(u.agedEpisode && u.agedBw > 0) &&
 			u.ratePausedAt.IsZero() &&
 			gap > max(4*u.srtt, 500*time.Millisecond) &&
 			u.inflightByt+u.backlogByt < ccSeedChunk &&
@@ -4558,7 +4610,12 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 			// spacing rate and prompt bulk seeds from
 			// its own span. Substantial accumulation is
 			// retained across the gap and counts when
-			// this chunk completes it.
+			// this chunk completes it. While an aged
+			// bound stands the chunk seeds instead,
+			// floored against the bound below, so the
+			// outcome does not cliff at the backlog
+			// threshold between resetting and seeding
+			// at the idle rate.
 			u.resetRateIntervalLocked(now, ackedBytes)
 		default:
 			// Valid delivery accumulates across ACK gaps
@@ -4642,9 +4699,50 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		if iv := now.Sub(effectiveSince); iv >= 5*time.Millisecond &&
 			u.rateBytes > 0 &&
 			(u.bwEst > 0 || (provenSeed && seedReady)) {
-			inst := float64(u.rateBytes) / iv.Seconds()
+			// The first estimate counts at most one
+			// proven window in its numerator, however
+			// large the completing chunk: a coalesced
+			// ACK chunk acking many windows over the
+			// accumulation interval, including one
+			// resuming after a Karn pause, proves a
+			// minimum window delivered in that span,
+			// not the whole chunk at that spacing.
+			// Later samples may double the estimate
+			// per interval toward a faster rate.
+			numerator := u.rateBytes
+			if seeding && numerator > ccMinWindow {
+				numerator = ccMinWindow
+			}
+			inst := float64(numerator) / iv.Seconds()
 			acked := u.rateBytes
-			u.resetRateIntervalLocked(now, ackedBytes)
+			held := u.inflightByt + u.backlogByt
+			agedBound := 0.0
+			if agedSeed {
+				agedBound = u.agedBw
+			}
+			// A seed completing with less than a full
+			// window still held behind it, at a rate
+			// far below the aged bound, is demand
+			// spacing: a lower bound on capacity, not
+			// the capacity. Seeding from it collapses
+			// pacing far below the aged bound, and
+			// flooring the seed to the bound instead
+			// installs a fictitious estimate that
+			// stall-spanning samples then cannot decay.
+			// Retain the aged bound and the counted
+			// interval instead: pacing stays at the
+			// aged bound, the idle discount keeps
+			// running, and a later completion with a
+			// full window held, or at a rate near the
+			// bound, seeds from the retained span.
+			// The outcome is the same on both sides of
+			// the app-limited backlog threshold, so
+			// there is no cliff there.
+			deferSeed := agedBound > 0 && held < ccMinWindow &&
+				inst < agedBound/2
+			if !deferSeed {
+				u.resetRateIntervalLocked(now, ackedBytes)
+			}
 			// ACK-compression sanity: a burst of ACKs released
 			// together measures the burst, not the bottleneck.
 			// The sample cannot exceed the ceiling and cannot
@@ -4663,6 +4761,15 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				}
 			}
 			switch {
+			case deferSeed:
+				// Demand spacing retained the aged
+				// bound and the counted interval
+				// above, and the idle clock is not
+				// refreshed, so the discount keeps
+				// deepening while only demand arrives.
+				if !u.agedSince.IsZero() {
+					u.lastRTTAt = u.agedSince
+				}
 			case u.bwEst > 0 && iv > 4*u.srtt && iv > 500*time.Millisecond:
 				// Interval spans a stall/idle gap in either
 				// direction: discard, it measures neither
@@ -5067,13 +5174,15 @@ func ccDroppableBurst(rate float64) float64 {
 	return burst
 }
 
-// ccAckExemptFloor is the exempt-bucket level an ACK charge
-// may not push below: the essential reserve, the
-// retransmit reserve above it, and one maximum datagram
-// for a droppable packet. Capping the charge at the
-// essential reserve alone let an ACK stream pin the bucket
-// there, below the droppable gate, so WIN credit return
-// could never afford to send between ACKs.
+// ccAckExemptFloor is the exempt-bucket level a
+// retransmit or essential packet must leave behind while
+// a droppable packet waits, and below which a pending ACK
+// is deferred while a competing lane waits: the essential
+// reserve, the retransmit reserve above it, and one
+// maximum datagram for a droppable packet. Leaving only
+// the essential reserve lets the lanes ahead of a
+// droppable packet pin the bucket below its gate, so WIN
+// credit return can never afford to send between them.
 func ccAckExemptFloor(burst, reserve float64) float64 {
 	return reserve + ccRetransmitReserve(burst, reserve) + udpMaxTotal
 }
@@ -5285,13 +5394,144 @@ func (u *udpSession) ackDataLocked() []byte {
 	return append(d, byte(u.lastEchoTs>>24), byte(u.lastEchoTs>>16), byte(u.lastEchoTs>>8), byte(u.lastEchoTs))
 }
 
-func (u *udpSession) sendAck() {
+// ackDatagramBytes is the sealed size of an ACK datagram:
+// header, length prefix, 24-byte ACK payload, tag, and
+// padding to the next 64-byte bucket.
+const ackDatagramBytes = 128
+
+// ackCompetingLocked reports whether an exempt lane
+// (droppable or essential control, or a due retransmit) or
+// new data is waiting for the token buckets an ACK charge
+// would spend from. First transmissions behind an unsent
+// essential packet are held by that packet, not by the
+// buckets, so they do not compete with the ACK.
+func (u *udpSession) ackCompetingLocked(now time.Time) (exempt, data bool) {
+	var barrierSeq uint64
+	for _, seq := range u.seqOrder[u.orderHead:] {
+		if p := u.unacked[seq]; p != nil && p.urgent &&
+			p.essential && p.sentAt.IsZero() {
+			barrierSeq = seq
+			break
+		}
+	}
+	rto := u.rtoLocked()
+	for _, seq := range u.seqOrder[u.orderHead:] {
+		p := u.unacked[seq]
+		if p == nil {
+			continue
+		}
+		if p.sentAt.IsZero() {
+			if barrierSeq != 0 && seq > barrierSeq {
+				continue
+			}
+			switch {
+			case p.urgent:
+				exempt = true
+			default:
+				data = true
+			}
+			continue
+		}
+		if p.urgent && p.essential {
+			continue
+		}
+		backoff := rto << min(p.retries, 4)
+		if u.retxNow[seq] || now.Sub(p.sentAt) > backoff {
+			exempt = true
+		}
+	}
+	return exempt, data
+}
+
+// ackDeferCapLocked bounds how long a pending ACK is
+// deferred while a competing lane waits for the buckets:
+// long enough for the exempt bucket to refill from empty
+// to the droppable floor at the exempt refill rate, capped
+// at two seconds, when an exempt lane competes; one ACK
+// datagram per half the exempt refill rate, capped at
+// 250ms, when only data competes. Past the cap the ACK
+// sends anyway, so credit return always progresses and a
+// continuous competing stream cannot silence ACKs.
+func (u *udpSession) ackDeferCapLocked(exemptCompeting bool) time.Duration {
+	rate := u.paceRateLocked()
+	if !exemptCompeting {
+		cap := time.Duration(float64(ackDatagramBytes) /
+			(ccBudgetRate(rate) / 2) * float64(time.Second))
+		if cap < 5*time.Millisecond {
+			cap = 5 * time.Millisecond
+		}
+		if cap > 250*time.Millisecond {
+			cap = 250 * time.Millisecond
+		}
+		return cap
+	}
+	burst := ccExemptBurst(rate, u.cwnd)
+	reserve := ccEssentialReserve(burst)
+	floor := ccAckExemptFloor(burst, reserve)
+	cap := time.Duration(floor / ccBudgetRate(rate) *
+		float64(time.Second))
+	if cap < 10*time.Millisecond {
+		cap = 10 * time.Millisecond
+	}
+	if cap > 2*time.Second {
+		cap = 2 * time.Second
+	}
+	return cap
+}
+
+func (u *udpSession) sendAck() { u.sendAckMode(false) }
+
+// sendAckForce sends an ACK without the competing-lane
+// deferral, for the handshake proof that must reach the
+// peer before the sender loop starts.
+func (u *udpSession) sendAckForce() { u.sendAckMode(true) }
+
+func (u *udpSession) sendAckMode(force bool) {
 	u.ctrlWriteMu.Lock()
 	u.mu.Lock()
 	if u.dead {
 		u.mu.Unlock()
 		u.ctrlWriteMu.Unlock()
 		return
+	}
+	if !force {
+		// An ACK charge that would spend the exempt
+		// bucket below the droppable floor, or the
+		// pacing bucket below one data datagram,
+		// while a competing lane waits for those
+		// buckets is deferred and coalesced instead:
+		// ACKs are cumulative, so delaying one loses
+		// nothing, while charging it pins the bucket
+		// below the waiting lane's gate for as long
+		// as the ACK stream runs faster than the
+		// refill. The deferral is capped, so the
+		// ACK still sends if the competing lane
+		// cannot progress.
+		now := time.Now()
+		exemptCompeting, dataCompeting :=
+			u.ackCompetingLocked(now)
+		if exemptCompeting || dataCompeting {
+			rate := u.paceRateLocked()
+			burst := ccExemptBurst(rate, u.cwnd)
+			reserve := ccEssentialReserve(burst)
+			floor := ccAckExemptFloor(burst, reserve)
+			if u.exemptTokens-ackDatagramBytes < floor ||
+				(dataCompeting &&
+					u.tokens-ackDatagramBytes < udpMaxTotal) {
+				if u.ackFirstDue.IsZero() {
+					u.ackFirstDue = now
+				}
+				if now.Sub(u.ackFirstDue) <
+					u.ackDeferCapLocked(exemptCompeting) {
+					u.ackPending = true
+					u.ackDue = now.Add(5 * time.Millisecond)
+					u.notifyLocked()
+					u.mu.Unlock()
+					u.ctrlWriteMu.Unlock()
+					return
+				}
+			}
+		}
 	}
 	if u.ctrlSeq+1 >= ctrlSeqCeiling {
 		u.mu.Unlock()
@@ -5303,6 +5543,7 @@ func (u *udpSession) sendAck() {
 	seq := u.ctrlSeq
 	data := u.ackDataLocked()
 	u.ackPending = false
+	u.ackFirstDue = time.Time{}
 	u.dataSinceAck = 0
 	u.mu.Unlock()
 	dg := u.seal(udpAck, seq, data, false)
@@ -5313,41 +5554,30 @@ func (u *udpSession) sendAck() {
 		u.lastSend = time.Now()
 		// ACKs share the bottleneck with data and exempt
 		// traffic, so charge the datagram to both token
-		// buckets like an exempt packet. The ACK itself is
-		// never gated on the buckets (credit return must
-		// progress). Both charges are capped at a reserve,
-		// with any excess forgiven: an ACK stream faster
-		// than the refill (bulk download against a small
-		// outbound estimate) would otherwise pin the exempt
-		// bucket below the essential reserve and starve
-		// essential control and retransmits, and pin the
-		// pacing bucket at its debt floor and starve new
-		// data, whose refill the ACKs keep consuming. The
-		// pacing reserve leaves at least one maximum
-		// datagram, so an upload packet stays affordable
-		// between ACKs, and the exempt floor leaves the
-		// reserves plus one maximum datagram, so a
-		// droppable WIN packet stays affordable too.
-		// Forgiving the excess lets refill restore those
-		// lanes between ACKs.
-		rate := u.paceRateLocked()
-		burst := ccExemptBurst(rate, u.cwnd)
-		reserve := ccEssentialReserve(burst)
-		exemptFloor := ccAckExemptFloor(burst, reserve)
-		pacingReserve := reserve
-		if pacingReserve < udpMaxTotal {
-			pacingReserve = udpMaxTotal
-		}
-		if u.tokens > pacingReserve {
+		// buckets like an exempt packet, down to empty
+		// in each and never into debt. Capping the
+		// charge at a reserve or floor above the whole
+		// bucket at slow rates made the charge zero
+		// exactly where the accounting matters: the
+		// droppable floor exceeds the exempt burst at
+		// the pacing floor, so no ACK was ever charged
+		// there. Charging to empty counts every ACK
+		// the buckets can pay for; the competing-lane
+		// deferral above, not a forgiven charge, is
+		// what keeps a waiting WIN, retransmit,
+		// essential packet, or data packet affordable
+		// between ACKs, and refill restores the lanes
+		// the charge spent from.
+		if u.tokens > 0 {
 			u.tokens -= float64(len(dg))
-			if u.tokens < pacingReserve {
-				u.tokens = pacingReserve
+			if u.tokens < 0 {
+				u.tokens = 0
 			}
 		}
-		if u.exemptTokens > exemptFloor {
+		if u.exemptTokens > 0 {
 			u.exemptTokens -= float64(len(dg))
-			if u.exemptTokens < exemptFloor {
-				u.exemptTokens = exemptFloor
+			if u.exemptTokens < 0 {
+				u.exemptTokens = 0
 			}
 		}
 	} else if !u.dead {
@@ -5361,6 +5591,9 @@ func (u *udpSession) sendAck() {
 }
 
 func (u *udpSession) scheduleAckLocked(immediate bool) {
+	if !u.ackPending || u.ackFirstDue.IsZero() {
+		u.ackFirstDue = time.Now()
+	}
 	u.ackPending = true
 	if immediate {
 		u.ackDue = time.Now()
@@ -5748,10 +5981,13 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 }
 
 // exemptAllowedLocked reports whether one pacing-exempt
-// packet may spend from the aggregate bucket. Retransmits
-// stop at the essential reserve; essential control may spend
-// the reserve and overdraw by it, with refill repaying the
-// debt before other lanes proceed.
+// packet may spend from the aggregate bucket.
+// Non-essential packets stop at the essential reserve.
+// The essential form reports whether any of the reserve
+// or its bounded overdraw remains; the sender loop gates
+// a first essential transmission on its wire size and on
+// the waiting lanes instead, so the debt after the packet
+// stays within the reserve.
 func (u *udpSession) exemptAllowedLocked(essentialFirst bool, reserve float64) bool {
 	if essentialFirst {
 		return u.exemptTokens > -reserve
@@ -6030,23 +6266,99 @@ func (u *udpSession) sendLoop() {
 				break
 			}
 		}
-		// A share-affordable droppable packet waiting in this
-		// pass reserves room in the aggregate bucket: fast
-		// retransmits are picked ahead of urgent control
-		// and would otherwise skim every refill increment
+		// Waiting lanes in this pass reserve room in the
+		// aggregate bucket against the lanes picked ahead
+		// of them. A share-affordable droppable packet
+		// reserves the droppable floor against every
+		// retransmit, fast and RTO alike: retransmits
+		// would otherwise skim every refill increment
 		// down to the essential reserve, so the bucket
 		// never reaches the level a droppable WIN packet
 		// needs and credit return starves behind loss
-		// recovery. RTO retransmits are picked after
-		// urgent control and keep the retransmit reserve
-		// the droppable gate leaves them.
-		droppableWaiting := false
+		// recovery, whichever retransmit timer fired.
+		// Droppable, retransmit, and data packets reserve
+		// against essential control the same way, so a
+		// continuous essential stream cannot overdraw
+		// the bucket and keep every other lane below
+		// its gate. A droppable packet held by the
+		// essential barrier reserves only the
+		// essential reserve against essential control:
+		// it cannot send until the essential queue
+		// ahead of it drains, so reserving the
+		// droppable floor for it would deadlock that
+		// queue, but letting essential control
+		// overdraw ahead of it would leave the bucket
+		// in debt when the barrier clears. Data held
+		// by the barrier does not reserve, for the
+		// same deadlock reason. Alternation state
+		// clears when a lane it protects is no longer
+		// waiting, so a served
+		// turn cannot be spent by a later, unrelated
+		// queue.
+		droppableWaiting, retxWaiting := false, false
+		droppableQueued, droppableBarrierWaiting := false, false
+		essentialWaiting, dataWaiting := false, false
 		for _, p := range toSend {
-			if p.urgent && !p.essential &&
-				u.droppableTokens >= p.droppableWireEstimate() {
-				droppableWaiting = true
-				break
+			barrierHeld := barrierSeq != 0 &&
+				p.seq > barrierSeq && p.sentAt.IsZero()
+			switch {
+			case p.urgent && !p.essential:
+				// Essential control reserves against a
+				// queued droppable packet even before
+				// its share bucket affords it, so the
+				// aggregate bucket is not in debt when
+				// the share refill arrives. Retransmits
+				// reserve the floor only once the
+				// droppable packet is share-affordable.
+				if barrierHeld {
+					droppableBarrierWaiting = true
+				} else {
+					droppableQueued = true
+					if u.droppableTokens >=
+						p.droppableWireEstimate() {
+						droppableWaiting = true
+					}
+				}
+			case p.urgent && p.essential && p.sentAt.IsZero():
+				essentialWaiting = true
+			case !p.urgent && !p.sentAt.IsZero():
+				retxWaiting = true
+			case !p.urgent && p.sentAt.IsZero() && !barrierHeld:
+				dataWaiting = true
 			}
+		}
+		if !droppableWaiting || !retxWaiting {
+			u.droppableReserveServed = false
+		}
+		if !essentialWaiting {
+			u.essentialFairServed = false
+		}
+		// essentialAllowed is the aggregate gate for a
+		// first essential transmission of about wire
+		// bytes. The charge may overdraw the bucket by
+		// at most the essential reserve, measured after
+		// the packet, so essential debt is bounded by
+		// the reserve itself rather than the reserve
+		// plus a packet. While a droppable, retransmit,
+		// or data packet waits and has not had a served
+		// turn since essential control started waiting,
+		// the packet must instead leave that lane's
+		// gate affordable: the droppable floor for a
+		// share-affordable droppable packet, the
+		// essential reserve for any other waiting
+		// packet.
+		essentialAllowed := func(wire float64) bool {
+			if (droppableQueued || droppableBarrierWaiting ||
+				retxWaiting || dataWaiting) &&
+				!u.essentialFairServed {
+				if droppableWaiting {
+					return u.exemptTokens-wire >=
+						ccAckExemptFloor(exemptBurst,
+							essentialReserve)
+				}
+				return u.exemptTokens-wire > essentialReserve
+			}
+			return u.exemptTokens-wire >= -essentialReserve
 		}
 		for _, p := range toSend {
 			essentialFirst := p.urgent && p.sentAt.IsZero() && p.essential
@@ -6089,30 +6401,42 @@ func (u *udpSession) sendLoop() {
 				// below. Essential-only packets are never
 				// gated by the droppable share.
 				dropWire := p.droppableWireEstimate()
-				if !u.exemptAllowedLocked(true, essentialReserve) ||
+				if !essentialAllowed(p.wireEstimate()) ||
 					u.droppableTokens <= -droppableBurst ||
 					u.exemptTokens-dropWire < -essentialReserve {
 					continue
 				}
-			} else if exempt && !u.exemptAllowedLocked(essentialFirst, essentialReserve) {
+			} else if essentialFirst && !essentialAllowed(p.wireEstimate()) {
+				continue
+			} else if exempt && !essentialFirst &&
+				!u.exemptAllowedLocked(false, essentialReserve) {
 				// Aggregate budget exhausted (down to the
 				// essential reserve, or past its debt bound
 				// for essential packets): the packet stays
 				// queued for the next tick, never shed.
 				continue
 			}
-			if !p.urgent && !p.sentAt.IsZero() &&
-				u.retxNow[p.seq] && droppableWaiting {
-				// Leave the droppable gate affordable: the
+			if !droppableOnly && !essentialFirst &&
+				!p.sentAt.IsZero() && droppableWaiting &&
+				!u.droppableReserveServed {
+				// Every retransmit, fast, RTO, tail
+				// probe, and essential alike, leaves
+				// the droppable gate affordable while
+				// a droppable packet waits: the
 				// essential reserve, the retransmit
 				// reserve above it, and one maximum
-				// datagram for a droppable packet, the
-				// same floor an ACK charge may not push
-				// the bucket below. On a slow link that
-				// floor exceeds the whole bucket, so the
-				// retransmit waits for the waiting
-				// droppable packet to send from a full
-				// bucket and proceeds on the next pass.
+				// datagram for a droppable packet. On
+				// a slow link that floor exceeds the
+				// whole bucket, so the retransmit
+				// waits for the waiting droppable
+				// packet to send from a full bucket;
+				// that send serves the reserve, and
+				// the retransmit proceeds in the same
+				// pass when it is picked after urgent
+				// control, or the next pass when it is
+				// picked ahead of it, instead of
+				// waiting behind an endless droppable
+				// queue.
 				if u.exemptTokens-p.wireEstimate() <
 					ccAckExemptFloor(exemptBurst, essentialReserve) {
 					continue
@@ -6175,6 +6499,30 @@ func (u *udpSession) sendLoop() {
 			item := sendItem{p: p, dg: p.sealed, first: p.sentAt.IsZero(),
 				exempt: exempt, droppable: dropCharge,
 				prevSentAt: p.sentAt}
+			// Alternation turns: a droppable send
+			// serves the reserve a waiting retransmit
+			// was holding for it, and that retransmit
+			// consumes the turn; a droppable,
+			// retransmit, or data send serves the
+			// turn essential control was waiting
+			// behind, and the essential send consumes
+			// it. Each lane therefore progresses in
+			// turn against a continuous stream in
+			// another lane instead of starving or
+			// skimming indefinitely.
+			if droppableOnly && retxWaiting {
+				u.droppableReserveServed = true
+			}
+			if !item.first && !droppableOnly {
+				u.droppableReserveServed = false
+			}
+			if essentialWaiting &&
+				(droppableOnly || !p.urgent) {
+				u.essentialFairServed = true
+			}
+			if essentialFirst {
+				u.essentialFairServed = false
+			}
 			if !p.sentAt.IsZero() {
 				p.retries++
 			} else {
@@ -6929,7 +7277,7 @@ handshake:
 	}
 	// FS proof immediately after the reply, even with no app data:
 	// this lifts the early cap and the 5s kill on the server.
-	u.sendAck()
+	u.sendAckForce()
 	if !earlyAccepted {
 		// No early dial happened; ask for dial + STATUS under FS.
 		u.sendStatusRequest()

@@ -296,7 +296,9 @@ func TestDroppableCannotSkimRetransmitReserve(t *testing.T) {
 		t.Fatalf("retransmit starved by PONG skim: tokens=%v", s.urgentTokens)
 	}
 
-	// Essential control still spends into its reserve.
+	// Essential control below its reserve gate sheds to
+	// retry without driving the bucket negative, and
+	// queues once refill reaches the gate.
 	s.urgentTokens = 0
 	s.urgentLast = time.Now()
 	s.urgentPkts = 0
@@ -305,7 +307,14 @@ func TestDroppableCannotSkimRetransmitReserve(t *testing.T) {
 	s.queueMuxCtrlChunk(chunkOf(
 		[][]byte{muxEncode(3, muxRST, 0, nil)},
 		[]essentialIdentity{{queue: q, gen: q.gen}}))
-	if len(s.unacked) != before+1 || s.urgentTokens >= 0 {
-		t.Fatal("essential control blocked from its reserve")
+	if len(s.unacked) != before || s.urgentTokens < 0 ||
+		len(s.essentialRetry) != 1 {
+		t.Fatal("essential control queued below its reserve gate")
+	}
+	s.urgentLast = time.Now().Add(-5 * time.Second)
+	s.flushEssentialRetry()
+	if len(s.unacked) != before+1 ||
+		s.urgentTokens < ackExemptFloor() {
+		t.Fatal("essential control not queued after refill")
 	}
 }
