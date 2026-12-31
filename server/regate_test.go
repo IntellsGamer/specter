@@ -148,8 +148,8 @@ func TestSmallLaneOversizeDoesNotStarveBulk(t *testing.T) {
 	}
 }
 
-// MED: urgent overflow sheds WIN/PONG instead of closing; essential
-// overflow still closes.
+// MED: urgent overflow sheds WIN/PONG and essential frames
+// instead of closing; ACK-withholding is not a kill switch.
 func TestUrgentOverflowShedsDroppable(t *testing.T) {
 	s, _ := muxCtrlSession(t)
 	s.nextSeq = 1
@@ -170,8 +170,11 @@ func TestUrgentOverflowShedsDroppable(t *testing.T) {
 	s.queueMuxCtrl(ctrlPayload(rst)[24:])
 	select {
 	case <-s.done:
+		t.Fatal("essential urgent overflow closed session instead of shedding")
 	default:
-		t.Fatal("essential urgent overflow did not close session")
+	}
+	if len(s.unacked) != 0 {
+		t.Fatal("shed essential frame still queued")
 	}
 }
 

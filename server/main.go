@@ -2312,10 +2312,21 @@ type muxWriter struct {
 	rr            int
 	deficits      map[uint32]int
 	synackPending map[uint32]bool
-	closed        bool
-	wake          chan struct{}
-	rec           *recordWriter
+	// waited holds queues whose head DATA frame went unserved
+	// through a whole gather, identity-guarded against sid
+	// reuse. A waited queue is bulk for guarantee purposes
+	// regardless of queued bytes: one maximum frame (4088
+	// payload bytes) is under any byte threshold yet cannot
+	// fit the interactive lane of a rate-sized batch.
+	waited map[uint32]*outQueue
+	closed bool
+	wake   chan struct{}
+	rec    *recordWriter
 }
+
+// maxFrameWireLen bounds one maximum DATA frame on the wire
+// (4088 payload + frame/record overhead + bucket padding).
+const maxFrameWireLen = 21 + 8 + (drrQuantum - 8) + 510
 
 // frameWireLen is the worst-case on-wire length of one mux frame record,
 // including header, tag, and maximum padding.
@@ -2436,6 +2447,9 @@ func (w *muxWriter) unregister(sid uint32, q *outQueue) {
 	delete(w.winPending, sid)
 	delete(w.deficits, sid)
 	delete(w.synackPending, sid)
+	if w.waited[sid] == q {
+		delete(w.waited, sid)
+	}
 	kept := w.order[:0]
 	for _, id := range w.order {
 		if id != sid {
@@ -2458,6 +2472,7 @@ func (w *muxWriter) close() {
 	w.order = nil
 	w.deficits = map[uint32]int{}
 	w.synackPending = map[uint32]bool{}
+	w.waited = nil
 	w.mu.Unlock()
 	w.signal()
 }
@@ -2504,6 +2519,52 @@ func (w *muxWriter) gather() []outItem {
 	var frames []outItem
 	total := 0
 	batchCap := w.batchCap()
+	// Classify stream queues before control/WIN shares are
+	// taken: an oversize droppable control frame must not use
+	// its first-frame exemption to push the batch past the cap
+	// ahead of a backlogged bulk queue, or the guaranteed bulk
+	// frame then stacks on top and total overshoot is additive
+	// (oversize control + shares + bulk frame). With bulk
+	// backlogged the pre-DRR total stays within the cap and
+	// overshoot is at most the one guaranteed frame.
+	//
+	// Bulk is not just queued bytes: a single maximum DATA
+	// frame (4088 payload bytes, ~4.6KiB on the wire) sits
+	// under a 4096-byte threshold yet can never fit the
+	// interactive lane of a rate-sized batch, so byte-count
+	// classification left it with no guarantee while small
+	// streams refilled the lane every gather. A queue is bulk
+	// when it holds more than the threshold, when its head
+	// DATA frame exceeds the interactive lane, or when that
+	// head already waited through a whole gather unserved.
+	interactiveCap := batchCap / 2
+	var newSids []uint32
+	bulkSids := map[uint32]bool{}
+	largeBulkSids := map[uint32]bool{}
+	servedSids := map[uint32]bool{}
+	w.mu.Lock()
+	for sid := range w.synackPending {
+		newSids = append(newSids, sid)
+	}
+	for sid, q := range w.queues {
+		head, hasHead := q.peek()
+		q.mu.Lock()
+		queued := q.bytes
+		q.mu.Unlock()
+		headData := hasHead && len(head.frame) >= 8 && head.frame[4] == muxDATA
+		if queued > 4096 ||
+			(headData && frameWireLen(head.frame) > interactiveCap) {
+			bulkSids[sid] = true
+			largeBulkSids[sid] = true
+		} else if headData && w.waited[sid] == q {
+			bulkSids[sid] = true
+		} else if queued > 0 && !w.synackPending[sid] {
+			newSids = append(newSids, sid)
+		}
+	}
+	w.mu.Unlock()
+	bulkBacklogged := len(bulkSids) > 0
+	sort.Slice(newSids, func(i, j int) bool { return newSids[i] < newSids[j] })
 	takeControl := func(share int) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -2525,7 +2586,8 @@ func (w *muxWriter) gather() []outItem {
 			// fits the batch at all respects the share, so
 			// sustained small control cannot take the batch.
 			oversize := len(frames) == 0 && wl > batchCap &&
-				(!cf.droppable || !essentialQueued)
+				(!cf.droppable || !essentialQueued) &&
+				!(cf.droppable && bulkBacklogged)
 			if (total+wl > batchCap && len(frames) > 0) ||
 				(used+wl > share && !oversize) {
 				// A large datagram frame at the head must not
@@ -2592,35 +2654,12 @@ func (w *muxWriter) gather() []outItem {
 	// frame behind it, plus frames from streams with only a small
 	// amount queued (interactive request/response), go before bulk
 	// DRR data, so they are not stuck behind a download already
-	// queued in the writer. Bulk queues hold far more than the
-	// threshold, so this cannot starve them beyond one batch.
-	w.mu.Lock()
-	var newSids []uint32
-	bulkSids := map[uint32]bool{}
-	for sid := range w.synackPending {
-		newSids = append(newSids, sid)
-	}
-	for sid, q := range w.queues {
-		q.mu.Lock()
-		small := q.bytes > 0 && q.bytes <= 4096
-		if q.bytes > 4096 {
-			bulkSids[sid] = true
-		}
-		q.mu.Unlock()
-		if small && !w.synackPending[sid] {
-			newSids = append(newSids, sid)
-		}
-	}
-	w.mu.Unlock()
-	bulkBacklogged := len(bulkSids) > 0
-	bulkServed := false
-	sort.Slice(newSids, func(i, j int) bool { return newSids[i] < newSids[j] })
+	// queued in the writer.
 	// Aggregate bound: many small-queue streams must not fill every
 	// batch ahead of bulk DRR. The lane gets at most half a batch
 	// (SYNACKs are tiny and still fit), and bytes served here are
 	// charged to the stream's DRR deficit so priority is borrowed
 	// from its fair share, not added on top.
-	interactiveCap := batchCap / 2
 	interactiveBytes := 0
 	dataServed := false // a stream DATA frame reached this batch
 	for _, sid := range newSids {
@@ -2660,9 +2699,7 @@ func (w *muxWriter) gather() []outItem {
 			interactiveBytes += wl
 			if !item.synack {
 				dataServed = true
-				if bulkSids[sid] {
-					bulkServed = true
-				}
+				servedSids[sid] = true
 			}
 			w.mu.Lock()
 			w.deficits[sid] -= wl
@@ -2688,7 +2725,42 @@ func (w *muxWriter) gather() []outItem {
 	// interactive data counts as served) and bulk gets zero
 	// indefinitely. The batch may exceed the cap by that one
 	// frame, the same overshoot the first-data guarantee allows.
-	needBulk := func() bool { return bulkBacklogged && !bulkServed }
+	// The guarantee is per bulk queue, not any-bulk: waited
+	// small queues classify as bulk too, and serving one of
+	// them must not discharge the guarantee owed to a large
+	// queue still waiting behind the filled batch.
+	// Overshoot exemption belongs to large queues only: a
+	// waited small queue rotates to the front of DRR within
+	// the cap, while a large frame can never fit the cap
+	// behind any other byte. Among large queues the exemption
+	// is owed to the first one served this gather, or to one
+	// that already waited a whole gather: guaranteeing every
+	// large queue an overshoot frame per gather breaks DRR
+	// fairness between bulk streams themselves.
+	largeServed := false
+	w.mu.Lock()
+	waitedSnapshot := w.waited
+	w.mu.Unlock()
+	needBulkSid := func(sid uint32) bool {
+		if !largeBulkSids[sid] || servedSids[sid] {
+			return false
+		}
+		if !largeServed {
+			return true
+		}
+		w.mu.Lock()
+		q := w.queues[sid]
+		w.mu.Unlock()
+		return q != nil && waitedSnapshot[sid] == q
+	}
+	needBulk := func() bool {
+		for sid := range largeBulkSids {
+			if needBulkSid(sid) {
+				return true
+			}
+		}
+		return false
+	}
 	rounds := 0
 	for total < batchCap || !dataServed || needBulk() {
 		rounds++
@@ -2753,7 +2825,19 @@ func (w *muxWriter) gather() []outItem {
 				// The guaranteed bulk frame gets the same room;
 				// non-bulk frames do not take it first.
 				if total+wl > batchCap && len(frames) > 0 && dataServed &&
-					!(bulkSids[sid] && needBulk()) {
+					!needBulkSid(sid) {
+					break
+				}
+				// Total overshoot is bounded however the
+				// shares and guarantees stack: past the cap
+				// only a guaranteed bulk frame may still go
+				// out, and only while the batch is within
+				// half a batch of the cap, so the ceiling is
+				// cap + half batch + one maximum frame.
+				if total > batchCap && !needBulkSid(sid) {
+					break
+				}
+				if total > batchCap+batchCap/2 {
 					break
 				}
 				item, ok := q.tryPop()
@@ -2765,8 +2849,9 @@ func (w *muxWriter) gather() []outItem {
 				progress = true
 				if !item.synack {
 					dataServed = true
-					if bulkSids[sid] {
-						bulkServed = true
+					servedSids[sid] = true
+					if largeBulkSids[sid] {
+						largeServed = true
 					}
 				}
 				w.mu.Lock()
@@ -2823,6 +2908,22 @@ func (w *muxWriter) gather() []outItem {
 		takeWins(batchCap)
 		takeControl(batchCap)
 	}
+	// Record queues whose head DATA frame waited through this
+	// gather unserved; next gather they classify as bulk and
+	// get the one-frame guarantee whatever their byte count.
+	w.mu.Lock()
+	waited := map[uint32]*outQueue{}
+	for sid, q := range w.queues {
+		if servedSids[sid] {
+			continue
+		}
+		if head, ok := q.peek(); ok && len(head.frame) >= 8 &&
+			head.frame[4] == muxDATA {
+			waited[sid] = q
+		}
+	}
+	w.waited = waited
+	w.mu.Unlock()
 	return frames
 }
 
@@ -3159,6 +3260,7 @@ type muxTrunk struct {
 	// ipQueued is the shared per-address queued counter, guarded
 	// by clientIPMu together with clientIP and ipQueuedReleased.
 	ipQueued         *atomic.Int64
+	ipQueuedPtr      atomic.Pointer[atomic.Int64]
 	ipQueuedReleased bool
 
 	mu          sync.Mutex
@@ -3194,21 +3296,69 @@ func (t *muxTrunk) getClientIP() netip.Addr {
 	return t.clientIP
 }
 
+// transferQueuedIP moves one queue's already-charged bytes
+// from its owner's address counter to cur and repoints the
+// owner. Caller holds the queue's mutex, which also serializes
+// reserve/release for that queue, so no charge can land on the
+// old counter after the transfer.
+func transferQueuedIP(owner *queuedOwner, queuedBytes int, cur *atomic.Int64) {
+	if owner == nil {
+		return
+	}
+	if owner.ip == cur {
+		return
+	}
+	if queuedBytes > 0 {
+		if owner.ip != nil {
+			owner.ip.Add(-int64(queuedBytes))
+		}
+		if cur != nil {
+			cur.Add(int64(queuedBytes))
+		}
+	}
+	owner.ip = cur
+}
+
 func (t *muxTrunk) setClientIP(ip netip.Addr) {
 	t.clientIPMu.Lock()
 	old := t.clientIP
 	t.clientIP = ip
-	if !t.ipQueuedReleased && old != ip {
-		// Queues created before migration keep releasing against
-		// the old counter through their captured owner; new
-		// queues charge the new address. After kill released
-		// the counter, a late migration must not acquire a new
-		// one nobody will release.
-		if t.ipQueued != nil {
-			releaseIPQueued(old)
-		}
-		t.ipQueued = acquireIPQueued(ip)
+	if t.ipQueuedReleased || old == ip {
+		// After kill released the counter, a late migration
+		// must not acquire a new one nobody will release.
+		t.clientIPMu.Unlock()
+		return
 	}
+	if t.ipQueued != nil {
+		releaseIPQueued(old)
+	}
+	t.ipQueued = acquireIPQueued(ip)
+	t.ipQueuedPtr.Store(t.ipQueued)
+	cur := t.ipQueued
+	// The charge follows the streams: queues created before
+	// migration captured the old address counter, so their
+	// existing bytes and every later reserve/release kept
+	// charging the old address, evading the new address's cap
+	// for the life of those streams. Transfer each live
+	// queue's charged bytes under its mutex. Holding trunk.mu
+	// keeps new streams/pending from being created mid-transfer
+	// with the old counter; publication rechecks the pointer
+	// for a queue whose owner was captured before the swap.
+	t.mu.Lock()
+	for _, s := range t.streams {
+		s.inQ.mu.Lock()
+		transferQueuedIP(s.inQ.owner, s.inQ.bytes, cur)
+		s.inQ.mu.Unlock()
+		s.outQ.mu.Lock()
+		transferQueuedIP(s.outQ.owner, s.outQ.bytes, cur)
+		s.outQ.mu.Unlock()
+	}
+	for _, p := range t.pending {
+		p.inQ.mu.Lock()
+		transferQueuedIP(p.inQ.owner, p.inQ.bytes, cur)
+		p.inQ.mu.Unlock()
+	}
+	t.mu.Unlock()
 	t.clientIPMu.Unlock()
 }
 
@@ -3221,6 +3371,7 @@ func (t *muxTrunk) releaseIPQueuedRef() {
 		if t.ipQueued != nil {
 			releaseIPQueued(t.clientIP)
 			t.ipQueued = nil
+			t.ipQueuedPtr.Store(nil)
 		}
 	}
 	t.clientIPMu.Unlock()
@@ -3228,10 +3379,7 @@ func (t *muxTrunk) releaseIPQueuedRef() {
 
 // owner is the queued-accounting identity for new stream queues.
 func (t *muxTrunk) owner() *queuedOwner {
-	t.clientIPMu.RLock()
-	ip := t.ipQueued
-	t.clientIPMu.RUnlock()
-	return &queuedOwner{trunk: &t.queued, ip: ip}
+	return &queuedOwner{trunk: &t.queued, ip: t.ipQueuedPtr.Load()}
 }
 
 func (t *muxTrunk) kill() { t.killInternal(false) }
@@ -3627,6 +3775,34 @@ func (s *muxStream) watchdog() {
 	}
 }
 
+// admitInitialWindow reserves a new stream's initial window
+// against the trunk's outstanding-window budget. Promising
+// every stream the full initial window unconditionally means
+// nine concurrent uploads already exceed the per-trunk queued
+// cap, and the excess streams RST on enqueue despite the
+// window they were promised in SYNACK. Admission instead
+// shrinks the initial window to the remaining budget and
+// refuses honestly (SYNFAIL) when not even a minimum window
+// fits. The reservation is charged to grantedWin and released
+// by killStream like any autotuned window.
+func (t *muxTrunk) admitInitialWindow() (int64, bool) {
+	const minInitialWin = 64 << 10
+	for {
+		cur := t.grantedWin.Load()
+		avail := int64(autotuneWinBudget) - cur
+		if avail < minInitialWin {
+			return 0, false
+		}
+		win := int64(muxInitWindow)
+		if win > avail {
+			win = avail
+		}
+		if t.grantedWin.CompareAndSwap(cur, cur+win) {
+			return win, true
+		}
+	}
+}
+
 func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 	target, err := dialTarget("mux", t.getClientIP(), host, port)
 	if err != nil {
@@ -3644,19 +3820,33 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		t.writer.enqueueControl(muxEncode(p.id, muxSYNFAIL, 0, []byte{statusGeneral}), false)
 		return
 	}
+	initWin, admitted := t.admitInitialWindow()
+	if !admitted {
+		target.Close()
+		globalTargets.Add(-1)
+		t.dropPending(p, false)
+		t.writer.enqueueControl(muxEncode(p.id, muxSYNFAIL, 0, []byte{statusGeneral}), false)
+		statInc("mux_initial_window_admission_drop")
+		return
+	}
 	s := &muxStream{
 		id: p.id, trunk: t, target: target, inQ: p.inQ,
 		outQ: newOutQueue(), cred: newCredit(muxInitWindow),
-		dead: make(chan struct{}), targetWin: muxInitWindow,
+		dead: make(chan struct{}), targetWin: initWin,
 		lastAutotune: time.Now(),
 	}
+	// Inbound queue cap matches the admitted window; bytes a
+	// pending stream already queued stay charged either way.
+	s.inQ.mu.Lock()
+	s.inQ.cap = int(initWin)
+	s.inQ.mu.Unlock()
 	s.outQ.owner = t.owner()
 	s.touch()
 	// SYNACK heads the stream outbound queue, so DATA/FIN for this sid
 	// can never overtake it; WIN frames are held by the writer until
 	// the SYNACK has been gathered.
 	var win [4]byte
-	binary.BigEndian.PutUint32(win[:], muxInitWindow)
+	binary.BigEndian.PutUint32(win[:], uint32(initWin))
 	s.outQ.enqueue(outItem{frame: muxEncode(s.id, muxSYNACK, 0, win[:]), synack: true}, s.dead, t.dead)
 	// Publication is atomic with trunk death and pending drop: all
 	// three take trunk.mu, and the pending state moves exactly once.
@@ -3665,6 +3855,7 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		t.mu.Unlock()
 		target.Close()
 		globalTargets.Add(-1)
+		t.grantedWin.Add(-initWin)
 		s.outQ.drain()
 		t.dropPending(p, false)
 		return
@@ -3676,8 +3867,15 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		s.cred.val = muxMaxCredit
 	}
 	delete(t.pending, p.id)
+	// grantedWin was already charged by admitInitialWindow.
 	s.winCounted = true
-	t.grantedWin.Add(s.targetWin)
+	// A migration between owner capture and publication must
+	// not leave this queue charging the old address.
+	if cur := t.ipQueuedPtr.Load(); s.outQ.owner == nil || s.outQ.owner.ip != cur {
+		s.outQ.mu.Lock()
+		transferQueuedIP(s.outQ.owner, s.outQ.bytes, cur)
+		s.outQ.mu.Unlock()
+	}
 	t.streams[p.id] = s
 	close(p.dead)
 	// Add under trunk.mu, before any drain snapshot can observe
@@ -4371,6 +4569,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 			drained:      make(chan struct{}),
 		}
 		trunk.ipQueued = acquireIPQueued(clientIP)
+		trunk.ipQueuedPtr.Store(trunk.ipQueued)
 		trunk.writer = &muxWriter{
 			trunk: trunk, winPending: map[uint32]uint32{},
 			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
@@ -4607,7 +4806,7 @@ type udpSession struct {
 	// credit forever: grantPending was already consumed, and
 	// a sender stopped at a zero window sends nothing that
 	// would earn a later grant.
-	shedWin      map[uint32]uint32
+	shedWin      map[uint32]shedWinEntry
 	recvFINSeq   uint64
 	recvFIN      bool
 	finArrivedAt time.Time
@@ -5920,6 +6119,18 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 	if s.cwnd > 64<<10 {
 		s.cwnd = 64 << 10
 	}
+	// ssthresh and srtt are equally stale: a multi-megabyte
+	// ssthresh lets slow start double cwnd per RTT back to the
+	// old window before any queueing signal, and a tiny stale
+	// srtt makes AIMD pacing cwnd/srtt a ceiling-rate burst.
+	// Clamp both; fresh samples re-raise them.
+	if s.ssthresh > 128<<10 {
+		s.ssthresh = 128 << 10
+	}
+	if s.srtt < 100*time.Millisecond {
+		s.srtt = 100 * time.Millisecond
+	}
+	s.rttvar = 0
 	if cfg.udpCCDelay && s.estRate > 0 {
 		s.minRTTAt = now.Add(-ccMinRTTWindow - time.Second)
 		s.estPeakAt = now.Add(-ccEstRateWindow - time.Second)
@@ -6058,13 +6269,22 @@ func muxCtrlDroppable(payload []byte) bool {
 	return true
 }
 
+// shedWinEntry is WIN credit held for re-grant, bound to the
+// stream incarnation that earned it: sids are reused, and
+// credit re-granted to a later incarnation is window the new
+// stream was never promised.
+type shedWinEntry struct {
+	credit uint32
+	queue  *outQueue
+}
+
 // noteShedWin records WIN credit from a shed frame for re-grant.
 // The credit was already consumed from grantPending when the WIN
 // was gathered, so dropping it here loses it permanently and a
 // sender stopped at a zero window stalls with nothing to earn a
 // later grant. Actor goroutine only.
 func (s *udpSession) noteShedWin(frame []byte) {
-	if len(frame) < 12 || frame[4] != muxWIN {
+	if len(frame) < 12 || frame[4] != muxWIN || s.mux == nil {
 		return
 	}
 	sid := binary.BigEndian.Uint32(frame[0:4])
@@ -6072,14 +6292,25 @@ func (s *udpSession) noteShedWin(frame []byte) {
 	if credit == 0 {
 		return
 	}
+	s.mux.writer.mu.Lock()
+	q := s.mux.writer.queues[sid]
+	s.mux.writer.mu.Unlock()
+	if q == nil {
+		return // stream already gone; credit dies with it
+	}
 	if s.shedWin == nil {
-		s.shedWin = map[uint32]uint32{}
+		s.shedWin = map[uint32]shedWinEntry{}
 	}
-	if uint64(s.shedWin[sid])+uint64(credit) > 0xffffffff {
-		s.shedWin[sid] = 0xffffffff
+	e := s.shedWin[sid]
+	if e.queue != q {
+		e = shedWinEntry{queue: q}
+	}
+	if uint64(e.credit)+uint64(credit) > 0xffffffff {
+		e.credit = 0xffffffff
 	} else {
-		s.shedWin[sid] += credit
+		e.credit += credit
 	}
+	s.shedWin[sid] = e
 }
 
 func (s *udpSession) noteShedWinPayload(payload []byte) {
@@ -6102,8 +6333,16 @@ func (s *udpSession) flushShedWin() {
 	if s.urgentPkts >= urgentMaxPkts/2 || s.urgentByt >= urgentMaxByt/2 {
 		return
 	}
-	for sid, credit := range s.shedWin {
-		s.mux.writer.enqueueWin(sid, credit)
+	for sid, e := range s.shedWin {
+		// Re-grant only to the incarnation that earned the
+		// credit; a reused sid's new stream starts from its
+		// own promised window.
+		s.mux.writer.mu.Lock()
+		same := s.mux.writer.queues[sid] == e.queue
+		s.mux.writer.mu.Unlock()
+		if same {
+			s.mux.writer.enqueueWin(sid, e.credit)
+		}
 	}
 	s.shedWin = nil
 }
@@ -6133,6 +6372,54 @@ func (s *udpSession) urgentRefill(now time.Time) {
 		s.urgentTokens = urgentMaxByt
 	}
 	s.urgentLast = now
+}
+
+// essentialCtrlDuplicate reports whether every essential frame
+// in payload (RST/SYNFAIL/SYNACK for a sid) is already carried
+// by an unacked urgent packet, so queueing it again adds a
+// pacing-exempt packet for state the peer is already being
+// told. WIN/PONG frames in the payload do not block coalescing;
+// their credit is held by the caller.
+func (s *udpSession) essentialCtrlDuplicate(payload []byte) bool {
+	frames, rest, ok := splitMuxFrames(payload)
+	if !ok || len(rest) > 0 {
+		return false
+	}
+	essential := 0
+	for _, f := range frames {
+		if len(f) < 8 {
+			return false
+		}
+		switch f[4] {
+		case muxWIN, muxPONG:
+			continue
+		case muxRST, muxSYNFAIL, muxSYNACK:
+		default:
+			return false
+		}
+		essential++
+		found := false
+		for _, pkt := range s.unacked {
+			if !pkt.urgent {
+				continue
+			}
+			inner, r, ok := splitMuxFrames(pkt.data)
+			if !ok || len(r) > 0 {
+				continue
+			}
+			for _, g := range inner {
+				if len(g) >= 8 && g[4] == f[4] &&
+					binary.BigEndian.Uint32(g[0:4]) ==
+						binary.BigEndian.Uint32(f[0:4]) {
+					found = true
+				}
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return essential > 0
 }
 
 // queueMuxCtrl sends one writer batch of length-prefixed mux
@@ -6181,16 +6468,40 @@ func (s *udpSession) queueMuxCtrl(chunk []byte) {
 			payload = nil
 			return true
 		}
-		if s.urgentPkts >= urgentMaxPkts || s.urgentByt+len(payload) > urgentMaxByt {
-			if droppable {
-				statInc("udp_mux_ctrl_urgent_shed")
+		if !droppable {
+			// Essential control is rate-bounded too: charging
+			// it to the bucket with a forgiven debt floor and
+			// no admission check let ACKs freeing the unacked
+			// cap refill a pacing-exempt flood indefinitely.
+			// Duplicates of an unacked RST/SYNFAIL/SYNACK for
+			// the same sid coalesce into the packet already
+			// in flight, and past the debt bound essential
+			// frames shed instead of queueing: a peer
+			// withholding ACKs must not be able to kill the
+			// session through urgent overflow alone, and a
+			// shed RST/SYNFAIL leaves the stream dead locally
+			// either way.
+			if s.essentialCtrlDuplicate(payload) {
+				statInc("udp_mux_ctrl_essential_coalesced")
 				s.noteShedWinPayload(payload)
 				payload = nil
 				return true
 			}
-			statInc("udp_mux_ctrl_urgent_overflow")
-			s.close()
-			return false
+			if s.urgentTokens < -urgentMaxByt/2 {
+				statInc("udp_mux_ctrl_essential_shed")
+				s.noteShedWinPayload(payload)
+				payload = nil
+				return true
+			}
+		}
+		if s.urgentPkts >= urgentMaxPkts || s.urgentByt+len(payload) > urgentMaxByt {
+			// Overflow sheds, droppable or essential: closing
+			// here made ACK-withholding a session kill switch
+			// reachable by ordinary stream churn.
+			statInc("udp_mux_ctrl_urgent_shed")
+			s.noteShedWinPayload(payload)
+			payload = nil
+			return true
 		}
 		s.urgentTokens -= float64(len(payload))
 		if s.urgentTokens < -urgentMaxByt {
@@ -6885,25 +7196,38 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 // retransmitBudget bounds one tick's retransmit burst. With a rate
 // estimate the budget is ~20ms of rate (two ticks' worth at the
 // 10ms tick), so recovery cannot dump multiples of line rate into
-// the bottleneck queue; without one it falls back to cwnd/2. The
-// floor scales with the estimate too: a fixed 16KiB floor per
-// 10ms tick is over 30x line rate on a 50KB/s link. The tick
-// loop always lets the first due packet out, so a small budget
-// still makes progress.
-func retransmitBudget(cwnd, estRate float64) int {
+// the bottleneck queue. The floor scales with the rate too: a
+// fixed 16KiB floor per 10ms tick is over 30x line rate on a
+// 50KB/s link. Without an estimate the implied rate is
+// cwnd/srtt, scaled the same way; with neither, the budget is a
+// few datagrams, not a fixed 16KiB burst into an unmeasured
+// path. The tick loop always lets the first due packet out, so
+// a small budget still makes progress.
+func retransmitBudget(cwnd, estRate float64, srtt time.Duration) int {
+	rate := estRate
+	if rate <= 0 && srtt > 0 && cwnd > 0 {
+		rate = cwnd / srtt.Seconds()
+	}
+	if rate <= 0 {
+		b := int(cwnd) / 2
+		if b > 4*udpMaxDatagram {
+			b = 4 * udpMaxDatagram
+		}
+		if b < udpMaxDatagram {
+			b = udpMaxDatagram
+		}
+		return b
+	}
 	b := int(cwnd) / 2
-	floor := 16 << 10
-	if estRate > 0 {
-		if rb := int(estRate * 0.02); rb < b {
-			b = rb
-		}
-		floor = int(estRate * 0.05)
-		if floor < udpMaxDatagram {
-			floor = udpMaxDatagram
-		}
-		if floor > 16<<10 {
-			floor = 16 << 10
-		}
+	if rb := int(rate * 0.02); rb < b {
+		b = rb
+	}
+	floor := int(rate * 0.05)
+	if floor < udpMaxDatagram {
+		floor = udpMaxDatagram
+	}
+	if floor > 16<<10 {
+		floor = 16 << 10
 	}
 	if b < floor {
 		b = floor
@@ -6966,7 +7290,7 @@ func (s *udpSession) tick() {
 		// once dumps up to the whole unacked window (urgent pacer
 		// debt included) into the bottleneck queue in one instant.
 		// The rest stay due for the next 10ms tick.
-		burstBudget := retransmitBudget(s.cwnd, s.estRate)
+		burstBudget := retransmitBudget(s.cwnd, s.estRate, s.srtt)
 		burstBytes := 0
 		for _, seq := range seqs {
 			pkt := s.unacked[seq]
@@ -7410,6 +7734,7 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 			},
 		}
 		trunk.ipQueued = acquireIPQueued(clientIP)
+		trunk.ipQueuedPtr.Store(trunk.ipQueued)
 		trunk.writer = &muxWriter{
 			trunk: trunk, winPending: map[uint32]uint32{},
 			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),

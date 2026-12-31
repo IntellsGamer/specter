@@ -113,7 +113,7 @@ func TestShedWinCreditRequeued(t *testing.T) {
 	s.urgentPkts = urgentMaxPkts
 	win := muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0}) // 65536 credit
 	s.queueMuxCtrl(ctrlPayload(win)[24:])
-	if s.shedWin[3] != 65536 {
+	if s.shedWin[3].credit != 65536 {
 		t.Fatalf("shed WIN credit not held: %v", s.shedWin)
 	}
 	// Still at the bound: no re-grant yet.
@@ -134,10 +134,13 @@ func TestShedWinCreditRequeued(t *testing.T) {
 // MED: droppable urgent traffic is rate-bounded per pass, not
 // only by unacked volume; essential control still queues.
 func TestUrgentRateBucketShedsDroppable(t *testing.T) {
-	s, _ := muxCtrlSession(t)
+	s, trunk := muxCtrlSession(t)
 	s.nextSeq = 1
 	s.validated = true
 	s.fsProven = true
+	q := newOutQueue()
+	trunk.writer.register(3, q)
+	defer q.drain()
 	s.urgentTokens = 0
 	s.urgentLast = time.Now()
 	win := muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0})
@@ -145,7 +148,7 @@ func TestUrgentRateBucketShedsDroppable(t *testing.T) {
 	if len(s.unacked) != 0 {
 		t.Fatal("WIN queued past the urgent rate bound")
 	}
-	if s.shedWin[3] != 65536 {
+	if s.shedWin[3].credit != 65536 {
 		t.Fatal("rate-shed WIN credit not held for re-grant")
 	}
 	rst := muxEncode(3, muxRST, 0, nil)

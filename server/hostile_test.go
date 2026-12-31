@@ -244,17 +244,24 @@ func TestSsthreshTrapRegrow(t *testing.T) {
 
 // M4: retransmit burst budget bounds, rate-scaled when estimated.
 func TestRetransmitBudget(t *testing.T) {
-	if retransmitBudget(0, 0) != 16<<10 || retransmitBudget(1<<20, 0) != 256<<10 ||
-		retransmitBudget(128<<10, 0) != 64<<10 {
+	// No estimate and no srtt: a few datagrams, not a fixed
+	// 16KiB burst into an unmeasured path.
+	if retransmitBudget(0, 0, 0) != udpMaxDatagram ||
+		retransmitBudget(1<<20, 0, 0) != 4*udpMaxDatagram {
 		t.Fatal("retransmit budget bounds wrong")
+	}
+	// No estimate but an srtt: implied rate cwnd/srtt scales
+	// the budget (64KiB cwnd over 1s is a slow path).
+	if got := retransmitBudget(64<<10, 0, time.Second); got != 3276 {
+		t.Fatalf("srtt-scaled retransmit budget=%d", got)
 	}
 	// 50KB/s estimate: floor scales with rate (50ms of it),
 	// not a fixed 16KiB per tick at 30x line rate.
-	if got := retransmitBudget(1<<20, 50_000); got != 2500 {
+	if got := retransmitBudget(1<<20, 50_000, 0); got != 2500 {
 		t.Fatalf("slow-link retransmit budget=%d", got)
 	}
 	// 10MB/s estimate: ~20ms of rate.
-	if got := retransmitBudget(1<<20, 10_000_000); got != 200_000 {
+	if got := retransmitBudget(1<<20, 10_000_000, 0); got != 200_000 {
 		t.Fatalf("fast-link retransmit budget=%d", got)
 	}
 }
