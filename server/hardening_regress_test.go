@@ -749,7 +749,7 @@ func TestUDPHelloSeqFieldSelectsForm(t *testing.T) {
 	hello = makeTestHelloSeed(psk, transportUDP,
 		modeUDPMux, commonPadMin, 0x31)
 	sid = sidFor(0xb0)
-	expiry, cookie := makeCookie(
+	expiry, cookie := makeCookie(psk,
 		netip.MustParseAddr("127.0.0.1"), addr.Port,
 		hello[7:23], hello[23:55], sid, modeUDPMux, target)
 	tail := make([]byte, 0, 36)

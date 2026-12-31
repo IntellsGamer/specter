@@ -358,7 +358,7 @@ func TestUDPHelloRetryThenReply(t *testing.T) {
 	expiry := binary.BigEndian.Uint32(retry[25:29])
 	cookie := retry[29:61]
 	nonce, ephC := hello[7:23], hello[23:55]
-	if !validCookie(netip.MustParseAddr("127.0.0.1"), clientAddr.Port, nonce, ephC, sid, modeUDPMux, target, expiry, cookie) {
+	if !validCookie(psk, netip.MustParseAddr("127.0.0.1"), clientAddr.Port, nonce, ephC, sid, modeUDPMux, target, expiry, cookie) {
 		t.Fatal("retry cookie does not validate")
 	}
 	if r := onesRatio(retry[61:]); r < 0.37 || r > 0.63 {

@@ -220,7 +220,11 @@ a captured one.
 as 0x00. The server mints `ticket'` only when the hello nonce is
 fresh (Section 5.3): a reply to a replayed or otherwise non-fresh
 hello carries the all-zero ticket instead, so a replay cannot
-harvest a fresh ticket for a later early dial, and the zero
+harvest a fresh ticket for a later early dial. Once a reply
+carrying a minted ticket has been written, the nonce record
+stands even if forward-secret proof then fails: rollback is
+only for a reply that never reached the wire, so one captured
+hello can mint at most one ticket. The zero
 ticket is never valid when presented back (Section 3.4). The
 client caches a non-zero `ticket'` for use in later hellos to the
 same server, and never caches, persists, or presents the zero
@@ -412,8 +416,8 @@ cookie is
 
 ```
 cookie = HMAC-SHA256(cookieKey,
-  "cookie" || clientIP || clientPort(u16) || nonce || ephC || sid ||
-  mode || SHA256(target)[0:16] || expiry)
+  "cookie" || pskFingerprint || clientIP || clientPort(u16) ||
+  nonce || ephC || sid || mode || SHA256(target)[0:16] || expiry)
 ```
 
 under a server-held cookie key generated per server boot, like
@@ -445,7 +449,11 @@ requires a fresh nonce (Section 5.3): the nonce must either be
 unseen, or have been recorded only as a RETRY issuance to the same
 IP that now presents the cookie. A cookie presented from any
 other IP or port does not verify and, without a valid ticket,
-establishes nothing. A cookie never
+establishes nothing. The cookie is single-use: a cookie-form
+hello whose nonce record is already consumed, without a valid
+ticket, is dropped with no session state; a duplicate hello
+for a live session is answered by the reply-resend path
+instead. A cookie never
 authorizes delivery of the client's early DATA or pre-FS-proof
 udp-mux SYN dialing. The cookie is
 bound to the client port as well as the IP: if a NAT rebinds the

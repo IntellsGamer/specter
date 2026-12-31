@@ -183,18 +183,18 @@ func TestTicketAndCookie(t *testing.T) {
 	ephC := make([]byte, 32)
 	sid := make([]byte, 16)
 	target := []byte{1, 1, 2, 3, 4, 0, 80}
-	expiry, cookie := makeCookie(ip, 12345, nonce, ephC, sid, modeUDPStream, target)
-	if !validCookie(ip, 12345, nonce, ephC, sid, modeUDPStream, target, expiry, cookie) {
+	expiry, cookie := makeCookie(psk, ip, 12345, nonce, ephC, sid, modeUDPStream, target)
+	if !validCookie(psk, ip, 12345, nonce, ephC, sid, modeUDPStream, target, expiry, cookie) {
 		t.Fatal("fresh cookie invalid")
 	}
-	if validCookie(ip, 12346, nonce, ephC, sid, modeUDPStream, target, expiry, cookie) {
+	if validCookie(psk, ip, 12346, nonce, ephC, sid, modeUDPStream, target, expiry, cookie) {
 		t.Fatal("cookie must be bound to port")
 	}
-	if validCookie(ip, 12345, nonce, ephC, sid, modeUDPDgram, target, expiry, cookie) {
+	if validCookie(psk, ip, 12345, nonce, ephC, sid, modeUDPDgram, target, expiry, cookie) {
 		t.Fatal("cookie must be bound to mode")
 	}
 	other := []byte{1, 5, 6, 7, 8, 0, 80}
-	if validCookie(ip, 12345, nonce, ephC, sid, modeUDPStream, other, expiry, cookie) {
+	if validCookie(psk, ip, 12345, nonce, ephC, sid, modeUDPStream, other, expiry, cookie) {
 		t.Fatal("cookie must be bound to target")
 	}
 }
@@ -212,14 +212,21 @@ func TestNonceCache(t *testing.T) {
 	if !nc.checkAndRecord(n, []byte("client-b")) {
 		t.Fatal("same nonce under another identity is not a replay")
 	}
-	// Rollback: a session rejected after recording frees the nonce, so
-	// the legitimate hello that follows is fresh again.
+	// Rollback after a later presentation observed the
+	// nonce consumed does not free it.
 	nc.unrecord(n, []byte("client-a"))
-	if !nc.checkAndRecord(n, []byte("client-a")) {
-		t.Fatal("nonce should record again after rollback")
-	}
 	if nc.checkAndRecord(n, []byte("client-a")) {
-		t.Fatal("re-recorded nonce must reject replays again")
+		t.Fatal("touched nonce must stay consumed after rollback")
+	}
+	// An untouched record rolls back and records again.
+	m := make([]byte, 16)
+	m[0] = 2
+	if !nc.checkAndRecord(m, []byte("client-a")) {
+		t.Fatal("untouched nonce should record")
+	}
+	nc.unrecord(m, []byte("client-a"))
+	if !nc.checkAndRecord(m, []byte("client-a")) {
+		t.Fatal("nonce should record again after rollback")
 	}
 	// Rolling back one identity never frees another's record, and
 	// rolling back an unknown nonce is a no-op.

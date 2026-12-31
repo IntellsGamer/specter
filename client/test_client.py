@@ -3738,6 +3738,88 @@ class ConfigRegressionTest(unittest.TestCase):
             cfg = client.load_config([path])
         self.assertEqual(cfg.transport, "tcp")
 
+    def test_dummy_written_only_after_env_validation(self):
+        # A first run with an unrelated invalid
+        # environment value fails on that value and
+        # plants no dummy config.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            created = []
+            def create(target, content):
+                created.append(target)
+                return True, None
+            for extra in (
+                    {"SPECTER_TRANSPORT": "sctp"},
+                    {"SPECTER_PORT": "abc"},
+                    {"SPECTER_LOG": "loud"},
+                    {"SPECTER_SOCKS_LISTEN": "bad"},
+                    {"SPECTER_SOCKS_USER": "alice"},
+                    {"SPECTER_UDP_CC": "cubic"}):
+                with self.subTest(extra=extra):
+                    with self._env(**extra):
+                        with mock.patch.object(
+                                client, "_default_config_path",
+                                return_value=path), \
+                                mock.patch.object(
+                                    client,
+                                    "_create_dummy_config",
+                                    side_effect=create):
+                            with self.assertRaises(SystemExit):
+                                client.load_config([])
+                    self.assertEqual(created, [])
+            # With the environment clean, the dummy is
+            # written and named as the problem.
+            with self._env():
+                with mock.patch.object(
+                        client, "_default_config_path",
+                        return_value=path), \
+                        mock.patch.object(
+                            client, "_create_dummy_config",
+                            side_effect=create):
+                    with self.assertRaises(SystemExit):
+                        client.load_config([])
+            self.assertEqual(created, [path])
+
+    def test_bracketed_or_slashed_server_refused(self):
+        for server in ("[::1]", "example.com/path",
+                       "example.com\\path"):
+            with self.subTest(server=server):
+                with self.assertRaises(SystemExit):
+                    client._validate_config_file_values(
+                        {"server": server})
+                body = {"server": "198.51.100.7",
+                        "psk": "ab" * 32, "mux": "off"}
+                path = self._write(json.dumps(body))
+                with self._env(SPECTER_SERVER=server):
+                    with self.assertRaises(SystemExit):
+                        client.load_config([path])
+        with self.assertRaises(SystemExit):
+            client.parse_listen("[fe80::1%eth0]:1080")
+        self.assertEqual(
+            client.parse_listen("[::1]:1080"), ("::1", 1080))
+
+    def test_hostname_warning_latched(self):
+        cfg = client.Config()
+        cfg.server = "host.invalid"
+        cfg.server_ip = ""
+        cfg.port = 43117
+        warnings = []
+        client._resolve_warned.discard("host.invalid")
+        client._resolve_cache.clear()
+        with mock.patch.object(client, "CFG", cfg), \
+                mock.patch.object(
+                    client.socket, "getaddrinfo",
+                    side_effect=OSError("no such host")), \
+                mock.patch.object(
+                    client, "log",
+                    side_effect=lambda level, msg:
+                        warnings.append((level, msg))):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    client.resolve_server(socket.SOCK_STREAM)
+        self.assertEqual(len(warnings), 1)
+
     def test_default_config_beside_real_script(self):
         base = tempfile.mkdtemp()
         self.addCleanup(os.rmdir, base)
@@ -4101,6 +4183,53 @@ class TicketCacheTest(unittest.TestCase):
             client.get_ticket(client.TR_UDP,
                               client.MODE_UDP_STREAM),
             ticket)
+
+    def test_noncanonical_base64_entry_refused(self):
+        # Excess padding is a spelling neither client
+        # writes; the entry is dropped, not presented.
+        ticket = self._ticket(3)
+        encoded = base64.b64encode(ticket).decode("ascii")
+        self.assertEqual(
+            client._decode_ticket_entry(encoded), ticket)
+        for value in (encoded + "=", encoded + "==",
+                      encoded[:16] + "\n" + encoded[16:]):
+            self.assertIsNone(
+                client._decode_ticket_entry(value))
+
+    def test_persist_warning_latched_until_recovery(self):
+        ticket = self._ticket(4)
+        client._ticket_persist_warned = False
+        self.addCleanup(
+            setattr, client, "_ticket_persist_warned", False)
+        warnings = []
+        with mock.patch.object(
+                client, "_write_ticket_file",
+                side_effect=OSError("unwritable")), \
+                mock.patch.object(
+                    client, "_schedule_ticket_retry"), \
+                mock.patch.object(
+                    client, "log",
+                    side_effect=lambda level, msg:
+                        warnings.append((level, msg))):
+            client.put_ticket(ticket, client.TR_TCP,
+                              client.MODE_SINGLE)
+            client._persist_tickets()
+        self.assertEqual(
+            [level for level, _msg in warnings], ["warn"])
+        self.assertTrue(client._ticket_persist_warned)
+        # A later successful save clears the latch and
+        # is logged once.
+        infos = []
+        with mock.patch.object(
+                client, "_write_ticket_file"), \
+                mock.patch.object(
+                    client, "log",
+                    side_effect=lambda level, msg:
+                        infos.append((level, msg))):
+            client._persist_tickets()
+        self.assertFalse(client._ticket_persist_warned)
+        self.assertEqual(
+            [level for level, _msg in infos], ["info"])
 
     def test_key_covers_server_ip(self):
         client.CFG.server_ip = "198.51.100.1"

@@ -256,16 +256,21 @@ Early keys have no forward secrecy, so they are bounded hard:
   delivery). Tickets are presented in the hello, refreshed in the
   reply to a fresh-nonce hello (a replayed hello's reply carries
   the all-zero ticket instead, so a replay cannot harvest a fresh
-  one), valid 120 s, and bound to the exact client address and
+  one; a written reply carrying a minted ticket spends the nonce
+  even if proof then fails, so one captured hello mints at most
+  one ticket), valid 120 s, and bound to the exact client address and
   mode. A
   ticket is a **plaintext bearer token**: it travels unencrypted in
   hello and reply, so an observer learns it — but alone it gains
   nothing without the PSK, and even with the PSK it only skips the
   RETRY round trip, from the same egress IP (NAT-mates share that
   binding), for the same mode, for 120 s. It is not a credential;
-  a cookie is bound to the client address and port, the hello
-  nonce and ephemeral, the session id, the mode, and the target,
-  and expires 60 s after issue; it allows the early dial only
+  a cookie is bound to the PSK, the client address and port, the
+  hello nonce and ephemeral, the session id, the mode, and the
+  target, expires 60 s after issue, and is single-use: a consumed
+  cookie without a valid ticket establishes no second session
+  (a live session's duplicate hello still gets the reply resend);
+  it allows the early dial only
   with a fresh nonce, and never authorizes delivery of the
   client's early data or pre-proof mux SYN dialing. A replay of a
   hello whose nonce the server has already recorded never re-dials
@@ -1459,22 +1464,24 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
 PSK. The repo `.gitignore` covers, at any level and in any
-letter-case spelling of each name, `config.json`,
-`server.json`, `client.json`, `specter.json`, `specter-server.json`, and
-`specter-client.json`; the ticket cache
-`.specter-tickets.json` with its `.specter-tickets.lock` lock file
-and their temporaries and backups; any file whose name contains
+letter-case spelling of each name, `config.json` and any other
+`*config*.json` copy, `server.json`, `client.json`, `specter.json`,
+`specter-server.json`, and `specter-client.json`; any file whose
+name contains `specter-tickets`, which covers the ticket cache
+`.specter-tickets.json`, its `.specter-tickets.lock` lock file,
+their temporaries, and every backup or copy of them under any
+suffix or prefix; any file whose name contains
 `psk` in any letter case, and key files (`*.key`, `*.pem`, `*.p12`,
 `*.pfx`, `*.der`, `id_rsa*` and friends); migration and editor temporaries and
-backups (`.config-*.tmp`, `.specter-server.json.tmp-*`,
-`.specter-tickets-*.tmp`, `*.tmp`, `*.bak*`, `*.orig`, `*~`,
+backups (`.config-*`, `.specter-server.json.tmp-*`,
+`*.tmp`, `*.bak*`, `*.orig`, `*.old`, `*.save`, `*.backup`, `*~`,
 `*.swp`); env files in any letter case (`.env*`, `.ENV*`, `env`,
-`env.*`, `*.env`, and their case variants); crash dumps
+`env.*`, `*.env`, `envrc*`, and their case variants); crash dumps
 (`core`, `core.*`, `*.core`,
 `*.dmp`), which can carry key material from process memory; and
 built binaries including release-style names
-(`specter-server`, `specter-client`, `specter-server-*-*`,
-`specter-client-*-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`). The
+(`specter-server`, `specter-client`, `specter-server-*`,
+`specter-client-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`). The
 checked-in examples (`client/config.example.json` and
 `server/env.example`) are explicitly un-ignored by path; an
 example-named file at any other path stays ignored, since a

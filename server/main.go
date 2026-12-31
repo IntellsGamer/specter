@@ -2273,6 +2273,9 @@ func defaultConfigSearchDirs() []string {
 // parseMbps parses a Mbit/s rate, rejecting NaN and infinities so
 // pacing can never be silently disabled by a malformed value.
 func parseMbps(s string, lo, hi float64) (float64, bool) {
+	if !exactNumberSpelling(s, true) {
+		return 0, false
+	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < lo || f > hi {
 		return 0, false
@@ -2285,7 +2288,39 @@ func parseMbps(s string, lo, hi float64) (float64, bool) {
 // beside the binary (never the working directory) is used when
 // present and its use is logged. Environment variables
 // override config file values.
+// unknownSpecterEnv names SPECTER_* variables no
+// component reads, so a misspelled setting is visible
+// instead of silently falling back to defaults. Names
+// only: values may be credentials. Client variables are
+// known because both may share one environment.
+func unknownSpecterEnv(environ []string) []string {
+	known := map[string]bool{}
+	for _, name := range []string{
+		"SPECTER_PSK", "SPECTER_PSK_FILE", "SPECTER_LISTEN",
+		"SPECTER_TRANSPORT", "SPECTER_MUX",
+		"SPECTER_BLOCK_PRIVATE", "SPECTER_LOG",
+		"SPECTER_STATS_SEC", "SPECTER_UDP_CC",
+		"SPECTER_UDP_MBPS", "SPECTER_UDP_GLOBAL_MBPS",
+		"SPECTER_SERVER", "SPECTER_PORT",
+		"SPECTER_SOCKS_LISTEN", "SPECTER_SOCKS_USER",
+		"SPECTER_SOCKS_PASS", "SPECTER_STRICT_CONFIG",
+	} {
+		known[name] = true
+	}
+	var unknown []string
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "SPECTER_") && !known[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	return unknown
+}
+
 func parseConfig(configPath string) config {
+	for _, name := range unknownSpecterEnv(os.Environ()) {
+		log.Printf("warn: unknown environment variable %s ignored", name)
+	}
 	c, err := parseConfigInternal(configPath, defaultConfigSearchDirs(), os.LookupEnv)
 	if err != nil {
 		log.Fatal(err)
@@ -2775,9 +2810,9 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	}
 	c.logLevel = lvl
 	c.statsEvery = 300 * time.Second
-	if s := strings.TrimSpace(envVal(getenv, "SPECTER_STATS_SEC")); s != "" {
+	if s := envVal(getenv, "SPECTER_STATS_SEC"); s != "" {
 		n, err := strconv.Atoi(s)
-		if err != nil || n < 5 || n > 86400 {
+		if err != nil || !exactNumberSpelling(s, false) || n < 5 || n > 86400 {
 			return c, errors.New("SPECTER_STATS_SEC must be an integer 5-86400")
 		}
 		c.statsEvery = time.Duration(n) * time.Second
@@ -2789,7 +2824,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		c.statsEvery = time.Duration(n) * time.Second
 	}
 	c.udpMbps = 400
-	if s := strings.TrimSpace(envVal(getenv, "SPECTER_UDP_MBPS")); s != "" {
+	if s := envVal(getenv, "SPECTER_UDP_MBPS"); s != "" {
 		f, ok := parseMbps(s, 1, 10000)
 		if !ok {
 			return c, errors.New("SPECTER_UDP_MBPS must be a number 1-10000 (Mbit/s)")
@@ -2803,7 +2838,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		c.udpMbps = f
 	}
 	c.udpGlobalMbps = 1600
-	if s := strings.TrimSpace(envVal(getenv, "SPECTER_UDP_GLOBAL_MBPS")); s != "" {
+	if s := envVal(getenv, "SPECTER_UDP_GLOBAL_MBPS"); s != "" {
 		f, ok := parseMbps(s, 0, 100000)
 		if !ok {
 			return c, errors.New("SPECTER_UDP_GLOBAL_MBPS must be a number 0-100000 (Mbit/s, 0=off)")
@@ -3484,12 +3519,15 @@ type nonceRecord struct {
 	exp      time.Time
 	issuedIP netip.Addr
 	issued   bool
+	owner    uint64
+	touched  bool
 }
 
 type nonceCacheT struct {
 	mu    sync.Mutex
 	m     map[[32]byte]nonceRecord
 	order []nonceEntry
+	next  uint64
 }
 
 var nonceCache = &nonceCacheT{m: map[[32]byte]nonceRecord{}}
@@ -3539,6 +3577,16 @@ func (nc *nonceCacheT) pruneLocked(now time.Time) {
 // on this path; the cookie path below is the one that
 // presentation was issued for.
 func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
+	fresh, _ := nc.checkAndRecordOwned(nonce, identity)
+	return fresh
+}
+
+// checkAndRecordOwned also returns the record's owner
+// token. A later presentation marks the record touched;
+// rollback by the owner then no longer deletes it, so a
+// presentation that observed the nonce consumed cannot
+// be followed by a rollback that makes it fresh again.
+func (nc *nonceCacheT) checkAndRecordOwned(nonce, identity []byte) (bool, uint64) {
 	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
@@ -3546,17 +3594,19 @@ func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 	nc.pruneLocked(now)
 	if rec, seen := nc.m[k]; seen {
 		rec.issued = false
+		rec.touched = true
 		nc.m[k] = rec
-		return false
+		return false, 0
 	}
 	if len(nc.m) >= nonceCacheCap {
 		statInc("nonce_cache_full")
-		return false
+		return false, 0
 	}
+	nc.next++
 	exp := now.Add(nonceCacheWindow)
-	nc.m[k] = nonceRecord{exp: exp}
+	nc.m[k] = nonceRecord{exp: exp, owner: nc.next}
 	nc.order = append(nc.order, nonceEntry{k, exp})
-	return true
+	return true, nc.next
 }
 
 // recordRetryIssued reserves the RETRY issuance binding
@@ -3583,7 +3633,9 @@ func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 	nc.pruneLocked(now)
-	if _, seen := nc.m[k]; seen {
+	if rec, seen := nc.m[k]; seen {
+		rec.touched = true
+		nc.m[k] = rec
 		return false
 	}
 	if len(nc.m) >= nonceCacheCap {
@@ -3634,6 +3686,7 @@ func (nc *nonceCacheT) checkAndRecordCookie(nonce, identity []byte,
 		fresh := rec.issued &&
 			rec.issuedIP == clientIP.Unmap()
 		rec.issued = false
+		rec.touched = true
 		nc.m[k] = rec
 		return fresh
 	}
@@ -3671,10 +3724,21 @@ func (nc *nonceCacheT) compactLocked() {
 // bound inside the cache window, so it is compacted once stale
 // entries dominate.
 func (nc *nonceCacheT) unrecord(nonce, identity []byte) {
+	nc.unrecordOwned(nonce, identity, 0)
+}
+
+// unrecordOwned deletes only the caller's own untouched
+// record. Owner zero matches records created without an
+// owner token.
+func (nc *nonceCacheT) unrecordOwned(nonce, identity []byte, owner uint64) {
+	k := nonceKey(nonce, identity)
 	nc.mu.Lock()
-	delete(nc.m, nonceKey(nonce, identity))
-	if len(nc.order) > 2*len(nc.m)+1024 {
-		nc.compactLocked()
+	if rec, seen := nc.m[k]; seen && !rec.touched &&
+		(owner == 0 || rec.owner == owner) {
+		delete(nc.m, k)
+		if len(nc.order) > 2*len(nc.m)+1024 {
+			nc.compactLocked()
+		}
 	}
 	nc.mu.Unlock()
 }
@@ -4045,14 +4109,14 @@ func dialTarget(kind string, clientIP netip.Addr, host string, port int) (net.Co
 	ips, err := resolveHost(host)
 	if err != nil {
 		statInc("dial_fail")
-		logRL("dialfail", logWarn, 10*time.Second, "dial fail kind=%s class=dns dur=%s", kind, time.Since(start).Round(time.Millisecond))
-		logRL("dialfail-debug", logDebug, 10*time.Second, "dial fail kind=%s target=%s:%d err=%v", kind, host, port, err)
+		logRL("dialfail-dns-"+kind, logWarn, 10*time.Second, "dial fail kind=%s class=dns dur=%s", kind, time.Since(start).Round(time.Millisecond))
+		logRL("dialfail-debug-dns-"+kind, logDebug, 10*time.Second, "dial fail kind=%s target=%s:%d err=%v", kind, host, port, err)
 		return nil, err
 	}
 	filtered := filterDialIPs(ips, port)
 	if len(filtered) == 0 {
 		statInc("dial_blocked")
-		logRL("dialblocked-debug", logDebug, 10*time.Second, "dial blocked kind=%s target=%s:%d", kind, host, port)
+		logRL("dialblocked-debug-"+kind, logDebug, 10*time.Second, "dial blocked kind=%s target=%s:%d", kind, host, port)
 		return nil, errBlocked
 	}
 	if len(filtered) > 4 {
@@ -4062,14 +4126,14 @@ func dialTarget(kind string, clientIP netip.Addr, host string, port int) (net.Co
 	dur := time.Since(start)
 	if err != nil {
 		statInc("dial_fail")
-		logRL("dialfail", logWarn, 10*time.Second, "dial fail kind=%s addrs=%d class=%d dur=%s", kind, len(filtered), classifyDialErr(err), dur.Round(time.Millisecond))
-		logRL("dialfail-debug", logDebug, 10*time.Second, "dial fail kind=%s target=%s:%d err=%v", kind, host, port, err)
+		logRL("dialfail-"+kind, logWarn, 10*time.Second, "dial fail kind=%s addrs=%d class=%d dur=%s", kind, len(filtered), classifyDialErr(err), dur.Round(time.Millisecond))
+		logRL("dialfail-debug-"+kind, logDebug, 10*time.Second, "dial fail kind=%s target=%s:%d err=%v", kind, host, port, err)
 		return nil, err
 	}
 	if dur > 2*time.Second {
 		statInc("dial_slow")
-		logRL("dialslow", logWarn, 10*time.Second, "dial slow kind=%s dur=%s", kind, dur.Round(time.Millisecond))
-		logRL("dialslow-debug", logDebug, 10*time.Second, "dial slow kind=%s target=%s:%d dur=%s", kind, host, port, dur.Round(time.Millisecond))
+		logRL("dialslow-"+kind, logWarn, 10*time.Second, "dial slow kind=%s dur=%s", kind, dur.Round(time.Millisecond))
+		logRL("dialslow-debug-"+kind, logDebug, 10*time.Second, "dial slow kind=%s target=%s:%d dur=%s", kind, host, port, dur.Round(time.Millisecond))
 	}
 	return conn, nil
 }
@@ -4378,19 +4442,21 @@ func targetHash(target []byte) []byte {
 	return h[:16]
 }
 
-// Cookies are bound to the client address, hello nonce/ephemeral, sid,
-// mode, and target, so a cookie cannot be replayed for another target.
-func makeCookie(clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, mode byte, target []byte) (expiry uint32, cookie []byte) {
+// Cookies are bound to the PSK fingerprint, client
+// address, hello nonce/ephemeral, sid, mode, and target,
+// so a cookie cannot be replayed for another target or
+// under another PSK.
+func makeCookie(psk []byte, clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, mode byte, target []byte) (expiry uint32, cookie []byte) {
 	expiry = uint32(time.Now().Add(60 * time.Second).Unix())
 	var eb [4]byte
 	binary.BigEndian.PutUint32(eb[:], expiry)
 	var pb [2]byte
 	binary.BigEndian.PutUint16(pb[:], uint16(clientPort))
-	cookie = hmacSHA256(cookieKey, []byte("cookie"), ipBytes(clientIP), pb[:], nonce, ephC, sid, []byte{mode}, targetHash(target), eb[:])
+	cookie = hmacSHA256(cookieKey, []byte("cookie"), pskFingerprint(psk), ipBytes(clientIP), pb[:], nonce, ephC, sid, []byte{mode}, targetHash(target), eb[:])
 	return expiry, cookie
 }
 
-func validCookie(clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, mode byte, target []byte, expiry uint32, cookie []byte) bool {
+func validCookie(psk []byte, clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, mode byte, target []byte, expiry uint32, cookie []byte) bool {
 	if int64(expiry) < time.Now().Unix() {
 		return false
 	}
@@ -4398,7 +4464,7 @@ func validCookie(clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, m
 	binary.BigEndian.PutUint32(eb[:], expiry)
 	var pb [2]byte
 	binary.BigEndian.PutUint16(pb[:], uint16(clientPort))
-	expect := hmacSHA256(cookieKey, []byte("cookie"), ipBytes(clientIP), pb[:], nonce, ephC, sid, []byte{mode}, targetHash(target), eb[:])
+	expect := hmacSHA256(cookieKey, []byte("cookie"), pskFingerprint(psk), ipBytes(clientIP), pb[:], nonce, ephC, sid, []byte{mode}, targetHash(target), eb[:])
 	return subtle.ConstantTimeCompare(expect, cookie) == 1
 }
 
@@ -10454,7 +10520,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	// acceptance the client resends the target under FS keys. Mux has
 	// no early data; its flag reports the same condition.
 	identity := pskFingerprint(hi.psk)
-	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
+	freshNonce, nonceOwner := nonceCache.checkAndRecordOwned(hi.nonce, identity)
 	earlyAccepted := freshNonce && validTicket(hi.ticket, hi.psk, clientIP, hi.helloC[2])
 	// The reply below must carry the freshness flag, so the record
 	// precedes early-record AEAD verification and FS proof.
@@ -10470,7 +10536,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	releaseNonce := func() {
 		if freshNonce && !released && !consumed {
 			released = true
-			nonceCache.unrecord(hi.nonce, identity)
+			nonceCache.unrecordOwned(hi.nonce, identity, nonceOwner)
 		}
 	}
 	consumeNonce := func() { consumed = true }
@@ -10495,6 +10561,13 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		c.Close()
 		return
 	}
+	// The written reply carries a minted ticket when the
+	// nonce was fresh, so the record stands from here:
+	// rolling it back on a later proof failure would let
+	// the same captured hello mint another ticket on
+	// every replay. Rollback remains for a reply that
+	// never reached the wire.
+	consumeNonce()
 	replyTime := time.Now()
 	statInc("tcp_hs_ok")
 	if hi.helloC[2] == modeMux {
@@ -17892,14 +17965,28 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	now := time.Now()
 	sameCandidate := s.candidateAddr != nil &&
 		ev.addr.IP.Equal(s.candidateAddr.IP) && ev.addr.Port == s.candidateAddr.Port
+	// A suppressed control trigger is consumed through
+	// its counter, so replaying it after the suppression
+	// lifts buys no challenge. Reliable-sequence triggers
+	// are not consumed: a genuine retransmission may
+	// still need to trigger migration later.
+	consumeSuppressed := func() {
+		if typ == udpACK || typ == udpSTATUS ||
+			typ == udpRST || typ == udpUDPDG {
+			s.lastCtrlSeq[typ] = seq & ((1 << 56) - 1)
+		}
+	}
 	if s.candidateAddr != nil && now.Before(s.candidateExpiry) && !sameCandidate {
 		// An existing candidate is not clobbered by another address.
+		consumeSuppressed()
 		return
 	}
 	if now.Sub(s.lastChallenge) < time.Second {
+		consumeSuppressed()
 		return
 	}
 	if sameCandidate && s.challengeTries >= 3 {
+		consumeSuppressed()
 		return
 	}
 	nonce := s.candidateNonce
@@ -17929,15 +18016,22 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	// trigger: credit is per-address, and this
 	// datagram's allowance covers only the challenge
 	// sent back to its own address (see sendChallenge).
-	if s.migTriggers == nil {
-		s.migTriggers = map[migTriggerKey]bool{}
-	}
-	key := migTriggerKey{typ, seq}
-	s.migTriggers[key] = true
-	s.migTriggerOrder = append(s.migTriggerOrder, key)
-	if len(s.migTriggerOrder) > 128 {
-		delete(s.migTriggers, s.migTriggerOrder[0])
-		s.migTriggerOrder = s.migTriggerOrder[1:]
+	// Only reliable-sequence triggers need stored
+	// records; control triggers are consumed through
+	// their counter high-water mark below, so they
+	// cannot evict reliable records from the bounded
+	// store.
+	if typ == udpDATA || typ == udpFIN || typ == udpMuxCtrl {
+		if s.migTriggers == nil {
+			s.migTriggers = map[migTriggerKey]bool{}
+		}
+		key := migTriggerKey{typ, seq}
+		s.migTriggers[key] = true
+		s.migTriggerOrder = append(s.migTriggerOrder, key)
+		if len(s.migTriggerOrder) > 128 {
+			delete(s.migTriggers, s.migTriggerOrder[0])
+			s.migTriggerOrder = s.migTriggerOrder[1:]
+		}
 	}
 	// Control triggers are consumed as migration signals; recording
 	// their counter keeps a replay from passing freshness later.
@@ -18487,7 +18581,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	cookieValid := false
 	if cookieForm {
 		expiry := binary.BigEndian.Uint32(pkt[len(pkt)-36 : len(pkt)-32])
-		cookieValid = validCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData, expiry, pkt[len(pkt)-32:])
+		cookieValid = validCookie(hi.psk, clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData, expiry, pkt[len(pkt)-32:])
 	}
 	if !ticketValid && !cookieValid {
 		if cookieForm {
@@ -18512,7 +18606,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		identity := pskFingerprint(hi.psk)
 		reserved := nonceCache.recordRetryIssued(hi.nonce,
 			identity, clientIP)
-		expiry, cookie := makeCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
+		expiry, cookie := makeCookie(hi.psk, clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
 		retry := make([]byte, retryTotalLen(len(pkt)))
 		copy(retry[0:16], sid)
 		retry[16] = udpRETRY
@@ -18579,6 +18673,21 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			hi.nonce, identity, clientIP)
 	} else {
 		freshNonce = nonceCache.checkAndRecord(hi.nonce, identity)
+	}
+	if cookieValid && !ticketValid && !freshNonce {
+		// A cookie is single-use: a consumed cookie with
+		// no valid ticket establishes no session. A live
+		// session's duplicate hello is answered by the
+		// reply-resend path before this point.
+		udpPerIP[ipKey(clientIP)]--
+		if udpPerIP[ipKey(clientIP)] <= 0 {
+			delete(udpPerIP, ipKey(clientIP))
+		}
+		udpMu.Unlock()
+		globalStreams.Add(-1)
+		sk.zeroizeAll()
+		statInc("udp_cookie_replay_drop")
+		return
 	}
 	earlyAccepted := ticketValid && freshNonce
 	canDialEarly := freshNonce && (ticketValid || cookieValid)

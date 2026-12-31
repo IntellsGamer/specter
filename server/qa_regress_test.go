@@ -159,21 +159,22 @@ func TestCrossIPReplayCookieNotFresh(t *testing.T) {
 		t.Fatal("appended-cookie replay created a session")
 	}
 	// A properly sealed cookie retry from the replaying
-	// address establishes the session but does not dial
-	// early: the nonce was first presented elsewhere.
+	// address establishes nothing: the nonce was first
+	// presented elsewhere, so the cookie is not fresh
+	// there and a consumed cookie without a valid ticket
+	// is single-use.
 	pkt1 := buildUDPHelloPkt(t, psk, hello, sid,
 		modeUDPMux, 1, target, commonHelloMin+10, tail)
+	beforeCount := server.count()
 	handleUDPHello(server, attacker, pkt1)
-	s := closeSession(sid)
-	if s.canDialEarly || s.earlyAccept {
-		t.Fatalf("cross-address replay fresh: dial=%v accept=%v",
-			s.canDialEarly, s.earlyAccept)
+	if server.count() != beforeCount {
+		t.Fatal("cross-address cookie replay earned a response")
 	}
-	s.close()
-	select {
-	case <-s.runDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("replay session actor did not exit")
+	udpMu.Lock()
+	_, exists = udpSessions[string(sid)]
+	udpMu.Unlock()
+	if exists {
+		t.Fatal("cross-address cookie replay created a session")
 	}
 
 	// The address that first presents a hello keeps the
@@ -192,7 +193,7 @@ func TestCrossIPReplayCookieNotFresh(t *testing.T) {
 	pkt1 = buildUDPHelloPkt(t, psk, hello2, sid2,
 		modeUDPMux, 1, target, commonHelloMin+10, tail)
 	handleUDPHello(server, victim, pkt1)
-	s = closeSession(sid2)
+	s := closeSession(sid2)
 	if !s.canDialEarly {
 		t.Fatal("first-presenter cookie retry not fresh")
 	}

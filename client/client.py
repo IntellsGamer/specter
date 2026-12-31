@@ -224,12 +224,17 @@ def _valid_server_value(value):
     """True for a usable server host or an unset
     placeholder. Whitespace, control characters, or a
     name longer than a DNS name is invalid even when an
-    override masks it."""
+    override masks it. The value is a bare host, never a
+    bracketed literal or a path: brackets and slashes
+    belong to host:port and URL spellings, and carrying
+    them into the dial address or the ticket key would
+    name a different endpoint."""
     if value in ("", "YOUR_SERVER_IP", "REPLACE_ME"):
         return True
     return _clean_config_string(value) \
         and len(value) <= 253 \
-        and not any(c.isspace() for c in value)
+        and not any(c.isspace() for c in value) \
+        and not any(c in "[]/\\" for c in value)
 
 
 def _valid_psk_value(value):
@@ -4583,7 +4588,8 @@ def load_config(argv):
     _check_clean_string("server", c.server)
     if c.server != c.server.strip() \
             or any(c.isspace() for c in c.server) \
-            or len(c.server) > 253:
+            or len(c.server) > 253 \
+            or any(ch in "[]/\\" for ch in c.server):
         _fatal("config server is not a valid host")
     raw_psk = env.get("SPECTER_PSK") or cfg.get("psk", "")
     _check_type("psk", raw_psk, str)
@@ -4607,14 +4613,21 @@ def load_config(argv):
         and not server_ip_raw.strip())
     psk_missing = (not raw_psk.strip()
                    or raw_psk.strip().startswith("REPLACE"))
-    if server_missing or psk_missing:
-        _first_run(path, present, server_missing,
-                   psk_missing)
+    # The first-run dummy is written only after every
+    # other value has validated: planting a config file
+    # on a start that then fails on an unrelated
+    # environment or file value would leave a dummy
+    # behind for a mistake that was never about the
+    # missing server or key. An unset PSK is not judged
+    # as hex here; the first-run message names it.
     psk_text = raw_psk.strip()
-    if len(psk_text) != 64 or not all(
+    if server_missing or psk_missing:
+        c.psk = b""
+    elif len(psk_text) != 64 or not all(
             c in "0123456789abcdefABCDEF" for c in psk_text):
         _fatal("psk is not valid hex (need 64 hex chars).")
-    c.psk = bytes.fromhex(psk_text)
+    else:
+        c.psk = bytes.fromhex(psk_text)
     # Validate the config file's access whenever one was
     # read, wherever the PSK came from: a file copy of the
     # PSK is still on disk when the environment overrides
@@ -4770,6 +4783,23 @@ def load_config(argv):
     if lvl not in LOG_LEVELS:
         _fatal("SPECTER_LOG must be error|warn|info|debug.")
     _log_level = LOG_LEVELS[lvl]
+    if server_missing or psk_missing:
+        _first_run(path, present, server_missing,
+                   psk_missing)
+    # A hostname server is warned about once, at load:
+    # resolution repeats later, but the leak is a fact
+    # about the configured server, and the latch keeps
+    # the resolve path from repeating it.
+    if not c.server_ip:
+        try:
+            ipaddress.ip_address(c.server)
+        except ValueError:
+            with _resolve_lock:
+                _resolve_warned.add(c.server)
+            log("warn", "server hostname %r resolves via "
+                "the local resolver (leak/poison risk); "
+                "prefer an IP literal or server_ip"
+                % c.server)
     # The config parsed and validated; fill in any missing keys on
     # disk so the file shows the full effective configuration. A
     # file that did not parse never reaches this point.
@@ -4797,6 +4827,11 @@ def parse_listen(s):
                 and len(host) > 2):
             _fatal("socks_listen must be host:port.")
         host = host[1:-1]
+        # A zone suffix names an interface, not an
+        # address either client binds the same way; it is
+        # refused here exactly as in server_ip.
+        if "%" in host:
+            _fatal("socks_listen must be host:port.")
         try:
             ipaddress.IPv6Address(host)
         except ValueError:
@@ -5293,6 +5328,10 @@ _ticket_dirty = False
 _ticket_persist_lock = threading.Lock()
 _ticket_retry_scheduled = False
 _ticket_retry_timer = None
+# Latches the persistence-failure warning so a retry
+# loop against an unwritable cache does not repeat it;
+# a later successful save clears it and is logged.
+_ticket_persist_warned = False
 _TICKET_CACHE_MAX = 64 * 1024
 
 
@@ -5342,11 +5381,18 @@ def _ticket_fresh(ticket):
 
 
 def _decode_ticket_entry(value):
+    # Canonical base64 only: a spelling a lenient decoder
+    # would accept, such as excess padding, is not the
+    # form either client writes, and presenting a ticket
+    # read from it would let the two clients disagree
+    # about the same cache file.
     if not isinstance(value, str):
         return None
     try:
         raw = base64.b64decode(value, validate=True)
     except (ValueError, TypeError):
+        return None
+    if base64.b64encode(raw).decode("ascii") != value:
         return None
     return raw if _ticket_fresh(raw) else None
 
@@ -6338,7 +6384,7 @@ def _persist_tickets():
     the eviction tombstones are still live, never
     silently dropped; once both have expired there is
     nothing left to persist and the retry stops."""
-    global _ticket_dirty
+    global _ticket_dirty, _ticket_persist_warned
     path = _ticket_file_path()
     if path is None:
         # No cache file is configured yet; the dirty
@@ -6382,13 +6428,22 @@ def _persist_tickets():
                 except Exception as e:
                     with _ticket_lock:
                         _ticket_dirty = True
-                    log("warn", "could not save ticket "
-                        "cache %s: %s" % (path, e))
+                        warn = not _ticket_persist_warned
+                        _ticket_persist_warned = True
+                    if warn:
+                        log("warn", "could not save ticket "
+                            "cache %s: %s" % (path, e))
                     _schedule_ticket_retry(path)
                     return
                 with _ticket_lock:
-                    if not _ticket_dirty:
-                        return
+                    recovered = _ticket_persist_warned
+                    _ticket_persist_warned = False
+                    clean = not _ticket_dirty
+                if recovered:
+                    log("info", "ticket cache %s written"
+                        % path)
+                if clean:
+                    return
         finally:
             _ticket_persist_lock.release()
         # A save that raced the final dirty check is not
@@ -6402,6 +6457,11 @@ def _persist_tickets():
 
 _resolve_lock = threading.Lock()
 _resolve_cache = {}
+# Hostnames already warned about: resolution repeats
+# on every cache expiry and every failed lookup, but
+# the warning is a startup fact about the configured
+# server, not a per-connection event.
+_resolve_warned = set()
 
 
 def resolve_server(socktype):
@@ -6419,8 +6479,12 @@ def resolve_server(socktype):
     except ValueError:
         is_ip = False
     if not is_ip and not CFG.server_ip:
-        log("warn", "server hostname %r resolves via the local resolver "
-            "(leak/poison risk); prefer an IP literal or server_ip" % host)
+        with _resolve_lock:
+            warn = host not in _resolve_warned
+            _resolve_warned.add(host)
+        if warn:
+            log("warn", "server hostname %r resolves via the local resolver "
+                "(leak/poison risk); prefer an IP literal or server_ip" % host)
     infos = socket.getaddrinfo(host, CFG.port, socket.AF_UNSPEC, socktype)
     out, seen = [], set()
     for fam, _t, _p, _c, sockaddr in infos:
