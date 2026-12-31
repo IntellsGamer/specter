@@ -279,8 +279,11 @@ Early keys have no forward secrecy, so they are bounded hard:
   a cookie is bound to the PSK, the client address and port, the
   hello nonce and ephemeral, the session id, the mode, and the
   target, expires 60 s after issue, and is single-use: a consumed
-  cookie without a valid ticket establishes no second session
-  (a live session's duplicate hello still gets the reply resend);
+  cookie without a valid ticket establishes no second session,
+  and beside a valid ticket it establishes on the ticket's terms
+  with the peer unvalidated, so the replay does not lift the
+  amplification cap a second time (a live session's duplicate
+  hello still gets the reply resend);
   it allows the early dial only
   with a fresh nonce, and never authorizes delivery of the
   client's early data or pre-proof mux SYN dialing. A replay of a
@@ -420,9 +423,10 @@ Writer batches are small and rate-sized, with the numbers split by
 implementation: on TCP trunks the server batch follows the proven
 write-buffer level from 16 KiB to at most 64 KiB, while the Go
 client batch is a fixed 16 KiB; on UDP trunks both size the batch
-to about 50 ms of estimated rate clamped to [2 KiB, 64 KiB], the
-server starting at the 2 KiB floor before any estimate exists and
-the Go client at 64 KiB. Control/WIN shares are bounded (server:
+to about 50 ms of estimated rate clamped to [2 KiB, 64 KiB], both
+starting at the 2 KiB floor before any estimate exists, so an
+unproven path never gathers a maximum batch ahead of interactive
+streams. Control/WIN shares are bounded (server:
 at most half and a quarter of the batch respectively),
 pending WIN credit rotates across stream ids in both writers so a
 share smaller than the pending set cannot re-serve the same streams
@@ -432,26 +436,44 @@ bulk may take one turn past the control share per gather while the
 batch is at most half full; that turn does not consume the WIN
 reserve, and the first pending WIN still rides the same batch.
 TCP trunk socket buffers start at 16 KiB requested per direction
-and adapt per direction over 200 ms windows; the first window
-after a start or an idle gap over two seconds is a warmup window
+and adapt per direction over 200 ms windows. On Linux the
+advertised receive window clamp (TCP_WINDOW_CLAMP) starts at
+the floor usable window (20,480 bytes) and tracks the read
+level at five quarters of the request, to about 1.25 MiB at
+the ceiling level, growth and shrink alike: setting SO_RCVBUF
+locks out receive autotuning, so the buffer alone would leave
+the advertised window at its initial value and cap a long path
+near the floor window per RTT however far the buffer grows.
+The first window after a start or an idle gap over two seconds
+is a warmup window
 (scaled to the known RTT, capped at one second) that changes
 nothing, because completions in it measure the kernel queue
 filling, not the link. Later windows grow the level only on
 proven rate, bounded by wire movement where the platform reports
 it — acknowledged bytes for writes, received bytes for reads —
-never by kernel-buffer movement alone. The level is sized so the
-effective buffer holds about the bandwidth-delay product plus
-50 ms of queue (rate × minimum RTT from platform TCP info; the
-Go client also falls back to its trunk PING/PONG samples), to at
-most 1 MiB requested. A buffer-limited direction may jump, and a
-long path may probe past the BDP want, but jump and probe
-combined grow the level at most fourfold per window. An idle gap
-neither dilutes the next burst nor counts as a low window, does
-not itself shrink the level, and discards low windows counted
-before it; shrink requires four consecutive proven low windows
-and moves one level at a time. Resizes are verified by reading
-the effective buffer back, so a kernel clamp is recorded as a
-ceiling instead of being believed as the requested level.
+never by kernel-buffer movement alone; the bound applies on
+every window, with a wire anchor younger than the RTT bounding
+by its delta over a full RTT, so fill a growth just opened
+cannot prove the next growth on a long path. The level is sized
+so the effective buffer holds about the bandwidth-delay product
+plus 50 ms of queue (rate × minimum RTT from platform TCP info;
+the Go client also falls back to its trunk PING/PONG samples),
+to at most 1 MiB requested. A buffer-limited direction may
+jump, and a long path may probe past the BDP want, only with
+saturation evidence (the measured BDP nearing the usable
+window), and jump and probe combined grow the level at most
+fourfold per window; a shrink suppresses re-probing at about
+the same rate for a cooldown, so a constant demand-limited
+rate does not cycle the level. An idle gap neither dilutes the
+next burst nor counts as a low window, does not itself shrink
+the level, and discards low windows counted before it; shrink
+requires four consecutive proven low windows and moves one
+level at a time. Resizes are verified by reading the effective
+buffer back, so a kernel clamp on growth is recorded as a
+ceiling instead of being believed as the requested level; the
+ceiling expires and is re-probed rather than capping the trunk
+for its whole life, and a window-clamp failure fails the read
+resize instead of claiming the level.
 Platform semantics differ: Linux doubles the request into the
 effective buffer and reports a lifetime-minimum RTT with exact
 acknowledged/received counters; Windows honors the request as
@@ -461,8 +483,10 @@ that can dip when a burst queues; macOS honors the request,
 reports only current and smoothed RTT, and its acknowledged
 count is likewise an estimate. A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the smallest
-recent sample after 30 seconds unconfirmed, so a route change
-to a longer path does not pin sizing to the old delay. A
+recent sample after 30 seconds unconfirmed on an unloaded
+window, so a route change to a longer path does not pin sizing
+to the old delay, while queueing delay the buffer itself holds
+under load does not ratchet the baseline up. A
 long-RTT path is therefore not capped near the starting buffer
 per RTT, while a bulk stream cannot starve interactive ones or
 a new stream behind seconds of kernel queue, and a slow target
@@ -1167,14 +1191,18 @@ export SPECTER_TRANSPORT=both                  # tcp | udp | both
 | `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s (0–100000; `0` disables the global ceiling) |
 
 Those eleven keys are the whole config file schema; any other key
-is fatal. The file must be valid UTF-8, and a string value that
-decodes lossily is an invalid value, never silently repaired:
+is fatal. A string value that decodes lossily — invalid UTF-8
+bytes or a lone surrogate escape — is an invalid value, never
+silently repaired:
 in particular a `psk_file` containing a lone surrogate escape
 (`"\ud800"`) or invalid UTF-8 does not decode to the replacement
 character and name a different path — it is fatal when
 effective and preserved byte for byte when an environment PSK
 source overrides it, while a valid surrogate pair and a literal
-replacement character are not lossy. `psk_file` must be empty
+replacement character are not lossy. Invalid bytes outside a
+string are a syntax error and fatal either way; both clients
+are stricter and refuse a config file that is not valid UTF-8
+as a whole. `psk_file` must be empty
 (unset) or a clean path string: no NUL or control characters,
 not whitespace-only, and padding is not trimmed into a
 different path. In JSON, `mux` and `block_private` take a boolean (or
@@ -1503,7 +1531,14 @@ sticky writable directory passing only when both its owner
 and the child entry's owner are trusted — the sticky bit
 bounds mode-bit deletion and replacement, and with it the
 owning-group and other ACL entries that merely mirror those
-mode bits in an ancestor holding a trusted child. What a
+mode bits in an ancestor holding a trusted child. A symlink
+owned by another user inside a trusted, non-writable parent
+cannot be repointed by its owner and does not broaden the
+Go client's chain; the same link inside a sticky writable
+parent can be removed and replaced by its owner and does,
+and the server refuses a foreign-owned symlink component
+outright. A config path spelled with a trailing slash names
+a directory and is refused rather than loaded through. What a
 named-user or named-group POSIX ACL write grant does under
 the sticky bit differs by component: at the server it counts
 in a parent directory and an ancestor alike; in the Python
@@ -1619,7 +1654,9 @@ original's audit SACL, security resource attributes, named
 streams and remaining attributes are merged by the system or
 the migration fails. A config whose attributes describe a
 cloud placeholder or another state a replacement cannot
-reproduce, or whose security cannot be preserved, refuses the
+reproduce, carry an attribute bit outside the known set the
+migration plan understands, or whose security cannot be
+preserved, refuses the
 migration — original untouched, warning only — so the
 rewritten file is never readable by directory grantees who
 could not read the original. Preservation is verified exactly
@@ -1723,11 +1760,15 @@ save stays dirty and retries in the background while the
 ticket is still fresh instead of waiting for the next save,
 as any failed ticket save does. When an authenticated reply
 refuses to renew a ticket, the eviction is persisted so the
-merge cannot resurrect it from the cache file; in both
+merge cannot resurrect it from the cache file; in the Go
+client only the presented ticket is evicted, by identity and
+issued-at, so a fresher ticket a concurrent hello cached
+meanwhile stands, a cold hello evicts nothing, and a delayed
+save of an older ticket neither overwrites a fresher cached
+one nor resurrects an evicted one. In both
 clients that eviction tombstone expires after 125 seconds —
 past the point where the evicted ticket could still be fresh
-— so a persist that keeps failing does not retry forever and
-a fresh ticket another process saved for the same key is not
+— so a fresh ticket another process saved for the same key is not
 blocked indefinitely, and a fresh ticket for the key clears
 the tombstone at once. The merge itself is issued-at aware
 in the Go client: a stored entry issued after the saving
@@ -1746,14 +1787,18 @@ deadline in the Go client — the retry is timed to land
 while the tickets are still fresh, one persist call is
 bounded so a steady stream of saves cannot keep its
 goroutine writing without limit, and past the deadline only
-the final prune remains — while the Python client retries
+the final prune remains, retried at a bounded doubling
+interval until a write succeeds — while the Python client retries
 on a fixed interval until its tickets and tombstones
 expire. Every save prunes before it bounds:
 expired and malformed entries read from the file, expired
 entries and tombstones held in memory, and evicted keys are
 dropped rather than merged forward, and a persist whose whole
-snapshot expired while writes kept failing still writes once to
-prune the file instead of leaving expired tickets on disk. The
+snapshot expired while writes kept failing still writes to
+prune the file instead of leaving expired tickets on disk: in
+the Go client the prune stays pending until that write
+succeeds, since the retry's memory snapshot is already pruned
+and would otherwise clear dirty with the residue on disk. The
 stored cache is then bounded to
 128 entries and a 48 KiB encoded-size bound under the 64 KiB
 read cap, evicting entries the saving process does not hold
@@ -1830,7 +1875,10 @@ config passed by explicit path may be named arbitrarily, so
 `prod.json` alike stay out, suffix copies included, as does
 the same config copied or converted under another
 configuration format (`*.yaml`, `*.yml`, `*.toml`, `*.ini`,
-`*.cfg`, `*.conf`, `*.config`, `*.properties`); any file whose
+`*.cfg`, `*.conf`, `*.config`, `*.properties`, suffix copies
+such as `config.yaml.copy` and `config.ini2` included, while a
+longer extension that merely starts with those letters, such as
+`main.init.go`, stays trackable); any file whose
 name contains `specter-tickets`, which covers the ticket cache
 `.specter-tickets.json`, its `.specter-tickets.lock` lock file,
 their temporaries, and every backup or copy of them under any
@@ -1838,7 +1886,8 @@ suffix or prefix; any file whose name contains
 `psk`, `secret`, `token`, `password`, or `passwd` in any
 letter case, and key files (`*.key`, `*.pem`, `*.p12`,
 `*.pfx`, `*.der`, `*.p8`, `*.asc`, `*.gpg`, `*.pgp`,
-`*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, a plain `key`
+`*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, suffix copies
+included, a plain `key`
 file, `id_rsa*` and friends); the plain-text names
 `secret.txt`, `credentials` (with `.`/`-`/`_` suffixes),
 `private-key.txt`, `private_key.txt`, `config.txt`, and
@@ -1868,12 +1917,18 @@ and archives and installable packages (`*.zip`, `*.tar`,
 `*.arj`, `*.ace`, `*.lzh`, `*.sit`, `*.deb`, `*.rpm`,
 `*.msi`, `*.pkg`, `*.apk`, `*.aab`, `*.appimage`, `*.snap`,
 `*.flatpak`, compound forms ending in a listed suffix
-included, plus the renamed `*.zipx` and numbered
-split-archive parts such as `config.7z.001`), since
+included, plus the renamed `*.zipx`, numbered
+split-archive parts such as `config.7z.001`, and suffix
+copies of any of them such as `archive.zip.copy`), since
 an archive of a config
-directory carries the PSK and tickets inside it. The
+directory carries the PSK and tickets inside it. Logs and
+traffic captures (`*.log`, `*.pcap`, and friends, suffix and
+rotation copies included, but not a Go test source such as
+`server.log_test.go`) stay out on the same terms. The
 checked-in examples (`client/config.example.json` and
-`server/env.example`) are explicitly un-ignored by path; an
+`server/env.example`) are explicitly un-ignored by path —
+verified with `git check-ignore`, which reports neither as
+ignored, while a copy of either is ignored, and an
 example-named file at any other path stays ignored, since a
 filled-in copy carries a real PSK.
 Still check before committing a config or PSK file placed under a
@@ -1948,12 +2003,27 @@ the server unresolved and resolved there.)
   **Mux ASSOCIATE isolation:** on a mux trunk (TCP or UDP carrier)
   all associations sharing that trunk share one server NAT table, and
   replies are not tagged per association — they are routed by
-  destination, so two apps associating to the same destination over
-  one trunk can receive each other's replies. If you need isolation,
-  give each app its own trunk: run separate client instances (own
+  destination. The Go client admits a destination only when its
+  replies cannot be confused with another association's live
+  destination on the trunk: spellings canonicalize first (an
+  IPv4-mapped IPv6 literal, a domain-form IP literal, and the
+  plain IPv4 form are one destination, as are domain spellings
+  differing only in case or a trailing root dot), and a datagram
+  to the same canonical address and port another association
+  holds — or to any destination at a port where either side is a
+  domain name, since the name may resolve to the other side's
+  address and its replies carry the resolved IP — is dropped
+  locally before sending instead of forwarded into a reply that
+  could only be dropped or misdelivered. It succeeds once the
+  conflicting destination expires (120 s idle) or its association
+  ends. If that refusal is in your way, give each app its own
+  trunk: run separate client instances (own
   `socks_listen` port, e.g. `127.0.0.1:10867` and `127.0.0.1:10868`,
   each with `"mux_trunks": 1`), or set `"mux": "off"` so each
-  association owns its session and NAT table.
+  association owns its session and NAT table. Server-side, spelling
+  aliases of one destination share one NAT entry and one global
+  target charge, and a destination expires 120 s after its last
+  traffic in either direction.
 - **Auth and bind.** With `socks_user` set, only username/password auth is
   accepted; setting `socks_pass` without `socks_user` (or an empty
   password) is a fatal config error, never silently unauthenticated.

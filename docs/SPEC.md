@@ -21,13 +21,20 @@ PSK, without early exit, and derives the session from the matched PSK.
 A client is configured with a single PSK. Where an implementation
 reads a JSON config file, duplicate keys in that file are fatal in
 every implementation, never resolved last-wins, and the file is
-left byte-identical. The file must be valid UTF-8, and a string
-value that decodes lossily — a lone surrogate escape or invalid
-UTF-8 that a lenient decoder would replace with U+FFFD — is an
-invalid value, never a silently repaired one: a path-valued
-key such as the server's `psk_file` must not name a different
-file than the one written. A valid surrogate pair and a literal
-U+FFFD are not lossy.
+left byte-identical. A string value that decodes lossily —
+invalid UTF-8 bytes, or a lone surrogate escape — is an
+invalid value, never a silently repaired one, since a lenient
+decoder would replace the lossy part with U+FFFD and the value
+read would not be the value written: a path-valued key such as
+the server's `psk_file` must not name a different file than the
+one written. It is fatal when effective. Where an
+implementation preserves an invalid value byte for byte under
+an environment override (the server does; the clients refuse a
+file that is not valid UTF-8 as a whole and validate every
+value as written), the lossy value is preserved on the same
+terms as any other invalid value. Invalid bytes outside a
+string are a syntax error and fatal either way. A valid
+surrogate pair and a literal U+FFFD are not lossy.
 
 All traffic encryption uses ChaCha20-Poly1305 AEAD. Key agreement uses
 X25519. Hashing uses SHA-256 and HMAC-SHA256. Key derivation uses HKDF
@@ -393,12 +400,17 @@ not persisted or merged forward. A cache file accessible beyond
 its owner is not presented from; the next save replaces it
 with a restricted file holding only fresh entries. An
 authenticated reply that carries no fresh ticket evicts the
-cached one, persisted so the merge cannot resurrect it; in
-both clients that eviction tombstone expires after
+ticket that hello presented, persisted so the merge cannot
+resurrect it; in the Go reference client the eviction is by
+the presented ticket's identity and issued-at, so a fresher
+ticket a concurrent hello cached meanwhile stands, a cold
+hello that presented no ticket evicts nothing, and a delayed
+save of an older ticket neither overwrites a fresher cached
+one nor resurrects an evicted one past its tombstone bound.
+In both clients that eviction tombstone expires after
 125 seconds, past the point where the evicted ticket could
 still be fresh (issued at most 5 seconds in the future, fresh
-for 120 seconds), so a persist that keeps failing does not
-retry forever and a fresh ticket another process saved for
+for 120 seconds), so a fresh ticket another process saved for
 the same key is not blocked or merged away indefinitely, and
 a fresh ticket for the key clears the tombstone at once. In
 the Go reference client the merge is issued-at aware: a
@@ -424,9 +436,15 @@ from the file, expired entries and expired tombstones held in
 memory, and evicted keys are dropped rather than merged
 forward, including entries the saving process does not hold;
 a persist whose whole snapshot expired while writes kept
-failing still writes once to prune the file rather than
-clearing its dirty state and leaving expired tickets on disk,
-and the prune never resurrects an evicted ticket. The
+failing still writes to prune the file rather than
+clearing its dirty state and leaving expired tickets on disk:
+in the Go reference client the prune stays pending until a
+write succeeds — the memory entries are already pruned, so a
+retry that only re-snapshotted memory would find nothing and
+clear dirty with the residue still on disk — and retries of a
+prune-only remainder continue at a bounded, doubling interval
+until that write lands. The prune never resurrects an evicted
+ticket. The
 stored cache is bounded on every save in both clients to at
 most 128 entries and a 48 KiB encoded-size bound, well under
 the 64 KiB read cap, so a cache merged from many endpoints
@@ -537,13 +555,17 @@ IP that now presents the cookie. A cookie presented from any
 other IP or port does not verify and, without a valid ticket,
 establishes nothing. The cookie is single-use: a cookie-form
 hello whose nonce record is already consumed, without a valid
-ticket, is dropped with no session state; a duplicate hello
+ticket, is dropped with no session state; beside a valid
+ticket it establishes on the ticket's terms, with the peer
+unvalidated, since the routability proof was already spent by
+the first presentation and a replay must not lift the
+amplification cap again. A duplicate hello
 for a live session is answered by the reply-resend path
 instead, and a cookie whose nonce cannot be recorded because
 the cache is full, or whose issuance overflowed into a
 tombstone (Section 5.3), is not consumed but unknown, and
 establishes an FS session with no early dial and no ticket
-minted. A cookie never
+minted, with the peer validated by the cookie. A cookie never
 authorizes delivery of the client's early DATA or pre-FS-proof
 udp-mux SYN dialing; its early-dial and early
 server-to-client-data effect exists in udp-stream mode only. The cookie is
@@ -1330,9 +1352,14 @@ windows decay without waiting for admission pressure. A trickle
 sender's earned credit is withheld in full; a bulk sender, whose
 rate a long path caps near the starting socket buffer per RTT so
 it reads as a trickle against its autotuned window, has at most
-half of each earned grant withheld, so credit keeps flowing and
-the sender is not stalled at the capped rate while the
-reservation shrinks. Decay is assessed against a persistent
+half of its earned credit withheld, carried fractionally across
+grants so tiny frames cannot evade the half, so credit keeps
+flowing and the sender is not stalled at the capped rate while
+the reservation shrinks. Each assessment measures only bytes
+received since the previous assessment, on every branch, so
+bulk bytes assessed once cannot be re-read as a fresh rate
+after the sender drops to a trickle. Decay is assessed against
+a persistent
 target — the lower of half the window and the fair/headroom cap
 for a trickle, the fair/headroom cap for an active stream over
 it — with a newly assessed target floored at about two seconds
@@ -1401,10 +1428,10 @@ with per-implementation numbers. On a TCP trunk the reference
 server batch follows the proven write-buffer level, from 16 KiB to
 at most 64 KiB; the reference client batch is a fixed 16 KiB. On
 udp-mux both size the batch to about 50 ms of the estimated rate
-clamped to [2 KiB, 64 KiB]; before any estimate exists the server
-uses the 2 KiB floor (a zero rate hint is a probe rate, not an
-unknown one) and the client uses 64 KiB (or about 50 ms of the
-aged post-idle estimate when one stands). Overshoot is bounded —
+clamped to [2 KiB, 64 KiB]; before any estimate exists both use
+the 2 KiB floor (a zero estimate is a probe rate, not an unknown
+one; the client uses about 50 ms of the aged post-idle estimate
+when one stands). Overshoot is bounded —
 at most half a batch plus one maximum frame — so a guaranteed
 bulk frame always makes progress. Control and WIN frames have
 bounded shares of each batch (at most half and a quarter
@@ -1426,8 +1453,18 @@ deficit round-robin (4 KiB quantum) with bounded priority for new
 and small-queue streams. The Python client has no mux writer and
 none of these batch numbers apply to it.
 TCP trunk socket buffers start at 16 KiB requested in each
-direction and adapt per direction over 200 ms windows. The first
-window after a start or after an idle gap over two seconds in
+direction and adapt per direction over 200 ms windows. On
+Linux the advertised receive window clamp (TCP_WINDOW_CLAMP)
+starts at the floor usable window (reference: 20,480 bytes)
+and tracks the read level at five quarters of the request, to
+about 1.25 MiB at the ceiling level, on growth and shrink
+alike, and a clamp failure fails the read resize: setting
+SO_RCVBUF locks out receive autotuning, so the buffer alone
+leaves the advertised window at its initial value and caps a
+long path near the floor window per RTT however far the
+buffer grows. Platforms without the option resize the buffer
+alone. The first window after a start or after an idle gap
+over two seconds in
 that direction is a warmup window, scaled to the known RTT and
 capped at one second, and changes nothing: write completions in
 it measure the kernel queue filling from empty, not the link, so
@@ -1436,9 +1473,13 @@ otherwise read several times its real rate. Only the next
 window, clocked by ACKs or by arrivals, proves a rate growth may
 follow. Where the platform reports cumulative wire counters, the
 measured rate is bounded by acknowledged bytes (write) or
-received bytes (read) between anchors spanning at least one RTT;
-a counter estimate that dips when a burst queues neither bounds
-the window nor rebases the anchor. The proven rate sizes the
+received bytes (read) since an anchor, on every window: an
+anchor younger than one RTT bounds by its delta over a full RTT
+and is not rebased until it spans an RTT, so windows closing
+inside a long RTT are never unbounded and kernel fill a growth
+just opened cannot prove the next growth. A counter estimate
+that dips when a burst queues neither bounds the window nor
+rebases the anchor. The proven rate sizes the
 level so the effective buffer holds about the bandwidth-delay
 product plus 50 ms of queue, rate × (minimum RTT + 50 ms),
 clamped to [16 KiB, 1 MiB] requested; both reference endpoints
@@ -1446,22 +1487,31 @@ apply the BDP term where a minimum RTT is available — platform
 TCP info at either end, and at the client its trunk PING/PONG
 samples where the platform reports none — and fall back to a
 250 ms-of-rate term where it does not, so a long-RTT path is not
-self-capped by rate-only sizing at either end. When the measured
-rate clocks the current level more than four times per second the
-level may jump fourfold (the path is buffer-limited, not
+self-capped by rate-only sizing at either end. Jump and probe
+growth past the BDP want requires saturation evidence, the
+measured BDP nearing the usable window: when the measured rate
+also clocks the current level more than four times per second
+the level may jump fourfold (the path is buffer-limited, not
 link-limited), and on a path of at least about 100 ms minimum RTT
-whose measured BDP already exceeds the level, a saturation probe
-may double the want past the BDP sizing; jump and probe combined
-grow the level at most fourfold in any one window, however the
-rules stack, and the next window re-proves the rate at the new
-level before it grows again. An idle gap resets that direction's
-measurement rather than diluting it, does not itself shrink the
-level, and discards low windows counted before it; shrink
-requires four consecutive proven low windows after traffic
-resumes and moves one level at a time. A resize is verified by
-reading the effective buffer back (SO_SNDBUF/SO_RCVBUF): a kernel
-clamp below the request is recorded as a ceiling and the tuner
-believes the honored level, not the requested one. Platform
+a saturation probe may double the want past the BDP sizing;
+jump and probe combined grow the level at most fourfold in any
+one window, however the rules stack, and the next window
+re-proves the rate at the new level before it grows again. A
+shrink suppresses jump and probe at about the same rate for a
+cooldown (reference: 30 s, re-armed early by a rate well above
+the shrink rate), so a constant demand-limited rate does not
+cycle the level; BDP-want growth is not suppressed. An idle gap
+resets that direction's measurement rather than diluting it,
+does not itself shrink the level, and discards low windows
+counted before it; shrink requires four consecutive proven low
+windows after traffic resumes and moves one level at a time. A
+resize is verified by reading the effective buffer back
+(SO_SNDBUF/SO_RCVBUF): a kernel clamp on growth is recorded as
+a ceiling and the tuner believes the honored level, not the
+requested one; a shrink readback records no ceiling, and a
+recorded ceiling expires (reference: one minute) and is
+re-probed instead of capping growth for the life of the trunk.
+Platform
 semantics differ and are not interchangeable: Linux doubles the
 request into the effective buffer and TCP_INFO reports a
 lifetime-minimum RTT, a smoothed RTT, and exact
@@ -1472,8 +1522,12 @@ acknowledged count is estimated; macOS honors the request and
 TCP_CONNECTION_INFO reports current and smoothed RTT with an
 estimated acknowledged count. A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the smallest
-recent sample after 30 seconds unconfirmed. A long-RTT path is therefore not capped at the starting
-buffer divided by the RTT for more than the first few windows,
+recent sample after 30 seconds unconfirmed, on an unloaded
+window: a loaded recent sample carries queueing delay the
+buffer itself holds, and expiring on it would ratchet the
+baseline up to the queued RTT. A long-RTT path is therefore
+not capped at the starting buffer divided by the RTT for more
+than the first few windows,
 while a slow link, whose rate never clocks the starting level,
 keeps the small buffer so kernel queues cannot hold seconds of
 bulk data ahead of a new stream.
@@ -2674,8 +2728,22 @@ or suppressed from another address cannot be replayed as
 the standing candidate's trigger. Eviction
 does not by itself make an old sequence fresh: receiver
 sequence state, delivered/pending/FIN bounds, and control
-counters still apply to any replay. Bulk traffic continues
-to the old address. An unexpired candidate is not replaced
+counters still apply to any replay. A control trigger is
+consumed as a trigger and not applied from the unproven
+address, but an RST or an ASSOCIATE datagram (udp-dgram mode)
+from the standing candidate — whether it issued the challenge
+or was suppressed by spacing or count — is stashed and applied
+once, in order, when PATHRESP proves the candidate: the peer
+will not resend a consumed counter from the new address, so
+dropping it would lose the close or the datagram, and applying
+it before proof would let an unproven address inject either.
+The ASSOCIATE stash is bounded (the reference server holds
+eight datagrams; past the bound is ordinary UDP loss), each
+stashed sequence is recorded seen at stash time so a replay
+after migration forwards nothing twice, and a trigger from an
+address that is not the candidate stashes nothing. Bulk
+traffic continues to the old address. An unexpired candidate
+is not replaced
 by a different address. Its expiry is 10 seconds from the
 first challenge and is not extended by re-challenges, so a
 candidate cannot hold the slot past that window however the
@@ -2932,9 +3000,13 @@ refunded. Sent bytes count every datagram type at full actual wire
 length: reply, DATA, ACK, STATUS, RST, CHALLENGE, and NAT replies,
 including retransmissions and reply resends; no lane — essential
 retry, STATUS/RST, or reply resend included — bypasses the cap.
-A peer becomes validated by presenting a valid RETRY cookie or by
-FS proof (Section 5.4); a ticket alone does not validate, so a
-ticket early dial still sends its early data inside the cap. The
+A peer becomes validated by presenting a valid RETRY cookie
+whose presentation consumes it — a fresh nonce, or one whose
+freshness is unknown because the nonce cache is full — or by
+FS proof (Section 5.4); a ticket alone does not validate, and
+neither does a consumed cookie replayed beside a valid
+ticket, so a ticket early dial still sends its early data
+inside the cap. The
 datagram that itself carries the valid cookie or the FS proof
 validates the peer on receipt, after verification; sends after
 that point are outside the cap, sends before it were not. Stream
@@ -2967,21 +3039,49 @@ In all carriers the payload is `atyp || addr || port || payload`. On
 the mux carrier, UDPDG frames use sid 0 and are demultiplexed by
 frame type alone: one NAT table exists per trunk, shared by every
 association the client runs over that trunk, and replies are not
-tagged per association. A client that needs association isolation
-uses separate trunks or another carrier. Single-mode and udp-dgram
-associations each own their session and NAT table.
+tagged per association. A reply is identified only by its source
+address, and a domain destination's replies carry the resolved
+IP, which the client cannot predict — resolving the name
+locally is not equivalent, since the server's resolution is
+the one that decides where the datagram went. The reference
+client therefore admits a mux destination only when its
+replies cannot be confused with another association's live
+destination on the same trunk: destinations canonicalize first
+(an IPv4-mapped IPv6 literal, a domain-form IP literal, and the
+plain IPv4 form are one destination; a domain name is
+case-insensitive with one trailing root dot stripped), and a
+datagram is refused locally, before sending, when another
+association holds the same canonical address and port, or any
+destination at the same port where either side is a domain
+name, since the name may resolve to the other side's address.
+The refused datagram succeeds once the conflicting destination
+expires or its association ends. A reply is delivered only
+when exactly one association could own it — an exact canonical
+IP match, or a live domain destination at the reply's port —
+and delivery refreshes that destination's routing entry, so
+reply traffic alone keeps it live; a trunk carrying a single
+association delivers to it regardless. Single-mode and
+udp-dgram associations each own their session and NAT table
+and need no such admission.
 
 The server maintains a NAT table per association (per trunk, on mux)
-mapping destination addresses to connected UDP sockets. Destination
+mapping destination addresses to connected UDP sockets, keyed
+by the same canonical form: spelling aliases of one destination
+share one entry, one destination slot, and one global target
+charge, while a domain name and the address it resolves to stay
+separate entries, since resolution is not known at key time and
+may change. Destination
 names are resolved by the server; address policy (Section 8) applies
 to resolved addresses, and a datagram whose destination is blocked,
 unresolvable, or over a cap is silently dropped — ASSOCIATE has no
 per-datagram error reply. At most 64 destinations per table are
-held; a destination expires after 120 seconds with no traffic in
-either direction, and traffic in either direction refreshes the
-timer. Replies carry the source as an IP-literal address in the same
-encoding; a domain destination's replies are addressed by its
-resolved IP, not by the name.
+held; a destination expires 120 seconds after its last traffic
+in either direction, traffic in either direction refreshes that
+instant, and the expiry deadline is that instant itself, not a
+fresh window from whenever the reply pump last woke. Replies
+carry the source as an IP-literal address in the same
+encoding, unmapped; a domain destination's replies are addressed
+by its resolved IP, not by the name.
 
 Maximum payload per datagram, by carrier (address encoding not
 counted): mux 8165 bytes, single 16365 bytes, udp-dgram 1218 bytes.

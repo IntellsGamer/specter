@@ -178,11 +178,14 @@ func TestTunerSocketBufferActual(t *testing.T) {
 	floorSnd := sockOpt(unix.SO_SNDBUF)
 	var tuner trunkBufTuner
 	now := time.Now()
-	// Warmup window, then a proven fast window.
-	tuner.observeAt(server, 64<<10, true, now, time.Millisecond)
-	tuner.observeAt(server, 64<<10, true,
+	// Warmup window, then a proven fast window: the
+	// rate sizes a BDP want past the floor even at a
+	// millisecond RTT, so growth is proven by sizing,
+	// not by the jump ratio alone.
+	tuner.observeAt(server, 512<<10, true, now, time.Millisecond)
+	tuner.observeAt(server, 512<<10, true,
 		now.Add(200*time.Millisecond), time.Millisecond)
-	tuner.observeAt(server, 64<<10, true,
+	tuner.observeAt(server, 512<<10, true,
 		now.Add(400*time.Millisecond), time.Millisecond)
 	if tuner.write.level < 64<<10 {
 		t.Fatalf("level=%d", tuner.write.level)
@@ -571,5 +574,68 @@ func TestReplyResendFormerPeerRefused(t *testing.T) {
 	handleUDPHello(server, current, pkt)
 	if server.count() != 1 {
 		t.Fatalf("current-peer resend count=%d", server.count())
+	}
+}
+
+// The advertised-window clamp tracks the read level on
+// the actual socket, growth and shrink alike, starting
+// at the floor usable window: SO_RCVBUF alone locks
+// out receive autotuning and would leave the window
+// the peer may fill at its initial value however far
+// the buffer grows.
+func TestWindowClampTracksReadLevel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server := <-accepted
+	defer server.Close()
+	tuneTrunkTCP(server)
+	clamp := func() int {
+		t.Helper()
+		raw, err := server.(*net.TCPConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := 0
+		_ = raw.Control(func(fd uintptr) {
+			v, err = unix.GetsockoptInt(int(fd),
+				unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if got := clamp(); got != 20_480 {
+		t.Fatalf("initial clamp=%d, want 20480", got)
+	}
+	var tuner trunkBufTuner
+	tuner.read.level = trunkBufMin
+	for _, level := range []int{
+		256 << 10, 64 << 10, trunkBufMin, 1 << 20,
+	} {
+		if got := tuner.applyLocked(server, &tuner.read,
+			false, level); got != level {
+			t.Fatalf("apply read %d returned %d", level, got)
+		}
+		tuner.read.level = level
+		if got, want := clamp(), trunkWindowClamp(level); got != want {
+			t.Fatalf("level %d clamp=%d, want %d",
+				level, got, want)
+		}
 	}
 }

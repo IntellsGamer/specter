@@ -16,3 +16,9 @@ func trunkTCPInfo(c net.Conn) trunkInfoSample {
 func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
 	return 0, 0, false
 }
+
+// setWindowClamp has no equivalent option on this
+// platform; the read resize stands on its own.
+func setWindowClamp(c net.Conn, clamp int) bool {
+	return true
+}

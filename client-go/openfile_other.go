@@ -229,6 +229,20 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 		return nil, &os.PathError{Op: "open", Path: path,
 			Err: syscall.ENOENT}
 	}
+	// A trailing slash, or a final "." component,
+	// names a directory in kernel resolution: opening
+	// a regular file through either fails. The
+	// component split below drops empty and "."
+	// components, so without this check a config path
+	// spelled with a trailing slash would load the
+	// file while every path derived from its parent
+	// named a directory inside it.
+	if mode != walkDir &&
+		(strings.HasSuffix(path, "/") ||
+			strings.HasSuffix(path, "/.")) {
+		return nil, &os.PathError{Op: "open", Path: path,
+			Err: syscall.ENOTDIR}
+	}
 	abs := path
 	if !filepath.IsAbs(abs) {
 		cwd, err := os.Getwd()

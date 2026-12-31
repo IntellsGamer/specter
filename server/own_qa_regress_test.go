@@ -212,7 +212,10 @@ func TestNATEmptyReplyNoCharge(t *testing.T) {
 		ip:   netip.MustParseAddr("127.0.0.1"), port: 1234,
 		done: make(chan struct{}),
 	}
-	oldUse := time.Now().Add(-time.Hour).Unix()
+	// Idle for a minute but not expired: an hour-old
+	// destination is past its 120 s expiry and the pump
+	// removes it before any reply can arrive.
+	oldUse := time.Now().Add(-time.Minute).Unix()
 	d.lastUse.Store(oldUse)
 	nt.dests["k"] = d
 	globalTargets.Add(1)

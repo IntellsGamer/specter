@@ -234,3 +234,280 @@ func TestBatchCapUDPVarianceHold(t *testing.T) {
 		t.Fatalf("batch after sustained drop=%d, want floor", got)
 	}
 }
+
+// A sender that bulked to the fair cap and then
+// trickles decays on the next assessment: the bulk
+// assessment resets its byte count even though growth
+// was blocked at the cap, so the trickle assessment
+// measures the trickle rate, not the stale bulk bytes
+// re-read over a shortened interval.
+func TestBulkThenTrickleDecayAssesses(t *testing.T) {
+	trunk, w := regateWriter(t, 0)
+	trunk.udpOut = nil
+	trunk.streams = map[uint32]*muxStream{}
+	trunk.pending = map[uint32]*muxPending{}
+	tok := newAdmissionReservation(trunk)
+	if !tok.add(14<<20, minOutReserve) {
+		t.Fatal("setup reservation refused")
+	}
+	defer tok.release()
+	s := &muxStream{
+		id: 1, trunk: trunk, inQ: newInboundQueue(14 << 20),
+		outQ: newOutQueue(), dead: make(chan struct{}),
+		targetWin: 14 << 20, outReserved: minOutReserve,
+		reservation: tok, winCounted: true,
+		receivedSince: 8 << 20,
+		lastAutotune:  time.Now().Add(-time.Second),
+	}
+	trunk.streams[1] = s
+	w.register(1, s.outQ)
+	defer s.outQ.drain()
+	s.mu.Lock()
+	s.grantPending = 64 << 10
+	s.mu.Unlock()
+	s.maybeGrant(true)
+	if s.decayTarget != 0 {
+		t.Fatalf("bulk assessment started decay: %d",
+			s.decayTarget)
+	}
+	if s.receivedSince != 0 {
+		t.Fatalf("bulk assessment left %d stale bytes",
+			s.receivedSince)
+	}
+	if s.targetWin != 14<<20 {
+		t.Fatalf("window moved at fair cap: %d", s.targetWin)
+	}
+	// One trickle second: 1KiB received, 1KiB earned.
+	s.mu.Lock()
+	s.receivedSince = 1 << 10
+	s.grantPending = 1 << 10
+	s.lastAutotune = time.Now().Add(-time.Second)
+	s.mu.Unlock()
+	s.maybeGrant(true)
+	if s.decayTarget == 0 {
+		t.Fatal("trickle after bulk started no decay")
+	}
+	if s.recvRate > 2048 {
+		t.Fatalf("trickle recvRate=%.0f, want about 1KiB/s",
+			s.recvRate)
+	}
+	if s.targetWin >= 14<<20 {
+		t.Fatalf("trickle grant withheld nothing: %d",
+			s.targetWin)
+	}
+}
+
+// Bulk decay withholding carries the fractional half
+// across grants: a thousand one-byte grants shrink
+// the window by about half the earned bytes instead
+// of re-granting every byte.
+func TestBulkDecaySmallFrameWithholdCarry(t *testing.T) {
+	trunk, w := regateWriter(t, 0)
+	trunk.udpOut = nil
+	trunk.streams = map[uint32]*muxStream{}
+	trunk.pending = map[uint32]*muxPending{}
+	tok := newAdmissionReservation(trunk)
+	if !tok.add(4<<20, minOutReserve) {
+		t.Fatal("setup reservation refused")
+	}
+	defer tok.release()
+	s := &muxStream{
+		id: 1, trunk: trunk, inQ: newInboundQueue(4 << 20),
+		outQ: newOutQueue(), dead: make(chan struct{}),
+		targetWin: 4 << 20, outReserved: minOutReserve,
+		reservation: tok, winCounted: true,
+		decayTarget:  1 << 20,
+		recvRate:     110_000,
+		lastAutotune: time.Now(),
+	}
+	trunk.streams[1] = s
+	w.register(1, s.outQ)
+	defer s.outQ.drain()
+	for i := 0; i < 1000; i++ {
+		s.mu.Lock()
+		s.grantPending = 1
+		// Keep the assessment from re-measuring the
+		// synthetic grant stream; the rate under test
+		// is the standing bulk rate.
+		s.lastAutotune = time.Now()
+		s.mu.Unlock()
+		s.maybeGrant(true)
+	}
+	if got := (4 << 20) - s.targetWin; got != 500 {
+		t.Fatalf("1000 one-byte bulk grants shrank %d, want 500",
+			got)
+	}
+}
+
+// On a path longer than the measurement window, the
+// wire bound applies on windows whose anchor is
+// younger than the RTT: kernel fill handed over at
+// memory speed after a growth does not grow the
+// buffer again while acknowledged bytes advance at
+// the shaped wire rate.
+func TestTunerWireBoundYoungAnchorLongRTT(t *testing.T) {
+	var tuner trunkBufTuner
+	now := time.Now()
+	dir := &tuner.write
+	dir.level = 64 << 10
+	dir.warmup = false
+	dir.start = now
+	dir.last = now
+	dir.minRTT = 700 * time.Millisecond
+	dir.minRTTAt = now
+	dir.wireSeen = true
+	dir.wireBase = 0
+	dir.wireAt = now
+	var acked uint64
+	for i := 0; i < 12; i++ {
+		now = now.Add(200 * time.Millisecond)
+		acked += 22_000 // 110KB/s on the wire
+		// 150KB of application bytes per window: the
+		// fill a larger kernel queue would accept.
+		tuner.observeAtSample(nil, 150_000, true, now,
+			trunkInfoSample{
+				minRTT:    700 * time.Millisecond,
+				recentRTT: 700 * time.Millisecond,
+				acked:     acked, ackedOK: true})
+		if dir.level > 128<<10 {
+			t.Fatalf("window %d level=%d, want at most 128KiB",
+				i, dir.level)
+		}
+	}
+	if dir.level != 64<<10 {
+		t.Fatalf("level=%d, want the standing 64KiB", dir.level)
+	}
+}
+
+// A constant demand-limited rate on a sufficient
+// level does not cycle: jump and probe need
+// saturation evidence, and a shrink suppresses an
+// immediate re-probe at the same rate.
+func TestTunerConstantRateNoCycle(t *testing.T) {
+	for _, rate := range []float64{200_000, 250_000, 300_000} {
+		var tuner trunkBufTuner
+		now := time.Now()
+		dir := &tuner.write
+		dir.level = 64 << 10
+		dir.warmup = false
+		dir.start = now
+		dir.last = now
+		dir.minRTT = 185 * time.Millisecond
+		dir.minRTTAt = now
+		changes := 0
+		prev := dir.level
+		for i := 0; i < 30; i++ {
+			now = now.Add(250 * time.Millisecond)
+			tuner.observeAtSample(nil, int(rate*0.25),
+				true, now, trunkInfoSample{
+					minRTT:    185 * time.Millisecond,
+					recentRTT: 185 * time.Millisecond})
+			if dir.level > 128<<10 {
+				t.Fatalf("rate %.0f window %d level=%d, "+
+					"want at most 128KiB", rate, i, dir.level)
+			}
+			if dir.level != prev {
+				changes++
+				prev = dir.level
+			}
+		}
+		if changes > 1 {
+			t.Fatalf("rate %.0f level changed %d times in "+
+				"30 windows, final %d", rate, changes, dir.level)
+		}
+	}
+}
+
+// A loaded recent sample does not expire the
+// baseline: queueing delay the buffer itself holds
+// must not ratchet the propagation baseline up. The
+// same sample on an unloaded window does expire it,
+// so a genuinely longer route is still learned.
+func TestTunerMinRTTExpiryLoadedGate(t *testing.T) {
+	var tuner trunkBufTuner
+	now := time.Now()
+	dir := &tuner.write
+	dir.level = 128 << 10
+	dir.warmup = false
+	dir.start = now
+	dir.last = now
+	dir.minRTT = 185 * time.Millisecond
+	dir.minRTTAt = now.Add(-31 * time.Second)
+	// Loaded: 1MB/s, BDP past the level, recent RTT
+	// carrying about 50ms of queue.
+	for i := 0; i < 4; i++ {
+		now = now.Add(250 * time.Millisecond)
+		dir.start = now.Add(-250 * time.Millisecond)
+		dir.bytes = 250_000
+		dir.last = now
+		tuner.observeAtSample(nil, 0, true, now,
+			trunkInfoSample{
+				minRTT:    185 * time.Millisecond,
+				recentRTT: 235 * time.Millisecond})
+	}
+	if dir.minRTT != 185*time.Millisecond {
+		t.Fatalf("loaded windows expired baseline to %v",
+			dir.minRTT)
+	}
+	// Unloaded and low-rate: 20KB/s against the same
+	// recent sample.
+	now = now.Add(250 * time.Millisecond)
+	dir.start = now.Add(-250 * time.Millisecond)
+	dir.bytes = 5_000
+	dir.last = now
+	tuner.observeAtSample(nil, 0, true, now,
+		trunkInfoSample{
+			minRTT:    185 * time.Millisecond,
+			recentRTT: 235 * time.Millisecond})
+	if dir.minRTT != 235*time.Millisecond {
+		t.Fatalf("unloaded window baseline %v, want 235ms",
+			dir.minRTT)
+	}
+}
+
+// A readback-proven ceiling caps growth only until
+// it expires; then growth re-probes past it.
+func TestTunerMaxLevelExpiryReprobe(t *testing.T) {
+	for _, age := range []time.Duration{
+		0, 61 * time.Second,
+	} {
+		var tuner trunkBufTuner
+		now := time.Now()
+		dir := &tuner.write
+		dir.level = 64 << 10
+		dir.warmup = false
+		dir.start = now
+		dir.last = now
+		dir.minRTT = 185 * time.Millisecond
+		dir.minRTTAt = now
+		dir.maxLevel = 64 << 10
+		dir.maxLevelAt = now.Add(-age)
+		now = now.Add(250 * time.Millisecond)
+		tuner.observeAtSample(nil, 250_000, true, now,
+			trunkInfoSample{
+				minRTT:    185 * time.Millisecond,
+				recentRTT: 185 * time.Millisecond})
+		if age == 0 && dir.level != 64<<10 {
+			t.Fatalf("fresh ceiling did not cap: level=%d",
+				dir.level)
+		}
+		if age > 0 && dir.level <= 64<<10 {
+			t.Fatalf("expired ceiling still caps: level=%d",
+				dir.level)
+		}
+	}
+}
+
+// The advertised-window clamp is the usable window of
+// the read level, from the floor to the ceiling.
+func TestTrunkWindowClampValues(t *testing.T) {
+	for level, want := range map[int]int{
+		16 << 10: 20_480,
+		64 << 10: 80 << 10,
+		1 << 20:  1_310_720,
+	} {
+		if got := trunkWindowClamp(level); got != want {
+			t.Fatalf("clamp(%d)=%d, want %d", level, got, want)
+		}
+	}
+}

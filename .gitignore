@@ -46,15 +46,28 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # filled-in copy of an example carries a real PSK.
 *.[jJ][sS][oO][nN]*
 # The same config copied or converted under another
-# configuration format carries the same PSK.
+# configuration format carries the same PSK, suffix
+# copies included: a separator or digit suffix after
+# the extension (config.yaml.copy, config.toml-1,
+# config.ini2) is the same file under a copy name,
+# while a longer extension that merely starts with
+# these letters (main.init.go, app.conflict.md) is not.
 *.[yY][aA][mM][lL]
+*.[yY][aA][mM][lL][._0-9-]*
 *.[yY][mM][lL]
+*.[yY][mM][lL][._0-9-]*
 *.[tT][oO][mM][lL]
+*.[tT][oO][mM][lL][._0-9-]*
 *.[iI][nN][iI]
+*.[iI][nN][iI][._0-9-]*
 *.[cC][fF][gG]
+*.[cC][fF][gG][._0-9-]*
 *.[cC][oO][nN][fF]
+*.[cC][oO][nN][fF][._0-9-]*
 *.[cC][oO][nN][fF][iI][gG]
+*.[cC][oO][nN][fF][iI][gG][._0-9-]*
 *.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS]
+*.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS][._0-9-]*
 [cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN]
 *[cC][oO][nN][fF][iI][gG]*.[jJ][sS][oO][nN]*
 [sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN]
@@ -75,18 +88,31 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # letter case, plus key files under their common names.
 *[Pp][Ss][Kk]*
 *.[kK][eE][yY]
+*.[kK][eE][yY][._0-9-]*
 *.[pP][eE][mM]
+*.[pP][eE][mM][._0-9-]*
 *.[pP]12
+*.[pP]12[._0-9-]*
 *.[pP][fF][xX]
+*.[pP][fF][xX][._0-9-]*
 *.[dD][eE][rR]
+*.[dD][eE][rR][._0-9-]*
 *.[pP]8
+*.[pP]8[._0-9-]*
 *.[aA][sS][cC]
+*.[aA][sS][cC][._0-9-]*
 *.[gG][pP][gG]
+*.[gG][pP][gG][._0-9-]*
 *.[pP][gG][pP]
+*.[pP][gG][pP][._0-9-]*
 *.[kK][eE][yY][sS][tT][oO][rR][eE]
+*.[kK][eE][yY][sS][tT][oO][rR][eE][._0-9-]*
 *.[jJ][kK][sS]
+*.[jJ][kK][sS][._0-9-]*
 *.[kK][dD][bB][xX]
+*.[kK][dD][bB][xX][._0-9-]*
 *.[oO][vV][pP][nN]
+*.[oO][vV][pP][nN][._0-9-]*
 [kK][eE][yY]
 [kK][eE][yY].*
 [kK][eE][yY]-*
@@ -229,6 +255,64 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[hH][aA][rR]
 *.[tT][rR][aA][cC][eE]
 *.[eE][tT][lL]
+
+# Suffix copies of the archive, package, binary, log
+# and capture names above: a separator or digit suffix
+# after the extension (archive.zip.copy, backup.tar-1,
+# session.log_2, capture.pcap.001) is the same contents
+# under a copy name. A longer extension that merely
+# starts with these letters stays trackable.
+*.[zZ][iI][pP][._0-9-]*
+*.[tT][aA][rR][._0-9-]*
+*.[tT][gG][zZ][._0-9-]*
+*.[gG][zZ][._0-9-]*
+*.[bB][zZ]2[._0-9-]*
+*.[tT][bB][zZ]2[._0-9-]*
+*.[xX][zZ][._0-9-]*
+*.[tT][xX][zZ][._0-9-]*
+*.[zZ][sS][tT][._0-9-]*
+*.[lL][zZ]4[._0-9-]*
+*.[lL][zZ][mM][aA][._0-9-]*
+*.[7][zZ][._0-9-]*
+*.[rR][aA][rR][._0-9-]*
+*.[cC][aA][bB][._0-9-]*
+*.[jJ][aA][rR][._0-9-]*
+*.[wW][aA][rR][._0-9-]*
+*.[iI][sS][oO][._0-9-]*
+*.[dD][mM][gG][._0-9-]*
+*.[bB][rR][._0-9-]*
+*.[tT][bB][zZ][._0-9-]*
+*.[tT][lL][zZ][._0-9-]*
+*.[aA][rR][jJ][._0-9-]*
+*.[aA][cC][eE][._0-9-]*
+*.[lL][zZ][hH][._0-9-]*
+*.[sS][iI][tT][._0-9-]*
+*.[dD][eE][bB][._0-9-]*
+*.[rR][pP][mM][._0-9-]*
+*.[mM][sS][iI][._0-9-]*
+*.[pP][kK][gG][._0-9-]*
+*.[aA][pP][kK][._0-9-]*
+*.[aA][aA][bB][._0-9-]*
+*.[aA][pP][pP][iI][mM][aA][gG][eE][._0-9-]*
+*.[sS][nN][aA][pP][._0-9-]*
+*.[fF][lL][aA][tT][pP][aA][kK][._0-9-]*
+*.[zZ][iI][pP][xX][._0-9-]*
+*.[eE][xX][eE][._0-9-]*
+*.[dD][lL][lL][._0-9-]*
+*.[sS][oO][._0-9-]*
+*.[dD][yY][lL][iI][bB][._0-9-]*
+*.[lL][oO][gG][_0-9-]*
+*.[pP][cC][aA][pP][._0-9-]*
+*.[pP][cC][aA][pP][nN][gG][._0-9-]*
+*.[cC][aA][pP][._0-9-]*
+*.[hH][aA][rR][._0-9-]*
+*.[tT][rR][aA][cC][eE][._0-9-]*
+*.[eE][tT][lL][._0-9-]*
+*.[Ee][Nn][Vv][_-]*
+
+# A Go test source file whose name carries a log
+# segment is source, not a rotated log.
+!*.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 
 # Checked-in examples, with placeholder values only. These
 # negations come last so no pattern above can cover them, and

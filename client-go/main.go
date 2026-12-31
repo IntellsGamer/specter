@@ -1567,6 +1567,20 @@ func pruneTicketTombstonesLocked(now time.Time) {
 var ticketDirty bool
 var ticketRetryScheduled bool
 
+// ticketPrunePending records that a persist pruned
+// expired entries or tombstones from memory but the
+// write that would prune them from the cache file has
+// not succeeded yet. Without it, the retry after a
+// failed write snapshots an already-pruned memory,
+// finds nothing to write, and clears the dirty flag
+// with the expired residue still on disk. It clears
+// only on a successful write. ticketPruneBackoff paces
+// retries whose only remaining work is that prune, so
+// a permanent write failure retries at a bounded rate
+// instead of spinning on an already-expired deadline.
+var ticketPrunePending bool
+var ticketPruneBackoff time.Duration
+
 // ticketPersistWarned latches the persistence-failure
 // warning for one failure episode, so a permanent
 // failure is reported once instead of on every retry
@@ -1775,6 +1789,14 @@ func loadTicket(transport, mode byte) []byte {
 	return append([]byte(nil), raw...)
 }
 
+// saveTicket caches a minted ticket unless a fresher
+// one is already held or a live tombstone covers it:
+// concurrent hellos complete out of order, and a delayed
+// reply carrying the older ticket must not overwrite
+// the newer ticket another hello saved meanwhile, nor
+// resurrect a ticket an authenticated reply refused to
+// renew. A ticket issued past the tombstone's bound is
+// a fresh mint and clears the tombstone.
 func saveTicket(t []byte, transport, mode byte) {
 	if !ticketFresh(t) {
 		return
@@ -1782,6 +1804,17 @@ func saveTicket(t []byte, transport, mode byte) {
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
 	pruneTicketTombstonesLocked(time.Now())
+	if ticketTombstoneBlocksLocked(key,
+		ticketIssuedAt(t)) {
+		ticketMu.Unlock()
+		return
+	}
+	if held, ok := ticketMem[key]; ok &&
+		ticketFresh(held) &&
+		ticketIssuedAt(held) > ticketIssuedAt(t) {
+		ticketMu.Unlock()
+		return
+	}
 	ticketMem[key] = append([]byte(nil), t...)
 	delete(ticketDeleted, key)
 	delete(ticketDeletedBound, key)
@@ -1791,20 +1824,67 @@ func saveTicket(t []byte, transport, mode byte) {
 }
 
 // forgetTicket evicts the cached ticket for a
-// transport/mode after an authenticated reply carried
-// no fresh ticket: the reply proves the presented
-// ticket earned no renewal, so keeping it would replay
-// a bearer token the server has already seen. The
-// eviction is persisted as a tombstone so the merge
-// cannot resurrect it from the cache file.
+// transport/mode. The eviction is persisted as a
+// tombstone so the merge cannot resurrect it from the
+// cache file.
 func forgetTicket(transport, mode byte) {
+	forgetTicketPresented(nil, transport, mode)
+}
+
+// forgetTicketPresented evicts the ticket one hello
+// presented after its authenticated reply carried no
+// fresh ticket: the reply proves that ticket earned no
+// renewal, so keeping it would replay a bearer token
+// the server has already seen. Only the presented
+// ticket is evicted, by identity and issued-at: a
+// fresher ticket another hello saved while this one was
+// in flight is not the ticket that was refused, and a
+// hello that presented no ticket proves nothing about
+// a ticket cached since. The tombstone bound is the
+// presented ticket's issued-at, so the merge still
+// removes it and anything older from the cache file
+// while a fresher ticket survives. A nil presented
+// ticket evicts whatever is held, for callers with no
+// hello identity to guard on.
+func forgetTicketPresented(presented []byte,
+	transport, mode byte) {
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
 	now := time.Now()
 	pruneTicketTombstonesLocked(now)
 	bound := now.Unix() + 5
+	if presented != nil {
+		if !ticketFresh(presented) &&
+			bytes.Equal(presented, make([]byte, 24)) {
+			// A cold hello presented no ticket; its
+			// reply refuses nothing that is cached.
+			ticketMu.Unlock()
+			return
+		}
+		bound = ticketIssuedAt(presented)
+		if t, ok := ticketMem[key]; ok &&
+			!bytes.Equal(t, presented) &&
+			ticketIssuedAt(t) > bound {
+			// A fresher ticket was saved while the
+			// hello was in flight; it stands. The
+			// tombstone is still recorded at the
+			// presented ticket's bound, so the
+			// merge removes that ticket from the
+			// cache file without touching the
+			// fresher one.
+			ticketDeleted[key] = now.Add(
+				ticketTombstoneTTL)
+			ticketDeletedBound[key] = bound
+			ticketDirty = true
+			ticketMu.Unlock()
+			persistTickets()
+			return
+		}
+	}
 	if t, ok := ticketMem[key]; ok {
-		bound = ticketIssuedAt(t)
+		if presented == nil {
+			bound = ticketIssuedAt(t)
+		}
 		clear(t)
 		delete(ticketMem, key)
 	}
@@ -1892,7 +1972,12 @@ func persistTickets() {
 			// kept failing still writes once to
 			// prune the cache file instead of
 			// clearing dirty and leaving expired
-			// tickets on disk.
+			// tickets on disk. The prune is recorded
+			// as pending until a write succeeds:
+			// the memory entries are already gone,
+			// so a retry after a failed write would
+			// otherwise snapshot nothing, clear
+			// dirty, and leave the residue on disk.
 			snapshot := make(map[string][]byte, len(ticketMem))
 			pruned := 0
 			for k, v := range ticketMem {
@@ -1923,10 +2008,14 @@ func persistTickets() {
 					deleted[k] = bound
 				}
 			}
+			if pruned > 0 {
+				ticketPrunePending = true
+			}
+			prunePending := ticketPrunePending
 			ticketDirty = false
 			ticketMu.Unlock()
 			if len(snapshot) == 0 && len(deleted) == 0 &&
-				pruned == 0 {
+				!prunePending {
 				continue
 			}
 			written := writeTicketFile(snapshot, deleted)
@@ -1952,7 +2041,7 @@ func persistTickets() {
 				ticketPersistWarned = true
 				ticketMu.Unlock()
 				if warn {
-					logf(logWarn, "ticket cache %s could not be written; tickets stay in memory and persistence retries while they are fresh",
+					logf(logWarn, "ticket cache %s could not be written; tickets stay in memory and persistence retries until the cache is written",
 						ticketFile())
 				}
 				ticketFileMu.Unlock()
@@ -1962,6 +2051,13 @@ func persistTickets() {
 			ticketMu.Lock()
 			recovered := ticketPersistWarned
 			ticketPersistWarned = false
+			// The write merged and pruned the cache
+			// file, so any prune obligation it
+			// carried is discharged; the dirty flag
+			// clears with it unless newer work
+			// arrived during the write.
+			ticketPrunePending = false
+			ticketPruneBackoff = 0
 			overBudget := ticketDirty &&
 				time.Since(started) >= ticketPersistBudget
 			ticketMu.Unlock()
@@ -1998,9 +2094,13 @@ func persistTickets() {
 // failed persist. At most one retry is outstanding, it is
 // bound to the cache file that failed, and it is timed
 // against the dirty work's deadline so the retry lands
-// while the tickets are still fresh; it stops on its
-// own once that work has expired and only the final
-// prune remains.
+// while the tickets are still fresh. Once that work has
+// expired and only a pending prune remains, retries
+// continue at a doubling interval capped at a minute
+// until a write succeeds and discharges the prune: the
+// expired residue stays on disk until then, but a
+// permanent write failure must not spin on an expired
+// deadline.
 func scheduleTicketRetry() {
 	file := ticketFile()
 	ticketMu.Lock()
@@ -2010,8 +2110,18 @@ func scheduleTicketRetry() {
 	}
 	ticketRetryScheduled = true
 	now := time.Now()
-	delay := ticketRetryDelay(now,
-		ticketWorkDeadlineLocked(now))
+	deadline := ticketWorkDeadlineLocked(now)
+	delay := ticketRetryDelay(now, deadline)
+	if !deadline.After(now) && ticketPrunePending {
+		if ticketPruneBackoff < 2*time.Second {
+			ticketPruneBackoff = 2 * time.Second
+		}
+		delay = ticketPruneBackoff
+		ticketPruneBackoff *= 2
+		if ticketPruneBackoff > time.Minute {
+			ticketPruneBackoff = time.Minute
+		}
+	}
 	ticketMu.Unlock()
 	go func() {
 		time.Sleep(delay)
@@ -2324,16 +2434,21 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	if before != nil {
 		cur, err := readRegularFileFull(target, 64<<10, true)
 		// A discarded oversized cache fails the re-read
-		// at the cap the same way; identity, size,
-		// modification time and the truncated prefix
-		// still bind the replacement to the file that
-		// was judged owned and unrecoverable.
-		if err != nil && !(discard && cur.info != nil &&
+		// at the cap the same way, and no prefix of it
+		// was read to compare: identity, size and
+		// modification time bind the replacement to
+		// the file that was judged owned and
+		// unrecoverable, and a file that shrank back
+		// under the cap fails the size check. Every
+		// other merge source compares its full bytes.
+		oversized := discard && before.Size() > 64<<10
+		if err != nil && !(oversized && cur.info != nil &&
 			cur.info.Size() > 64<<10) {
 			return false
 		}
 		if cur.info == nil ||
-			!bytes.Equal(cur.data, beforeData) ||
+			(!oversized &&
+				!bytes.Equal(cur.data, beforeData)) ||
 			!os.SameFile(before, cur.info) ||
 			cur.info.Size() != before.Size() ||
 			!cur.info.ModTime().Equal(before.ModTime()) {
@@ -2765,6 +2880,11 @@ type helloState struct {
 	// hello neither sends early data under the early keys
 	// nor accepts an early-accepted reply.
 	presentedTicket bool
+	// presentedTicketBytes is the ticket the hello
+	// carried, kept so a reply with no fresh ticket
+	// evicts that ticket by identity rather than
+	// whatever a concurrent hello cached meanwhile.
+	presentedTicketBytes []byte
 	// udpHelloTotal is the datagram length drawn for the first UDP
 	// hello; the cookie-retry hello reuses it. Zero until drawn.
 	udpHelloTotal int
@@ -2844,7 +2964,7 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	ks := &keySet{}
 	ks.earlyC2S, ks.earlyS2C, ks.hello, ks.earlyC2SIV, ks.earlyS2CIV, ks.helloIV, ks.earlyRaw =
 		earlyKeys(helloC, nonce)
-	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode, presentedTicket: presentedTicket}, nil
+	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode, presentedTicket: presentedTicket, presentedTicketBytes: ticket}, nil
 }
 
 // discard clears the ephemeral private key. Callers defer it so the key
@@ -2947,10 +3067,15 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 		// A zero ticket is the no-mint outcome, and a
 		// minted ticket outside the local freshness
 		// window is not saved either way: the session
-		// proceeds, and the cached ticket is evicted
-		// instead of replayed on the next hello.
-		forgetTicket(h.transport, h.mode)
+		// proceeds, and the presented ticket is
+		// evicted instead of replayed on the next
+		// hello. Only that ticket: a fresher ticket
+		// a concurrent hello cached meanwhile was
+		// not refused by this reply.
+		forgetTicketPresented(h.presentedTicketBytes,
+			h.transport, h.mode)
 	}
+	clear(h.presentedTicketBytes)
 	return reply[57] == 1, padLen, nil
 }
 
@@ -4153,6 +4278,13 @@ type muxTrunk struct {
 type dgDestEntry struct {
 	sink dgSink
 	seen time.Time
+	// domain marks a destination named by domain: its
+	// replies arrive addressed by the resolved IP, which
+	// the client does not know, so the entry matches a
+	// reply by port alone. An IP entry matches only its
+	// exact canonical address.
+	domain bool
+	port   int
 }
 
 func muxFrame(sid uint32, typ, flags byte, data []byte) []byte {
@@ -4945,8 +5077,8 @@ func (t *muxTrunk) bulkStreams() int {
 }
 
 const (
-	writerBatchCap = 64 << 10 // UDP mux carrier before a rate
-	// estimate exists; batchCap() shrinks it on slow links
+	writerBatchCap = 64 << 10 // largest UDP mux writer batch;
+	// batchCap() shrinks it on slow or unproven links
 	writerBatchCapTCP = 16 << 10 // TCP trunk: one batch handed to the
 	// kernel is at most ~0.33s at 400kbit/s, not 1.3s
 	writerCtrlShare  = 16 << 10
@@ -4973,8 +5105,16 @@ func (t *muxTrunk) batchCap() int {
 		}
 		t.udp.mu.Unlock()
 		if r == 0 {
+			// A zero estimate is a probe rate, not an
+			// unknown one: before the first estimate a
+			// maximum batch would gather a 64KiB FIFO
+			// backlog ahead of interactive streams on
+			// a path that has proved nothing yet, about
+			// 1.3s at 400kbit/s. The floor batch still
+			// makes progress and the estimate rises
+			// with the first acknowledgements.
 			t.batchRatePeak, t.batchRateAt = 0, time.Time{}
-			return writerBatchCap
+			return 2 << 10
 		}
 		now := time.Now()
 		if !t.batchRateAt.IsZero() && t.batchRatePeak > 0 {
@@ -4997,7 +5137,7 @@ func (t *muxTrunk) batchCap() int {
 			}
 			return int(capF)
 		}
-		return writerBatchCap
+		return 2 << 10
 	}
 	// TCP: one batch handed to the kernel is at most a
 	// quarter of the proven write buffer, so control
@@ -5020,13 +5160,29 @@ func (t *muxTrunk) batchCap() int {
 // overtake bytes already in the kernel queue. Buffers start at 16KiB
 // (Linux doubles the request, so ~32KiB effective, ~0.65s at
 // 400kbit/s) and trunkBufTuner grows them only when the measured
-// trunk rate proves the link is fast.
+// trunk rate proves the link is fast. The receive window clamp
+// starts at the floor level's usable window and tracks the read
+// level from there: setting SO_RCVBUF locks out receive
+// autotuning on Linux, so without the clamp the advertised
+// window stays at its initial value however far the tuner grows
+// the buffer, and the peer's send window caps the trunk near
+// the floor window per RTT on a long path.
 func tuneTrunkTCP(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetWriteBuffer(16 << 10)
 		_ = tc.SetReadBuffer(16 << 10)
+		_ = setWindowClamp(c, trunkWindowClamp(16<<10))
 	}
+}
+
+// trunkWindowClamp is the advertised-window ceiling for
+// a read level: the usable window, five quarters of the
+// request, under the doubled effective buffer where the
+// kernel doubles it. The ceiling level admits about
+// 1.25MiB of window.
+func trunkWindowClamp(level int) int {
+	return level + level/4
 }
 
 // trunkBufWant sizes the socket buffer request to ~250ms of the
@@ -5187,10 +5343,24 @@ type trunkBufTuner struct {
 	// the request; other platforms do not), and
 	// maxLevel a readback-proven ceiling the kernel
 	// clamped to, so a refused level is not retried
-	// every window. Zero factor means unmeasured and
-	// sizing assumes the Linux doubling.
-	factor   int
-	maxLevel int
+	// every window. The ceiling expires and is
+	// re-probed, so a raised system limit does not
+	// leave growth capped for the life of the trunk.
+	// Zero factor means unmeasured and sizing assumes
+	// the Linux doubling.
+	factor     int
+	maxLevel   int
+	maxLevelAt time.Time
+	// probeSuppressUntil and probeSuppressRate record
+	// a shrink at a measured rate: jump and probe
+	// growth past the BDP want is suppressed at about
+	// that rate until the deadline, so a demand-limited
+	// rate whose BDP sits near the usable window does
+	// not cycle grow, shrink, and grow again at a
+	// constant rate. A rate well above the recorded
+	// one, or the deadline passing, re-arms probing.
+	probeSuppressUntil time.Time
+	probeSuppressRate  float64
 	// rate is the last proven window rate, for batch
 	// sizing; grows, shrinks, and applyFails count
 	// resize outcomes for instrumentation.
@@ -5226,8 +5396,15 @@ func trunkBufLevelDown(size int) int {
 // not exist. The readback (SO_SNDBUF/SO_RCVBUF) is the
 // effective size; dividing by the platform factor gives
 // the request the kernel honored. A clamped growth records
-// the ceiling so later windows stop asking past it, and a
-// failed apply keeps the old level.
+// the ceiling so later windows stop asking past it until
+// it expires and is re-probed, and a failed apply keeps
+// the old level. A read resize also moves the
+// advertised-window clamp to the honored level, growth
+// and shrink alike: on Linux SO_RCVBUF alone locks out
+// receive autotuning and leaves the advertised window at
+// its initial value, so a grown buffer the peer may never
+// fill proves nothing. A clamp failure is an apply
+// failure; the level is not claimed.
 func (b *trunkBufTuner) apply(c net.Conn, level int) int {
 	if c == nil {
 		return level
@@ -5236,6 +5413,14 @@ func (b *trunkBufTuner) apply(c net.Conn, level int) int {
 	if !ok {
 		b.applyFails++
 		return b.level
+	}
+	finish := func(got int) int {
+		if !b.write &&
+			!setWindowClamp(c, trunkWindowClamp(got)) {
+			b.applyFails++
+			return b.level
+		}
+		return got
 	}
 	var err error
 	if b.write {
@@ -5249,26 +5434,35 @@ func (b *trunkBufTuner) apply(c net.Conn, level int) int {
 	}
 	actual, factor, ok := trunkBufActual(c, b.write)
 	if !ok || actual <= 0 || factor < 1 {
-		return level
+		return finish(level)
 	}
 	b.factor = factor
 	honored := actual / factor
 	if honored >= level {
-		return level
+		return finish(level)
 	}
 	got := trunkBufLevelDown(honored)
 	if level > b.level && got <= b.level {
 		// Growth clamped at or below the standing
 		// level: remember the ceiling instead of
-		// re-asking every window.
+		// re-asking every window, until it expires
+		// and is re-probed.
 		b.maxLevel = b.level
+		b.maxLevelAt = time.Now()
 		b.applyFails++
-		return b.level
+		return finish(b.level)
 	}
-	if got < level {
+	if got < level && level > b.level {
+		// Only a refused growth proves a ceiling. A
+		// shrink readback below its target proves
+		// nothing about how far the kernel would let
+		// the buffer grow later, and recording it
+		// capped every later growth at the shrunken
+		// level for the life of the trunk.
 		b.maxLevel = got
+		b.maxLevelAt = time.Now()
 	}
-	return got
+	return finish(got)
 }
 
 // observe folds n bytes moved in this direction into the
@@ -5299,8 +5493,9 @@ func (b *trunkBufTuner) observe(c net.Conn, n int) {
 // queued in the kernel never count as path capacity.
 //
 // When the measured rate clocks the current level more
-// than four times a second, the buffer is the cap, not
-// the link: the usable window is roughly five quarters of
+// than four times a second and the measured BDP nears
+// the usable window, the buffer is the cap, not the
+// link: the usable window is roughly five quarters of
 // the request once per-buffer overhead is counted, so
 // that ratio means the path RTT is under ~312ms and every
 // RTT moves a full window. Growth then jumps four levels
@@ -5372,11 +5567,39 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			sample.recentRTT = b.probeRecentRTT()
 		}
 	}
+	// Expiry is gated on an unloaded window, one whose
+	// measured BDP fits inside the standing level: a
+	// loaded recent sample carries the queue this
+	// buffer itself holds (about 50ms at the sizing
+	// cap, more after a probe), which on a baseline
+	// under 200ms already exceeds the 25% confirmation
+	// band, so expiring under load ratchets the
+	// baseline up to the queued RTT, the larger
+	// baseline sizes a larger queue, and the queue
+	// confirms the next step. A stale-low baseline is
+	// the safe direction meanwhile: sizing stays
+	// smaller and the saturation probe still grows a
+	// capped buffer, and expiry proceeds on the first
+	// unloaded window after the deadline.
+	loaded := b.minRTT > 0 &&
+		rate*b.minRTT.Seconds() > float64(b.level)
+	// A small excess over the baseline at a bulk rate
+	// is queue-shaped even when a probe excursion has
+	// enlarged the level enough for the BDP to fit
+	// inside it, so it does not expire the baseline
+	// either; a large excess, or any excess at a low
+	// rate where the sizing consequence is negligible,
+	// is learned on an unloaded window.
+	expiryOK := func(excess time.Duration) bool {
+		return !loaded &&
+			(rate < 32<<10 || excess > 100*time.Millisecond)
+	}
 	if sample.minRTT > 0 &&
 		(b.minRTT == 0 || sample.minRTT < b.minRTT) {
 		b.minRTT, b.minRTTAt, b.recentMin = sample.minRTT, now, 0
 	} else if sample.minRTT > b.minRTT+b.minRTT/4 &&
-		b.minRTT > 0 && now.Sub(b.minRTTAt) > 30*time.Second {
+		b.minRTT > 0 && expiryOK(sample.minRTT-b.minRTT) &&
+		now.Sub(b.minRTTAt) > 30*time.Second {
 		// The minimum sample itself moved up past the
 		// stale baseline (a current-sample platform
 		// such as Darwin): re-seed from it.
@@ -5399,7 +5622,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				sample.recentRTT < b.recentMin {
 				b.recentMin = sample.recentRTT
 			}
-			if now.Sub(b.minRTTAt) > 30*time.Second {
+			if expiryOK(b.recentMin-b.minRTT) &&
+				now.Sub(b.minRTTAt) > 30*time.Second {
 				b.minRTT, b.minRTTAt = b.recentMin, now
 				b.recentMin = 0
 			}
@@ -5413,17 +5637,26 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		b.minRTTAt = now
 	}
 	// Bound the measured rate by wire movement: bytes
-	// acknowledged (write) or received (read) between
-	// anchors. The anchor interval spans at least one
-	// RTT when the baseline is known, so a window that
-	// closes between ACK bursts does not read a zero
-	// wire rate and shrink the buffer the ACKs are
-	// about to clock. A counter that moved backwards
-	// (an estimate subtracting queued bytes, as on
-	// Darwin and Windows, dips when a burst queues)
-	// neither bounds this window nor rebases the
-	// anchor: rebasing to the dip would make the
-	// recovery read as a false rate jump next window.
+	// acknowledged (write) or received (read) since
+	// the anchor. The bound applies on every window,
+	// not only once the anchor spans an RTT: on a path
+	// longer than the 200ms window most windows close
+	// with a young anchor, and leaving those unbounded
+	// counted the kernel fill a growth had just opened
+	// as path rate, growing the buffer again on fill
+	// alone while the wire rate never moved. A young
+	// anchor bounds by its delta over a full RTT,
+	// which understates a steady wire rate rather than
+	// overstating it, and the anchor is not rebased
+	// until it spans an RTT, so the delta keeps
+	// accumulating toward the true rate instead of
+	// restarting the understatement every window. A
+	// counter that moved backwards (an estimate
+	// subtracting queued bytes, as on Darwin and
+	// Windows, dips when a burst queues) neither
+	// bounds this window nor rebases the anchor:
+	// rebasing to the dip would make the recovery read
+	// as a false rate jump next window.
 	wire, wireOK := sample.received, sample.receivedOK
 	if b.write {
 		wire, wireOK = sample.acked, sample.ackedOK
@@ -5439,19 +5672,69 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			wireAnchored = true
 		case wire < b.wireBase:
 			// Estimate dip: keep the anchor.
-		case now.Sub(b.wireAt) >= b.minRTT &&
-			now.After(b.wireAt):
+		case now.After(b.wireAt):
+			age := now.Sub(b.wireAt)
+			span := age
+			if b.minRTT > span {
+				span = b.minRTT
+			}
 			wireRate := float64(wire-b.wireBase) /
-				now.Sub(b.wireAt).Seconds()
+				span.Seconds()
 			if wireRate < rate {
 				rate = wireRate
 			}
-			b.wireBase, b.wireAt = wire, now
+			if age >= b.minRTT {
+				b.wireBase, b.wireAt = wire, now
+			}
 		}
 	}
 	b.rate = rate
-	want := trunkBufWantFactor(rate, b.minRTT, b.factor)
-	if rate > 4*float64(b.level) && want < b.level*4 {
+	factor := b.factor
+	if factor < 1 {
+		// Unmeasured: assume the Linux doubling
+		// until an apply readback reports the
+		// platform factor, instead of sizing the
+		// first growth as if the request were the
+		// effective buffer.
+		factor = 2
+	}
+	want := trunkBufWantFactor(rate, b.minRTT, factor)
+	// Jump and probe growth past the BDP want needs
+	// saturation evidence, not merely a fast rate: the
+	// usable window is roughly five quarters of the
+	// request where the kernel doubles it (the whole
+	// request where it does not), so a buffer-capped
+	// direction measures a BDP near that usable
+	// window, while a demand-limited rate whose BDP
+	// sits well under it is already served by the
+	// standing level. Without the evidence a constant
+	// 300KB/s at 185ms on a sufficient 64KiB level
+	// jumped to 256KiB, shrank back over eight low
+	// windows, and jumped again forever, holding a
+	// queue peak near 1.7s at a rate that never
+	// changed. With no RTT baseline there is no BDP
+	// to judge saturation by, and the rate ratio
+	// below carries the jump as before. A shrink at
+	// about the current rate also suppresses jump and
+	// probe for a cooldown: the larger level was just
+	// returned unproven at this rate, and re-probing
+	// it on the next window is the same cycle with a
+	// longer period. BDP-want growth itself is never
+	// suppressed; it is sized by the measured rate.
+	satRatio := 1.15
+	if b.factor == 1 {
+		satRatio = 0.92
+	}
+	saturated := b.minRTT == 0 ||
+		rate*b.minRTT.Seconds() > satRatio*float64(b.level)
+	probeSuppressed := now.Before(b.probeSuppressUntil) &&
+		rate <= b.probeSuppressRate*1.25
+	if !probeSuppressed {
+		b.probeSuppressUntil = time.Time{}
+		b.probeSuppressRate = 0
+	}
+	if saturated && !probeSuppressed &&
+		rate > 4*float64(b.level) && want < b.level*4 {
 		want = b.level * 4
 		if want > trunkBufMax {
 			want = trunkBufMax
@@ -5459,15 +5742,16 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	}
 	// Saturation probe for longer paths, where the ratio
 	// above cannot fire: when the measured BDP already
-	// exceeds the current request level (half the
-	// effective buffer), the measured rate is
+	// nears the usable window, the measured rate is
 	// buffer-capped and understates the path, so BDP
 	// sizing alone creeps one level per window toward a
 	// BDP that grows with every level. Jump one level
 	// past the BDP want; the shrink path returns the
-	// buffer if the next windows do not prove it.
-	if b.minRTT >= 100*time.Millisecond &&
-		rate*b.minRTT.Seconds() > float64(b.level) &&
+	// buffer if the next windows do not prove it, and
+	// the shrink suppresses an immediate re-probe at
+	// the same rate.
+	if saturated && !probeSuppressed &&
+		b.minRTT >= 100*time.Millisecond &&
 		want < trunkBufMax {
 		want *= 2
 		if want > trunkBufMax {
@@ -5487,6 +5771,19 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	}
 	if want > trunkBufMax {
 		want = trunkBufMax
+	}
+	if b.maxLevel > 0 &&
+		(b.maxLevelAt.IsZero() ||
+			now.Sub(b.maxLevelAt) > time.Minute) {
+		// A proven ceiling expires and is re-probed:
+		// a system limit raised after the clamp, or a
+		// clamp read during a transient, must not cap
+		// growth for the life of the trunk. The
+		// re-probe is one setsockopt; a ceiling still
+		// standing is recorded again with a fresh
+		// deadline.
+		b.maxLevel = 0
+		b.maxLevelAt = time.Time{}
 	}
 	if b.maxLevel > 0 && want > b.maxLevel &&
 		b.maxLevel >= b.level {
@@ -5526,6 +5823,9 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			}
 			if got := b.apply(c, target); got < b.level {
 				b.level = got
+				b.probeSuppressUntil =
+					now.Add(30 * time.Second)
+				b.probeSuppressRate = rate
 				b.shrinks++
 			}
 			b.lowWindows = 0
@@ -6807,49 +7107,208 @@ const (
 	dgDestExpiry = 120 * time.Second
 )
 
-func (t *muxTrunk) noteDest(sink dgSink, addr []byte) {
-	t.dgMu.Lock()
-	defer t.dgMu.Unlock()
-	key := string(addr)
-	if _, ok := t.dgByDest[key]; !ok && len(t.dgByDest) >= dgDestCap {
-		now := time.Now()
-		for k, v := range t.dgByDest {
-			if now.Sub(v.seen) > dgDestExpiry {
-				delete(t.dgByDest, k)
+// canonicalDGDest renders one datagram address as the
+// key replies are matched by. IP literals canonicalize
+// to one form however they were written: an IPv4-mapped
+// IPv6 destination, a domain-form IP literal, and the
+// plain IPv4 form are the same destination, and the
+// server answers all of them from the unmapped address.
+// A domain name canonicalizes case-insensitively with
+// one trailing root dot stripped. A destination the
+// server would drop without forwarding — port zero, an
+// empty or invalid domain name — does not canonicalize,
+// so it is refused before it can hold a demultiplexing
+// slot no reply will ever match.
+func canonicalDGDest(addr []byte) (key string,
+	domain bool, port int, ok bool) {
+	atyp, host, port, n, err := parseAddr(addr)
+	if err != nil || n != len(addr) || port < 1 {
+		return "", false, 0, false
+	}
+	if atyp == 3 {
+		if ip := net.ParseIP(host); ip == nil {
+			name := strings.TrimSuffix(
+				strings.ToLower(host), ".")
+			if !validDGDomain(host) {
+				return "", false, 0, false
 			}
-		}
-		if len(t.dgByDest) >= dgDestCap {
-			// Evict the oldest entry.
-			var oldestKey string
-			var oldest time.Time
-			for k, v := range t.dgByDest {
-				if oldestKey == "" || v.seen.Before(oldest) {
-					oldestKey, oldest = k, v.seen
-				}
-			}
-			delete(t.dgByDest, oldestKey)
+			return "d\x00" + name + "\x00" +
+				strconv.Itoa(port), true, port, true
 		}
 	}
-	t.dgByDest[key] = dgDestEntry{sink: sink, seen: time.Now()}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", false, 0, false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	return "i\x00" + ip.String() + "\x00" +
+		strconv.Itoa(port), false, port, true
+}
+
+// validDGDomain applies the server's domain-name rules
+// (SPEC Section 8) so a name the server would refuse to
+// resolve is refused locally on the same terms.
+func validDGDomain(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(
+		strings.TrimSuffix(host, "."), ".") {
+		if len(label) == 0 || len(label) > 63 ||
+			label[0] == '-' ||
+			label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' ||
+				c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' ||
+				c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// noteDest admits one outbound datagram destination for
+// sink and records it before the datagram is sent, so a
+// reply can never arrive ahead of its routing entry.
+// Replies on a mux trunk are not tagged per association:
+// a reply is identified only by its source address, and
+// a domain destination's replies carry the resolved IP,
+// which the client cannot predict. Admission therefore
+// refuses a destination whose replies could be confused
+// with another association's live destination on the
+// same trunk: the same canonical IP and port, or any
+// pairing at one port where either side is a domain
+// name, since the name may resolve to the other side's
+// address. The refused datagram is dropped locally
+// rather than forwarded into a reply the client would
+// have to drop or misdeliver; it succeeds once the
+// conflicting destination expires or its association
+// ends. The returned undo rolls the record back when
+// the datagram then fails to send, restoring any entry
+// the admission refreshed.
+func (t *muxTrunk) noteDest(sink dgSink,
+	addr []byte) (bool, func()) {
+	key, domain, port, ok := canonicalDGDest(addr)
+	if !ok {
+		return false, nil
+	}
+	t.dgMu.Lock()
+	defer t.dgMu.Unlock()
+	now := time.Now()
+	for k, v := range t.dgByDest {
+		if now.Sub(v.seen) > dgDestExpiry {
+			delete(t.dgByDest, k)
+			continue
+		}
+		if v.sink == sink || v.port != port {
+			continue
+		}
+		if domain || v.domain || k == key {
+			return false, nil
+		}
+	}
+	prev, existed := t.dgByDest[key]
+	if !existed && len(t.dgByDest) >= dgDestCap {
+		// The cap evicts only this sink's own oldest
+		// entry: evicting another association's live
+		// entry would strand its replies and let a
+		// conflicting destination in beside it. With
+		// no entry of its own to evict, the datagram
+		// is refused instead.
+		var oldestKey string
+		var oldest time.Time
+		for k, v := range t.dgByDest {
+			if v.sink != sink {
+				continue
+			}
+			if oldestKey == "" || v.seen.Before(oldest) {
+				oldestKey, oldest = k, v.seen
+			}
+		}
+		if oldestKey == "" {
+			return false, nil
+		}
+		delete(t.dgByDest, oldestKey)
+	}
+	t.dgByDest[key] = dgDestEntry{
+		sink: sink, seen: now, domain: domain, port: port}
+	undo := func() {
+		t.dgMu.Lock()
+		defer t.dgMu.Unlock()
+		cur, present := t.dgByDest[key]
+		if !present || cur.sink != sink ||
+			!cur.seen.Equal(now) {
+			return
+		}
+		if existed {
+			t.dgByDest[key] = prev
+		} else {
+			delete(t.dgByDest, key)
+		}
+	}
+	return true, undo
 }
 
 // deliverDG reports whether the datagram address parsed
 // with a non-empty payload after it; a malformed address
-// or an empty payload is not a valid frame.
+// or an empty payload is not a valid frame. A reply is
+// delivered only when exactly one association could own
+// it: an exact canonical IP match, or a live domain
+// destination at the reply's port, whose resolved
+// address the reply may carry. Admission keeps those
+// candidates to one association; a reply matching none,
+// or somehow matching two, is dropped rather than
+// delivered to the wrong association. A trunk carrying a
+// single association delivers to it regardless, as its
+// replies can belong to no one else. Delivery refreshes
+// the matched destination, so reply traffic alone keeps
+// the routing entry live on the same terms the server
+// keeps the NAT destination.
 func (t *muxTrunk) deliverDG(data []byte) bool {
 	_, _, _, n, err := parseAddr(data)
 	if err != nil || n >= len(data) {
 		return false
 	}
-	t.dgMu.Lock()
-	entry, ok := t.dgByDest[string(data[:n])]
-	var sink dgSink
-	if ok && time.Since(entry.seen) <= dgDestExpiry {
-		sink = entry.sink
-	} else if ok {
-		delete(t.dgByDest, string(data[:n]))
+	key, domain, port, ok := canonicalDGDest(data[:n])
+	if !ok {
+		return false
 	}
-	if sink == nil && len(t.dgSinks) == 1 {
+	t.dgMu.Lock()
+	now := time.Now()
+	candidates := map[dgSink]bool{}
+	var matched []string
+	for k, v := range t.dgByDest {
+		if now.Sub(v.seen) > dgDestExpiry {
+			delete(t.dgByDest, k)
+			continue
+		}
+		if v.port != port {
+			continue
+		}
+		if k == key || (v.domain && !domain) {
+			candidates[v.sink] = true
+			matched = append(matched, k)
+		}
+	}
+	var sink dgSink
+	if len(candidates) == 1 {
+		for s := range candidates {
+			sink = s
+		}
+		for _, k := range matched {
+			if entry := t.dgByDest[k]; entry.sink == sink {
+				entry.seen = now
+				t.dgByDest[k] = entry
+			}
+		}
+	} else if len(candidates) == 0 && len(t.dgSinks) == 1 {
 		for s := range t.dgSinks {
 			sink = s
 		}
@@ -12317,10 +12776,13 @@ type dgAssoc struct {
 	mu         sync.Mutex
 	clientAddr *net.UDPAddr
 	send       func([]byte) error
-	noteDest   func([]byte)
-	closed     atomic.Bool
-	outBucket  *tokenBucket
-	inBucket   *tokenBucket
+	// noteDest admits a destination on a shared mux
+	// trunk before sending and returns its rollback;
+	// nil on carriers the association owns outright.
+	noteDest  func([]byte) (bool, func())
+	closed    atomic.Bool
+	outBucket *tokenBucket
+	inBucket  *tokenBucket
 }
 
 // carrierDead surfaces carrier failure: the association is torn down
@@ -12356,7 +12818,8 @@ func (a *dgAssoc) deliverDG(data []byte) {
 	_, _ = a.relay.WriteToUDP(out, dst)
 }
 
-func (a *dgAssoc) setSend(send func([]byte) error, noteDest func([]byte)) {
+func (a *dgAssoc) setSend(send func([]byte) error,
+	noteDest func([]byte) (bool, func())) {
 	a.mu.Lock()
 	a.send = send
 	a.noteDest = noteDest
@@ -12405,7 +12868,28 @@ func (a *dgAssoc) run() {
 		if a.outBucket != nil && !a.outBucket.allow(len(payload)) {
 			continue
 		}
+		// On a shared mux trunk the destination is
+		// admitted before sending: a destination whose
+		// replies could be confused with another
+		// association's is dropped here, with its
+		// pacing tokens refunded and nothing pinned,
+		// instead of forwarded into a reply that could
+		// only be dropped or misdelivered.
+		var undoNote func()
+		if note != nil {
+			admitted, undo := note(payload[:an])
+			if !admitted {
+				if a.outBucket != nil {
+					a.outBucket.refund(len(payload))
+				}
+				continue
+			}
+			undoNote = undo
+		}
 		if err := send(append([]byte(nil), payload...)); err != nil {
+			if undoNote != nil {
+				undoNote()
+			}
 			if !errors.Is(err, errDatagramTooLarge) && !errors.Is(err, errDatagramDropped) {
 				a.carrierDead()
 				return
@@ -12417,9 +12901,6 @@ func (a *dgAssoc) run() {
 				a.outBucket.refund(len(payload))
 			}
 			continue
-		}
-		if note != nil {
-			note(payload[:an])
 		}
 		if pinned == nil {
 			a.mu.Lock()
@@ -12440,7 +12921,7 @@ var errDatagramDropped = errors.New("datagram dropped")
 type carrierResult struct {
 	teardown func()
 	send     func([]byte) error
-	note     func([]byte)
+	note     func([]byte) (bool, func())
 }
 
 type dgSinkFuncs struct {
@@ -12589,7 +13070,9 @@ func setupCarrierKind(assoc *dgAssoc, kind string, onDead func()) (carrierResult
 			}
 			return nil
 		},
-		note: func(addr []byte) { t.noteDest(sink, addr) },
+		note: func(addr []byte) (bool, func()) {
+			return t.noteDest(sink, addr)
+		},
 	}, nil
 }
 

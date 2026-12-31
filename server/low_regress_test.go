@@ -115,7 +115,8 @@ func TestAssociateShorterAddressCap(t *testing.T) {
 			wq:    make(chan []byte, 4),
 			done:  make(chan struct{}),
 		}
-		nt.dests[string(addr)] = d
+		host, port, _, _ := parseAddr(addr)
+		nt.dests[natDestKey(host, port)] = d
 		return d
 	}
 	ipv4 := encodeAddr(netip.MustParseAddr("203.0.113.7"), 53)

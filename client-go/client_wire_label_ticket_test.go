@@ -291,8 +291,10 @@ func TestDummyStickySquattingRefused(t *testing.T) {
 // A tombstone removes the evicted ticket from the cache
 // file while it is live, then expires: a fresh ticket
 // saved for the key afterwards loads again, and an
-// expired tombstone whose persist cannot succeed stops
-// retrying instead of holding the dirty flag forever.
+// expired tombstone whose persist cannot succeed keeps
+// the prune pending until a write succeeds, so the
+// expired residue is not left on disk by a retry that
+// snapshots an already-pruned memory.
 func TestTicketTombstoneExpiry(t *testing.T) {
 	setupTicketCache(t)
 	evicted := freshTicket(0x41)
@@ -331,7 +333,10 @@ func TestTicketTombstoneExpiry(t *testing.T) {
 			"tombstone: %x", got)
 	}
 	// An expired tombstone with a persist that cannot
-	// succeed clears instead of retrying forever.
+	// succeed keeps the dirty flag and the pending
+	// prune: the tombstone is gone from memory, so
+	// only the pending record keeps the retry writing
+	// until the cache file is pruned.
 	if err := os.Remove(ticketFile()); err != nil {
 		t.Fatal(err)
 	}
@@ -344,13 +349,22 @@ func TestTicketTombstoneExpiry(t *testing.T) {
 		ticketKey(1, 2): time.Now().Add(-time.Second),
 	}
 	ticketDirty = true
+	ticketPrunePending = false
 	ticketMu.Unlock()
+	t.Cleanup(func() {
+		ticketMu.Lock()
+		ticketPrunePending = false
+		ticketPruneBackoff = 0
+		ticketMu.Unlock()
+	})
 	persistTickets()
 	ticketMu.Lock()
 	dirty, tombstones := ticketDirty, len(ticketDeleted)
+	pending := ticketPrunePending
 	ticketMu.Unlock()
-	if dirty || tombstones != 0 {
+	if !dirty || !pending || tombstones != 0 {
 		t.Fatalf("expired tombstone retry state: "+
-			"dirty %v tombstones %d", dirty, tombstones)
+			"dirty %v prunePending %v tombstones %d",
+			dirty, pending, tombstones)
 	}
 }

@@ -948,9 +948,11 @@ func readACLBytesFile(f *os.File) ([]byte, error) {
 
 // nfs4ACLPresent reports whether the open file carries
 // an NFSv4 ACL, which the POSIX ACL xattr does not
-// describe whatever the filesystem type reports: an
-// overlay whose upper filesystem carries one surfaces it
-// here even though the overlay type itself is mapped.
+// describe whatever the filesystem type reports. It
+// matters on mapped filesystems that can also carry
+// one, CephFS and Lustre: overlayfs is not mapped, its
+// class is unverifiable, and callers judge that class
+// before this check, so an overlay never reaches it.
 // An unreadable answer counts as present, so callers
 // fail closed rather than clearing the file on a
 // synthesized or absent POSIX ACL. An unsupported
@@ -2265,6 +2267,16 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	if len(b) > configMaxBytes {
 		return nil, fmt.Errorf("config file %s is too large", path)
 	}
+	// Invalid UTF-8 inside a string value decodes
+	// lossily to U+FFFD, so the value read would not
+	// be the value written: it is an invalid value,
+	// fatal when effective and preserved byte for
+	// byte when an environment override masks it, on
+	// the same terms as any other invalid value
+	// below. Invalid bytes outside a string are a
+	// syntax error and fatal either way. The clients
+	// are stricter and refuse a file that is not
+	// valid UTF-8 as a whole.
 	if err := checkConfigObjectShape(b); err != nil {
 		return nil, fmt.Errorf("config file %s: %w", path, err)
 	}
@@ -4605,7 +4617,10 @@ func resolveHost(host string) ([]netip.Addr, error) {
 	if !validHostname(host) {
 		return nil, &net.DNSError{Err: "invalid hostname", Name: host, IsNotFound: true}
 	}
-	key := strings.ToLower(host)
+	// One cache and flight entry per name however it
+	// was spelled: case and one trailing root dot name
+	// the same host.
+	key := strings.ToLower(strings.TrimSuffix(host, "."))
 	now := time.Now()
 	dnsMu.Lock()
 	if e, ok := dnsCache[key]; ok && e.exp.After(now) {
@@ -5764,13 +5779,50 @@ func tuneTCP(c net.Conn) {
 // overtake bytes already in the kernel queue. Buffers start at 16KiB
 // (Linux doubles the request, so ~32KiB effective, ~0.65s at
 // 400kbit/s) and trunkBufTuner grows them only when the measured
-// trunk rate proves the link is fast.
+// trunk rate proves the link is fast. The receive window clamp
+// starts at the floor level's usable window and tracks the read
+// level from there: setting SO_RCVBUF locks out receive
+// autotuning, so without the clamp the advertised window stays
+// at its initial value however far the tuner grows the buffer,
+// and the peer's send window caps the trunk near the floor
+// window per RTT on a long path.
 func tuneTrunkTCP(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
 		_ = tc.SetWriteBuffer(16 << 10)
 		_ = tc.SetReadBuffer(16 << 10)
+		_ = setWindowClamp(c, trunkWindowClamp(16<<10))
 	}
+}
+
+// trunkWindowClamp is the advertised-window ceiling for
+// a read level: the usable window, five quarters of the
+// request, under the doubled effective buffer. The
+// ceiling level admits about 1.25MiB of window.
+func trunkWindowClamp(level int) int {
+	return level + level/4
+}
+
+// setWindowClamp sets TCP_WINDOW_CLAMP, the ceiling the
+// advertised receive window may grow to. It tracks the
+// read level on every resize, growth and shrink alike,
+// so the window the peer may fill always matches the
+// buffer the tuner has proven.
+func setWindowClamp(c net.Conn, clamp int) bool {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return false
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var setErr error
+	_ = raw.Control(func(fd uintptr) {
+		setErr = unix.SetsockoptInt(int(fd),
+			unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, clamp)
+	})
+	return setErr == nil
 }
 
 // trunkBufWant sizes the socket buffer request to ~250ms of the
@@ -5949,8 +6001,22 @@ type trunkBufDir struct {
 	wireBase uint64
 	wireAt   time.Time
 	wireSeen bool
-	// maxLevel is a readback-proven kernel ceiling.
-	maxLevel int
+	// maxLevel is a readback-proven kernel ceiling
+	// and maxLevelAt when it was proven; the ceiling
+	// expires so a raised system limit is re-probed
+	// instead of capping the trunk for its whole life.
+	maxLevel   int
+	maxLevelAt time.Time
+	// probeSuppressUntil and probeSuppressRate record
+	// a shrink at a measured rate: jump and probe
+	// growth past the BDP want is suppressed at about
+	// that rate until the deadline, so a demand-limited
+	// rate whose BDP sits near the usable window does
+	// not cycle grow, shrink, and grow again at a
+	// constant rate. A rate well above the recorded
+	// one, or the deadline passing, re-arms probing.
+	probeSuppressUntil time.Time
+	probeSuppressRate  float64
 	// rate is the last proven window rate.
 	rate float64
 }
@@ -5990,8 +6056,15 @@ func (b *trunkBufTuner) minRTTFor() time.Duration {
 // ceiling silently, and a tuner believing the requested
 // level sizes batches and growth ratios from a buffer
 // that does not exist. A clamped growth records the
-// ceiling so later windows stop asking past it, and a
-// failed apply keeps the old level. Caller holds b.mu;
+// ceiling so later windows stop asking past it until
+// it expires and is re-probed, and a failed apply
+// keeps the old level. A read resize also moves the
+// advertised-window clamp to the honored level, growth
+// and shrink alike: SO_RCVBUF alone locks out receive
+// autotuning and leaves the advertised window at its
+// initial value, so a grown buffer the peer may never
+// fill proves nothing. A clamp failure is an apply
+// failure; the level is not claimed. Caller holds b.mu;
 // setsockopt and the readback are both immediate.
 func (b *trunkBufTuner) applyLocked(c net.Conn,
 	dir *trunkBufDir, write bool, level int) int {
@@ -6002,6 +6075,14 @@ func (b *trunkBufTuner) applyLocked(c net.Conn,
 	if !ok {
 		statInc("mux_trunk_buf_apply_fail")
 		return dir.level
+	}
+	finish := func(got int) int {
+		if !write &&
+			!setWindowClamp(c, trunkWindowClamp(got)) {
+			statInc("mux_trunk_buf_apply_fail")
+			return dir.level
+		}
+		return got
 	}
 	var err error
 	if write {
@@ -6015,22 +6096,30 @@ func (b *trunkBufTuner) applyLocked(c net.Conn,
 	}
 	actual, factor, ok := trunkBufActual(c, write)
 	if !ok || actual <= 0 || factor < 1 {
-		return level
+		return finish(level)
 	}
 	honored := actual / factor
 	if honored >= level {
-		return level
+		return finish(level)
 	}
 	got := trunkBufLevelDown(honored)
 	if level > dir.level && got <= dir.level {
 		dir.maxLevel = dir.level
+		dir.maxLevelAt = time.Now()
 		statInc("mux_trunk_buf_apply_fail")
-		return dir.level
+		return finish(dir.level)
 	}
-	if got < level {
+	if got < level && level > dir.level {
+		// Only a refused growth proves a ceiling. A
+		// shrink readback below its target proves
+		// nothing about how far the kernel would let
+		// the buffer grow later, and recording it
+		// capped every later growth at the shrunken
+		// level for the life of the trunk.
 		dir.maxLevel = got
+		dir.maxLevelAt = time.Now()
 	}
-	return got
+	return finish(got)
 }
 
 func (b *trunkBufTuner) observe(c net.Conn, n int, write bool) {
@@ -6106,12 +6195,39 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// times a second per direction.
 		sample = trunkTCPInfo(c)
 	}
+	// Expiry is gated on an unloaded window, one whose
+	// measured BDP fits inside the standing level: a
+	// loaded recent sample carries the queue this
+	// buffer itself holds (about 50ms at the sizing
+	// cap, more after a probe), which on a baseline
+	// under 200ms already exceeds the 25% confirmation
+	// band, so expiring under load ratchets the
+	// baseline up to the queued RTT, the larger
+	// baseline sizes a larger queue, and the queue
+	// confirms the next step. A stale-low baseline is
+	// the safe direction meanwhile: sizing stays
+	// smaller and the saturation probe still grows a
+	// capped buffer, and expiry proceeds on the first
+	// unloaded window after the deadline.
+	loaded := dir.minRTT > 0 &&
+		rate*dir.minRTT.Seconds() > float64(dir.level)
+	// A small excess over the baseline at a bulk rate
+	// is queue-shaped even when a probe excursion has
+	// enlarged the level enough for the BDP to fit
+	// inside it, so it does not expire the baseline
+	// either; a large excess, or any excess at a low
+	// rate where the sizing consequence is negligible,
+	// is learned on an unloaded window.
+	expiryOK := func(excess time.Duration) bool {
+		return !loaded &&
+			(rate < 32<<10 || excess > 100*time.Millisecond)
+	}
 	if sample.minRTT > 0 &&
 		(dir.minRTT == 0 || sample.minRTT < dir.minRTT) {
 		dir.minRTT, dir.minRTTAt, dir.recentMin =
 			sample.minRTT, now, 0
 	} else if sample.minRTT > dir.minRTT+dir.minRTT/4 &&
-		dir.minRTT > 0 &&
+		dir.minRTT > 0 && expiryOK(sample.minRTT-dir.minRTT) &&
 		now.Sub(dir.minRTTAt) > 30*time.Second {
 		dir.minRTT, dir.minRTTAt, dir.recentMin =
 			sample.minRTT, now, 0
@@ -6132,7 +6248,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				sample.recentRTT < dir.recentMin {
 				dir.recentMin = sample.recentRTT
 			}
-			if now.Sub(dir.minRTTAt) > 30*time.Second {
+			if expiryOK(dir.recentMin-dir.minRTT) &&
+				now.Sub(dir.minRTTAt) > 30*time.Second {
 				dir.minRTT, dir.minRTTAt = dir.recentMin, now
 				dir.recentMin = 0
 			}
@@ -6143,10 +6260,20 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	}
 	minRTT := dir.minRTT
 	// Bound the measured rate by wire movement: bytes
-	// acknowledged (write) or received (read) between
-	// anchors, spanning at least one RTT when the
-	// baseline is known so a window closing between
-	// ACK bursts does not read a zero wire rate. A
+	// acknowledged (write) or received (read) since
+	// the anchor. The bound applies on every window,
+	// not only once the anchor spans an RTT: on a path
+	// longer than the 200ms window most windows close
+	// with a young anchor, and leaving those unbounded
+	// counted the kernel fill a growth had just opened
+	// as path rate, growing the buffer again on fill
+	// alone while the wire rate never moved. A young
+	// anchor bounds by its delta over a full RTT,
+	// which understates a steady wire rate rather than
+	// overstating it, and the anchor is not rebased
+	// until it spans an RTT, so the delta keeps
+	// accumulating toward the true rate instead of
+	// restarting the understatement every window. A
 	// counter that moved backwards neither bounds this
 	// window nor rebases the anchor.
 	wire, wireOK := sample.received, sample.receivedOK
@@ -6161,14 +6288,20 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				wire, now, true
 			wireAnchored = true
 		case wire < dir.wireBase:
-		case now.Sub(dir.wireAt) >= dir.minRTT &&
-			now.After(dir.wireAt):
+		case now.After(dir.wireAt):
+			age := now.Sub(dir.wireAt)
+			span := age
+			if dir.minRTT > span {
+				span = dir.minRTT
+			}
 			wireRate := float64(wire-dir.wireBase) /
-				now.Sub(dir.wireAt).Seconds()
+				span.Seconds()
 			if wireRate < rate {
 				rate = wireRate
 			}
-			dir.wireBase, dir.wireAt = wire, now
+			if age >= dir.minRTT {
+				dir.wireBase, dir.wireAt = wire, now
+			}
 		}
 	}
 	dir.rate = rate
@@ -6186,37 +6319,67 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		return
 	}
 	want := trunkBufWantRTT(rate, minRTT)
+	// Jump and probe growth past the BDP want needs
+	// saturation evidence, not merely a fast rate: the
+	// usable window is roughly five quarters of the
+	// request once per-buffer overhead is counted, so
+	// a buffer-capped direction measures a BDP near
+	// that usable window, while a demand-limited rate
+	// whose BDP sits well under it is already served
+	// by the standing level. Without the evidence a
+	// constant 300KB/s at 185ms on a sufficient 64KiB
+	// level jumped to 256KiB, shrank back over eight
+	// low windows, and jumped again forever, holding
+	// a queue peak near 1.7s at a rate that never
+	// changed. With no RTT baseline there is no BDP
+	// to judge saturation by, and the rate ratio
+	// below carries the jump as before. A shrink at
+	// about the current rate also suppresses jump and
+	// probe for a cooldown: the larger level was just
+	// returned unproven at this rate, and re-probing
+	// it on the next window is the same cycle with a
+	// longer period. BDP-want growth itself is never
+	// suppressed; it is sized by the measured rate.
+	saturated := minRTT == 0 ||
+		rate*minRTT.Seconds() > 1.15*float64(dir.level)
+	probeSuppressed := now.Before(dir.probeSuppressUntil) &&
+		rate <= dir.probeSuppressRate*1.25
+	if !probeSuppressed {
+		dir.probeSuppressUntil = time.Time{}
+		dir.probeSuppressRate = 0
+	}
 	// When the measured rate clocks the current level
-	// more than four times a second, the buffer is the
-	// cap, not the link: the usable window is roughly
-	// five quarters of the request once per-buffer
-	// overhead is counted, so that ratio means the path
-	// RTT is under ~300ms and every RTT moves a full
-	// window. Growth then jumps four times at once
-	// instead of one level per window: from the 16KiB
-	// floor at 185ms RTT (usable ~20KiB per RTT,
-	// ~110KB/s) the first proven window jumps to
-	// 64KiB and the next to 256KiB, whose usable
-	// window clocks ~1.7MB/s at that RTT. A 400kbit/s
-	// link measures 50KB/s, a ratio of three against
-	// the floor, and never jumps. The ceiling is a
-	// 1MiB request, so the socket buffer stops being
-	// the cap once the tuner has grown it there.
-	if rate > 4*float64(dir.level) && want < dir.level*4 {
+	// more than four times a second and the direction
+	// is saturated, the buffer is the cap, not the
+	// link: that ratio means the path RTT is under
+	// ~300ms and every RTT moves a full window.
+	// Growth then jumps four times at once instead of
+	// one level per window: from the 16KiB floor at
+	// 185ms RTT (usable ~20KiB per RTT, ~110KB/s) the
+	// first proven window jumps to 64KiB and the next
+	// to 256KiB, whose usable window clocks ~1.7MB/s
+	// at that RTT. A 400kbit/s link measures 50KB/s,
+	// a ratio of three against the floor, and never
+	// jumps. The ceiling is a 1MiB request, so the
+	// socket buffer stops being the cap once the
+	// tuner has grown it there.
+	if saturated && !probeSuppressed &&
+		rate > 4*float64(dir.level) && want < dir.level*4 {
 		want = dir.level * 4
 	}
 
 	// Saturation probe for longer paths, where the
 	// ratio above cannot fire: when the measured BDP
-	// already exceeds the current request level (half
-	// the effective buffer), the measured rate is
-	// buffer-capped and understates the path, so BDP
-	// sizing alone creeps one level per window toward
-	// a BDP that grows with every level. Jump one
-	// level past the BDP want; the shrink path returns
-	// the buffer if the next windows do not prove it.
-	if minRTT >= 100*time.Millisecond &&
-		rate*minRTT.Seconds() > float64(dir.level) &&
+	// already nears the usable window, the measured
+	// rate is buffer-capped and understates the path,
+	// so BDP sizing alone creeps one level per window
+	// toward a BDP that grows with every level. Jump
+	// one level past the BDP want; the shrink path
+	// returns the buffer if the next windows do not
+	// prove it, and the shrink suppresses an immediate
+	// re-probe at the same rate.
+	if saturated && !probeSuppressed &&
+		minRTT >= 100*time.Millisecond &&
 		want < trunkBufMax {
 		want *= 2
 	}
@@ -6233,6 +6396,19 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	}
 	if want > trunkBufMax {
 		want = trunkBufMax
+	}
+	if dir.maxLevel > 0 &&
+		(dir.maxLevelAt.IsZero() ||
+			now.Sub(dir.maxLevelAt) > time.Minute) {
+		// A proven ceiling expires and is re-probed:
+		// a system limit raised after the clamp, or a
+		// clamp read during a transient, must not cap
+		// growth for the life of the trunk. The
+		// re-probe is one setsockopt; a ceiling still
+		// standing is recorded again with a fresh
+		// deadline.
+		dir.maxLevel = 0
+		dir.maxLevelAt = time.Time{}
 	}
 	if dir.maxLevel > 0 && want > dir.maxLevel &&
 		dir.maxLevel >= dir.level {
@@ -6260,6 +6436,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			}
 			if got := b.applyLocked(c, dir, write, target); got < dir.level {
 				dir.level = got
+				dir.probeSuppressUntil =
+					now.Add(30 * time.Second)
+				dir.probeSuppressRate = rate
 				statInc("mux_trunk_buf_shrink")
 			}
 			dir.lowWindows = 0
@@ -6417,6 +6596,26 @@ func (nt *natTable) setClientIP(ip netip.Addr) {
 	nt.mu.Unlock()
 }
 
+// natDestKey canonicalizes a destination spelling to
+// the one NAT entry it names: an IPv4-mapped IPv6
+// literal, a domain-form IP literal, and the plain IPv4
+// form share an entry, as do domain spellings differing
+// only in case or one trailing root dot. Aliases held
+// as separate entries would each reserve a global
+// target slot and a destination slot for one socket's
+// worth of traffic. A domain name and the address it
+// resolves to stay separate entries: resolution is not
+// known at key time and may change between datagrams.
+func natDestKey(host string, port int) string {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return "i\x00" + ip.Unmap().String() + "\x00" +
+			strconv.Itoa(port)
+	}
+	return "d\x00" + strings.ToLower(
+		strings.TrimSuffix(host, ".")) + "\x00" +
+		strconv.Itoa(port)
+}
+
 func (nt *natTable) handle(data []byte) {
 	host, port, consumed, ok := parseAddr(data)
 	if !ok || port < 1 || port > 65535 {
@@ -6431,7 +6630,7 @@ func (nt *natTable) handle(data []byte) {
 	// here burns the association budget on closed/cap/pending
 	// drops. Wire size, not payload alone, is the cost.
 	charge := len(data) + 43
-	key := string(data[:consumed])
+	key := natDestKey(host, port)
 	nt.mu.Lock()
 	if nt.closed {
 		nt.mu.Unlock()
@@ -6616,9 +6815,25 @@ func (nt *natTable) createDest(key string, d *natDest, host string, port int) {
 }
 
 func (nt *natTable) pumpDest(key string, d *natDest) {
+	// Creation stamps last use before the pump starts;
+	// a zero stamp is unset, not an expiry in 1970.
+	if d.lastUse.Load() == 0 {
+		d.lastUse.Store(time.Now().Unix())
+	}
 	buf := make([]byte, 16<<10)
 	for {
-		d.conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+		// The read deadline is the expiry instant
+		// itself, last use plus the idle window: a
+		// fixed window from each read start let
+		// outbound traffic near the end of a window
+		// push expiry a further window out, holding
+		// the destination and its global target slot
+		// long past 120 seconds idle. Traffic during
+		// the read moves last use, the deadline fires
+		// early, and the loop re-arms at the new
+		// instant.
+		d.conn.SetReadDeadline(time.Unix(
+			d.lastUse.Load()+120, 0))
 		n, err := d.conn.Read(buf)
 		if err != nil {
 			// Idle expiry: keep the destination while either direction
@@ -8196,8 +8411,8 @@ func (w *muxWriter) close() {
 }
 
 const (
-	writerBatchCap = 64 << 10 // UDP mux carrier before a rate
-	// estimate exists; batchCap() shrinks it on slow links
+	writerBatchCap = 64 << 10 // largest UDP mux writer batch;
+	// batchCap() shrinks it on slow or unproven links
 	writerBatchCapTCP = 16 << 10 // TCP trunk: one batch handed to the
 	// kernel is at most ~0.33s at 400kbit/s, not 1.3s
 	writerControlShare = 16 << 10
@@ -9565,7 +9780,14 @@ type muxStream struct {
 	// whose window looks oversized against its rate
 	// only because the socket buffer caps that rate,
 	// from a trickle sender holding the same window.
-	recvRate     float64
+	recvRate float64
+	// decayCarry is the fractional half-byte owed by
+	// bulk decay withholding across grants, 0 or 1:
+	// halving each grant on its own withholds nothing
+	// from a one-byte grant, so a bulk sender in tiny
+	// frames re-granted every byte and decay never
+	// progressed.
+	decayCarry   int64
 	lastAutotune time.Time
 	lastOutGrow  time.Time
 	grantTimer   *time.Timer
@@ -10196,6 +10418,17 @@ func (s *muxStream) maybeGrant(force bool) {
 	// earned byte frees reservation at the trickle rate,
 	// which is exactly the rate at which promised credit
 	// returns.
+	//
+	// growthProof snapshots the assessed byte count for
+	// the autotune growth check below when this grant's
+	// assessment starts no decay. The assessment resets
+	// the counters on every branch, so the snapshot is
+	// the only same-grant growth evidence, and it dies
+	// with this call: growth blocked here (fair cap,
+	// queue, maximum window) cannot re-read the same
+	// bytes as fresh activity on the next assessment.
+	var growthProof int64
+	growthDue := false
 	if elapsed := time.Since(s.lastAutotune); elapsed > idleReclaimAfter {
 		// No grant for an idle interval: the counters
 		// describe the period before the gap, not a
@@ -10220,7 +10453,8 @@ func (s *muxStream) maybeGrant(force bool) {
 		// socket buffer caps near the floor level per
 		// RTT, is misread as a trickle against its
 		// autotuned window.
-		s.recvRate = float64(s.receivedSince) / elapsed.Seconds()
+		assessed := s.receivedSince
+		s.recvRate = float64(assessed) / elapsed.Seconds()
 		// Decay, once started, persists until the window
 		// reaches its target regardless of activity: a sender
 		// using a quarter of an oversized window per second
@@ -10276,12 +10510,6 @@ func (s *muxStream) maybeGrant(force bool) {
 			// pressure and freeing it is the point.
 			s.decayTarget = 0
 			desired = 0
-			// Backdate past the growth interval:
-			// autotune growth is due on this same
-			// grant, and stamping now would block
-			// it, while leaving the stamp old would
-			// reassess decay on every grant.
-			s.lastAutotune = time.Now().Add(-200 * time.Millisecond)
 		}
 		if desired > 0 {
 			if desired < minInitialWin {
@@ -10298,14 +10526,28 @@ func (s *muxStream) maybeGrant(force bool) {
 				// already set.
 				s.decayTarget = desired
 			}
-			s.receivedSince = 0
-			s.lastAutotune = time.Now()
-		} else if s.decayTarget > 0 {
-			// Decay continues on the existing target;
-			// reassess in a second instead of on every grant.
-			s.receivedSince = 0
-			s.lastAutotune = time.Now()
 		}
+		if s.decayTarget == 0 {
+			// No decay starts or runs: the assessed
+			// bytes are this grant's growth proof,
+			// due now even though the assessment
+			// stamp below restarts the growth
+			// interval. Backdating the stamp instead
+			// left the byte count standing, and when
+			// growth was blocked at the fair cap the
+			// next assessment re-read the same bulk
+			// bytes over a shortened interval as a
+			// fresh high rate, so a sender that
+			// bulked once and then trickled held its
+			// whole reservation indefinitely.
+			growthProof = assessed
+			growthDue = true
+		}
+		// Every assessment branch resets the counters:
+		// the next assessment measures only bytes
+		// received after this one, whatever it decided.
+		s.receivedSince = 0
+		s.lastAutotune = time.Now()
 	}
 	if s.decayTarget > 0 && s.targetWin > s.decayTarget && s.grantPending > 0 {
 		withhold := s.targetWin - s.decayTarget
@@ -10327,12 +10569,25 @@ func (s *muxStream) maybeGrant(force bool) {
 		// credit keeps flowing at half the consumption
 		// rate, so the sender never stalls and the
 		// rate can prove the buffer growth that ends
-		// the misread.
+		// the misread. The half is carried fractionally
+		// across grants: halving a one-byte grant on
+		// its own withholds zero every time, so a bulk
+		// sender in tiny frames re-granted every byte
+		// and decay never progressed, while carrying
+		// the half-byte debt withholds every second
+		// byte and the reservation shrinks at half the
+		// consumption rate at any frame size.
 		if withhold > s.grantPending {
 			withhold = s.grantPending
 		}
-		if s.recvRate >= 32<<10 && withhold > s.grantPending/2 {
-			withhold = s.grantPending / 2
+		if s.recvRate >= 32<<10 {
+			earned := s.grantPending + s.decayCarry
+			if cap := earned / 2; withhold > cap {
+				withhold = cap
+			}
+			s.decayCarry = earned % 2
+		} else {
+			s.decayCarry = 0
 		}
 		s.inQ.mu.Lock()
 		inBytes := int64(s.inQ.bytes)
@@ -10363,6 +10618,7 @@ func (s *muxStream) maybeGrant(force bool) {
 		}
 		if s.targetWin <= s.decayTarget {
 			s.decayTarget = 0
+			s.decayCarry = 0
 			// Decay completion resets the autotune
 			// counters: activity accumulated while the
 			// window was shrinking must not immediately
@@ -10388,6 +10644,7 @@ func (s *muxStream) maybeGrant(force bool) {
 		// (reclaim shrink): same counter reset, so stale
 		// activity cannot regrow the window at once.
 		s.decayTarget = 0
+		s.decayCarry = 0
 		s.receivedSince = 0
 		s.lastAutotune = time.Now()
 	}
@@ -10406,9 +10663,14 @@ func (s *muxStream) maybeGrant(force bool) {
 	s.inQ.mu.Lock()
 	inQueued := int64(s.inQ.bytes)
 	s.inQ.mu.Unlock()
+	receivedProof := s.receivedSince
+	if growthProof > receivedProof {
+		receivedProof = growthProof
+	}
 	if s.decayTarget == 0 && inQueued <= s.targetWin/4 &&
-		s.receivedSince >= s.targetWin/2 &&
-		time.Since(s.lastAutotune) > 100*time.Millisecond &&
+		receivedProof >= s.targetWin/2 &&
+		(growthDue ||
+			time.Since(s.lastAutotune) > 100*time.Millisecond) &&
 		s.targetWin < muxMaxWindow {
 		// Fair-share ceiling: while other streams are pending
 		// or live on this trunk, address, or globally, one
@@ -12998,6 +13260,20 @@ type udpSession struct {
 	// new address; applying it once migration proves
 	// the path keeps the close from being lost.
 	candidateRST bool
+	// candidateUDPDG stashes ASSOCIATE datagrams that
+	// triggered or were suppressed during the migration
+	// challenge, on the same terms as candidateRST:
+	// their counters are consumed as triggers, so the
+	// peer will not resend them from the new address,
+	// and forwarding them before the path is proven
+	// would let an unproven address inject datagrams.
+	// They are delivered to the NAT table once, in
+	// order, when PATHRESP proves the candidate, and
+	// each sequence is recorded seen at stash time so a
+	// replay after migration forwards nothing twice.
+	// The stash is bounded; datagrams past the bound
+	// are dropped as ordinary UDP loss.
+	candidateUDPDG [][]byte
 	// Datagrams that issued a challenge: their replays must not
 	// issue another, even after the candidate expires. A set,
 	// not just the last one: alternating two captured datagrams
@@ -19695,6 +19971,31 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 	}
 }
 
+// stashCandidateUDPDG records one consumed ASSOCIATE
+// trigger for delivery after migration. The sequence is
+// marked seen whether or not the payload fits the
+// stash, so a replay of a consumed trigger forwards
+// nothing after the path is proven; only a candidate's
+// own datagrams are stashed, since only its proof would
+// deliver them.
+func (s *udpSession) stashCandidateUDPDG(seq uint64,
+	data []byte, stash bool) {
+	if s.dgramSeen == nil {
+		s.dgramSeen = map[uint64]bool{}
+	}
+	if s.dgramSeen[seq] {
+		return
+	}
+	s.dgramSeen[seq] = true
+	if seq > s.dgramMaxSeq {
+		s.dgramMaxSeq = seq
+	}
+	if stash && len(s.candidateUDPDG) < 8 {
+		s.candidateUDPDG = append(s.candidateUDPDG,
+			append([]byte{}, data...))
+	}
+}
+
 func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byte) {
 	// Only FS-key datagrams can trigger a challenge; replayed early or
 	// duplicate datagrams buy nothing.
@@ -19721,6 +20022,7 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		s.candidateNonce = nil
 		s.challengeTries = 0
 		s.candidateRST = false
+		s.candidateUDPDG = nil
 	}
 	if typ == udpPATHRESP {
 		if seq>>56 != uint64(udpPATHRESP) || len(data) != 16 {
@@ -19894,6 +20196,19 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.proveFS()
 			s.sendMigrationACK()
 			statInc("udp_peer_migrated")
+			// ASSOCIATE datagrams consumed as
+			// triggers are delivered now that the
+			// path is proven, once and in order;
+			// their sequences were marked seen at
+			// stash time, so a replay from the new
+			// peer forwards nothing twice.
+			stashed := s.candidateUDPDG
+			s.candidateUDPDG = nil
+			if s.nat != nil {
+				for _, dg := range stashed {
+					s.nat.handle(dg)
+				}
+			}
 			if s.candidateRST {
 				// The RST that triggered this migration
 				// was consumed as a trigger; apply it
@@ -20094,6 +20409,17 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		if typ == udpRST && sameCandidate {
 			s.candidateRST = true
 		}
+		// A suppressed ASSOCIATE datagram is
+		// consumed on the same terms: the standing
+		// candidate's is stashed for delivery when
+		// its path is proven, and any other
+		// address's is marked seen without a stash,
+		// so its replay forwards nothing if that
+		// address later becomes the peer.
+		if typ == udpUDPDG {
+			s.stashCandidateUDPDG(seq, data,
+				sameCandidate)
+		}
 	}
 	if s.candidateAddr != nil && now.Before(s.candidateExpiry) && !sameCandidate {
 		// An existing candidate is not clobbered by another address.
@@ -20129,11 +20455,19 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		s.challengeTries = 0
 		s.candidateExpiry = now.Add(10 * time.Second)
 		s.candidateRST = false
+		s.candidateUDPDG = nil
 	} else if s.candidateNonce == nil {
 		s.candidateNonce = nonce
 	}
 	if typ == udpRST {
 		s.candidateRST = true
+	}
+	if typ == udpUDPDG {
+		// The triggering datagram is consumed as a
+		// trigger and not forwarded from the
+		// unproven address; stash it for delivery
+		// once PATHRESP proves the candidate.
+		s.stashCandidateUDPDG(seq, data, true)
 	}
 	// The candidate window runs from the first
 	// challenge and is not extended by re-challenges:
@@ -20993,6 +21327,16 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 	// the same terms.
 	canDialEarly := mode == modeUDPStream && freshNonce &&
 		(ticketValid || cookieValid)
+	// A cookie lifts the amplification cap only when
+	// this presentation is the one that consumes it:
+	// a consumed cookie replayed beside a valid ticket
+	// establishes on the ticket's terms, inside the
+	// cap, since the routability proof was already
+	// spent by the first presentation and a replay
+	// must not lift the cap again. Unknown freshness
+	// from a full cache still validates, on the same
+	// terms it establishes above.
+	cookieAmp := cookieValid && nonceState != nonceSeen
 
 	reply := buildReplyWithPad(hi.psk, hi.helloC, sid, ephS,
 		clientIP, earlyAccepted, freshNonce, replyPad)
@@ -21024,16 +21368,20 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 		done:       make(chan struct{}),
 		runDone:    make(chan struct{}),
 		onClose:    udpSessionClose,
-		// A valid cookie proves routability; a ticket alone does
-		// not lift the amplification cap until FS proof.
-		validated:    cookieValid,
+		// A cookie this presentation consumes proves
+		// routability; a ticket alone, and a consumed
+		// cookie replayed beside one, do not lift the
+		// amplification cap until FS proof. The
+		// cookieValid field carries the same verdict
+		// for the reply-resend path.
+		validated:    cookieAmp,
 		helloTime:    time.Now(),
 		lastSeen:     time.Now(),
 		statusCode:   -1,
 		earlyTarget:  targetData,
 		earlyAccept:  earlyAccepted,
 		canDialEarly: canDialEarly,
-		cookieValid:  cookieValid,
+		cookieValid:  cookieAmp,
 		nextSeq:      1,
 		unacked:      map[uint64]*udpPkt{},
 		cwnd:         16 << 10,
@@ -21103,7 +21451,7 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 	udpMu.Unlock()
 
 	s.replyTime = time.Now()
-	if s.reserveAmp(len(replyDgram), cookieValid) {
+	if s.reserveAmp(len(replyDgram), cookieAmp) {
 		if udpGlobalBucket.tryTake(len(replyDgram)) {
 			if _, err := conn.WriteToUDP(replyDgram, addr); err != nil {
 				udpGlobalBucket.refund(len(replyDgram))

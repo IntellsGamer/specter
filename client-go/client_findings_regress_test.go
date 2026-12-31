@@ -17,6 +17,10 @@ import (
 // batch the pending one displaces.
 func TestAssociateDatagramSurvivesPendingData(t *testing.T) {
 	u := testUDPSession(t, modeUDPMux)
+	// A proven rate sizes the batch past the bulk
+	// chunk, so it gathers into one pending batch; a
+	// zero estimate batches at the floor instead.
+	u.bwEst = 2_000_000
 	// Backlog full: the first data batch stays pending.
 	u.mu.Lock()
 	u.backlogPkts = 1024

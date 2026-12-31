@@ -553,7 +553,17 @@ func windowsAttrPlan(attrs uint32) (createFlags, basicAttrs uint32,
 		winAttrIntegrityStream | winAttrVirtual |
 		winAttrNoScrubData | winAttrRecallOnOpen |
 		winAttrPinned | winAttrUnpinned | winAttrRecallOnData
-	if attrs&refuse != 0 {
+	// A bit outside the known set is an attribute this
+	// plan does not understand: dropping it silently
+	// would rewrite the file without a state the
+	// replacement was never shown to reproduce, so it
+	// refuses on the same terms as the named states.
+	const known = refuse | winAttrReadonly | winAttrHidden |
+		winAttrSystem | winAttrArchive | winAttrNormal |
+		winAttrTemporary | winAttrSparse |
+		winAttrCompressed | winAttrNotContentIndexed |
+		winAttrEncrypted
+	if attrs&^known != 0 || attrs&refuse != 0 {
 		return 0, 0, false, fmt.Errorf(
 			"config file attributes %#x cannot be preserved; "+
 				"not rewriting", attrs)

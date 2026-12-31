@@ -238,3 +238,181 @@ func TestBatchCapUDPVarianceHold(t *testing.T) {
 		t.Fatalf("batch after sustained drop=%d, want floor", got)
 	}
 }
+
+// On a path longer than the measurement window, the
+// wire bound applies on windows whose anchor is
+// younger than the RTT: kernel fill handed over at
+// memory speed after a growth does not grow the
+// buffer again while acknowledged bytes advance at
+// the shaped wire rate.
+func TestTunerWireBoundYoungAnchorLongRTT(t *testing.T) {
+	tn := trunkBufTuner{write: true, level: 64 << 10,
+		warm: true, minRTT: 700 * time.Millisecond}
+	now := time.Now()
+	tn.minRTTAt = now
+	tn.wireSeen = true
+	tn.wireBase = 0
+	tn.wireAt = now
+	var acked uint64
+	for i := 0; i < 12; i++ {
+		now = now.Add(200 * time.Millisecond)
+		tn.start = now.Add(-200 * time.Millisecond)
+		tn.bytes = 150_000
+		tn.last = now
+		acked += 22_000 // 110KB/s on the wire
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    700 * time.Millisecond,
+			recentRTT: 700 * time.Millisecond,
+			acked:     acked, ackedOK: true})
+		if tn.level > 128<<10 {
+			t.Fatalf("window %d level=%d, want at most 128KiB",
+				i, tn.level)
+		}
+	}
+	if tn.level != 64<<10 {
+		t.Fatalf("level=%d, want the standing 64KiB", tn.level)
+	}
+}
+
+// A constant demand-limited rate on a sufficient
+// level does not cycle: jump and probe need
+// saturation evidence, and a shrink suppresses an
+// immediate re-probe at the same rate.
+func TestTunerConstantRateNoCycle(t *testing.T) {
+	for _, rate := range []float64{200_000, 250_000, 300_000} {
+		tn := trunkBufTuner{write: true, level: 64 << 10,
+			warm: true, minRTT: 185 * time.Millisecond}
+		now := time.Now()
+		tn.minRTTAt = now
+		changes := 0
+		prev := tn.level
+		for i := 0; i < 30; i++ {
+			now = now.Add(250 * time.Millisecond)
+			tn.start = now.Add(-250 * time.Millisecond)
+			tn.bytes = int64(rate * 0.25)
+			tn.last = now
+			tn.observeAt(nil, 0, now, trunkInfoSample{
+				minRTT:    185 * time.Millisecond,
+				recentRTT: 185 * time.Millisecond})
+			if tn.level > 128<<10 {
+				t.Fatalf("rate %.0f window %d level=%d, "+
+					"want at most 128KiB", rate, i, tn.level)
+			}
+			if tn.level != prev {
+				changes++
+				prev = tn.level
+			}
+		}
+		if changes > 1 {
+			t.Fatalf("rate %.0f level changed %d times in "+
+				"30 windows, final %d", rate, changes, tn.level)
+		}
+	}
+}
+
+// A loaded recent sample does not expire the
+// baseline: queueing delay the buffer itself holds
+// must not ratchet the propagation baseline up. The
+// same sample on an unloaded low-rate window does
+// expire it, so a genuinely longer route is still
+// learned.
+func TestTunerMinRTTExpiryLoadedGate(t *testing.T) {
+	tn := trunkBufTuner{write: true, level: 128 << 10,
+		warm: true, minRTT: 185 * time.Millisecond}
+	now := time.Now()
+	tn.minRTTAt = now.Add(-31 * time.Second)
+	window := func(bytes int64) {
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
+		tn.bytes = bytes
+		tn.last = now
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    185 * time.Millisecond,
+			recentRTT: 235 * time.Millisecond})
+	}
+	// Loaded: 1MB/s, recent RTT carrying about 50ms
+	// of queue.
+	for i := 0; i < 4; i++ {
+		window(250_000)
+	}
+	if tn.minRTT != 185*time.Millisecond {
+		t.Fatalf("loaded windows expired baseline to %v",
+			tn.minRTT)
+	}
+	// Unloaded and low-rate: 20KB/s.
+	window(5_000)
+	if tn.minRTT != 235*time.Millisecond {
+		t.Fatalf("unloaded window baseline %v, want 235ms",
+			tn.minRTT)
+	}
+}
+
+// A readback-proven ceiling caps growth only until
+// it expires; then growth re-probes past it.
+func TestTunerMaxLevelExpiryReprobe(t *testing.T) {
+	for _, age := range []time.Duration{
+		0, 61 * time.Second,
+	} {
+		tn := trunkBufTuner{write: true, level: 64 << 10,
+			warm: true, minRTT: 185 * time.Millisecond,
+			maxLevel: 64 << 10}
+		now := time.Now()
+		tn.minRTTAt = now
+		tn.maxLevelAt = now.Add(-age)
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
+		tn.bytes = 250_000
+		tn.last = now
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    185 * time.Millisecond,
+			recentRTT: 185 * time.Millisecond})
+		if age == 0 && tn.level != 64<<10 {
+			t.Fatalf("fresh ceiling did not cap: level=%d",
+				tn.level)
+		}
+		if age > 0 && tn.level <= 64<<10 {
+			t.Fatalf("expired ceiling still caps: level=%d",
+				tn.level)
+		}
+	}
+}
+
+// A fresh UDP session with no rate estimate batches
+// at the floor, not the maximum: the first batch
+// must not gather a 64KiB FIFO backlog ahead of
+// interactive streams on an unproven path.
+func TestBatchCapUDPZeroEstimateFloor(t *testing.T) {
+	tr := &muxTrunk{udp: &udpSession{}}
+	if got := tr.batchCap(); got != 2<<10 {
+		t.Fatalf("zero-estimate batch=%d, want %d", got, 2<<10)
+	}
+}
+
+// The advertised-window clamp is the usable window of
+// the read level, from the floor to the ceiling.
+func TestTrunkWindowClampValues(t *testing.T) {
+	for level, want := range map[int]int{
+		16 << 10: 20_480,
+		64 << 10: 80 << 10,
+		1 << 20:  1_310_720,
+	} {
+		if got := trunkWindowClamp(level); got != want {
+			t.Fatalf("clamp(%d)=%d, want %d", level, got, want)
+		}
+	}
+}
+
+// A read apply that cannot move the buffer and clamp
+// keeps the standing level and counts the failure.
+func TestTunerReadApplyFailureKeepsLevel(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	tn := trunkBufTuner{write: false, level: 64 << 10}
+	if got := tn.apply(a, 256<<10); got != 64<<10 {
+		t.Fatalf("read apply on non-TCP conn returned %d", got)
+	}
+	if tn.applyFails != 1 {
+		t.Fatalf("applyFails=%d", tn.applyFails)
+	}
+}

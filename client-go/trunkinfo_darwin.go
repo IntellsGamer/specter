@@ -83,3 +83,9 @@ func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
 	}
 	return size, 1, true
 }
+
+// setWindowClamp has no equivalent option on this
+// platform; the read resize stands on its own.
+func setWindowClamp(c net.Conn, clamp int) bool {
+	return true
+}
