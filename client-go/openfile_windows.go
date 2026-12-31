@@ -22,8 +22,8 @@ import (
 // reparseTarget reads the target of the symlink or junction
 // named by an open reparse-point handle and returns it as a
 // path the next hop can open. A target in the device
-// namespace is returned as-is so rejectDevicePath refuses
-// it before any open.
+// namespace is returned as-is so the traversal refuses it
+// before any open.
 func reparseTarget(h windows.Handle, linkPath string) (string, error) {
 	buf := make([]byte, windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
 	var returned uint32
@@ -33,10 +33,6 @@ func reparseTarget(h windows.Handle, linkPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// REPARSE_DATA_BUFFER: tag, data length, reserved, then
-	// for a symlink or junction the substitute/print name
-	// offsets and lengths (a symlink adds a flags word)
-	// followed by the UTF-16 path buffer.
 	if returned < 16 {
 		return "", errors.New("short reparse data")
 	}
@@ -48,10 +44,6 @@ func reparseTarget(h windows.Handle, linkPath string) (string, error) {
 	case windows.IO_REPARSE_TAG_MOUNT_POINT:
 		headerLen = 16
 	default:
-		// Another reparse type (a cloud placeholder, a
-		// deduplicated file): not a redirect this code can
-		// follow safely, so refuse rather than open it
-		// blind.
 		return "", fmt.Errorf(
 			"%s is not a regular file", linkPath)
 	}
@@ -70,6 +62,17 @@ func reparseTarget(h windows.Handle, linkPath string) (string, error) {
 		units[i] = binary.LittleEndian.Uint16(
 			buf[start+uint32(2*i):])
 	}
+	for i, u := range units {
+		if u == 0 {
+			return "", errors.New("bad reparse target")
+		}
+		if utf16.IsSurrogate(rune(u)) {
+			if u >= 0xDC00 || i+1 >= len(units) ||
+				units[i+1] < 0xDC00 || units[i+1] > 0xDFFF {
+				return "", errors.New("bad reparse target")
+			}
+		}
+	}
 	target := string(utf16.Decode(units))
 	switch {
 	case strings.HasPrefix(target, `\??\UNC\`):
@@ -79,189 +82,438 @@ func reparseTarget(h windows.Handle, linkPath string) (string, error) {
 		if len(rest) >= 3 && rest[1] == ':' && rest[2] == '\\' {
 			return rest, nil
 		}
-		// A device-namespace target: refused by the
-		// next hop before it is opened.
 		return target, nil
 	case strings.HasPrefix(target, `\\?\UNC\`):
 		return `\\` + target[len(`\\?\UNC\`):], nil
-	case filepath.IsAbs(target):
-		return target, nil
-	case len(target) >= 2 && target[1] == ':':
-		// Drive-relative: ambiguous, refuse.
-		return "", fmt.Errorf(
-			"%s is not a regular file", linkPath)
-	case strings.HasPrefix(target, `\`):
-		if vol := filepath.VolumeName(linkPath); vol != "" {
-			return vol + target, nil
-		}
-		return target, nil
 	default:
-		return filepath.Join(filepath.Dir(linkPath), target), nil
+		return target, nil
 	}
 }
 
-// openRegularFileAccess opens path as a regular file with
-// the requested access without ever following a link into
-// a pipe or device: each hop is opened with
-// FILE_FLAG_OPEN_REPARSE_POINT, so the handle names the
-// object at the path itself and a link swapped in after
-// any earlier check is inspected instead of connected to.
-// Links are resolved by name, bounded, and rechecked at
-// every hop; the final handle must be a disk file, not a
-// directory, pipe or device.
-func openRegularFileAccess(path string,
-	access uint32) (*os.File, error) {
-	cur := path
-	for hop := 0; hop < 40; hop++ {
-		if err := rejectDevicePath(cur); err != nil {
-			return nil, err
+func currentUserSID() (string, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return user.User.Sid.String(), nil
+}
+
+// userOnlySD builds a protected DACL granting the current
+// user full access and nobody else, applied at creation so
+// a file never exists under the directory ACL.
+func userOnlySD() (*windows.SECURITY_DESCRIPTOR, string, error) {
+	sid, err := currentUserSID()
+	if err != nil {
+		return nil, "", err
+	}
+	sd, err := windows.SecurityDescriptorFromString(
+		"D:P(A;;FA;;;" + sid + ")")
+	if err != nil {
+		return nil, "", err
+	}
+	return sd, sid, nil
+}
+
+const winDirAccess = windows.FILE_TRAVERSE |
+	windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL |
+	windows.SYNCHRONIZE
+
+type winOpenOptions struct {
+	access      uint32
+	share       uint32
+	disposition uint32
+	flags       uint32
+	sd          *windows.SECURITY_DESCRIPTOR
+	followFinal bool
+	// degraded is set when a directory on the path could
+	// be traversed but its ACL could not be read, so a
+	// broad-access verdict over the path is incomplete.
+	degraded *bool
+}
+
+func winCreateFile(path string, access, share uint32,
+	sd *windows.SECURITY_DESCRIPTOR, disposition,
+	flags uint32) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	var sa *windows.SecurityAttributes
+	if sd != nil {
+		sa = &windows.SecurityAttributes{
+			Length: uint32(unsafe.Sizeof(
+				windows.SecurityAttributes{})),
+			SecurityDescriptor: sd,
 		}
-		p, err := windows.UTF16PtrFromString(cur)
-		if err != nil {
-			return nil, err
-		}
-		h, err := windows.CreateFile(p, access,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
-				windows.FILE_SHARE_DELETE,
+	}
+	return windows.CreateFile(p, access, share, sa,
+		disposition, flags, 0)
+}
+
+func winHandleInfo(h windows.Handle) (windows.ByHandleFileInformation, error) {
+	var info windows.ByHandleFileInformation
+	err := windows.GetFileInformationByHandle(h, &info)
+	return info, err
+}
+
+// traverseWin walks path component by component. Every
+// intermediate directory is opened as a reparse point
+// under the verified prefix and held without delete
+// sharing; a junction or symlink at any depth is expanded
+// from its reparse data and rechecked, so an intermediate
+// link to a UNC pipe share is refused before it is opened,
+// not merely a final link.
+func traverseWin(path string,
+	opts winOpenOptions) (*winTraversalResult, error) {
+	cwd, _ := os.Getwd()
+	openDir := func(candidate string) (windows.Handle, error) {
+		h, err := winCreateFile(candidate, winDirAccess,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 			nil, windows.OPEN_EXISTING,
 			windows.FILE_FLAG_OPEN_REPARSE_POINT|
-				windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-		if err != nil {
-			return nil, err
+				windows.FILE_FLAG_BACKUP_SEMANTICS)
+		if err != nil &&
+			errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			// Traverse-only directory: the walk can
+			// proceed, but its ACL cannot be read.
+			if opts.degraded != nil {
+				*opts.degraded = true
+			}
+			h, err = winCreateFile(candidate,
+				windows.FILE_TRAVERSE|
+					windows.FILE_READ_ATTRIBUTES|
+					windows.SYNCHRONIZE,
+				windows.FILE_SHARE_READ|
+					windows.FILE_SHARE_WRITE,
+				nil, windows.OPEN_EXISTING,
+				windows.FILE_FLAG_OPEN_REPARSE_POINT|
+					windows.FILE_FLAG_BACKUP_SEMANTICS)
 		}
-		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(
-			h, &info); err != nil {
-			_ = windows.CloseHandle(h)
-			return nil, err
-		}
-		if info.FileAttributes&
-			windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			target, err := reparseTarget(h, cur)
-			_ = windows.CloseHandle(h)
+		return h, err
+	}
+	ops := winTraversalOps{
+		openRoot: func(root string) (any, error) {
+			h, err := openDir(root)
 			if err != nil {
 				return nil, err
 			}
-			cur = target
+			info, err := winHandleInfo(h)
+			if err != nil || info.FileAttributes&
+				(windows.FILE_ATTRIBUTE_REPARSE_POINT|
+					windows.FILE_ATTRIBUTE_DIRECTORY) !=
+				windows.FILE_ATTRIBUTE_DIRECTORY {
+				_ = windows.CloseHandle(h)
+				if err != nil {
+					return nil, err
+				}
+				return nil, fmt.Errorf(
+					"%s is not a regular file", path)
+			}
+			if ft, err := windows.GetFileType(h); err != nil ||
+				ft != windows.FILE_TYPE_DISK {
+				_ = windows.CloseHandle(h)
+				return nil, fmt.Errorf(
+					"%s is not a regular file", path)
+			}
+			return h, nil
+		},
+		openComponent: func(parent any, prefix, comp string,
+			final bool) (winComponentResult, error) {
+			candidate := prefix + comp
+			var h windows.Handle
+			var err error
+			if final {
+				h, err = winCreateFile(candidate, opts.access,
+					opts.share, opts.sd, opts.disposition,
+					opts.flags|
+						windows.FILE_FLAG_OPEN_REPARSE_POINT|
+						windows.FILE_FLAG_BACKUP_SEMANTICS)
+			} else {
+				h, err = openDir(candidate)
+			}
+			if err != nil {
+				return winComponentResult{}, err
+			}
+			info, err := winHandleInfo(h)
+			if err != nil {
+				_ = windows.CloseHandle(h)
+				return winComponentResult{}, err
+			}
+			res := winComponentResult{
+				handle: h,
+				directory: info.FileAttributes&
+					windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+			}
+			if info.FileAttributes&
+				windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				res.reparse = true
+				if final && !opts.followFinal {
+					return res, nil
+				}
+				target, err := reparseTarget(h, candidate)
+				if err != nil {
+					_ = windows.CloseHandle(h)
+					return winComponentResult{}, err
+				}
+				res.target = target
+			}
+			return res, nil
+		},
+		closeHandle: func(v any) {
+			if h, ok := v.(windows.Handle); ok && h != 0 {
+				_ = windows.CloseHandle(h)
+			}
+		},
+	}
+	return traverseWindowsPath(path, cwd, opts.followFinal, ops)
+}
+
+// closeWinResult closes the directory handles of a
+// traversal and, unless keepHandle, the final handle.
+func closeWinResult(res *winTraversalResult, keepHandle bool) {
+	if res == nil {
+		return
+	}
+	if !keepHandle && !res.handleInDirs {
+		if h, ok := res.handle.(windows.Handle); ok && h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+	}
+	for i := len(res.dirs) - 1; i >= 0; i-- {
+		if keepHandle && res.handleInDirs &&
+			res.dirs[i] == res.handle {
 			continue
 		}
-		if info.FileAttributes&
-			windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		if h, ok := res.dirs[i].(windows.Handle); ok && h != 0 {
 			_ = windows.CloseHandle(h)
-			return nil, fmt.Errorf(
-				"%s is not a regular file", path)
 		}
-		ft, err := windows.GetFileType(h)
-		if err != nil || ft != windows.FILE_TYPE_DISK {
-			_ = windows.CloseHandle(h)
-			return nil, fmt.Errorf(
-				"%s is not a regular file", path)
-		}
-		return os.NewFile(uintptr(h), cur), nil
 	}
-	return nil, fmt.Errorf("%s: too many symbolic links", path)
+}
+
+func winJoin(dir, name string) string {
+	if strings.HasSuffix(dir, `\`) {
+		return dir + name
+	}
+	return dir + `\` + name
+}
+
+// validateWinRegular checks a final handle is a plain disk
+// file, never a directory, link, pipe or device.
+func validateWinRegular(h windows.Handle, path string) error {
+	info, err := winHandleInfo(h)
+	if err != nil {
+		return err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|
+		windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if ft, err := windows.GetFileType(h); err != nil ||
+		ft != windows.FILE_TYPE_DISK {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	return nil
+}
+
+func openRegularFileAccess(path string,
+	access uint32) (*os.File, error) {
+	res, err := traverseWin(path, winOpenOptions{
+		access: access,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	h := res.handle.(windows.Handle)
+	if err := validateWinRegular(h, path); err != nil {
+		closeWinResult(res, false)
+		return nil, err
+	}
+	closeWinResult(res, true)
+	return os.NewFile(uintptr(h), res.resolved), nil
 }
 
 func openRegularFile(path string) (*os.File, error) {
 	return openRegularFileAccess(path, windows.FILE_GENERIC_READ)
 }
 
-// readRegularFile reads at most limit bytes from path,
-// refusing a non-regular file from the opened handle
-// itself. A file longer than the limit is an error, never
-// a silent truncation.
-func readRegularFile(path string, limit int64) ([]byte, error) {
-	f, err := openRegularFile(path)
+// pathPresent reports whether path names an existing
+// object, walking every component without following a
+// final link, so a dangling link counts as present and an
+// intermediate junction to a pipe share is refused rather
+// than statted through.
+func pathPresent(path string) (bool, error) {
+	res, err := traverseWin(path, winOpenOptions{
+		access:      windows.FILE_READ_ATTRIBUTES,
+		share:       windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: false,
+	})
 	if err != nil {
-		return nil, err
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+			errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return false, nil
+		}
+		return false, err
 	}
+	closeWinResult(res, false)
+	return true, nil
+}
+
+// syncParentDir flushes the directory containing path,
+// reached by walking its components, best effort.
+func syncParentDir(path string) {
+	res, err := traverseWinDir(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	f := os.NewFile(uintptr(res.handle.(windows.Handle)),
+		res.resolved)
+	_ = f.Sync()
+	_ = f.Close()
+	closeWinResult(res, true)
+}
+
+// readRegularFileFull reads at most limit bytes and, from
+// the same handle and the directory handles held during
+// the walk, establishes whether the file (and optionally
+// its parent directories) is accessible beyond its owner.
+func readRegularFileFull(path string, limit int64,
+	includeParent bool) (regularFileRead, error) {
+	var out regularFileRead
+	degraded := false
+	res, err := traverseWin(path, winOpenOptions{
+		access: windows.FILE_GENERIC_READ |
+			windows.READ_CONTROL,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+		degraded:    &degraded,
+	})
+	if err != nil {
+		return out, err
+	}
+	defer closeWinResult(res, false)
+	h := res.handle.(windows.Handle)
+	if err := validateWinRegular(h, path); err != nil {
+		return out, err
+	}
+	f := os.NewFile(uintptr(h), res.resolved)
+	// The file object owns the handle now; the traversal
+	// must not close it a second time.
+	res.handle = windows.Handle(0)
 	defer f.Close()
+	if out.info, err = f.Stat(); err != nil {
+		return out, err
+	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%s exceeds %d bytes", path, limit)
+		return out, fmt.Errorf("%s exceeds %d bytes", path, limit)
 	}
-	return data, nil
+	out.data = data
+	out.broad, out.checkErr = traversalBroadlyAccessible(
+		res, h, includeParent)
+	if degraded && out.checkErr == nil {
+		out.checkErr = errors.New(
+			"a directory on the path could not be inspected")
+	}
+	return out, nil
+}
+
+func readRegularFile(path string, limit int64) ([]byte, error) {
+	read, err := readRegularFileFull(path, limit, false)
+	return read.data, err
 }
 
 // resolveLinkTarget returns the file a symlinked or
-// junction path points at, resolving each hop from the
-// reparse data of a handle opened on the link itself, so
-// a link to a pipe or device is refused before it is ever
-// connected to. A path that is not a link resolves to
+// junction path points at, expanding every component from
+// its reparse data. A path that is not a link resolves to
 // itself; the caller checks that the result is regular.
 func resolveLinkTarget(path string) (string, error) {
-	cur := path
-	for hop := 0; hop < 40; hop++ {
-		if err := rejectDevicePath(cur); err != nil {
-			return "", err
-		}
-		p, err := windows.UTF16PtrFromString(cur)
-		if err != nil {
-			return "", err
-		}
-		h, err := windows.CreateFile(p,
-			windows.FILE_GENERIC_READ,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
-				windows.FILE_SHARE_DELETE,
-			nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OPEN_REPARSE_POINT|
-				windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-		if err != nil {
-			return "", err
-		}
-		var info windows.ByHandleFileInformation
-		err = windows.GetFileInformationByHandle(h, &info)
-		if err != nil {
-			_ = windows.CloseHandle(h)
-			return "", err
-		}
-		if info.FileAttributes&
-			windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-			_ = windows.CloseHandle(h)
-			return cur, nil
-		}
-		target, err := reparseTarget(h, cur)
-		_ = windows.CloseHandle(h)
-		if err != nil {
-			return "", err
-		}
-		cur = target
+	res, err := traverseWin(path, winOpenOptions{
+		access: windows.FILE_GENERIC_READ,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+	})
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("%s: too many symbolic links", path)
+	defer closeWinResult(res, false)
+	return res.resolved, nil
+}
+
+// traverseWinDir walks to a directory, expanding links at
+// every depth, and returns the held handles. The caller
+// closes the result.
+func traverseWinDir(dir string) (*winTraversalResult, error) {
+	res, err := traverseWin(dir, winOpenOptions{
+		access: winDirAccess,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	h := res.handle.(windows.Handle)
+	info, err := winHandleInfo(h)
+	if err != nil || info.FileAttributes&
+		windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		info.FileAttributes&
+			windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		closeWinResult(res, false)
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s is not a directory", dir)
+	}
+	if ft, err := windows.GetFileType(h); err != nil ||
+		ft != windows.FILE_TYPE_DISK {
+		closeWinResult(res, false)
+		return nil, fmt.Errorf("%s is not a directory", dir)
+	}
+	return res, nil
 }
 
 // createTempWithSecurity creates a temp file in dir with
 // the given security descriptor applied at creation, so
-// the file never exists under the directory ACL: a handle
-// opened by a directory grantee before a later ACL change
-// would keep its granted access after the change. The
-// name is random and creation is exclusive. No sharing is
-// granted while the content is written.
+// the file never exists under the directory ACL. The
+// directory is walked component by component and held
+// while the temp file is created under it, so an
+// intermediate junction to a pipe share is refused and a
+// verified directory cannot be swapped mid-creation.
 func createTempWithSecurity(dir, prefix string,
 	sd *windows.SECURITY_DESCRIPTOR,
 	createFlags uint32) (*os.File, error) {
-	sa := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
+	dirRes, err := traverseWinDir(dir)
+	if err != nil {
+		return nil, err
 	}
+	defer closeWinResult(dirRes, false)
 	for attempt := 0; attempt < 100; attempt++ {
 		var random [8]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return nil, err
 		}
-		name := filepath.Join(dir,
+		name := winJoin(dirRes.resolved,
 			prefix+hex.EncodeToString(random[:])+".tmp")
-		p, err := windows.UTF16PtrFromString(name)
-		if err != nil {
-			return nil, err
-		}
-		h, err := windows.CreateFile(p,
+		h, err := winCreateFile(name,
 			windows.FILE_GENERIC_READ|windows.FILE_GENERIC_WRITE,
-			0, sa, windows.CREATE_NEW,
-			createFlags|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+			0, sd, windows.CREATE_NEW,
+			createFlags|windows.FILE_FLAG_BACKUP_SEMANTICS)
 		if errors.Is(err, windows.ERROR_FILE_EXISTS) ||
 			errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 			continue
@@ -274,9 +526,6 @@ func createTempWithSecurity(dir, prefix string,
 	return nil, errors.New("cannot create temp file")
 }
 
-// fileBasicInfo mirrors FILE_BASIC_INFO for
-// SetFileInformationByHandle with FileBasicInfo (class 0).
-// A zero time leaves that timestamp unchanged.
 type fileBasicInfo struct {
 	creationTime   int64
 	lastAccessTime int64
@@ -294,25 +543,51 @@ func setBasicAttrs(f *os.File, attrs uint32) error {
 		uint32(unsafe.Sizeof(info)))
 }
 
+func setBasicAttrsHandle(h windows.Handle, attrs uint32) error {
+	info := fileBasicInfo{fileAttributes: attrs}
+	return windows.SetFileInformationByHandle(h, 0,
+		(*byte)(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)))
+}
+
+// deleteWinHandle unlinks the file named by an open handle
+// with delete access, so removal cannot be redirected by
+// swapping the path after it was checked.
+func deleteWinHandle(h windows.Handle) error {
+	flags := uint32(windows.FILE_DISPOSITION_DELETE |
+		windows.FILE_DISPOSITION_POSIX_SEMANTICS |
+		windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
+	return windows.SetFileInformationByHandle(h,
+		windows.FileDispositionInfoEx,
+		(*byte)(unsafe.Pointer(&flags)), 4)
+}
+
 // createMigratedTemp creates the config migration temp
 // file carrying the original file's owner, group, DACL
-// and mandatory label from the moment it is created, so
-// the config content is never written under wider access
-// than the original. The security is read from a handle
-// verified to be the file that was checked. Attributes
-// that a replacement cannot reproduce refuse the
-// migration with the original untouched; the remaining
-// attributes are carried by the creation flags, the
-// finalize step, and the ReplaceFile merge at publish
-// time. The mode argument is the Unix permission cap and
-// does not apply here.
+// and mandatory label from the moment it is created. The
+// security is read from a handle verified to be the file
+// that was checked, reached by walking every component.
 func createMigratedTemp(target string, before os.FileInfo,
 	mode os.FileMode) (*os.File, func(*os.File) error, error) {
-	src, err := openRegularFileAccess(target,
-		windows.FILE_GENERIC_READ|windows.READ_CONTROL)
+	res, err := traverseWin(target, winOpenOptions{
+		access: windows.FILE_GENERIC_READ |
+			windows.READ_CONTROL,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
+	defer closeWinResult(res, false)
+	h := res.handle.(windows.Handle)
+	if err := validateWinRegular(h, target); err != nil {
+		return nil, nil, err
+	}
+	src := os.NewFile(uintptr(h), res.resolved)
+	res.handle = windows.Handle(0)
 	defer src.Close()
 	st, err := src.Stat()
 	if err != nil {
@@ -322,9 +597,8 @@ func createMigratedTemp(target string, before os.FileInfo,
 		return nil, nil, errors.New(
 			"config changed since it was read; not rewriting")
 	}
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(
-		windows.Handle(src.Fd()), &info); err != nil {
+	info, err := winHandleInfo(h)
+	if err != nil {
 		return nil, nil, err
 	}
 	createFlags, basicAttrs, sparse, err :=
@@ -332,8 +606,8 @@ func createMigratedTemp(target string, before os.FileInfo,
 	if err != nil {
 		return nil, nil, err
 	}
-	sd, err := windows.GetSecurityInfo(
-		windows.Handle(src.Fd()), windows.SE_FILE_OBJECT,
+	sd, err := windows.GetSecurityInfo(h,
+		windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|
 			windows.GROUP_SECURITY_INFORMATION|
 			windows.DACL_SECURITY_INFORMATION|
@@ -342,22 +616,27 @@ func createMigratedTemp(target string, before os.FileInfo,
 		return nil, nil, err
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
-	// The copied DACL and label are complete as read;
-	// protect them from inheriting directory entries the
-	// original did not have.
 	if err := sd.SetControl(
 		windows.SE_DACL_PROTECTED|windows.SE_SACL_PROTECTED,
 		windows.SE_DACL_PROTECTED|windows.SE_SACL_PROTECTED); err != nil {
 		return nil, nil, err
 	}
-	tmp, err := createTempWithSecurity(filepath.Dir(target),
-		".config-", sd, createFlags)
+	sid, err := currentUserSID()
 	if err != nil {
 		return nil, nil, err
 	}
+	srcBroad, srcCheckErr := handleBroadlyAccessible(
+		h, aceAccessFile, sid)
+	parent := res.dirPaths[len(res.dirPaths)-1]
+	tmp, err := createTempWithSecurity(parent, ".config-",
+		sd, createFlags)
+	if err != nil {
+		return nil, nil, err
+	}
+	tmpInfo, _ := tmp.Stat()
 	cleanup := func(err error) (*os.File, func(*os.File) error, error) {
 		_ = tmp.Close()
-		removeTempFile(tmp.Name())
+		removeTempFile(tmp.Name(), tmpInfo)
 		return nil, nil, err
 	}
 	if sparse {
@@ -369,23 +648,29 @@ func createMigratedTemp(target string, before os.FileInfo,
 			return cleanup(err)
 		}
 	}
-	// Verify the attributes that protect the content at
-	// rest actually took effect on this volume before any
-	// content is written; a creation flag the filesystem
-	// ignored would otherwise leave the content plainer
-	// than the original.
-	var tmpInfo windows.ByHandleFileInformation
+	var tmpWinInfo windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(
-		windows.Handle(tmp.Fd()), &tmpInfo); err != nil {
+		windows.Handle(tmp.Fd()), &tmpWinInfo); err != nil {
 		return cleanup(err)
 	}
 	const atRest = windows.FILE_ATTRIBUTE_ENCRYPTED |
 		windows.FILE_ATTRIBUTE_COMPRESSED |
 		windows.FILE_ATTRIBUTE_SPARSE_FILE
-	if tmpInfo.FileAttributes&atRest !=
+	if tmpWinInfo.FileAttributes&atRest !=
 		info.FileAttributes&atRest {
 		return cleanup(errors.New(
 			"config file attributes cannot be preserved; " +
+				"not rewriting"))
+	}
+	// A volume that cannot carry the copied ACL (a FAT
+	// volume, for example) must not leave the temp file
+	// wider than the original while it holds the PSK.
+	tmpBroad, tmpCheckErr := handleBroadlyAccessible(
+		windows.Handle(tmp.Fd()), aceAccessFile, sid)
+	if tmpCheckErr != nil || (tmpBroad && !srcBroad) ||
+		(srcCheckErr != nil && tmpBroad) {
+		return cleanup(errors.New(
+			"config file access cannot be preserved; " +
 				"not rewriting"))
 	}
 	finalize := func(f *os.File) error {
@@ -396,40 +681,207 @@ func createMigratedTemp(target string, before os.FileInfo,
 
 // createTicketTemp creates a ticket cache temp file
 // restricted to the current user from the moment it is
-// created, before ticket bytes are written into it.
+// created, and verifies the restriction took effect
+// before any ticket bytes are written: on a volume with
+// no ACLs the temp file would be readable by everyone,
+// and the save is refused instead.
 func createTicketTemp(dir string) (*os.File, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return nil, err
-	}
-	sd, err := windows.SecurityDescriptorFromString(
-		"D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+	sd, sid, err := userOnlySD()
 	if err != nil {
 		return nil, err
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
-	return createTempWithSecurity(dir, ".specter-tickets-", sd,
-		windows.FILE_ATTRIBUTE_NORMAL)
+	tmp, err := createTempWithSecurity(dir,
+		".specter-tickets-", sd, windows.FILE_ATTRIBUTE_NORMAL)
+	if err != nil {
+		return nil, err
+	}
+	broad, err := handleBroadlyAccessible(
+		windows.Handle(tmp.Fd()), aceAccessFile, sid)
+	if err != nil || broad {
+		info, _ := tmp.Stat()
+		name := tmp.Name()
+		_ = tmp.Close()
+		removeTempFile(name, info)
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New(
+			"ticket cache cannot be restricted to the owner")
+	}
+	return tmp, nil
+}
+
+// createDummyConfig creates the first-run dummy config
+// restricted to the current user at creation, so the file
+// the user is about to put a PSK into never sits under a
+// broad directory ACL. It reports whether the file was
+// created; a created file whose restriction could not be
+// verified is reported with an error alongside true.
+func createDummyConfig(path string,
+	content []byte) (bool, error) {
+	sd, sid, err := userOnlySD()
+	if err != nil {
+		return false, err
+	}
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
+	dirRes, err := traverseWinDir(filepath.Dir(path))
+	if err != nil {
+		return false, err
+	}
+	defer closeWinResult(dirRes, false)
+	name := filepath.Base(path)
+	if _, err := normalizeWinComponent(path, name, false); err != nil {
+		return false, err
+	}
+	full := winJoin(dirRes.resolved, name)
+	h, err := winCreateFile(full,
+		windows.FILE_GENERIC_READ|windows.FILE_GENERIC_WRITE,
+		0, sd, windows.CREATE_NEW,
+		windows.FILE_ATTRIBUTE_NORMAL|
+			windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if err != nil {
+		return false, err
+	}
+	f := os.NewFile(uintptr(h), full)
+	info, _ := f.Stat()
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		removeTempFile(full, info)
+		return false, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		removeTempFile(full, info)
+		return false, err
+	}
+	broad, checkErr := handleBroadlyAccessible(
+		h, aceAccessFile, sid)
+	_ = f.Close()
+	if checkErr != nil {
+		return true, checkErr
+	}
+	if broad {
+		return true, errors.New(
+			"dummy config could not be restricted to the owner")
+	}
+	return true, nil
 }
 
 var procReplaceFileW = windows.NewLazySystemDLL("kernel32.dll").
 	NewProc("ReplaceFileW")
 
-// replaceMigratedFile publishes the migration temp file
-// over the config file with ReplaceFile, which merges
-// the original file's attributes and ACLs (including
-// the audit SACL and security resource attributes that
-// cannot be read without privilege) onto the
-// replacement. The merge-error-ignore flags are not
-// used, so a merge that cannot be done fails and leaves
-// the original untouched instead of silently dropping
-// that state.
-func replaceMigratedFile(tmpName, target string) error {
-	replaced, err := windows.UTF16PtrFromString(target)
+// verifyWinTempTarget walks both publish paths without
+// following a final link, verifies each final handle is
+// the expected plain disk file, and returns the held
+// traversals so the caller can publish while the verified
+// directories cannot be swapped for junctions.
+func verifyWinPublishPair(tmpName, target string,
+	tmpInfo, targetInfo os.FileInfo) (
+	tmpRes, targetRes *winTraversalResult, err error) {
+	tmpRes, err = traverseWin(tmpName, winOpenOptions{
+		access: windows.FILE_READ_ATTRIBUTES |
+			windows.READ_CONTROL | windows.DELETE,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: false,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := verifyWinIdentity(tmpRes, tmpName,
+		tmpInfo); err != nil {
+		closeWinResult(tmpRes, false)
+		return nil, nil, err
+	}
+	if targetInfo == nil {
+		return tmpRes, nil, nil
+	}
+	targetRes, err = traverseWin(target, winOpenOptions{
+		access: windows.FILE_READ_ATTRIBUTES |
+			windows.READ_CONTROL,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: false,
+	})
+	if err != nil {
+		closeWinResult(tmpRes, false)
+		return nil, nil, err
+	}
+	if err := verifyWinIdentity(targetRes, target,
+		targetInfo); err != nil {
+		closeWinResult(tmpRes, false)
+		closeWinResult(targetRes, false)
+		return nil, nil, err
+	}
+	return tmpRes, targetRes, nil
+}
+
+func verifyWinIdentity(res *winTraversalResult, path string,
+	expected os.FileInfo) error {
+	h := res.handle.(windows.Handle)
+	if err := validateWinRegular(h, path); err != nil {
+		return err
+	}
+	if expected == nil {
+		return errors.New("missing file identity")
+	}
+	// Stat through a duplicated handle so the traversal
+	// keeps sole ownership of the original.
+	var dup windows.Handle
+	proc := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(proc, h, proc, &dup,
+		0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(dup), res.resolved)
+	st, err := f.Stat()
+	_ = f.Close()
 	if err != nil {
 		return err
 	}
-	replacement, err := windows.UTF16PtrFromString(tmpName)
+	if !os.SameFile(expected, st) {
+		return fmt.Errorf("%s changed since it was checked", path)
+	}
+	return nil
+}
+
+// replaceMigratedFile publishes the migration temp file
+// over the config file with ReplaceFile, which merges
+// the original file's attributes and ACLs onto the
+// replacement. Both paths are walked and identity-checked
+// first, and the verified directories are held without
+// delete sharing across the publish, so an intermediate
+// junction cannot be swapped in between the check and
+// the replace.
+func replaceMigratedFile(tmpName, target string,
+	tmpInfo, targetInfo os.FileInfo) error {
+	tmpRes, targetRes, err := verifyWinPublishPair(
+		tmpName, target, tmpInfo, targetInfo)
+	if err != nil {
+		return err
+	}
+	defer closeWinResult(tmpRes, false)
+	defer closeWinResult(targetRes, false)
+	// Close the final handles; ReplaceFile replaces the
+	// files themselves. The directory handles stay held.
+	if h, ok := tmpRes.handle.(windows.Handle); ok && h != 0 {
+		_ = windows.CloseHandle(h)
+		tmpRes.handle = windows.Handle(0)
+	}
+	if h, ok := targetRes.handle.(windows.Handle); ok && h != 0 {
+		_ = windows.CloseHandle(h)
+		targetRes.handle = windows.Handle(0)
+	}
+	replaced, err := windows.UTF16PtrFromString(targetRes.resolved)
+	if err != nil {
+		return err
+	}
+	replacement, err := windows.UTF16PtrFromString(tmpRes.resolved)
 	if err != nil {
 		return err
 	}
@@ -446,75 +898,159 @@ func replaceMigratedFile(tmpName, target string) error {
 	return nil
 }
 
-// removeTempFile removes a temp file that was not
-// published, clearing a read-only attribute the finalize
-// step may have applied first. The path is reopened as a
-// reparse point and must be a plain disk file, so a
-// swapped temp path cannot redirect the attribute change
-// or the delete.
-func removeTempFile(path string) {
-	p, err := windows.UTF16PtrFromString(path)
+// publishTicketTemp renames the ticket temp file over the
+// cache file by handle, relative to the verified parent
+// directory, after identity-checking the temp file (and
+// the existing cache, when there is one). A temp path
+// swapped for a link or another file is refused instead
+// of being renamed into place.
+func publishTicketTemp(tmpName, target string,
+	tmpInfo, targetInfo os.FileInfo) error {
+	tmpRes, targetRes, err := verifyWinPublishPair(
+		tmpName, target, tmpInfo, targetInfo)
 	if err != nil {
-		return
+		return err
 	}
-	// DELETE plus attribute access only: a read-only temp
-	// file cannot be opened for write, and clearing its
-	// attributes is what makes it removable.
-	h, err := windows.CreateFile(p,
-		windows.DELETE|0x00000100|0x00000080,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
-			windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_OPEN_REPARSE_POINT|
-			windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	defer closeWinResult(tmpRes, false)
+	var parentRes *winTraversalResult
+	var targetName string
+	if targetRes != nil {
+		defer closeWinResult(targetRes, false)
+		if h, ok := targetRes.handle.(windows.Handle); ok && h != 0 {
+			_ = windows.CloseHandle(h)
+			targetRes.handle = windows.Handle(0)
+		}
+		parentRes = targetRes
+		targetName = filepath.Base(targetRes.resolved)
+	} else {
+		parentRes, err = traverseWinDir(filepath.Dir(target))
+		if err != nil {
+			return err
+		}
+		defer closeWinResult(parentRes, false)
+		targetName = filepath.Base(target)
+		if _, err := normalizeWinComponent(
+			target, targetName, false); err != nil {
+			return err
+		}
+		// The cache must still be absent under the held
+		// parent; a file planted since the merge read is
+		// not silently replaced.
+		full := winJoin(parentRes.resolved, targetName)
+		h, err := winCreateFile(full,
+			windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
+				windows.FILE_SHARE_DELETE,
+			nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_OPEN_REPARSE_POINT|
+				windows.FILE_FLAG_BACKUP_SEMANTICS)
+		if err == nil {
+			_ = windows.CloseHandle(h)
+			return errors.New(
+				"ticket cache appeared since it was read")
+		}
+		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) &&
+			!errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return err
+		}
+	}
+	// Renaming into a directory needs add-file access on
+	// the destination directory handle, which the
+	// traversal handles do not request. Reopen the
+	// verified parent with that access while the
+	// traversal directories stay held.
+	parentPath := parentRes.dirPaths[len(parentRes.dirPaths)-1]
+	if targetRes == nil {
+		parentPath = parentRes.resolved
+	}
+	addRes, err := traverseWin(parentPath, winOpenOptions{
+		access: windows.FILE_WRITE_DATA | windows.FILE_TRAVERSE |
+			windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE,
+		share:       windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+	})
 	if err != nil {
-		return
+		return err
 	}
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(
-		h, &info); err != nil {
-		_ = windows.CloseHandle(h)
-		return
+	defer closeWinResult(addRes, false)
+	parentHandle := addRes.handle.(windows.Handle)
+	name16, err := windows.UTF16FromString(targetName)
+	if err != nil {
+		return err
 	}
-	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|
-		windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
-		_ = windows.CloseHandle(h)
-		return
+	name16 = name16[:len(name16)-1]
+	// FILE_RENAME_INFO_EX: flags, root directory handle,
+	// name length in bytes, then the name.
+	buf := make([]byte, 20+len(name16)*2)
+	binary.LittleEndian.PutUint32(buf[0:4],
+		windows.FILE_RENAME_REPLACE_IF_EXISTS)
+	*(*windows.Handle)(unsafe.Pointer(&buf[8])) = parentHandle
+	binary.LittleEndian.PutUint32(buf[16:20],
+		uint32(len(name16)*2))
+	for i, u := range name16 {
+		binary.LittleEndian.PutUint16(buf[20+2*i:], u)
 	}
-	if ft, err := windows.GetFileType(h); err != nil ||
-		ft != windows.FILE_TYPE_DISK {
-		_ = windows.CloseHandle(h)
-		return
-	}
-	f := os.NewFile(uintptr(h), path)
-	_ = setBasicAttrs(f, windows.FILE_ATTRIBUTE_NORMAL)
-	_ = f.Close()
-	_ = os.Remove(path)
+	tmpHandle := tmpRes.handle.(windows.Handle)
+	return windows.SetFileInformationByHandle(tmpHandle,
+		windows.FileRenameInfoEx, &buf[0], uint32(len(buf)))
 }
 
-// configBroadlyReadable reports whether the config file's
-// DACL grants read access to a broad group, or the file
-// has no DACL at all (which grants everyone full access).
-// The DACL is read from a handle verified to be a regular
-// disk file.
-func configBroadlyReadable(path string) (bool, error) {
-	f, err := openRegularFileAccess(path,
-		windows.FILE_GENERIC_READ|windows.READ_CONTROL)
-	if err != nil {
-		return false, err
+// removeTempFile removes a temp file that was not
+// published, but only when the path still names the exact
+// file that was created: a path swapped or replanted
+// after publishing is left alone. Removal is by handle,
+// clearing a read-only attribute first.
+func removeTempFile(path string, expected os.FileInfo) {
+	if path == "" || expected == nil {
+		return
 	}
-	defer f.Close()
-	sd, err := windows.GetSecurityInfo(
-		windows.Handle(f.Fd()), windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION)
+	res, err := traverseWin(path, winOpenOptions{
+		access: windows.DELETE | windows.FILE_WRITE_ATTRIBUTES |
+			windows.FILE_READ_ATTRIBUTES,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: false,
+	})
+	if err != nil {
+		return
+	}
+	defer closeWinResult(res, false)
+	if err := verifyWinIdentity(res, path, expected); err != nil {
+		return
+	}
+	h := res.handle.(windows.Handle)
+	_ = setBasicAttrsHandle(h, windows.FILE_ATTRIBUTE_NORMAL)
+	_ = deleteWinHandle(h)
+}
+
+// handleBroadlyAccessible reports whether the object named
+// by h is accessible beyond its owner for the given kind:
+// a null DACL, an owner other than the current user or a
+// privileged principal, or an allow entry granting
+// relevant access to anyone else.
+func handleBroadlyAccessible(h windows.Handle, kind int,
+	currentSID string) (bool, error) {
+	sd, err := windows.GetSecurityInfo(h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|
+			windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return false, err
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil || !owner.IsValid() {
+		return false, errors.New("cannot read file owner")
+	}
+	if ownerInsecure(owner.String(), currentSID) {
+		return true, nil
+	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
 		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
-			// No DACL present: everyone has full access.
 			return true, nil
 		}
 		return false, err
@@ -530,45 +1066,114 @@ func configBroadlyReadable(path string) (bool, error) {
 		}
 		sid, ok := aceSID(ace)
 		if !ok {
-			// An allow entry whose trustee cannot be
-			// identified is treated as broad rather
-			// than assumed narrow.
-			if aceGrantsBroadRead(ace.Header.AceType,
-				uint32(ace.Mask), "S-1-1-0") {
-				return true, nil
-			}
-			continue
+			sid = ""
 		}
-		if aceGrantsBroadRead(ace.Header.AceType,
-			uint32(ace.Mask), sid) {
+		if aceGrantsInsecureAccess(ace.Header.AceType,
+			ace.Header.AceFlags, uint32(ace.Mask), sid,
+			currentSID, kind) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-// aceSID returns the trustee SID string of an allow entry.
-// Object entries carry object-type GUIDs between the mask
-// and the SID, selected by their flags word.
+// traversalBroadlyAccessible establishes the verdict for a
+// traversed file from its own handle and the held
+// directory handles: the parent directory under the
+// parent rules, ancestors above it under the replacement
+// rules.
+func traversalBroadlyAccessible(res *winTraversalResult,
+	h windows.Handle, includeParent bool) (bool, error) {
+	sid, err := currentUserSID()
+	if err != nil {
+		return false, err
+	}
+	broad, err := handleBroadlyAccessible(h, aceAccessFile, sid)
+	if err != nil || broad || !includeParent {
+		return broad, err
+	}
+	for i, dir := range res.dirs {
+		kind := aceAccessAncestor
+		if i == len(res.dirs)-1 {
+			kind = aceAccessParent
+		}
+		broad, err := handleBroadlyAccessible(
+			dir.(windows.Handle), kind, sid)
+		if err != nil || broad {
+			return broad, err
+		}
+	}
+	return false, nil
+}
+
+// configBroadlyAccessible reports whether the config file
+// is readable, writable, deletable or re-ACLable beyond
+// its owner, or sits in a parent directory where someone
+// else can plant or replace entries, or under an ancestor
+// someone else can replace. The verdict is established
+// from handles reached by walking every component.
+func configBroadlyAccessible(path string) (bool, error) {
+	degraded := false
+	res, err := traverseWin(path, winOpenOptions{
+		access: windows.FILE_READ_ATTRIBUTES |
+			windows.READ_CONTROL,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+		degraded:    &degraded,
+	})
+	if err != nil {
+		return false, err
+	}
+	defer closeWinResult(res, false)
+	h := res.handle.(windows.Handle)
+	if err := validateWinRegular(h, path); err != nil {
+		return false, err
+	}
+	broad, err := traversalBroadlyAccessible(res, h, true)
+	if err == nil && degraded {
+		err = errors.New(
+			"a directory on the path could not be inspected")
+	}
+	return broad, err
+}
+
+func configBroadlyReadable(path string) (bool, error) {
+	return configBroadlyAccessible(path)
+}
+
+// aceSID returns the trustee SID string of an allow entry,
+// validating that the SID fits inside the entry before
+// reading it. Object entries carry object-type GUIDs
+// between the mask and the SID, selected by their flags.
 func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (string, bool) {
 	base := unsafe.Pointer(ace)
 	sidOffset := unsafe.Offsetof(ace.SidStart)
 	switch ace.Header.AceType {
-	case 0, 9: // allowed, allowed callback
-	case 5, 11: // allowed object, allowed callback object
-		flags := *(*uint32)(unsafe.Add(base,
-			unsafe.Offsetof(ace.SidStart)))
+	case 0, 9:
+	case 5, 11:
+		if uintptr(ace.Header.AceSize) < sidOffset+4 {
+			return "", false
+		}
+		flags := *(*uint32)(unsafe.Add(base, sidOffset))
 		sidOffset += 4
-		if flags&0x1 != 0 { // ACE_OBJECT_TYPE_PRESENT
+		if flags&0x1 != 0 {
 			sidOffset += 16
 		}
-		if flags&0x2 != 0 { // ACE_INHERITED_OBJECT_TYPE_PRESENT
+		if flags&0x2 != 0 {
 			sidOffset += 16
 		}
 	default:
 		return "", false
 	}
 	if uintptr(ace.Header.AceSize) < sidOffset+8 {
+		return "", false
+	}
+	header := (*[8]byte)(unsafe.Add(base, sidOffset))
+	sidLen := 8 + 4*uintptr(header[1])
+	if uintptr(ace.Header.AceSize) < sidOffset+sidLen {
 		return "", false
 	}
 	sid := (*windows.SID)(unsafe.Add(base, sidOffset))
@@ -580,67 +1185,103 @@ func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (string, bool) {
 
 // acquireFileLock takes an exclusive lock on the lock file
 // at path, creating it restricted to the current user if
-// needed. An existing lock file must be a plain disk
-// file, never a link. The wait is bounded: a lock held by
-// another process makes the caller keep its dirty state
-// and retry on a later save instead of stalling a
-// handshake.
+// needed. The parent directory is walked and held for the
+// life of the lock, the lock file itself must be a plain
+// disk file owned by the current user (a broad DACL under
+// the current user's ownership is reset to owner-only),
+// and neither the lock file nor its directories are
+// shared for deletion while held, so the locked file
+// cannot be swapped for a fresh one another process would
+// lock instead. The wait is bounded.
 func acquireFileLock(path string) (func(), bool) {
-	if err := rejectDevicePath(path); err != nil {
-		return nil, false
-	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return nil, false
-	}
-	sd, err := windows.SecurityDescriptorFromString(
-		"D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+	sd, sid, err := userOnlySD()
 	if err != nil {
 		return nil, false
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
-	sa := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
-	}
-	p, err := windows.UTF16PtrFromString(path)
+	dirRes, err := traverseWinDir(filepath.Dir(path))
 	if err != nil {
 		return nil, false
 	}
-	h, err := windows.CreateFile(p,
-		windows.FILE_GENERIC_READ|windows.FILE_GENERIC_WRITE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
-			windows.FILE_SHARE_DELETE,
-		sa, windows.CREATE_NEW,
+	releaseDirs := func() { closeWinResult(dirRes, false) }
+	name := filepath.Base(path)
+	if _, err := normalizeWinComponent(path, name, false); err != nil {
+		releaseDirs()
+		return nil, false
+	}
+	full := winJoin(dirRes.resolved, name)
+	access := uint32(windows.FILE_GENERIC_READ |
+		windows.FILE_GENERIC_WRITE | windows.READ_CONTROL |
+		windows.WRITE_DAC)
+	share := uint32(windows.FILE_SHARE_READ |
+		windows.FILE_SHARE_WRITE)
+	h, err := winCreateFile(full, access, share, sd,
+		windows.CREATE_NEW,
 		windows.FILE_ATTRIBUTE_NORMAL|
-			windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+			windows.FILE_FLAG_BACKUP_SEMANTICS)
 	if err != nil {
 		if !errors.Is(err, windows.ERROR_FILE_EXISTS) &&
 			!errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			releaseDirs()
 			return nil, false
 		}
-		h, err = windows.CreateFile(p,
-			windows.FILE_GENERIC_READ|windows.FILE_GENERIC_WRITE,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
-				windows.FILE_SHARE_DELETE,
-			nil, windows.OPEN_EXISTING,
+		h, err = winCreateFile(full, access, share, nil,
+			windows.OPEN_EXISTING,
 			windows.FILE_FLAG_OPEN_REPARSE_POINT|
-				windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+				windows.FILE_FLAG_BACKUP_SEMANTICS)
+		if err != nil &&
+			errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			// A narrow DACL may grant read/write without
+			// WRITE_DAC. Proceed without it; resetting a
+			// broad DACL will then fail and refuse.
+			h, err = winCreateFile(full,
+				access&^windows.WRITE_DAC, share, nil,
+				windows.OPEN_EXISTING,
+				windows.FILE_FLAG_OPEN_REPARSE_POINT|
+					windows.FILE_FLAG_BACKUP_SEMANTICS)
+		}
 		if err != nil {
+			releaseDirs()
 			return nil, false
 		}
-		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(
-			h, &info); err != nil ||
-			info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|
-				windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		if err := validateWinRegular(h, path); err != nil {
 			_ = windows.CloseHandle(h)
+			releaseDirs()
 			return nil, false
 		}
-		if ft, err := windows.GetFileType(h); err != nil ||
-			ft != windows.FILE_TYPE_DISK {
+		broad, err := handleBroadlyAccessible(
+			h, aceAccessFile, sid)
+		if err != nil {
 			_ = windows.CloseHandle(h)
+			releaseDirs()
 			return nil, false
+		}
+		if broad {
+			// Reset a broad DACL only when the file is
+			// the current user's to reset; another
+			// owner's lock file is refused.
+			dacl, _, derr := sd.DACL()
+			if derr != nil || dacl == nil {
+				_ = windows.CloseHandle(h)
+				releaseDirs()
+				return nil, false
+			}
+			if err := windows.SetSecurityInfo(h,
+				windows.SE_FILE_OBJECT,
+				windows.DACL_SECURITY_INFORMATION|
+					windows.PROTECTED_DACL_SECURITY_INFORMATION,
+				nil, nil, dacl, nil); err != nil {
+				_ = windows.CloseHandle(h)
+				releaseDirs()
+				return nil, false
+			}
+			broad, err = handleBroadlyAccessible(
+				h, aceAccessFile, sid)
+			if err != nil || broad {
+				_ = windows.CloseHandle(h)
+				releaseDirs()
+				return nil, false
+			}
 		}
 	}
 	var overlapped windows.Overlapped
@@ -654,10 +1295,12 @@ func acquireFileLock(path string) (func(), bool) {
 				_ = windows.UnlockFileEx(h, 0, 1, 0,
 					&overlapped)
 				_ = windows.CloseHandle(h)
+				releaseDirs()
 			}, true
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	_ = windows.CloseHandle(h)
+	releaseDirs()
 	return nil, false
 }

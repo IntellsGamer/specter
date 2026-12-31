@@ -156,12 +156,20 @@ func TestTwoDroppableRetxWinTurnPerEpisode(t *testing.T) {
 			s.urgentPkts, len(s.shedWin),
 			s.urgentTokens, s.droppableTokens)
 	}
+	// Tick order: the essential flush takes its owed
+	// turn on the refill, then the retransmission
+	// sends on the next refill.
+	refillExemptAfter(s, 2*time.Second)
+	s.flushEssentialRetry()
 	refillExemptAfter(s, 2*time.Second)
 	if !s.retransmit(b) {
 		t.Fatalf("second retransmission stranded after WIN turn: tokens=%v share=%v",
 			s.urgentTokens, s.droppableTokens)
 	}
-	s.flushEssentialRetry()
+	for i := 0; i < 10 && len(s.essentialRetry) > 0; i++ {
+		refillExemptAfter(s, 2*time.Second)
+		s.flushEssentialRetry()
+	}
 	if len(s.essentialRetry) != 0 {
 		t.Fatalf("essential retry did not drain: %d left",
 			len(s.essentialRetry))
@@ -193,6 +201,8 @@ func TestTwoDroppableRetxPackedWinTurn(t *testing.T) {
 			s.urgentPkts, s.urgentTokens, s.droppableTokens,
 			len(s.shedWin))
 	}
+	refillExemptAfter(s, 2*time.Second)
+	s.flushEssentialRetry()
 	refillExemptAfter(s, 2*time.Second)
 	if !s.retransmit(b) {
 		t.Fatalf("second retransmission stranded after packed WIN: tokens=%v share=%v",

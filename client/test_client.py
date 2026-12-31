@@ -758,35 +758,226 @@ class ConfigMigrationTest(unittest.TestCase):
                 out += rid.to_bytes(4, "little")
             return out
 
-        def descriptor(aces, present=True):
+        everyone = sid_bytes(1, 1, 0)
+        user = sid_bytes(1, 5, 21, 1, 2, 3, 1001)
+        other = sid_bytes(1, 5, 21, 1, 2, 3, 1002)
+        me = "S-1-5-21-1-2-3-1001"
+
+        def descriptor(aces, present=True, owner=user):
             acl = struct.pack("<BBHHH", 2, 0, 8 + sum(
                 len(a) for a in aces), len(aces), 0) \
                 + b"".join(aces)
             header = struct.pack(
                 "<BBHIIII", 1, 0, 0x8004 if present else 0x8000,
-                0, 0, 0, 20 if present else 0)
-            return header + acl
+                20, 0, 0, 20 + len(owner) if present else 0)
+            return header + owner + acl
 
-        def ace(ace_type, mask, sid):
+        def ace(ace_type, mask, sid, flags=0):
             body = struct.pack("<I", mask) + sid
-            return struct.pack("<BBH", ace_type, 0,
+            return struct.pack("<BBH", ace_type, flags,
                                4 + len(body)) + body
 
-        everyone = sid_bytes(1, 1, 0)
-        user = sid_bytes(1, 5, 21, 1, 2, 3, 1001)
-        self.assertTrue(client._dacl_broadly_readable(
-            descriptor([ace(0, 0x1, everyone)])))
-        self.assertFalse(client._dacl_broadly_readable(
-            descriptor([ace(0, 0x1, user)])))
-        self.assertFalse(client._dacl_broadly_readable(
-            descriptor([ace(1, 0x1, everyone)])))
-        self.assertFalse(client._dacl_broadly_readable(
-            descriptor([ace(0, 0x2, everyone)])))
+        broad = client._sd_broadly_accessible
+        self.assertTrue(broad(
+            descriptor([ace(0, 0x1, everyone)]), me))
+        self.assertFalse(broad(
+            descriptor([ace(0, 0x10000000, user)]), me))
+        self.assertFalse(broad(
+            descriptor([ace(1, 0x10000000, everyone)]), me))
+        # Write, WRITE_DAC and WRITE_OWNER grants count,
+        # to broad groups and to a specific other user.
+        for mask in (0x2, 0x40000, 0x80000, 0x10000):
+            self.assertTrue(broad(
+                descriptor([ace(0, mask, everyone)]), me))
+            self.assertTrue(broad(
+                descriptor([ace(0, mask, other)]), me))
+        # Another owner can rewrite the DACL whatever it
+        # says; a privileged owner cannot widen access.
+        self.assertTrue(broad(
+            descriptor([ace(0, 0x10000000, user)],
+                       owner=other), me))
+        self.assertFalse(broad(
+            descriptor([ace(0, 0x10000000, user)],
+                       owner=sid_bytes(1, 5, 32, 544)), me))
+        # Parent and ancestor kinds use their own masks.
+        self.assertTrue(broad(
+            descriptor([ace(0, 0x2, everyone)]), me,
+            client._ACE_PARENT))
+        self.assertFalse(broad(
+            descriptor([ace(0, 0x1, everyone)]), me,
+            client._ACE_PARENT))
+        self.assertFalse(broad(
+            descriptor([ace(0, 0x4, everyone)]), me,
+            client._ACE_ANCESTOR))
+        self.assertTrue(broad(
+            descriptor([ace(0, 0x40, other)]), me,
+            client._ACE_ANCESTOR))
+        # Inherit-only entries do not apply to the object.
+        self.assertFalse(broad(
+            descriptor([ace(0, 0x10000000, everyone,
+                            flags=0x8)]), me))
         # No DACL at all grants everyone full access.
-        self.assertTrue(client._dacl_broadly_readable(
-            descriptor([], present=False)))
+        self.assertTrue(broad(
+            descriptor([], present=False), me))
         with self.assertRaises(ValueError):
-            client._dacl_broadly_readable(b"\x01\x00")
+            broad(b"\x01\x00", me)
+        # A SID spilling past its ACE into the next entry
+        # is unidentified, hence insecure, never parsed
+        # from the neighbouring bytes.
+        truncated = struct.pack(
+            "<BBH", 0, 0, 12) + struct.pack("<I", 0x1) \
+            + user[:4]
+        self.assertTrue(broad(
+            descriptor([truncated, ace(0, 0x1, user)]), me))
+
+    def test_traversal_intermediate_junction_to_pipe(self):
+        # An intermediate junction to a UNC pipe share is
+        # refused before the pipe path is ever opened.
+        cases = [
+            (r"C:\dir\link\config.json",
+             {r"C:\dir\link": r"\\host\pipe\evil"}),
+            (r"\\server\share\link\config.json",
+             {r"\\server\share\link":
+              r"\\server\share\..\pipe\evil"}),
+            (r"\\server\share\dir\link\config.json",
+             {r"\\server\share\dir\link":
+              r"..\..\pipe\evil"}),
+            (r"C:\dir\config.json",
+             {r"C:\dir\config.json": r"\\host\IPC$\evil"}),
+        ]
+        for path, links in cases:
+            opened = []
+            roots = []
+
+            def open_root(root):
+                roots.append(root)
+                return root
+
+            def open_component(parent, prefix, comp, final):
+                candidate = prefix + comp
+                opened.append(candidate)
+                if candidate in links:
+                    return {"handle": candidate,
+                            "reparse": True,
+                            "directory": True,
+                            "target": links[candidate]}
+                return {"handle": candidate,
+                        "reparse": False,
+                        "directory": not final}
+
+            ops = {"open_root": open_root,
+                   "open_component": open_component,
+                   "close": lambda handle: None}
+            with self.assertRaises(OSError, msg=path):
+                client._traverse_windows_path(
+                    path, "C:\\", True, ops)
+            for candidate in opened + roots:
+                self.assertNotIn("\\pipe\\", candidate.lower())
+                self.assertNotIn("\\ipc$\\", candidate.lower())
+
+    def test_traversal_intermediate_junction_resolves(self):
+        links = {r"C:\link": r"\\server\share\real"}
+
+        def open_component(parent, prefix, comp, final):
+            candidate = prefix + comp
+            if candidate in links:
+                return {"handle": candidate, "reparse": True,
+                        "directory": True,
+                        "target": links[candidate]}
+            return {"handle": candidate, "reparse": False,
+                    "directory": not final}
+
+        ops = {"open_root": lambda root: root,
+               "open_component": open_component,
+               "close": lambda handle: None}
+        res = client._traverse_windows_path(
+            r"C:\link\config.json", "C:\\", True, ops)
+        self.assertEqual(
+            res["resolved"],
+            r"\\server\share\real\config.json")
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_parent_writable_config_broad(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o700)
+            path = os.path.join(d, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(
+                    {"server": "203.0.113.10",
+                     "psk": "ab" * 32}))
+            os.chmod(path, 0o600)
+            self.assertFalse(
+                client._config_broadly_accessible(path))
+            os.chmod(d, 0o770)
+            self.assertTrue(
+                client._config_broadly_accessible(path))
+            with self._clean_env():
+                with mock.patch.dict(
+                        os.environ,
+                        {"SPECTER_STRICT_CONFIG": "1"}):
+                    with self.assertRaises(SystemExit):
+                        client.load_config([path])
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_dummy_config_restricted(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            wrote, err = client._create_dummy_config(
+                path, b"{}\n")
+            self.assertTrue(wrote)
+            self.assertIsNone(err)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            with self.assertRaises(OSError):
+                client._create_dummy_config(path, b"other")
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"{}\n")
+
+    def test_migration_output_too_large_refused(self):
+        pad = "x" * (client._CONFIG_MAX_BYTES - 200)
+        content = json.dumps(
+            {"server": "203.0.113.10", "psk": "ab" * 32,
+             "socks_user": pad})
+        self.assertLessEqual(
+            len(content), client._CONFIG_MAX_BYTES)
+        path = self._write(content)
+        with self.assertRaises(OSError):
+            client._migrate_config(
+                path, json.loads(content))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
+    def test_ticket_expiry(self):
+        def ticket(age):
+            issued = int(time.time()) - age
+            return struct.pack(">I", issued) \
+                + b"\x42" * 16 + b"\x00" * 4
+
+        self.assertTrue(client._ticket_fresh(ticket(0)))
+        self.assertTrue(client._ticket_fresh(ticket(120)))
+        self.assertFalse(client._ticket_fresh(ticket(121)))
+        self.assertFalse(client._ticket_fresh(ticket(-60)))
+        self.assertFalse(client._ticket_fresh(b"\x00" * 24))
+        reserved = bytearray(ticket(0))
+        reserved[23] = 1
+        self.assertFalse(client._ticket_fresh(bytes(reserved)))
+        # An expired ticket is neither stored nor presented.
+        old_cfg = client.CFG
+        try:
+            client.CFG = client.Config()
+            client.CFG.server = "203.0.113.10"
+            client.CFG.port = 43117
+            client.CFG.psk = b"\xab" * 32
+            client._tickets.clear()
+            client.put_ticket(ticket(3600), 1, 2)
+            self.assertEqual(
+                client.get_ticket(1, 2), b"\x00" * 24)
+            fresh = ticket(0)
+            client.put_ticket(fresh, 1, 2)
+            self.assertEqual(client.get_ticket(1, 2), fresh)
+        finally:
+            client.CFG = old_cfg
+            client._tickets.clear()
 
     def test_windows_attr_plan(self):
         create, basic, sparse = client._windows_attr_plan(
@@ -844,6 +1035,22 @@ class ConfigMigrationTest(unittest.TestCase):
             client._parse_reparse_target(
                 buffer(0xA0000019, r"C:\dir\config.json"),
                 r"C:\dir\config.json")
+        # An embedded NUL would truncate the target at the
+        # next CreateFileW; a lone surrogate has no valid
+        # encoding. Both are refused, not repaired.
+        with self.assertRaises(OSError):
+            client._parse_reparse_target(
+                buffer(0xA000000C, "C:\\dir\\config.json\x00x"),
+                r"C:\dir\config.json")
+        encoded = b"\x00\xd8"  # lone high surrogate
+        names = encoded + encoded
+        head = struct.pack("<IHH", 0xA000000C, 12 + len(names), 0)
+        head += struct.pack("<HHHH", 0, len(encoded),
+                            len(encoded), len(encoded))
+        head += struct.pack("<I", 0)
+        with self.assertRaises(OSError):
+            client._parse_reparse_target(
+                head + names, r"C:\dir\config.json")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "no mkfifo")
     def test_fifo_config_refused(self):

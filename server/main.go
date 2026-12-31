@@ -714,6 +714,15 @@ func readACLBytesFile(f *os.File) ([]byte, error) {
 }
 
 func aclGrantsFile(f *os.File, perm uint16) bool {
+	// On a filesystem whose ACLs do not map onto the
+	// POSIX mask and other mode bits, the POSIX ACL
+	// xattr does not describe the grants that apply, so
+	// a clean mode and a clean xattr cannot prove that
+	// group or others lack the permission. Fail closed
+	// for read and write alike, openable or not.
+	if fileACLUnmapped(f) {
+		return true
+	}
 	buf, err := readACLBytesFile(f)
 	if err != nil {
 		return true
@@ -765,9 +774,10 @@ func pathWritableByOthers(path string, fi os.FileInfo) bool {
 // aclUnmappedFSType reports whether a filesystem type
 // carries ACLs that do not map onto the POSIX mask and
 // other mode bits: NFS and CIFS/SMB ACL grants can allow
-// writing a directory whose mode bits show no group or
-// other write, and the POSIX ACL xattr does not describe
-// them. Mode bits alone cannot clear such a directory.
+// reading or writing a file or directory whose mode bits
+// show no group or other access, and the POSIX ACL xattr
+// does not describe them. Mode bits alone cannot clear
+// such a file or directory.
 func aclUnmappedFSType(typ int64) bool {
 	switch typ {
 	case unix.NFS_SUPER_MAGIC, unix.CIFS_SUPER_MAGIC,
@@ -775,6 +785,26 @@ func aclUnmappedFSType(typ int64) bool {
 		return true
 	}
 	return false
+}
+
+// fileFSType returns the filesystem type of an open file.
+var fileFSType = func(f *os.File) (int64, error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Type), nil
+}
+
+// fileACLUnmapped reports whether an open file sits on a
+// filesystem whose ACLs mode bits cannot bound. A statfs
+// failure fails closed.
+func fileACLUnmapped(f *os.File) bool {
+	typ, err := fileFSType(f)
+	if err != nil {
+		return true
+	}
+	return aclUnmappedFSType(typ)
 }
 
 // dirACLUnmapped reports whether dir sits on a filesystem
@@ -801,10 +831,12 @@ func dirACLUnmapped(dir string) bool {
 // group write bit, and the other entry is the other write
 // bit, so no group/other write bit means no effective
 // ACL write grant either. That bound does not hold where
-// ACLs do not map onto the mask and other bits, so an
-// unopenable directory on such a filesystem fails closed
-// whatever its mode bits show. Anything that cannot even
-// be stat'ed fails closed.
+// ACLs do not map onto the mask and other bits, so a
+// directory on such a filesystem fails closed whatever
+// its mode bits show, openable or not, sticky or not:
+// neither the mode nor the sticky bit proves that an
+// unmapped ACL grant cannot replace entries. Anything
+// that cannot even be stat'ed fails closed.
 func dirWritableByOthers(dir string) bool {
 	// Check the opened directory, not the pathname: a
 	// swap between stat and ACL read must not validate a
@@ -826,6 +858,9 @@ func dirWritableByOthers(dir string) bool {
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil || !fi.IsDir() {
+		return true
+	}
+	if fileACLUnmapped(f) {
 		return true
 	}
 	if fi.Mode()&os.ModeSticky != 0 {
@@ -9218,6 +9253,31 @@ type udpSession struct {
 	// admits a packet; they clear with the retry map.
 	essentialFairServedWin  bool
 	essentialFairServedRetx bool
+	// essentialFlushServed marks a competing lane (WIN,
+	// retransmission, ACK, or STATUS) that reached the
+	// wire while essential frames waited in retry, since
+	// the last retry flush admission. essentialFlushDebt
+	// arms when a flush then cannot admit a packet: the
+	// flush is owed the next turn, and every other lane
+	// leaves the flush gate affordable until it admits
+	// one packet. Without the debt, small WIN and
+	// retransmission supply alternating at their low
+	// gates pinned the bucket below the flush gate on
+	// every refill cycle, each serve staling or
+	// consuming the turn the flush reserve waited for,
+	// until the retry deadline. The debt clears on a
+	// flush admission and when the retry queue drains.
+	essentialFlushServed bool
+	essentialFlushDebt   bool
+	// essentialFlushDebtRetx marks the one
+	// retransmission allowed below the flush debt
+	// reserve per debt arming: a maximum-size
+	// retransmission cannot leave the flush gate
+	// affordable under the bucket cap, and loss
+	// recovery must not wait behind a flush that
+	// cannot admit yet. Further retransmissions wait
+	// for the flush admission.
+	essentialFlushDebtRetx bool
 	// Served-turn snapshots: the waiting WIN credit and
 	// gated retransmission count at the moment the turn was
 	// served. A turn is one bounded reserve bypass for the
@@ -9556,12 +9616,18 @@ func exemptCapFloor() float64 {
 
 // ackChargeFloor is the current ACK/STATUS/RST charge
 // floor: the plain floor, raised to the highest competing
-// gate while essential frames wait in retry.
+// gate while essential frames wait in retry, and to the
+// owed WIN gate while a WIN first turn is owed, so an
+// ACK supply cannot pin the bucket below either gate.
 func (s *udpSession) ackChargeFloor() float64 {
+	floor := ackExemptFloor()
 	if s.essentialWaiting {
-		return ackExemptFloorWaiting()
+		floor = ackExemptFloorWaiting()
 	}
-	return ackExemptFloor()
+	if r := s.owedWinReserve(); r > floor {
+		floor = r
+	}
+	return floor
 }
 
 // ackGate is the bucket level a standalone ACK needs
@@ -9723,6 +9789,63 @@ func (s *udpSession) statusReserveEssential() float64 {
 	return s.statusNeed()
 }
 
+// essentialFlushGate is the bucket level the essential
+// retry flush needs to admit one smallest packet while
+// a competing lane waits unserved: the waiting WIN gate
+// plus that packet's wire length.
+func essentialFlushGate() float64 {
+	return ackExemptFloorWaiting() + float64(paddedWireLen(24))
+}
+
+// flushDebtReserve is the level other lanes leave
+// affordable while the essential retry flush is owed a
+// turn, so refill accumulates to the flush gate instead
+// of being spent at lower gates on every cycle.
+func (s *udpSession) flushDebtReserve() float64 {
+	if s.essentialWaiting && s.essentialFlushDebt {
+		return essentialFlushGate()
+	}
+	return 0
+}
+
+// armEssentialFlushDebt arms the flush turn debt,
+// restoring the one retransmission bypass below its
+// reserve for the new arming.
+func (s *udpSession) armEssentialFlushDebt() {
+	if !s.essentialFlushDebt {
+		s.essentialFlushDebt = true
+		s.essentialFlushDebtRetx = false
+	}
+}
+
+// noteEssentialFlushServe records a competing lane
+// reaching the wire while essential frames wait in
+// retry. The latch stands until a flush admission or
+// the retry queue draining: new credit or a new gated
+// retransmission does not stale it, and another lane's
+// send does not consume it, or alternating supply could
+// destroy the flush turn before the tick flush runs.
+func (s *udpSession) noteEssentialFlushServe() {
+	if s.essentialWaiting {
+		s.essentialFlushServed = true
+	}
+}
+
+// owedWinReserve is the level other lanes leave
+// affordable while a WIN first transmission is owed
+// the next share turn: a maximum-size mixed packet
+// carrying that turn needs its wire length above the
+// essential floor, and smaller packets spending at
+// their own lower gates pinned the bucket below that
+// gate and below the gated retransmission gate behind
+// it, however far the share bucket refilled.
+func (s *udpSession) owedWinReserve() float64 {
+	if s.winFirstTurnOwed() {
+		return udpMaxDatagram + ackExemptFloor()
+	}
+	return 0
+}
+
 // syncControlTurns clears served ACK/STATUS turns once no
 // competing lane waits for them, so a turn earned against
 // an earlier queue cannot release the reserve of a later,
@@ -9850,6 +9973,7 @@ func (s *udpSession) droppableRetxShareGate() float64 {
 // gated lane was waiting behind it: an ACK flood with no
 // competing lane earns no bypass for lanes arriving later.
 func (s *udpSession) markAckServed() {
+	s.noteEssentialFlushServe()
 	if s.essentialWaiting || s.winWaiting() ||
 		len(s.retxWaiting) > 0 || s.droppableRetxWaiting {
 		s.ackServedTurn = true
@@ -9858,6 +9982,7 @@ func (s *udpSession) markAckServed() {
 
 // markStatusServed is markAckServed for STATUS/RST.
 func (s *udpSession) markStatusServed() {
+	s.noteEssentialFlushServe()
 	if s.essentialWaiting || s.winWaiting() ||
 		len(s.retxWaiting) > 0 || s.droppableRetxWaiting {
 		s.statusServedTurn = true
@@ -9903,6 +10028,7 @@ func (s *udpSession) winWaitingCredit() int64 {
 // the wire, earning one bounded reserve bypass measured
 // against the credit still waiting at that moment.
 func (s *udpSession) markWinServed() {
+	s.noteEssentialFlushServe()
 	s.essentialFairServedWin = true
 	s.servedWinCredit = s.winWaitingCredit()
 	if s.droppableRetxWaiting {
@@ -9914,6 +10040,7 @@ func (s *udpSession) markWinServed() {
 // wire, earning one bounded reserve bypass measured
 // against the gated retransmissions still waiting.
 func (s *udpSession) markRetxServed() {
+	s.noteEssentialFlushServe()
 	s.essentialFairServedRetx = true
 	s.servedRetxCount = len(s.retxWaiting)
 }
@@ -10053,6 +10180,9 @@ func (s *udpSession) dueUngatedRetx(now time.Time) bool {
 func (s *udpSession) syncEssentialWaiting() {
 	s.essentialWaiting = len(s.essentialRetry) > 0
 	if !s.essentialWaiting {
+		s.essentialFlushServed = false
+		s.essentialFlushDebt = false
+		s.essentialFlushDebtRetx = false
 		// A served turn also bounds reserve bypasses
 		// between WIN credit and retransmissions outside
 		// the essential-retry state, so it stands while
@@ -10112,6 +10242,12 @@ func (s *udpSession) chargeExemptGate(wireLen int) (bool, float64) {
 		// for the gated lanes, not for the ACK datagram:
 		// honoring it here gave one serve two bypasses.
 		floor = s.statusGate()
+	}
+	if r := s.flushDebtReserve(); r > floor {
+		// The flush is owed the next turn: the ACK
+		// leaves the flush gate affordable instead of
+		// spending the refill increment it waits for.
+		floor = r
 	}
 	return s.chargeExemptGateAbove(wireLen, floor)
 }
@@ -10245,6 +10381,9 @@ func (s *udpSession) sendStatus(code byte) {
 	floor := 0.0
 	if s.ackWaiting {
 		floor = s.ackGate()
+	}
+	if r := s.flushDebtReserve(); r > floor {
+		floor = r
 	}
 	if ok, deficit := s.chargeExemptGateAbove(len(wire), floor); !ok {
 		s.deferStatus(code, deficit)
@@ -11738,6 +11877,16 @@ func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool)
 		s.droppableRetxGateMax() > reserve {
 		reserve = s.droppableRetxGateMax()
 	}
+	if s.essentialFlushDebtRetx {
+		if r := s.flushDebtReserve(); r > reserve {
+			reserve = r
+		}
+	}
+	if !hasWin {
+		if r := s.owedWinReserve(); r > reserve {
+			reserve = r
+		}
+	}
 	return s.urgentTokens >= float64(n)+reserve
 }
 
@@ -11859,6 +12008,10 @@ func (s *udpSession) olderDroppableRetxWaiting(seq uint64) bool {
 // bucket.
 func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 	s.urgentTokens -= float64(len(pkt.wire))
+	if s.essentialFlushDebt &&
+		s.urgentTokens < essentialFlushGate() {
+		s.essentialFlushDebtRetx = true
+	}
 	delete(s.retxWaiting, pkt.seq)
 	if dropCharge > 0 {
 		s.droppableTokens -= float64(dropCharge)
@@ -13141,9 +13294,13 @@ func (s *udpSession) flushEssentialRetry() {
 	// turn: that credit cannot re-grant ahead of its
 	// SYNACK, its packet is the one the gated
 	// retransmission waits for, and volume cannot drain
-	// while both wait, so the blocking SYNACK entries
-	// flush across the half bound and every other entry
-	// stays behind it.
+	// while both wait, so one blocking SYNACK entry
+	// flushes across the half bound and every other
+	// entry stays behind it. One entry bounds the
+	// exception to the packet the owed turn needs: a
+	// supply of blocking entries for other streams does
+	// not amplify urgent volume past the half bound in
+	// a single flush.
 	halfBound := s.urgentPkts >= urgentMaxPkts/2 ||
 		s.urgentByt >= urgentMaxByt/2
 	if halfBound && !s.shedWinFirstTurn() {
@@ -13210,17 +13367,38 @@ func (s *udpSession) flushEssentialRetry() {
 		}
 	}
 	if budget < float64(paddedWireLen(24)) {
+		if s.essentialFlushServed {
+			s.armEssentialFlushDebt()
+		}
 		return
 	}
 	order := append([]essentialKey{}, s.essentialRetryOrder...)
 	if halfBound {
 		blocking := order[:0]
 		for _, key := range order {
-			if key.typ == muxSYNACK {
-				if _, held := s.shedWin[key.sid]; held {
-					blocking = append(blocking, key)
-				}
+			if key.typ != muxSYNACK {
+				continue
 			}
+			held, ok := s.shedWin[key.sid]
+			if !ok {
+				continue
+			}
+			// The SYNACK must block the held credit
+			// itself, same incarnation, not merely
+			// share its stream id: a stale SYNACK
+			// for a superseded incarnation does not
+			// earn the half-bound exception.
+			e := s.essentialRetry[key]
+			if held.queue != nil && e.queue != nil &&
+				held.queue != e.queue {
+				continue
+			}
+			if held.gen != 0 && e.gen != 0 &&
+				held.gen != e.gen {
+				continue
+			}
+			blocking = append(blocking, key)
+			break
 		}
 		order = blocking
 	}
@@ -13308,6 +13486,17 @@ func (s *udpSession) flushEssentialRetry() {
 		if !s.gatedLaneWaiting() {
 			s.consumeControlTurns()
 		}
+		s.essentialFlushServed = false
+		s.essentialFlushDebt = false
+		s.essentialFlushDebtRetx = false
+	} else if s.essentialFlushServed &&
+		len(s.essentialRetry) > 0 {
+		// The flush attempted and admitted nothing
+		// while a competing lane has served since the
+		// last admission: the flush is owed the next
+		// turn, and other lanes leave its gate
+		// affordable until it admits a packet.
+		s.armEssentialFlushDebt()
 	}
 	// Rebuild order from survivors.
 	kept := s.essentialRetryOrder[:0]
@@ -13538,6 +13727,81 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			(!payloadHasWin(payload) || s.droppableRetxWinServed) &&
 			!(payloadHasWin(payload) && s.winFirstTurnOwed())
 		owedWin := s.owedWinPacket(payload)
+		if !owedWin {
+			if r := s.flushDebtReserve(); r > dropReserve {
+				dropReserve = r
+			}
+		}
+		// essentialRemainderStopped re-applies the
+		// duplicate, barrier, and reserve checks to an
+		// essential remainder whose WIN frames did not
+		// survive with it: shed at a gate, or dropped
+		// as a superseded incarnation at revalidation.
+		// The packet entered those checks carrying the
+		// owed WIN exemptions, and a remainder sending
+		// on them laundered essential frames past the
+		// barrier on every repeat while the owed turn
+		// itself never sent. While the owed turn still
+		// waits, the remainder queues behind it.
+		essentialRemainderStopped := func() bool {
+			if !hasEssentialCtrl(payload) {
+				return false
+			}
+			if s.essentialCtrlDuplicate(payload, payloadIDs) {
+				statInc("udp_mux_ctrl_essential_coalesced")
+				s.noteShedWinPayload(payload, payloadIDs)
+				s.syncEssentialWaiting()
+				payload, payloadIDs = nil, nil
+				return true
+			}
+			if !fromRetry && (len(s.essentialRetry) > 0 ||
+				s.winFirstTurnOwed()) {
+				statInc("udp_mux_ctrl_essential_shed")
+				s.noteShedWinPayload(payload, payloadIDs)
+				s.noteEssentialRetryIDs(payload, payloadIDs)
+				s.syncEssentialWaiting()
+				payload, payloadIDs = nil, nil
+				return true
+			}
+			reserve := ackExemptFloor()
+			ackRes, statusRes := s.ackReserve(), s.statusReserve()
+			if !payloadHasWin(payload) {
+				ackRes = s.ackReserveEssential()
+				statusRes = s.statusReserveEssential()
+			}
+			if ackRes > reserve {
+				reserve = ackRes
+			}
+			if statusRes > reserve {
+				reserve = statusRes
+			}
+			if !payloadHasWin(payload) && s.winWaiting() &&
+				(!s.winTurnValid() || s.winFirstTurnOwed()) &&
+				s.winGate() > reserve {
+				reserve = s.winGate()
+			}
+			if s.droppableRetxWaiting &&
+				s.droppableRetxGateMax() > reserve {
+				reserve = s.droppableRetxGateMax()
+			}
+			if !fromRetry {
+				if r := s.flushDebtReserve(); r > reserve {
+					reserve = r
+				}
+				if r := s.owedWinReserve(); r > reserve {
+					reserve = r
+				}
+			}
+			if s.urgentTokens < float64(wireLen)+reserve {
+				statInc("udp_mux_ctrl_essential_shed")
+				s.noteShedWinPayload(payload, payloadIDs)
+				s.noteEssentialRetryIDs(payload, payloadIDs)
+				s.syncEssentialWaiting()
+				payload, payloadIDs = nil, nil
+				return true
+			}
+			return false
+		}
 		if droppable && (retxHold || keepaliveOnly ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
 			s.droppableTokens < float64(dropCharge) ||
@@ -13608,6 +13872,15 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				s.winGate() > mixedReserve {
 				mixedReserve = s.winGate()
 			}
+			if !owedWin && !fromRetry {
+				if r := s.flushDebtReserve(); r > mixedReserve {
+					mixedReserve = r
+				}
+				if r := s.owedWinReserve(); r > mixedReserve {
+					mixedReserve = r
+				}
+			}
+			owedSplit := false
 			if ((s.droppableRetxWaiting || s.essentialWaiting) &&
 				dropCharge > 0 && !owedWin) || keepaliveOnly ||
 				s.urgentTokens < float64(wireLen)+mixedReserve ||
@@ -13629,7 +13902,15 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 					// essential remainder is not the
 					// owed packet and keeps the
 					// duplicate, barrier, and reserve
-					// checks below.
+					// checks below. A remainder split
+					// from the owed packet queues
+					// behind the owed turn even with
+					// an empty retry queue: sending
+					// it ahead on every cycle pinned
+					// the bucket below the owed gate
+					// and the gated retransmission
+					// gate behind it.
+					owedSplit = owedWin
 					owedWin = s.owedWinPacket(payload)
 				}
 			}
@@ -13680,9 +13961,11 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// shed its WIN frame on every churn cycle
 			// while the gated retransmission waited for
 			// that send, and the essential frames riding
-			// it proceed with it once per episode.
+			// it proceed with it once per episode. An
+			// essential remainder split from that packet
+			// queues behind the owed turn instead.
 			if !owedWin && !fromRetry &&
-				len(s.essentialRetry) > 0 &&
+				(len(s.essentialRetry) > 0 || owedSplit) &&
 				hasEssentialCtrl(payload) {
 				statInc("udp_mux_ctrl_essential_shed")
 				s.noteShedWinPayload(payload, payloadIDs)
@@ -13730,6 +14013,14 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				s.droppableRetxGateMax() > essentialReserve {
 				essentialReserve = s.droppableRetxGateMax()
 			}
+			if !owedWin && !fromRetry {
+				if r := s.flushDebtReserve(); r > essentialReserve {
+					essentialReserve = r
+				}
+				if r := s.owedWinReserve(); r > essentialReserve {
+					essentialReserve = r
+				}
+			}
 			if s.urgentTokens < float64(wireLen)+essentialReserve {
 				statInc("udp_mux_ctrl_essential_shed")
 				s.noteShedWinPayload(payload, payloadIDs)
@@ -13757,6 +14048,7 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// again) and before the packet is queued: gather-time
 		// validation cannot see a sid reused while the chunk
 		// waited for the actor.
+		owedBeforeRevalidate := owedWin
 		payload, payloadIDs = s.revalidateCtrlPayload(payload, payloadIDs)
 		if len(payload) == 0 {
 			s.syncEssentialWaiting()
@@ -13773,6 +14065,10 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// WIN/PING/PONG frames, credit held, and let any
 		// surviving essential frames proceed alone.
 		owedWin = s.owedWinPacket(payload)
+		if owedBeforeRevalidate && !owedWin &&
+			essentialRemainderStopped() {
+			return true
+		}
 		recheckReserve := dropReserve
 		if owedWin && !muxCtrlDroppable(payload) {
 			// A surviving mixed owed packet already
@@ -13801,6 +14097,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				payload, payloadIDs = kept, keptIDs
 				wireLen = paddedWireLen(24 + len(payload))
 				dropCharge = 0
+				if owedWin && essentialRemainderStopped() {
+					return true
+				}
 			} else {
 				s.noteShedWinPayload(payload, payloadIDs)
 				payload, payloadIDs = nil, nil
@@ -13981,6 +14280,11 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			}
 			if r := s.statusReserve(); r > reserve {
 				reserve = r
+			}
+			if !s.winFirstTurnOwed() {
+				if r := s.flushDebtReserve(); r > reserve {
+					reserve = r
+				}
 			}
 			avail := s.droppableTokens
 			if a := s.urgentTokens - reserve; a < avail {

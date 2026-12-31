@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -9,6 +10,20 @@ import (
 // they can be tested on any platform. The Windows code in
 // openfile_windows.go applies them before opening a config
 // or ticket file.
+
+// regularFileRead is one identity-bound read: the bytes,
+// the identity of the handle they were read from, and the
+// broad-access verdict for that same handle (and, when
+// requested, its parent directories), so a path swapped
+// between reading and checking cannot substitute a
+// different file for the check. checkErr is set when the
+// verdict could not be established.
+type regularFileRead struct {
+	data     []byte
+	info     os.FileInfo
+	broad    bool
+	checkErr error
+}
 
 // reservedDeviceStem reports whether a single path component
 // names a Windows device once the extension and trailing
@@ -143,11 +158,60 @@ func isBroadSID(sid string) bool {
 	return false
 }
 
-// aceGrantsBroadRead reports whether one DACL entry grants
-// file-data read access to a broad group. Only allow entries
-// count; deny entries are not netted against them, so the
-// result is conservative.
-func aceGrantsBroadRead(aceType byte, mask uint32, sid string) bool {
+// Access kinds for the strict-config check. The file itself
+// must not be readable, writable, deletable or re-ACLable
+// beyond its owner and privileged system principals. The
+// parent directory must not let anyone else plant or replace
+// entries beside the config. An ancestor above the parent
+// only matters when it lets someone else replace the child
+// directory on the path, so ordinary create-file rights on a
+// volume root do not fail every config under it.
+const (
+	aceAccessFile = iota
+	aceAccessParent
+	aceAccessAncestor
+)
+
+// trustedSID reports whether a trustee is a principal that
+// can already read any file on the machine, or a placeholder
+// that resolves to the file owner, so a grant to it does not
+// widen access beyond the owner in any meaningful sense.
+func trustedSID(sid, currentSID string) bool {
+	if sid != "" && sid == currentSID {
+		return true
+	}
+	switch sid {
+	case "S-1-5-18", // LocalSystem
+		"S-1-5-32-544", // BUILTIN\Administrators
+		"S-1-3-0",      // CREATOR OWNER
+		"S-1-3-4",      // OWNER RIGHTS
+		// TrustedInstaller service SID.
+		"S-1-5-80-956008885-3418522649-1831038044-" +
+			"1853292631-2271478464":
+		return true
+	}
+	return false
+}
+
+// ownerInsecure reports whether the owner of the config or
+// of a directory on its path is someone other than the
+// current user or a privileged principal. An owner can
+// always rewrite the DACL, so a narrow DACL under another
+// user's ownership is not protection.
+func ownerInsecure(ownerSID, currentSID string) bool {
+	return !trustedSID(ownerSID, currentSID)
+}
+
+// aceGrantsInsecureAccess reports whether one DACL entry
+// grants access that matters for the given kind to a trustee
+// other than the current user or a privileged principal.
+// That covers broad groups and a specific other user or
+// group alike. Only allow entries that apply to the object
+// itself count; deny entries are not netted against them,
+// so the result is conservative. An unidentified trustee is
+// treated as insecure rather than assumed narrow.
+func aceGrantsInsecureAccess(aceType, aceFlags byte,
+	mask uint32, sid, currentSID string, kind int) bool {
 	switch aceType {
 	case 0, // ACCESS_ALLOWED_ACE_TYPE
 		5,  // ACCESS_ALLOWED_OBJECT_ACE_TYPE
@@ -156,9 +220,59 @@ func aceGrantsBroadRead(aceType byte, mask uint32, sid string) bool {
 	default:
 		return false
 	}
-	const readBits = 0x00000001 | // FILE_READ_DATA
-		0x80000000 | // GENERIC_READ
-		0x10000000 // GENERIC_ALL
+	if aceFlags&0x08 != 0 { // INHERIT_ONLY_ACE
+		return false
+	}
+	var bits uint32
+	switch kind {
+	case aceAccessParent:
+		bits = 0x00000002 | // FILE_WRITE_DATA / ADD_FILE
+			0x00000004 | // FILE_APPEND_DATA / ADD_SUBDIRECTORY
+			0x00000010 | // FILE_WRITE_EA
+			0x00000040 | // FILE_DELETE_CHILD
+			0x00000100 | // FILE_WRITE_ATTRIBUTES
+			0x00010000 | // DELETE
+			0x00040000 | // WRITE_DAC
+			0x00080000 | // WRITE_OWNER
+			0x02000000 | // MAXIMUM_ALLOWED
+			0x10000000 | // GENERIC_ALL
+			0x40000000 // GENERIC_WRITE
+	case aceAccessAncestor:
+		bits = 0x00000040 | // FILE_DELETE_CHILD
+			0x00010000 | // DELETE
+			0x00040000 | // WRITE_DAC
+			0x00080000 | // WRITE_OWNER
+			0x02000000 | // MAXIMUM_ALLOWED
+			0x10000000 // GENERIC_ALL
+	default:
+		bits = 0x00000001 | // FILE_READ_DATA
+			0x00000002 | // FILE_WRITE_DATA
+			0x00000004 | // FILE_APPEND_DATA
+			0x00000010 | // FILE_WRITE_EA
+			0x00000100 | // FILE_WRITE_ATTRIBUTES
+			0x00010000 | // DELETE
+			0x00040000 | // WRITE_DAC
+			0x00080000 | // WRITE_OWNER
+			0x02000000 | // MAXIMUM_ALLOWED
+			0x10000000 | // GENERIC_ALL
+			0x40000000 | // GENERIC_WRITE
+			0x80000000 // GENERIC_READ
+	}
+	if mask&bits == 0 {
+		return false
+	}
+	return sid == "" || !trustedSID(sid, currentSID)
+}
+
+// aceGrantsBroadRead reports whether one DACL entry grants
+// file-data read access to a broad group.
+func aceGrantsBroadRead(aceType byte, mask uint32, sid string) bool {
+	switch aceType {
+	case 0, 5, 9, 11:
+	default:
+		return false
+	}
+	const readBits = 0x00000001 | 0x80000000 | 0x10000000
 	return mask&readBits != 0 && isBroadSID(sid)
 }
 

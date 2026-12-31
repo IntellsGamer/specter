@@ -101,20 +101,23 @@ func readTicketFile(t *testing.T) map[string]string {
 func TestTicketCacheConcurrentSaveLoad(t *testing.T) {
 	setupTicketCache(t)
 	const n = 32
+	wants := make([][]byte, n)
+	for i := range wants {
+		wants[i] = freshTicket(byte(i + 1))
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			saveTicket(bytes.Repeat([]byte{byte(i + 1)}, 24), 1, byte(i))
+			saveTicket(wants[i], 1, byte(i))
 			_ = loadTicket(1, byte(i))
 		}(i)
 	}
 	wg.Wait()
 	for i := 0; i < n; i++ {
-		want := bytes.Repeat([]byte{byte(i + 1)}, 24)
-		if got := loadTicket(1, byte(i)); !bytes.Equal(got, want) {
-			t.Fatalf("ticket %d: got %x want %x", i, got, want)
+		if got := loadTicket(1, byte(i)); !bytes.Equal(got, wants[i]) {
+			t.Fatalf("ticket %d: got %x want %x", i, got, wants[i])
 		}
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -122,8 +125,7 @@ func TestTicketCacheConcurrentSaveLoad(t *testing.T) {
 		m := readTicketFile(t)
 		if len(m) == n {
 			for i := 0; i < n; i++ {
-				want := base64.StdEncoding.EncodeToString(
-					bytes.Repeat([]byte{byte(i + 1)}, 24))
+				want := base64.StdEncoding.EncodeToString(wants[i])
 				if m[ticketKey(1, byte(i))] != want {
 					t.Fatalf("stored ticket %d mismatch", i)
 				}
@@ -141,8 +143,8 @@ func TestTicketCacheConcurrentSaveLoad(t *testing.T) {
 // saved while the file was being read.
 func TestLoadTicketDoesNotResurrectStale(t *testing.T) {
 	setupTicketCache(t)
-	stale := bytes.Repeat([]byte{0x11}, 24)
-	fresh := bytes.Repeat([]byte{0x22}, 24)
+	stale := freshTicket(0x11)
+	fresh := freshTicket(0x22)
 	seed, _ := json.Marshal(map[string]string{
 		ticketKey(1, 2): base64.StdEncoding.EncodeToString(stale),
 	})
@@ -168,13 +170,14 @@ func TestLoadTicketDoesNotResurrectStale(t *testing.T) {
 func TestPruneTicketCacheKeepsMemoryEntries(t *testing.T) {
 	m := map[string]string{}
 	keep := map[string][]byte{}
+	encoded := base64.StdEncoding.EncodeToString(freshTicket(0x42))
 	for i := 0; i < 200; i++ {
-		m[fmt.Sprintf("stale-%d", i)] = "x"
+		m[fmt.Sprintf("stale-%d", i)] = encoded
 	}
 	for i := 0; i < 4; i++ {
 		k := fmt.Sprintf("live-%d", i)
-		m[k] = "x"
-		keep[k] = make([]byte, 24)
+		m[k] = encoded
+		keep[k] = freshTicket(0x42)
 	}
 	pruneTicketCache(m, keep)
 	if len(m) != 128 {

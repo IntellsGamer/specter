@@ -30,8 +30,9 @@ so the operator can tell it apart from a blocked port.
   `specter-client-windows-amd64.exe`, `specter-client-windows-arm64.exe`
 - Server: `specter-server-linux-amd64`, `specter-server-linux-arm64`
 
-Run the client once and it writes a dummy `config.json` next to itself
-(with a popup when a display is present) — fill in your server details.
+Run the client once and it writes a dummy `config.json` next to itself,
+created restricted to your account (with a popup when a display is
+present) — fill in your server details.
 
 > **Warning:** Specter has real forward secrecy (X25519 + HKDF per
 > connection) and authenticated frames, but it is NOT independently audited.
@@ -330,7 +331,8 @@ essential frames wait in retry, WIN/PING/PONG need wire length
 plus 2688 bytes and retransmissions wire length plus 2560
 bytes. Standalone ACK (128 bytes) and STATUS/RST (64 bytes)
 datagrams gate on their wire length above a 2560-byte floor,
-raised to 3968 bytes while essential frames wait, and charge
+raised to 3968 bytes while essential frames wait and to
+3840 bytes while a WIN first turn is owed, and charge
 in full, so their sustained rate is bounded by the aggregate
 refill together with every other exempt lane: below the gate
 an ACK is deferred and coalesced for the refill time of the
@@ -374,7 +376,18 @@ persist attempts included), the full need for a waiting
 ACK (4096 bytes, 4224 with a STATUS also waiting) or
 STATUS (4032 bytes, 4160 with an ACK also waiting) — so the
 lanes alternate instead of the flush skimming every refill
-increment. Only a WIN packet attempted on the wire serves
+increment. Alternation is owed in both directions: once a
+competing lane (WIN, retransmission, ACK, or STATUS) has
+reached the wire while essential frames wait and a flush
+then cannot admit a packet, the flush is owed the next turn
+and every other lane leaves the 4096-byte flush gate
+affordable until it admits one packet, with one
+retransmission allowed below that reserve per arming since a
+maximum-size retransmission cannot leave it affordable under
+the bucket cap. Small WIN and retransmission supply
+alternating at their low gates therefore cannot pin the
+bucket below the flush gate until the retry deadline. Only a
+WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
 retransmission turn; a PING/PONG or data send, and a packet
 shed or dropped before the wire, serve nothing. A gated
@@ -406,7 +419,8 @@ is per retransmission episode: when one gated droppable
 retransmission sends while another remains gated, the next
 episode is owed its own WIN first packet — exempt from the
 retransmission hold and from the packed-WIN reserve, with
-other lanes leaving its gate affordable — so two maximum-size
+other lanes leaving 3840 bytes affordable for a maximum-size
+mixed packet carrying that turn — so two maximum-size
 retransmissions and re-granted shed WIN credit cannot cycle
 with neither lane able to progress. That packet sends however
 it is packed: mixed with essential frames it does not shed
@@ -414,13 +428,19 @@ its WIN frames behind the hold or the essential retry queue,
 queue behind the retry barrier, or coalesce behind a
 duplicate essential frame, and held shed credit owed the
 turn re-grants and crosses half the urgent bound (64
-datagrams) once, with a SYNACK entry blocking that credit
+datagrams) once, with one SYNACK entry blocking that credit
 flushing across the half bound ahead of it, since unacked
 volume cannot drain while the gated retransmission waits
 for the WIN send. The full urgent bound and the token and
 share gates still apply. One WIN send ends the
-owed state, so a WIN supply still cannot skim the refill. While essential
-frames or held WIN
+owed state, so a WIN supply still cannot skim the refill.
+The exemptions belong to the WIN frames themselves: an
+essential remainder whose WIN frames shed at a gate, or drop
+as a superseded incarnation at emission, queues behind the
+owed turn instead of sending on the exemptions, so a stale
+WIN frame cannot launder essential frames past the barrier
+on every repeat while the gated retransmission waits. While
+essential frames or held WIN
 credit wait, packed droppable frames are split to the budget
 currently available instead of filling a maximum-size packet
 that then sheds whole for want of the full share charge, and
@@ -593,7 +613,16 @@ and defaults alone.
 A config file writable by group or others — by mode bits or by
 an ACL grant to a named user or group — is refused however it
 was named: anyone who can write it could disable private-range
-blocking or swap the PSK. An auto-discovered file must pass
+blocking or swap the PSK. The same refusal applies on a
+filesystem whose ACLs do not map onto the POSIX mask and
+other mode bits, such as NFS or CIFS/SMB, openable or not: a
+clean mode and a clean POSIX ACL xattr cannot prove that an
+unmapped ACL grant does not allow group or others to read or
+write the file, so the check fails closed. The cost is
+deliberate: a config or PSK file on such a filesystem is
+refused even when its grants are in fact private, and must
+move to a local filesystem (or arrive as a systemd
+credential) instead. An auto-discovered file must pass
 more: the resolved file must be regular, owned by root or the
 server user, not group/world-writable by mode or ACL, and mode
 0600 (no group/world access by mode or ACL) when it contains a
@@ -605,10 +634,10 @@ replacement, does not count; an execute-only ancestor with no
 group/other write bit, such as mode 0711, cannot replace
 entries and passes, while a write-and-execute ancestor that
 cannot be opened for reading, such as mode 0733, is refused,
-an ancestor that cannot be opened on a filesystem whose
-ACLs do not map onto the POSIX mask and other mode bits,
-such as NFS or CIFS/SMB, fails the check closed whatever
-its mode bits show, and a directory that cannot be stat'ed
+an ancestor on a filesystem whose ACLs do not map onto the
+POSIX mask and other mode bits, such as NFS or CIFS/SMB,
+fails the check closed whatever its mode bits show, openable
+or not and sticky or not, and a directory that cannot be stat'ed
 fails the check closed), and the file identity is
 re-checked after loading so a symlink swapped mid-read is
 refused. A dangling symlink beside the binary is treated as a
@@ -731,7 +760,12 @@ auto-discovered under the checks above. Under `ProtectSystem=strict`
 with `DynamicUser`, the one-time config migration rewrite cannot
 write beside the binary or into a root-owned `/etc/specter`, so it
 warns and the defaults stay in memory; the unit file's comments
-cover the options for running with a JSON config.
+cover the options for running with a JSON config. The
+fail-closed ACL checks apply under `DynamicUser` unchanged: a
+config or PSK file on NFS or CIFS/SMB is refused even when
+root-owned and mode 0600, because its grants cannot be
+proven private, while the `LoadCredential` PSK on the
+credentials tmpfs is unaffected.
 
 ### Server hardening notes
 
@@ -798,14 +832,23 @@ config path that is not a regular file is refused rather than
 opened, and a dangling symlink is a present but unreadable
 config, never a missing one replaced with a dummy. A file that
 fails to parse or validate is left byte-identical. A config
-file containing a PSK that is readable beyond its owner draws
-a warning even when the environment overrides the PSK
-(`SPECTER_STRICT_CONFIG=1` makes it fatal; the variable accepts
-only `0` or `1`). The check runs on every platform — mode bits
-on Unix, the DACL on Windows (a grant to Everyone, Users,
-Authenticated Users or a similarly broad group, or no DACL at
-all) — and a check that cannot be made is fatal under strict
-mode rather than a silent pass. An environment
+file containing a PSK that is accessible or replaceable beyond
+its owner draws a warning even when the environment overrides
+the PSK (`SPECTER_STRICT_CONFIG=1` makes it fatal; the variable
+accepts only `0` or `1`). The check runs on every platform and
+covers more than readability: on Unix, group/other access
+bits, an owner other than you or root, and a parent directory
+others can replace entries in; on Windows, the owner and the
+DACL — read, write, delete, `WRITE_DAC` and `WRITE_OWNER`
+grants to anyone but you or a privileged principal (Everyone,
+Users, Authenticated Users, a specific other user, or no DACL
+at all), plus the parent directory and ancestors someone else
+can replace entries under. The verdict is established from the
+same handle the config was read from, with the parent
+directories held during the walk, so a swapped path cannot
+substitute a different file for the check, and a check that
+cannot be made is fatal under strict mode rather than a
+silent pass. An environment
 variable set to an empty value is fatal in both clients, never a
 silent fallback to the file.
 
@@ -840,7 +883,10 @@ Migration rewrites a symlinked config's target and refuses to
 overwrite a file that changed since it was read, rechecking
 identity and contents immediately before publishing; a change
 inside that final window can still be lost, since no portable
-atomic compare-and-rename exists. The temporary file is
+atomic compare-and-rename exists. A migration whose rewritten
+output would exceed the 1 MiB read bound is refused with the
+original untouched, rather than producing a config the next
+start would reject. The temporary file is
 created restricted before any config bytes land in it in both
 clients, so the PSK never sits in a wider-access temp file —
 including one a directory grantee opened before a later
@@ -863,20 +909,34 @@ reproduce, or whose security cannot be preserved, refuses the
 migration — original untouched, warning only — so the
 rewritten file is never readable by directory grantees who
 could not read the original. Config and ticket files on
-Windows are opened as reparse points and must resolve, hop by
-hop from the reparse data itself, to a regular disk file;
-device-namespace paths, UNC named-pipe shares (`\\host\pipe\…`
-and `\\host\IPC$\…` for every host, including `localhost`, in
-plain and long-path form), reserved device names (`CON`,
+Windows are walked component by component: every directory
+component is opened as a reparse point under the verified
+prefix and held without delete sharing, and a junction or
+symlink at any depth — not only the final component — is
+expanded from its reparse data and rechecked before the next
+component is opened, so an intermediate junction resolving to
+a UNC named-pipe share is refused without ever connecting to
+it. Device-namespace paths, UNC named-pipe shares
+(`\\host\pipe\…` and `\\host\IPC$\…` for every host, including
+`localhost`, in plain and long-path form, and reached by
+escaping above a share root), reserved device names (`CON`,
 `CONIN$`, `CONOUT$`, `COM0`–`COM9`, `LPT0`–`LPT9` and friends,
 with extensions or alternate-data-stream suffixes) and a link
-swapped to a pipe or device are refused without ever
-connecting to it. The Go client's ticket cache
-(`.specter-tickets.json` beside the config) is written the
-same restricted way, merged under a `.specter-tickets.lock`
-lock file so two client processes cannot lose each other's
-tickets; a dangling cache symlink, or a cache that cannot be
-read for the merge, is left untouched rather than overwritten.
+swapped to a pipe or device are likewise refused. The Go
+client's ticket cache (`.specter-tickets.json` beside the
+config) is written the same restricted way — and the
+restriction is verified before ticket bytes land, so a volume
+that cannot carry it refuses the save — merged under a
+`.specter-tickets.lock` lock file so two client processes
+cannot lose each other's tickets. Expired tickets are never
+presented, persisted or merged forward in either client; a
+cache readable beyond its owner is not presented from, and
+the next save replaces it with a restricted file holding only
+fresh entries; a dangling cache symlink, or a cache that
+cannot be read for the merge, is left untouched rather than
+overwritten. A failed ticket save retries in the background
+while the ticket is still fresh instead of waiting for the
+next save.
 
 | Field | Default | Meaning |
 |-------|---------|---------|

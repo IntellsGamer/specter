@@ -259,9 +259,22 @@ as a short-lived routability hint, never as a credential.
 A client that persists tickets to disk (the Go client keeps
 `.specter-tickets.json` beside its config) treats the cache
 file as credential-adjacent: it is created restricted to the
-owner, merged under a lock so concurrent client processes
+owner, with the restriction verified before ticket bytes are
+written, merged under a lock so concurrent client processes
 cannot lose each other's entries, and a cache that cannot be
 read for the merge is left untouched rather than overwritten.
+The client applies the same validity window before presenting
+a cached ticket as the server does on receipt: a ticket older
+than 120 seconds, dated more than 5 seconds in the future, or
+with nonzero reserved bytes is treated as absent and is not
+persisted or merged forward. A cache file accessible beyond
+its owner is not presented from; the next save replaces it
+with a restricted file holding only fresh entries. On
+Windows, the cache, its lock file and the config file are
+reached by walking every path component: an intermediate
+junction or symlink resolving to a named-pipe share or device
+is refused before it is opened, exactly as a final-component
+link is.
 
 ### 3.5 RETRY cookie (UDP)
 
@@ -1194,7 +1207,18 @@ Sender rules:
   not), and the full need for a waiting ACK (4096 bytes,
   4224 with a STATUS also waiting) or STATUS (4032 bytes,
   4160 with an ACK also waiting), so those lanes progress
-  in turn. The ACK/STATUS
+  in turn. Alternation is owed in both directions: once a
+  competing lane (WIN, retransmission, ACK, or STATUS) has
+  reached the wire while essential frames wait and a flush
+  then cannot admit a packet, the flush is owed the next
+  turn and every other lane leaves the 4096-byte flush gate
+  affordable until it admits one packet, with one
+  retransmission allowed below that reserve per arming
+  since a maximum-size retransmission cannot leave it
+  affordable under the bucket cap, so small WIN and
+  retransmission supply alternating at their low gates
+  cannot pin the bucket below the flush gate until the
+  retry deadline. The ACK/STATUS
   served turn is owned by the gated lanes it releases
   (WIN credit and retransmissions): every other lane
   leaves the full need affordable and never spends that
@@ -1260,7 +1284,8 @@ Sender rules:
   while another remains gated, the next episode is owed its
   own WIN first packet, exempt from the retransmission hold
   and from the packed-WIN reserve with other lanes leaving
-  its gate affordable, so two maximum-size retransmissions
+  3840 bytes affordable for a maximum-size mixed packet
+  carrying that turn, so two maximum-size retransmissions
   and re-granted shed WIN credit cannot cycle with neither
   lane able to progress; one WIN send ends the owed state.
   That packet sends however it is packed: mixed with
@@ -1269,11 +1294,17 @@ Sender rules:
   retry barrier, or coalesce behind a duplicate essential
   frame, and held shed credit owed the turn re-grants and
   crosses half the urgent bound (64 datagrams) once, with
-  a SYNACK entry blocking that credit flushing across the
+  one SYNACK entry blocking that credit flushing across the
   half bound ahead of it, since unacked volume cannot
   drain while the gated retransmission waits for the WIN
   send. The full urgent bound and the token and share
-  gates still apply.
+  gates still apply. The exemptions belong to the WIN
+  frames themselves: an essential remainder whose WIN
+  frames shed at a gate, or drop as a superseded
+  incarnation at emission, queues behind the owed turn
+  instead of sending on the exemptions, so a stale WIN
+  frame cannot launder essential frames past the barrier
+  on every repeat while the gated retransmission waits.
   A keepalive-only packet
   likewise sheds behind waiting WIN credit instead of skimming
   the share bucket ahead of it. While essential frames or held
@@ -1294,7 +1325,8 @@ Sender rules:
   for the bounded refill rather than shedding. Standalone ACK
   (128 bytes on the wire) and STATUS/RST (64 bytes)
   datagrams gate on their wire length above a 2560-byte
-  floor (3968 bytes while essential frames wait) and
+  floor (3968 bytes while essential frames wait, 3840
+  bytes while a WIN first turn is owed) and
   charge in full, so their sustained rate is bounded by
   the aggregate refill and their volume cannot pin the
   bucket below the gated lanes. Below the gate an ACK is

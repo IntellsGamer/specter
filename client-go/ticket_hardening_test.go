@@ -3,11 +3,26 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+// freshTicket builds a well-formed ticket issued now, so
+// expiry validation sees the same shape the server issues
+// instead of synthetic bytes that mask it.
+func freshTicket(fill byte) []byte {
+	t := bytes.Repeat([]byte{fill}, 24)
+	binary.BigEndian.PutUint32(t[0:4],
+		uint32(time.Now().Unix()))
+	for i := 20; i < 24; i++ {
+		t[i] = 0
+	}
+	return t
+}
 
 // A symlinked ticket cache is followed on save as well as
 // on load: the target is replaced, the link survives, and a
@@ -22,7 +37,7 @@ func TestTicketSavePreservesSymlink(t *testing.T) {
 	if err := os.Symlink(target, ticketFile()); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	want := bytes.Repeat([]byte{0x33}, 24)
+	want := freshTicket(0x33)
 	saveTicket(want, 1, 2)
 	fi, err := os.Lstat(ticketFile())
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
@@ -59,7 +74,7 @@ func TestTicketDirtyRestoredOnWriteFailure(t *testing.T) {
 	if err := os.Mkdir(ticketFile(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	first := bytes.Repeat([]byte{0x44}, 24)
+	first := freshTicket(0x44)
 	saveTicket(first, 1, 2)
 	ticketMu.Lock()
 	dirty := ticketDirty
@@ -70,7 +85,7 @@ func TestTicketDirtyRestoredOnWriteFailure(t *testing.T) {
 	if err := os.Remove(ticketFile()); err != nil {
 		t.Fatal(err)
 	}
-	second := bytes.Repeat([]byte{0x55}, 24)
+	second := freshTicket(0x55)
 	saveTicket(second, 1, 3)
 	ticketMu.Lock()
 	dirty = ticketDirty

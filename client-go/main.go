@@ -437,6 +437,13 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		return false, err
 	}
 	out = append(out, '\n')
+	if len(out) > 1<<20 {
+		// The rewritten file must stay inside the read
+		// bound, or the next start would refuse the
+		// config this migration produced.
+		return false, errors.New(
+			"migrated config would exceed 1 MiB; not rewriting")
+	}
 	// Rewrite the resolved target so a symlinked config stays a
 	// symlink, and refuse when the file changed since it was
 	// read so a concurrent edit is never clobbered with stale
@@ -460,21 +467,23 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	if err != nil {
 		return false, errors.New("config is not a regular file; not rewriting")
 	}
-	before, err := os.Lstat(target)
-	if err != nil || !before.Mode().IsRegular() {
-		return false, errors.New("config is not a regular file; not rewriting")
-	}
-	if cur, err := readRegularFile(target, 1<<20); err != nil ||
-		!bytes.Equal(cur, data) {
+	// The identity comes from the handle the contents were
+	// read from, not a pathname stat a swap could answer
+	// for a different file.
+	read, err := readRegularFileFull(target, 1<<20, false)
+	if err != nil || !bytes.Equal(read.data, data) ||
+		!read.info.Mode().IsRegular() {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
+	before := read.info
 	mode := before.Mode().Perm()&0600 | 0400
 	tmp, finalize, err := createMigratedTemp(target, before, mode)
 	if err != nil {
 		return false, err
 	}
 	tmpName := tmp.Name()
-	defer removeTempFile(tmpName)
+	tmpInfo, _ := tmp.Stat()
+	defer removeTempFile(tmpName, tmpInfo)
 	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
 		return false, err
@@ -492,28 +501,22 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	after, err := os.Lstat(target)
-	if err != nil || !after.Mode().IsRegular() ||
-		!os.SameFile(before, after) ||
-		after.Size() != before.Size() ||
-		!after.ModTime().Equal(before.ModTime()) {
-		return false, errors.New("config changed since it was read; not rewriting")
-	}
-	if cur, err := readRegularFile(target, 1<<20); err != nil ||
-		!bytes.Equal(cur, data) {
+	cur, err := readRegularFileFull(target, 1<<20, false)
+	if err != nil || !bytes.Equal(cur.data, data) ||
+		!os.SameFile(before, cur.info) ||
+		cur.info.Size() != before.Size() ||
+		!cur.info.ModTime().Equal(before.ModTime()) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
 	if resolved, err := resolveLinkTarget(path); err != nil ||
 		resolved != target {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
-	if err := replaceMigratedFile(tmpName, target); err != nil {
+	if err := replaceMigratedFile(tmpName, target,
+		tmpInfo, before); err != nil {
 		return false, err
 	}
-	if d, err := os.Open(filepath.Dir(target)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
+	syncParentDir(target)
 	return true, nil
 }
 
@@ -526,23 +529,32 @@ func loadConfig() {
 		log.Fatal("SPECTER_STRICT_CONFIG must be 0 or 1")
 	}
 	cfgPath = configFilePath()
-	// Lstat first, then read through the regular-file
-	// opener: following the path with a plain stat or open
-	// could connect to a pipe or block on a device a link
-	// was swapped to, and a dangling link is a present but
-	// unreadable config, never a missing one to replace
-	// with a dummy.
+	// Presence first, then read through the regular-file
+	// opener, both walking every component: following the
+	// path with a plain stat or open could connect to a
+	// pipe or block on a device a link was swapped to, and
+	// a dangling link is a present but unreadable config,
+	// never a missing one to replace with a dummy.
 	var data []byte
 	var err error
-	if _, serr := os.Lstat(cfgPath); serr == nil {
-		data, err = readRegularFile(cfgPath, 1<<20)
+	var configRead regularFileRead
+	configPresent, serr := pathPresent(cfgPath)
+	if serr != nil {
+		log.Fatalf("config %s: %v", cfgPath, serr)
+	}
+	if configPresent {
+		// The broad-access verdict is established from
+		// the same handle the bytes are read from, with
+		// the parent directories held during the walk,
+		// so a swapped path cannot substitute a
+		// different file for the check.
+		configRead, err = readRegularFileFull(cfgPath, 1<<20, true)
+		data = configRead.data
 		if err != nil {
 			log.Fatalf("config %s: %v", cfgPath, err)
 		}
-	} else if os.IsNotExist(serr) {
-		err = serr
 	} else {
-		log.Fatalf("config %s: %v", cfgPath, serr)
+		err = os.ErrNotExist
 	}
 	var configData []byte
 	if err == nil {
@@ -564,20 +576,22 @@ func loadConfig() {
 			log.Fatalf("config %s: trailing data after JSON object", cfgPath)
 		}
 		if cfg.Psk != "" {
-			// The check runs on every platform: mode bits
-			// on Unix, the DACL on Windows. A check that
-			// cannot be made is fatal under strict mode
-			// rather than a silent pass.
-			broad, err := configBroadlyReadable(cfgPath)
+			// The check runs on every platform: mode and
+			// owner on Unix, owner and DACL on Windows,
+			// including write, delete, WRITE_DAC and
+			// WRITE_OWNER grants and the parent
+			// directories. A check that cannot be made
+			// is fatal under strict mode rather than a
+			// silent pass.
 			strict := os.Getenv("SPECTER_STRICT_CONFIG") == "1"
-			if err != nil {
-				msg := fmt.Sprintf("cannot verify who can read config %s, which contains a PSK: %v", cfgPath, err)
+			if configRead.checkErr != nil {
+				msg := fmt.Sprintf("cannot verify who can access config %s, which contains a PSK: %v", cfgPath, configRead.checkErr)
 				if strict {
 					log.Fatal(msg)
 				}
 				logf(logWarn, "warning: %s", msg)
-			} else if broad {
-				msg := fmt.Sprintf("config %s is readable beyond its owner and contains a PSK; restrict it to the owner", cfgPath)
+			} else if configRead.broad {
+				msg := fmt.Sprintf("config %s is accessible or replaceable beyond its owner and contains a PSK; restrict it and its parent directory to the owner", cfgPath)
 				if strict {
 					log.Fatal(msg)
 				}
@@ -707,20 +721,33 @@ func loadConfig() {
 	missing := cfg.Server == "" || cfg.Server == "YOUR_SERVER_IP" ||
 		cfg.Psk == "" || strings.HasPrefix(cfg.Psk, "REPLACE")
 	if missing {
-		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+		wrote := false
+		var dummyErr error
+		if !configPresent {
 			dummy, _ := json.MarshalIndent(Config{
 				Server: "203.0.113.10", Port: 43117,
 				Psk:       "REPLACE_WITH_64_HEX_CHARS_FROM_SERVER",
 				Transport: "auto", Mux: "on",
 			}, "", "  ")
-			if f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600); err == nil {
-				_, _ = f.Write(append(dummy, '\n'))
-				_ = f.Close()
-			}
+			// Created owner-only at creation, never
+			// under a broad directory ACL or mode: the
+			// user is about to put a PSK into it.
+			wrote, dummyErr = createDummyConfig(cfgPath,
+				append(dummy, '\n'))
 		}
-		msg := "I wrote a dummy config.json next to the app — fill in server/port/psk and run me again."
+		var msg string
+		switch {
+		case wrote && dummyErr == nil:
+			msg = "I wrote a dummy config.json next to the app — fill in server/port/psk and run me again."
+		case wrote:
+			msg = fmt.Sprintf("I wrote a dummy config.json next to the app, but could not restrict it to your account (%v) — restrict it before putting a PSK in it, then fill in server/port/psk and run me again.", dummyErr)
+		case dummyErr != nil:
+			msg = fmt.Sprintf("No server/key set, and I could not write a dummy config.json (%v) — create one with server/port/psk and run me again.", dummyErr)
+		default:
+			msg = "No server/key set — fill in server/port/psk in config.json and run me again."
+		}
 		notifyUser("Specter", msg)
-		log.Fatal("no server/key set — dummy config.json created, fill it in and rerun")
+		log.Fatal(msg)
 	}
 	b, err := hex.DecodeString(strings.TrimSpace(cfg.Psk))
 	if err != nil || len(b) != 32 {
@@ -768,7 +795,37 @@ func idleTimeout() time.Duration { return time.Duration(cfg.IdleTimeoutSec) * ti
 var ticketMu sync.Mutex
 var ticketMem = map[string][]byte{}
 var ticketDirty bool
+var ticketRetryScheduled bool
 var ticketFileMu sync.Mutex
+
+// ticketFresh reports whether a ticket is inside its
+// validity window: issued at most 120 seconds ago, not
+// dated more than 5 seconds in the future, reserved bytes
+// zero, and not the all-zero absent ticket. An expired
+// ticket is never presented, saved or merged forward:
+// presenting it would hand a bearer token to the network
+// for no benefit, since the server will refuse it.
+func ticketFresh(t []byte) bool {
+	if len(t) != 24 {
+		return false
+	}
+	if t[20] != 0 || t[21] != 0 || t[22] != 0 || t[23] != 0 {
+		return false
+	}
+	zero := true
+	for _, b := range t {
+		if b != 0 {
+			zero = false
+			break
+		}
+	}
+	if zero {
+		return false
+	}
+	issued := int64(binary.BigEndian.Uint32(t[0:4]))
+	now := time.Now().Unix()
+	return issued <= now+5 && now-issued <= 120
+}
 
 func ticketKey(transport, mode byte) string {
 	// The ticket MAC also covers the PSK fingerprint, so the cache key
@@ -786,20 +843,28 @@ func loadTicket(transport, mode byte) []byte {
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
 	if t, ok := ticketMem[key]; ok {
-		ticketMu.Unlock()
-		return append([]byte(nil), t...)
+		if ticketFresh(t) {
+			ticketMu.Unlock()
+			return append([]byte(nil), t...)
+		}
+		clear(t)
+		delete(ticketMem, key)
 	}
 	ticketMu.Unlock()
-	data, err := readRegularFile(ticketFile(), 64<<10)
-	if err != nil {
+	// A cache readable beyond its owner has already exposed
+	// its tickets; they are not presented from it. The
+	// next save replaces it with a restricted file holding
+	// only this process's fresh entries.
+	read, err := readRegularFileFull(ticketFile(), 64<<10, false)
+	if err != nil || read.broad || read.checkErr != nil {
 		return make([]byte, 24)
 	}
 	var m map[string]string
-	if json.Unmarshal(data, &m) != nil {
+	if json.Unmarshal(read.data, &m) != nil {
 		return make([]byte, 24)
 	}
 	raw, err := base64.StdEncoding.DecodeString(m[key])
-	if err != nil || len(raw) != 24 {
+	if err != nil || !ticketFresh(raw) {
 		return make([]byte, 24)
 	}
 	ticketMu.Lock()
@@ -807,7 +872,7 @@ func loadTicket(transport, mode byte) []byte {
 	// A save may have landed while the file was being read;
 	// the memory entry is newer than the file snapshot and
 	// must not be overwritten with the stale ticket.
-	if t, ok := ticketMem[key]; ok {
+	if t, ok := ticketMem[key]; ok && ticketFresh(t) {
 		return append([]byte(nil), t...)
 	}
 	ticketMem[key] = raw
@@ -815,7 +880,7 @@ func loadTicket(transport, mode byte) []byte {
 }
 
 func saveTicket(t []byte, transport, mode byte) {
-	if len(t) != 24 {
+	if !ticketFresh(t) {
 		return
 	}
 	ticketMu.Lock()
@@ -846,20 +911,34 @@ func persistTickets() {
 			ticketDirty = false
 			snapshot := make(map[string][]byte, len(ticketMem))
 			for k, v := range ticketMem {
-				snapshot[k] = append([]byte(nil), v...)
+				if ticketFresh(v) {
+					snapshot[k] = append([]byte(nil), v...)
+				} else {
+					clear(v)
+					delete(ticketMem, k)
+				}
 			}
 			ticketMu.Unlock()
-			if !writeTicketFile(snapshot) {
-				// The write failed (a swapped path, a
-				// full disk): restore the dirty flag so
-				// the next save retries instead of the
-				// tickets being silently dropped, and
-				// stop here rather than spinning on a
-				// persistently failing file.
+			if len(snapshot) == 0 {
+				continue
+			}
+			written := writeTicketFile(snapshot)
+			for _, v := range snapshot {
+				clear(v)
+			}
+			if !written {
+				// The write failed (lock contention, a
+				// swapped path, a full disk): restore
+				// the dirty flag and retry in the
+				// background while the tickets are
+				// still fresh, instead of waiting for
+				// a next save that may come after
+				// they expire.
 				ticketMu.Lock()
 				ticketDirty = true
 				ticketMu.Unlock()
 				ticketFileMu.Unlock()
+				scheduleTicketRetry()
 				return
 			}
 		}
@@ -873,6 +952,31 @@ func persistTickets() {
 	}
 }
 
+// scheduleTicketRetry arranges one background retry of a
+// failed persist. At most one retry is outstanding, it is
+// bound to the cache file that failed, and it stops on its
+// own once the dirty tickets have expired.
+func scheduleTicketRetry() {
+	file := ticketFile()
+	ticketMu.Lock()
+	if ticketRetryScheduled {
+		ticketMu.Unlock()
+		return
+	}
+	ticketRetryScheduled = true
+	ticketMu.Unlock()
+	go func() {
+		time.Sleep(2 * time.Second)
+		ticketMu.Lock()
+		ticketRetryScheduled = false
+		dirty := ticketDirty
+		ticketMu.Unlock()
+		if dirty && ticketFile() == file {
+			persistTickets()
+		}
+	}()
+}
+
 // pruneTicketCache bounds the stored cache well under the
 // 64 KiB read cap: an unbounded map eventually exceeds it,
 // the read then fails, and the next save silently loses
@@ -882,20 +986,33 @@ func persistTickets() {
 // last so eviction does not lose a live ticket while stale
 // entries for other servers or rotated keys remain.
 func pruneTicketCache(m map[string]string, keep map[string][]byte) {
-	for len(m) > 128 {
+	// Expired and malformed entries go first: merging them
+	// forward only keeps dead bearer tokens on disk.
+	for k, v := range m {
+		raw, err := base64.StdEncoding.DecodeString(v)
+		if err != nil || !ticketFresh(raw) {
+			delete(m, k)
+		}
+	}
+	// Bound both the entry count and the encoded size, so
+	// long keys cannot push the file past the read cap.
+	size := 2
+	for k, v := range m {
+		size += len(k) + len(v) + 6
+	}
+	for len(m) > 128 || size > 48<<10 {
 		evicted := false
 		for k := range m {
 			if _, ok := keep[k]; !ok {
+				size -= len(k) + len(m[k]) + 6
 				delete(m, k)
 				evicted = true
 				break
 			}
 		}
 		if !evicted {
-			// Every stored entry is in memory; the bound
-			// still applies to the file. Memory keeps
-			// serving the evicted keys for this process.
 			for k := range m {
+				size -= len(k) + len(m[k]) + 6
 				delete(m, k)
 				break
 			}
@@ -913,20 +1030,22 @@ func pruneTicketCache(m map[string]string, keep map[string][]byte) {
 // whatever the link was pointed at.
 func ticketTarget() (string, bool) {
 	target := ticketFile()
-	if _, err := os.Lstat(target); err != nil {
-		if os.IsNotExist(err) {
-			return target, true
-		}
+	present, err := pathPresent(target)
+	if err != nil {
 		return "", false
+	}
+	if !present {
+		return target, true
 	}
 	resolved, err := resolveLinkTarget(target)
 	if err != nil {
 		return "", false
 	}
-	if st, err := os.Lstat(resolved); err != nil ||
-		!st.Mode().IsRegular() {
+	f, err := openRegularFile(resolved)
+	if err != nil {
 		return "", false
 	}
+	_ = f.Close()
 	return resolved, true
 }
 
@@ -974,15 +1093,20 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	m := map[string]string{}
 	var before os.FileInfo
 	var beforeData []byte
-	data, err := readRegularFile(target, 64<<10)
+	read, err := readRegularFileFull(target, 64<<10, false)
 	if err == nil {
-		if json.Unmarshal(data, &m) != nil || m == nil {
+		if json.Unmarshal(read.data, &m) != nil || m == nil {
 			return false
 		}
-		beforeData = data
-		if before, err = os.Lstat(target); err != nil ||
-			!before.Mode().IsRegular() {
-			return false
+		beforeData = read.data
+		before = read.info
+		if read.broad || read.checkErr != nil {
+			// The existing cache was accessible beyond
+			// its owner, so its entries are treated
+			// as exposed and dropped; the restricted
+			// replacement holds only this process's
+			// fresh tickets.
+			m = map[string]string{}
 		}
 	} else if !os.IsNotExist(err) {
 		return false
@@ -992,7 +1116,7 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	}
 	pruneTicketCache(m, snapshot)
 	out, err := json.Marshal(m)
-	if err != nil {
+	if err != nil || len(out) > 64<<10 {
 		return false
 	}
 	// The temp file is created restricted (owner-only mode,
@@ -1006,7 +1130,8 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 		return false
 	}
 	tmpName := tmp.Name()
-	defer removeTempFile(tmpName)
+	tmpInfo, _ := tmp.Stat()
+	defer removeTempFile(tmpName, tmpInfo)
 	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
 		return false
@@ -1025,30 +1150,22 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	// dirty flag set for a later save to merge again. A
 	// change inside the final window before the rename
 	// can still be lost, as with config migration.
-	if before == nil {
-		if _, err := os.Lstat(target); !os.IsNotExist(err) {
-			return false
-		}
-	} else {
-		after, err := os.Lstat(target)
-		if err != nil || !after.Mode().IsRegular() ||
-			!os.SameFile(before, after) ||
-			after.Size() != before.Size() ||
-			!after.ModTime().Equal(before.ModTime()) {
-			return false
-		}
-		cur, err := readRegularFile(target, 64<<10)
-		if err != nil || !bytes.Equal(cur, beforeData) {
+	if before != nil {
+		cur, err := readRegularFileFull(target, 64<<10, false)
+		if err != nil || !bytes.Equal(cur.data, beforeData) ||
+			!os.SameFile(before, cur.info) ||
+			cur.info.Size() != before.Size() ||
+			!cur.info.ModTime().Equal(before.ModTime()) {
 			return false
 		}
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	// With no prior cache, publishTicketTemp verifies the
+	// target is still absent under the held parent.
+	if err := publishTicketTemp(tmpName, target,
+		tmpInfo, before); err != nil {
 		return false
 	}
-	if d, err := os.Open(filepath.Dir(target)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
+	syncParentDir(target)
 	return true
 }
 

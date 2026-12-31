@@ -43,6 +43,8 @@ func TestMixedWinEssentialOwedTurnSends(t *testing.T) {
 			s.urgentPkts)
 	}
 	refillExemptAfter(s, 2*time.Second)
+	s.flushEssentialRetry()
+	refillExemptAfter(s, 2*time.Second)
 	if !s.retransmit(b) {
 		t.Fatalf("gated retransmission stranded after mixed WIN turn: tokens=%v share=%v",
 			s.urgentTokens, s.droppableTokens)
@@ -174,6 +176,8 @@ func TestOwedWinHalfBoundHeldCredit(t *testing.T) {
 		t.Fatalf("WIN packet crossed half bound without an owed turn: pkts=%d shed=%d",
 			s.urgentPkts, len(s.shedWin))
 	}
+	refillExemptAfter(s, 2*time.Second)
+	s.flushEssentialRetry()
 	refillExemptAfter(s, 2*time.Second)
 	if !s.retransmit(b) {
 		t.Fatalf("gated retransmission stranded after half-bound WIN turn: tokens=%v share=%v",

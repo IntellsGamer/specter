@@ -145,7 +145,7 @@ func TestTicketDanglingSymlinkNotWrittenThrough(t *testing.T) {
 	if err := os.Symlink(missing, ticketFile()); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	saveTicket(bytes.Repeat([]byte{0x66}, 24), 1, 2)
+	saveTicket(freshTicket(0x66), 1, 2)
 	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
 		t.Fatalf("save created the dangling target: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestTicketUnreadableCacheNotOverwritten(t *testing.T) {
 				0o600); err != nil {
 				t.Fatal(err)
 			}
-			saveTicket(bytes.Repeat([]byte{0x77}, 24), 1, 2)
+			saveTicket(freshTicket(0x77), 1, 2)
 			data, err := os.ReadFile(ticketFile())
 			if err != nil {
 				t.Fatal(err)
@@ -203,14 +203,14 @@ func TestTicketSaveUnderLockContentionMerges(t *testing.T) {
 	if !ok {
 		t.Fatal("could not take the cache lock")
 	}
-	other := bytes.Repeat([]byte{0x11}, 24)
+	other := freshTicket(0x11)
 	seed, _ := json.Marshal(map[string]string{
 		"other-process": base64.StdEncoding.EncodeToString(other),
 	})
 	if err := os.WriteFile(ticketFile(), seed, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mine := bytes.Repeat([]byte{0x22}, 24)
+	mine := freshTicket(0x22)
 	saveTicket(mine, 1, 2)
 	ticketMu.Lock()
 	dirty := ticketDirty
@@ -224,7 +224,7 @@ func TestTicketSaveUnderLockContentionMerges(t *testing.T) {
 			data, err)
 	}
 	release()
-	saveTicket(bytes.Repeat([]byte{0x33}, 24), 1, 3)
+	saveTicket(freshTicket(0x33), 1, 3)
 	m := readTicketFile(t)
 	if m["other-process"] !=
 		base64.StdEncoding.EncodeToString(other) ||
@@ -239,6 +239,13 @@ func TestTicketSaveUnderLockContentionMerges(t *testing.T) {
 // broadly-readable check reads the target's mode.
 func TestMigrateConfigThroughSymlink(t *testing.T) {
 	dir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		// Isolate the file mode: a group-writable parent
+		// is broadly accessible in its own right.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	target := filepath.Join(dir, "real-config.json")
 	old := `{"server":"203.0.113.10","psk":"` +
 		"abababababababababababababababababababababababababababababababab" +
