@@ -338,9 +338,10 @@ the reply uses a different key and is permitted.
 
 Sequence exhaustion: counters never wrap. Before sealing a message
 whose sequence would reuse a value under the same key — the TCP
-per-direction record counter reaching 2^64, the UDP stream sequence
-reaching 2^64, or the UDP control counter reaching 2^56 (past which
-it would collide with the type bits) — the sender MUST terminate
+per-direction record counter reaching 2^63, the UDP stream sequence
+reaching 2^63, or the UDP control counter reaching 2^55 (the
+reference ceilings, one bit below the type-bit collision at 2^56) —
+the sender MUST terminate
 the session (close the trunk or send RST, as applicable) and
 establish a fresh session with fresh keys if it still needs one.
 Wrapping, masking the counter back into range, or reusing a sequence
@@ -689,27 +690,33 @@ to one trunk for its lifetime; streams never migrate between trunks.
 ### 7.3 Flow control
 
 Flow control is credit-based from byte zero. The initial window is
-1 MiB in each direction: the server's is carried in SYNACK (the
-value is fixed at 1 MiB; a client must use the SYNACK value, clamped
-to the 32 MiB credit cap, rather than assuming it), and the client's
-is fixed at 1 MiB. A sender must not send more DATA bytes than its
+1 MiB in each direction: the server's is carried in SYNACK and the
+client's is fixed at 1 MiB. Under aggregate pressure the reference
+server admits a smaller initial window (minimum 64 KiB, or SYNFAIL
+when even that does not fit its outstanding-window budget), so a
+client must use the SYNACK value, clamped to the 32 MiB credit cap,
+rather than assuming 1 MiB. A sender must not send more DATA bytes than its
 current credit for the stream; partial sends are permitted. Data
 parked before SYNACK counts against the initial window.
 
 The receiver grants credit with WIN frames for the exact number of
-bytes consumed, batched (reference: at 16 KiB consumed, 8 KiB when
-the queue empties, or after 5 ms; batching granularity is
-implementation-defined and must not delay grants past queue-empty). Consumption is counted when bytes leave the receiver's inbound
+bytes consumed, batched (reference: client at 16 KiB consumed, 8 KiB
+when the queue empties, or after 2 ms; server at 64 KiB consumed or
+after 5 ms; batching granularity is implementation-defined and must
+not delay grants past queue-empty). Consumption is counted when bytes leave the receiver's inbound
 queue toward the target (server side) or are delivered to the
 application (client side), not when they arrive. The inbound queue
 cap is the current window plus 16 KiB of slack, so a sender that
 obeys credit is never reset for inbound queue overflow; the
-trunk-global queued-bytes cap (below) can still reset a stream under
+queued-bytes caps (below) can still reset a stream under
 aggregate pressure from many streams. The target window autotunes
-upward from 1 MiB, at most doubling per growth step to a 16 MiB
-ceiling, when the receiver has drained at least half the current
+upward from the initial window, at most doubling per growth step,
+when the receiver has drained at least half the current
 target window since the last growth and (server side) global queued
-bytes are below half the trunk-global cap; growth is granted as
+bytes are below half the global cap. The reference client ceiling is
+16 MiB; the reference server additionally reserves growth against a
+per-trunk outstanding-window budget (16 MiB inbound), so a server window can
+stop well below 16 MiB when many streams share a trunk. Growth is granted as
 extra WIN credit on top of exact-consumed grants. Autotune is a
 receiver-local choice within those bounds — a sender must simply
 honor whatever credit it is granted and must not assume growth.
@@ -722,13 +729,25 @@ timers, or queue state from its previous incarnation.
 Per-stream queued data is capped (256 KiB outbound per stream at the
 writer; inbound at the window plus 16 KiB slack). Queues are capped
 by chunk count as well as bytes. Overflow resets the offending stream,
-not the trunk. Trunk-global queued data is capped at 64 MiB; a stream
-that would exceed the cap is reset.
+not the trunk. The reference server caps queued data at 18 MiB per
+trunk, 24 MiB per client address across trunks, and 64 MiB globally,
+partitioned by direction and reserved at stream admission;
+a stream that would exceed a cap is reset. The reference client caps
+its trunk queue at 64 MiB.
 
-Writer batches are at most 64 KiB on the wire, including padding,
-control frames, and WIN frames. Control frames have bounded priority
-so that stream data cannot be starved indefinitely; scheduling across
-streams is round-robin with a persistent cursor.
+Writer batches are rate-sized in the reference implementations:
+16 KiB on a TCP trunk, and on udp-mux about 50 ms of the estimated
+rate clamped to [2 KiB, 64 KiB] (64 KiB before any estimate exists),
+with a bounded overshoot of at most half a batch plus one maximum
+frame so a guaranteed bulk frame always makes progress. Control and
+WIN frames have bounded shares of each batch (at most half and a
+quarter respectively in the reference server) so that stream data
+cannot be starved indefinitely, and stream data is scheduled by
+deficit round-robin (4 KiB quantum) with bounded priority for new
+and small-queue streams. TCP trunk socket buffers start at 16 KiB
+requested in each direction and grow only when the measured trunk
+rate proves the link fast, so kernel queues cannot hold seconds of
+bulk data ahead of a new stream on a slow link.
 
 ### 7.4 Half-close and teardown
 
@@ -1039,11 +1058,13 @@ Sender rules:
     4 datagrams (4800 bytes) and never above the 2 MiB
     unacknowledged cap. Before any estimate exists the cap is
     32 KiB, bounding slow start's first flight.
-  - Pacing: estimated rate times a gain — 2.89 while no queueing is
-    observed (startup probing), 1.25 normally, 1.0 while queueing
-    stands so the bottleneck queue drains — ceiling-capped, with an
+  - Pacing: estimated rate times a gain — server 2.89 while no
+    queueing is observed (startup probing), 1.25 normally, 1.0 while
+    queueing stands; client 1.25 probing, 0.9 while queueing — so
+    the bottleneck queue drains, ceiling-capped, with an
     8 KiB/s floor so a collapsed estimate can still clock ACKs.
-    Burst is about 5 ms of rate clamped to [2 datagrams, 256 KiB].
+    Burst is about 5 ms of rate (server) or 10 ms (client), clamped
+    to [2 datagrams, 256 KiB].
     Retransmissions bypass the pacer on bounded token debt so
     recovery is never starved by a collapsed estimate.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
@@ -1087,8 +1108,8 @@ Receiver rules:
   the sequences before it are contiguous. A MUXCTRL datagram beyond
   the receiver's reorder cap is dropped without dispatch (the sender
   retransmits it); a duplicate is never re-dispatched.
-- Delayed ACK: every second data datagram or after 10 ms; immediate
-  ACK on gap, duplicate, or FIN.
+- Delayed ACK: every second data datagram or after 10 ms (reference
+  Python client: 25 ms); immediate ACK on gap, duplicate, or FIN.
 - The delivery queue is capped at 2 MiB; overflow resets the session.
   Received data is never silently dropped mid-stream.
 - DATA after a received FIN is never delivered. FIN is retransmitted
@@ -1198,7 +1219,9 @@ the byte stream as early DATA within the Section 5.4 bounds, and
 the sender switches to MUXCTRL once FS proof lands. Senders exempt
 MUXCTRL from pacing and the inflight window on bounded token debt,
 with unacknowledged MUXCTRL volume bounded (reference: 128
-datagrams / 64 KiB; exceeding it closes the session), and
+datagrams / 64 KiB; at the bound, droppable frames such as WIN and
+PONG are shed or coalesced and essential frames shed or fail the
+trunk rather than queueing without limit), and
 retransmit due MUXCTRL ahead of due data. A sender does not
 sequence MUXCTRL after its FIN: the peer's cumulative ACK stops at
 the FIN, so such a packet could never be acknowledged.
@@ -1371,7 +1394,8 @@ Other enforced caps, for completeness: nonce cache 262144 entries /
 130 s (Section 5.3); early data 16 KiB / 64 datagrams / 3 s per
 direction (Section 5.4); mux 256 streams per trunk, 64 pending
 streams, 1024 parked chunks, 256 KiB outbound queue per stream,
-4096 chunks per queue, 64 MiB trunk-global queued, 128 control
+4096 chunks per queue, 18 MiB queued per trunk / 24 MiB per client
+address / 64 MiB global queued, 128 control
 frames queued per trunk; UDP unacknowledged 2 MiB / 1024 datagrams,
 delivery queue 2 MiB, out-of-order caps per Section 9.4; ASSOCIATE
 64 destinations, 120 s idle expiry (Section 12); handshake rate

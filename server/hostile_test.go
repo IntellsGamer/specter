@@ -251,13 +251,14 @@ func TestRetransmitBudget(t *testing.T) {
 		t.Fatal("retransmit budget bounds wrong")
 	}
 	// No estimate but an srtt: implied rate cwnd/srtt scales
-	// the budget (64KiB cwnd over 1s is a slow path).
-	if got := retransmitBudget(64<<10, 0, time.Second); got != 3276 {
+	// the budget (64KiB cwnd over 1s is a slow path), capped
+	// at 20ms of that rate per tick.
+	if got := retransmitBudget(64<<10, 0, time.Second); got != 1310 {
 		t.Fatalf("srtt-scaled retransmit budget=%d", got)
 	}
-	// 50KB/s estimate: floor scales with rate (50ms of it),
-	// not a fixed 16KiB per tick at 30x line rate.
-	if got := retransmitBudget(1<<20, 50_000, 0); got != 2500 {
+	// 50KB/s estimate: budget is 20ms of rate, not a floor
+	// of 50ms per 10ms tick at 5x line rate.
+	if got := retransmitBudget(1<<20, 50_000, 0); got != 1000 {
 		t.Fatalf("slow-link retransmit budget=%d", got)
 	}
 	// 10MB/s estimate: ~20ms of rate.

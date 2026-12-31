@@ -86,12 +86,12 @@ func TestEssentialUrgentBoundedNoKill(t *testing.T) {
 }
 
 // MED: initial windows are admitted against the outstanding
-// budget: nine uploads cannot each be promised 1MiB.
+// budget: fair-share windows sum to the budget and no more.
 func TestInitialWindowAdmission(t *testing.T) {
 	trunk, _ := regateWriter(t, 0)
 	total := int64(0)
 	admitted := 0
-	for i := 0; i < 16; i++ {
+	for i := 0; i < 64; i++ {
 		win, ok := trunk.admitInitialWindow()
 		if !ok {
 			break
@@ -102,21 +102,24 @@ func TestInitialWindowAdmission(t *testing.T) {
 			t.Fatalf("initial window %d exceeds cap", win)
 		}
 	}
+	defer trunk.releaseAdmission(total, 0)
 	if total > autotuneWinBudget {
 		t.Fatalf("admitted windows sum %d past budget %d", total, autotuneWinBudget)
 	}
-	if admitted >= 9 {
-		t.Fatalf("admitted %d full windows, want budget to bind first", admitted)
+	if admitted != 16 {
+		t.Fatalf("admitted %d fair-share windows, want 16", admitted)
 	}
 	if _, ok := trunk.admitInitialWindow(); ok {
 		t.Fatal("admission succeeded with budget exhausted")
 	}
-	// Releasing one window admits a shrunk replacement.
-	trunk.grantedWin.Add(-muxInitWindow)
+	// Releasing one window admits a replacement.
+	trunk.releaseAdmission(muxInitWindow, 0)
+	total -= muxInitWindow
 	win, ok := trunk.admitInitialWindow()
 	if !ok || win <= 0 || win > muxInitWindow {
 		t.Fatalf("readmission win=%d ok=%v", win, ok)
 	}
+	total += win
 }
 
 // MED: queued charge follows streams across migration: bytes

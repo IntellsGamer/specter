@@ -203,7 +203,8 @@ func TestMuxCtrlOutbound(t *testing.T) {
 	if !ok || len(data) < 24 || !bytes.Equal(data[24:], chunk) {
 		t.Fatalf("outbound ctrl payload mismatch: ok=%v len=%d", ok, len(data))
 	}
-	if s.urgentPkts != 1 || s.urgentByt != len(chunk) || s.inflight != len(chunk) {
+	// Urgent volume charges wire bytes, not payload.
+	if s.urgentPkts != 1 || s.urgentByt != len(pkt.wire) || s.inflight != len(chunk) {
 		t.Fatalf("urgent accounting: pkts=%d byt=%d inflight=%d",
 			s.urgentPkts, s.urgentByt, s.inflight)
 	}

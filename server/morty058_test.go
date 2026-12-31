@@ -163,6 +163,8 @@ func TestUrgentRateBucketShedsDroppable(t *testing.T) {
 // credit past the queued budget.
 func TestAutotuneOutstandingBudget(t *testing.T) {
 	trunk, w := regateWriter(t, 0)
+	// Growth below charges global admission counters.
+	t.Cleanup(func() { trunk.releaseAdmission(512<<10, 0) })
 	mkStream := func(sid uint32) *muxStream {
 		s := &muxStream{
 			id: sid, trunk: trunk, inQ: newInboundQueue(muxInitWindow),

@@ -213,9 +213,15 @@ data, FIN/RST half-close, dial status, and UDP-associate datagrams.
 Mux frames ride one per record: `sid u32 | type u8 | flags u8 | dlen u16 |
 data`, with SYN/SYNACK/SYNFAIL/DATA/FIN/RST/WIN/PING/PONG/UDPDG types.
 Flow control is credit-based from byte zero (1 MiB initial window per
-stream per direction, exact-byte grants, autotuning up to 16 MiB), so a
-bulk stream cannot starve interactive ones and a slow target cannot block
-the trunk. FIN is a real half-close in both directions; errors RST the
+stream per direction — the server may admit a smaller one under
+aggregate pressure, advertised in SYNACK — exact-byte grants, and
+autotuning: up to 16 MiB client-side, budget-limited server-side).
+Writer batches are small and rate-sized (16 KiB on TCP trunks, about
+50 ms of estimated rate on UDP trunks) with bounded control/WIN
+shares and deficit-round-robin stream scheduling, and TCP trunk
+socket buffers start small and grow only on proven-fast links, so a
+bulk stream cannot starve interactive ones or a new stream behind
+seconds of kernel queue, and a slow target cannot block the trunk. FIN is a real half-close in both directions; errors RST the
 stream, not the trunk. Idle trunks PING every 25 s (NAT survival) and the
 client tracks RTT.
 
@@ -265,16 +271,20 @@ slow start on that signal. Loss still halves the window. This is all
 per session: N udp-mux trunks run N independent controllers, so on a
 very slow link use few trunks (`mux_trunks: 1` or `2`).
 `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
-loss-only behavior exactly. Receivers ACK every second data datagram or
-after 10 ms, whichever comes first. Full constants: SPEC Section 9.4.
+loss-only congestion behavior (the out-of-band control lane and other
+correctness fixes stay). The Python client accepts `udp_cc` for
+config compatibility but always runs the legacy AIMD behavior.
+Receivers ACK every second data datagram or
+after 10 ms (Python: 25 ms), whichever comes first. Full constants:
+SPEC Section 9.4.
 
 Return routability: a cold client (no valid ticket) first gets a stateless
 RETRY cookie and must echo it before the server allocates state or dials.
 Until a peer is **validated** — by presenting a valid cookie or by
 proving the forward-secret keys — total server-to-client bytes (data,
 ACKs, status, resets, challenges and NAT replies combined) are capped
-at 3× the bytes received from that peer, so the server cannot be used
-as a UDP amplifier. Returning clients with a ticket skip the cookie
+at 3× the credited bytes received from that peer — a bounded ratio,
+not zero amplification, and replays earn no credit. Returning clients with a ticket skip the cookie
 exchange and keep 0-RTT.
 
 `SPECTER_UDP_MBPS` is a pacing ceiling in **true Mbit/s** (default 400).
@@ -348,8 +358,9 @@ chunk counts, target connections). Token-bucket rate limits apply per
 client address and globally: handshakes burst 240, refill 80/s per
 client address, with a global cap of 256 concurrent unauthenticated
 handshakes; target dials burst 300, refill 60/s per address and burst
-1500, refill 300/s globally. Mux flow-control grants are batched in
-64 KiB quanta. The server does not log target hostnames at any level.
+1500, refill 300/s globally. Server mux flow-control grants are
+batched in 64 KiB quanta (client: 16 KiB). The server logs target
+hostnames at debug level only, never at warn/info.
 **IPv6 rotation warning:** per-address limits key on the exact
 address, not a prefix, so a client rotating source addresses across
 an IPv6 range (a /64 is effectively unlimited) gets a fresh
@@ -407,7 +418,7 @@ config file containing a PSK that is group/world-readable draws a warning
 | `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
 | `mux` | `on` | Go client: `on` = mux trunks (TCP and UDP carriers), `off` = single-stream / udp-stream, `auto` = legacy alias for `on` (no network-selected fallback). Python never muxes: `on` is fatal there, `auto` runs single-stream with a warning, use `off` |
 | `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
-| `udp_cc` | `delay` | Go client UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides |
+| `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides. Python accepts it but always runs legacy AIMD |
 | `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s (see semantics warning above) |
 | `early_reply` | `false` | Optimistic SOCKS success before dial result (see below) |
 | `socks_listen` | `127.0.0.1:10867` | SOCKS5 listen address |
@@ -449,9 +460,11 @@ the server unresolved and resolved there.)
   server keeps a per-association NAT table (64 destinations max, counted
   against the global target budget, private ranges blocked like TCP
   targets) and rate-limits each association at the UDP ceiling, so
-  datagram floods cannot bypass flow control. Datagrams too large for one
-  record/datagram (roughly >1.2 KB over UDP, more over TCP) are dropped,
-  not fragmented — QUIC's PMTU discovery adapts; there is no
+  datagram floods cannot bypass flow control. Datagrams too large for
+  their carrier are dropped, not fragmented (payload caps, address
+  encoding aside: about 1.2 KB on the udp-dgram carrier, about 8 KB on
+  a mux trunk of either carrier, about 16 KB single-stream) — QUIC's
+  PMTU discovery adapts; there is no
   Specter-layer fragmentation. Note the 1280-byte datagram cap is the
   IPv6 minimum MTU, so it is safe there; on IPv4 paths with a smaller
   PMTU (some tunnels/VPNs) datagrams can be IP-fragmented at the
@@ -490,8 +503,9 @@ console shows access logs; server defaults `warn`). Nothing secret
   noise is rate-limited with a suppressed count.
 - `info`: startup line, periodic counters summary, and a client
   access log with the full target.
-- `debug`: the same plus internal detail. The server never logs
-  target hostnames; clients log the full target in their own console.
+- `debug`: the same plus internal detail. The server logs target
+  hostnames at debug only; clients log the full target in their own
+  console at info.
 
 ## Why it looks the way it does
 
