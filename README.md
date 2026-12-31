@@ -256,18 +256,22 @@ overflow never kills the trunk; an undeliverable SYNACK fails its
 stream honestly instead of leaving a zombie, and WIN credit is held
 until its SYNACK is emitted. Pacing-exempt lanes (control,
 retransmissions, standalone ACKs, server STATUS/RST) share one
-aggregate budget on the server refilling at 1.25× the effective
-rate estimate (floored at 1280 B/s) with an essential reserve
-inside it; the ACK/STATUS/RST charge floor leaves that reserve,
-a one-datagram retransmit reserve, and one maximum droppable
-packet, so ACK volume cannot pin the bucket below the WIN gate.
-Droppable WIN/PONG may only spend above the retransmit reserve
-and from a share bucket refilling at half the effective rate
+aggregate budget at both ends refilling at two thirds of the
+effective rate estimate on the server (floored at about
+853 B/s) and two thirds of the pacing rate on the client,
+leaving at least a third of the rate for new data, with an
+essential reserve inside it; the ACK/STATUS/RST charge floor
+leaves that reserve, a one-datagram retransmit reserve, and
+one maximum droppable packet, so ACK volume cannot pin the
+bucket below the WIN gate, and the server burst floor keeps
+ACK charges from being identically zero at slow rates.
+Droppable WIN/PONG, first transmissions and retransmissions
+alike and including droppable payload packed with essential
+frames, may only spend above the retransmit reserve and from
+a share bucket refilling at half the effective or pacing rate
 (burst clamped to [1280 B, 32 KiB]), so they cannot skim the
-refill ahead of data or starve retransmissions. On the client
-the combined exempt lanes refill at two thirds of the pacing
-rate and droppable control at half the pacing rate, leaving at
-least a third of each pacing refill for new data; the client
+refill ahead of data or starve retransmissions; retransmits
+leave the droppable WIN gate affordable in return. The client
 ACK charge floor leaves the essential and retransmit reserves
 plus one maximum datagram in the exempt bucket. Stream-id
 reuse is generation-checked with bounded tombstones, so a stale
@@ -303,17 +307,16 @@ rate seed is bounded against ACK compression (at most twice the
 window per effective RTT and at most 2 MiB/s) and needs a
 minimum window of proven delivery — 4896 bytes on the client,
 4800 on the server, four datagrams either way — acked with
-valid RTT samples and completed by a non-app-limited sample
-(on the client, backlog-weighted proven credit crossing the
-same minimum also completes it, so one byte of backlog at the
-app-limited boundary does not cliff the seed); tiny or
-app-trickle chunks accumulate toward that minimum without
-resetting the estimate or the post-idle discount, mixed
-app-limited and backlogged delivery seeds on its backlogged
-completion, and Karn-ambiguous spans count neither bytes nor
-interval time, with the seed interval anchor bounded so
-excluding the span cannot compress counted bytes into a
-near-zero interval. Post-idle congestion state ages to a
+valid RTT samples and completed by a non-app-limited sample;
+tiny or app-trickle chunks accumulate toward that minimum
+without resetting the estimate or the post-idle discount,
+but app-limited bytes alone never seed or clear the aged
+bound, mixed app-limited and backlogged delivery seeds on
+its backlogged completion, and Karn-ambiguous spans count
+neither bytes nor interval time, with the seed interval
+anchor bounded and retained through the crossing chunk so
+excluding the span cannot compress counted bytes into the
+post-pause spacing. Post-idle congestion state ages to a
 small probe window with fresh
 RTT baselines in either CC mode, the AIMD aged bound doubles
 per proven minimum window with spacing measured from the last

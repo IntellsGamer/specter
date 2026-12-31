@@ -241,9 +241,11 @@ func TestExemptBucketSharedAcrossLanes(t *testing.T) {
 	if s.retxAllow(now, udpMaxDatagram) {
 		t.Fatal("retransmit allowed on empty exempt bucket")
 	}
-	// One packet of tokens: the retransmit lane spends it,
-	// and droppable urgent control then sheds.
-	s.urgentTokens = udpMaxDatagram
+	// One packet plus the droppable reserve of tokens:
+	// the retransmit lane spends the packet, leaving the
+	// reserve, and droppable urgent control then sheds
+	// until refill puts it above its own reserve gate.
+	s.urgentTokens = 2 * udpMaxDatagram
 	if !s.retxAllow(now, udpMaxDatagram) {
 		t.Fatal("retransmit blocked with tokens available")
 	}
@@ -258,6 +260,8 @@ func TestExemptBucketSharedAcrossLanes(t *testing.T) {
 	}
 	// Essential control may use the reserve below zero, and
 	// that debt then blocks retransmissions.
+	s.urgentTokens = 0
+	s.urgentLast = time.Now()
 	rst := muxEncode(3, muxRST, 0, nil)
 	s.queueMuxCtrlChunk(chunkOf([][]byte{rst}, []essentialIdentity{{queue: q}}))
 	if len(s.unacked) != 1 {

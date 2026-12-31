@@ -50,6 +50,9 @@ func shiftAckWin(s *udpSession, d time.Duration) {
 	if !s.ackWinPausedAt.IsZero() {
 		s.ackWinPausedAt = s.ackWinPausedAt.Add(-d)
 	}
+	if !s.ackWinKarnBound.IsZero() {
+		s.ackWinKarnBound = s.ackWinKarnBound.Add(-d)
+	}
 	for i := range s.ackWinChunks {
 		s.ackWinChunks[i].at = s.ackWinChunks[i].at.Add(-d)
 	}
@@ -238,8 +241,12 @@ func TestAckFloodLeavesWinGate(t *testing.T) {
 	if len(s.unacked) != 1 {
 		t.Fatal("WIN shed after ACK flood; credit return stalled")
 	}
-	if !s.retxAllow(time.Now(), udpMaxDatagram) {
+	if s.urgentTokens < udpMaxDatagram {
 		t.Fatalf("retransmit reserve spent by WIN: tokens %v",
+			s.urgentTokens)
+	}
+	if !s.retxAllow(time.Now().Add(10*time.Millisecond), udpMaxDatagram) {
+		t.Fatalf("retransmit not admitted after WIN refill: tokens %v",
 			s.urgentTokens)
 	}
 }

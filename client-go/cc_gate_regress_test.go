@@ -71,7 +71,6 @@ func TestAIMDProvenWindowEachIdleWindowLifts(t *testing.T) {
 		// Let the spacing expire before the next idle window
 		// so only the discount stamp could block the lift.
 		u.agedAcked = 0
-		u.agedCredit = 0
 	}
 }
 
@@ -123,8 +122,8 @@ func TestCCKarnPauseAnchorBounded(t *testing.T) {
 			u.agedBw, u.agedEpisode)
 	}
 
-	// A repeated full window seeds at its spacing rate, with
-	// the anchor contribution bounded by the counted bytes.
+	// A repeated full window seeds at its spacing rate from
+	// the counted bytes alone.
 	pure := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
 		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
 		minRTT: 50 * time.Millisecond, minRTTAt: now,
@@ -142,13 +141,14 @@ func TestCCKarnPauseAnchorBounded(t *testing.T) {
 	}
 }
 
-// A completing chunk one byte of backlog below the
-// app-limited threshold must not cliff against one at the
-// threshold: backlog-weighted credit accumulates smoothly,
-// so the seed lands at almost the same rate on either side
-// of the boundary, in delay mode and for the AIMD lift.
-// Pure app-limited trickle with nothing behind it still
-// proves nothing.
+// Proven delivery is a minimum window of counted bytes
+// completed by a chunk that is not app-limited. A completing
+// chunk one byte of backlog below the app-limited threshold
+// is app-limited and seeds nothing, however much counted
+// accumulation stands behind it; the accumulation is
+// retained, so a following backlogged chunk seeds at almost
+// the same rate as completion at the threshold. The AIMD
+// lift follows the same rule.
 func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	now := time.Now()
 	pkt := udpMaxChunk + udpDataPrefix
@@ -161,7 +161,7 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 		u.ageCCLocked(now.Add(11 * time.Second))
 		u.srtt = 50 * time.Millisecond
 		// App-limited accumulation: nothing behind the
-		// chunks, so they earn no credit on their own.
+		// chunks, so they cannot complete a seed alone.
 		for _, at := range []time.Duration{11, 14, 17, 20} {
 			u.ccSampleLocked(50*time.Millisecond, pkt,
 				now.Add(at*time.Second))
@@ -181,8 +181,17 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	below.backlogByt = ccSeedChunk - 1
 	below.ccSampleLocked(50*time.Millisecond, pkt,
 		now.Add(20*time.Second+900*time.Millisecond))
-	if below.bwEst < 450 || below.bwEst > 550 {
-		t.Fatalf("seed one byte below backlog threshold = %v, want near %v",
+	if below.bwEst != 0 || !below.agedEpisode {
+		t.Fatalf("app-limited completing chunk seeded: bwEst=%v episode=%v",
+			below.bwEst, below.agedEpisode)
+	}
+	// The accumulation survives: a backlogged chunk
+	// completes the seed at near the threshold rate.
+	below.backlogByt = 1 << 20
+	below.ccSampleLocked(50*time.Millisecond, 100,
+		now.Add(21*time.Second))
+	if below.bwEst < 400 || below.bwEst > 600 {
+		t.Fatalf("seed after app-limited completion = %v, want near %v",
 			below.bwEst, at.bwEst)
 	}
 
@@ -196,7 +205,7 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 			none.bwEst, none.agedEpisode)
 	}
 
-	// The AIMD lift smooths the same boundary.
+	// The AIMD lift follows the same boundary.
 	udpCCDelayCached.Store(false)
 	defer udpCCDelayCached.Store(true)
 	mkAIMD := func() *udpSession {
@@ -224,9 +233,16 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	liftBelow.backlogByt = ccSeedChunk - 1
 	liftBelow.ccSampleLocked(4*time.Millisecond, pkt,
 		now.Add(16*time.Second))
+	if liftBelow.agedBw != aged {
+		t.Fatalf("app-limited completing chunk lifted AIMD bound: %v -> %v",
+			aged, liftBelow.agedBw)
+	}
+	liftBelow.backlogByt = 1 << 20
+	liftBelow.ccSampleLocked(4*time.Millisecond, pkt,
+		now.Add(17*time.Second))
 	if liftBelow.agedBw <= aged ||
 		liftBelow.agedBw > liftAt.agedBw*1.01 {
-		t.Fatalf("AIMD lift one byte below threshold = %v, want near %v",
+		t.Fatalf("AIMD lift after app-limited completion = %v, want near %v",
 			liftBelow.agedBw, liftAt.agedBw)
 	}
 }

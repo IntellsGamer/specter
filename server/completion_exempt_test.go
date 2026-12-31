@@ -220,9 +220,9 @@ func TestAckFloodDoesNotPinExemptBucket(t *testing.T) {
 	}
 
 	// STATUS and RST count against the same bucket, capped
-	// at the same floor. A higher estimate raises the bucket
-	// cap above the floor so the charge is visible.
-	s.estRate = 1_000_000
+	// at the same floor. The slow-rate cap stays above the
+	// floor so the charge is visible.
+	s.estRate = 1000
 	s.urgentTokens = s.urgentTokenCap()
 	s.urgentLast = time.Now()
 	before := s.urgentTokens

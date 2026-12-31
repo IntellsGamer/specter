@@ -228,7 +228,7 @@ func TestDroppableCannotSkimRetransmitReserve(t *testing.T) {
 	s.nextSeq = 1
 	s.validated = true
 	s.fsProven = true
-	s.estRate = 1000 // refill floored at one datagram per second
+	s.estRate = 1000 // effective rate floored at one datagram per second
 	q := newOutQueue()
 	trunk.writer.register(3, q)
 	defer q.drain()
@@ -247,8 +247,14 @@ func TestDroppableCannotSkimRetransmitReserve(t *testing.T) {
 	if s.shedWin[3].credit != 65536 {
 		t.Fatal("reserve-shed WIN credit not held")
 	}
-	if !s.retxAllow(time.Now(), udpMaxDatagram) {
+	if s.urgentTokens < udpMaxDatagram {
 		t.Fatal("retransmit reserve not intact after WIN shed")
+	}
+	// The reserve plus refill admits a maximum-size
+	// retransmission above its own droppable reserve.
+	s.urgentLast = time.Now().Add(-2 * time.Second)
+	if !s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("retransmit not admitted after reserve refill")
 	}
 
 	// One WIN packet above the reserve: it goes, leaving
@@ -263,10 +269,11 @@ func TestDroppableCannotSkimRetransmitReserve(t *testing.T) {
 		t.Fatalf("WIN left tokens %v below the reserve", s.urgentTokens)
 	}
 
-	// A PONG every 1/13s against a 1280 B/s refill: each
-	// PONG wire packet is 128 bytes, so an uncapped
-	// droppable lane skims 1664 B/s and tokens never reach
-	// retransmit size. With the reserve they accumulate.
+	// A PONG every 1/13s against the floored exempt
+	// refill: each PONG wire packet is 128 bytes, so an
+	// uncapped droppable lane skims 1664 B/s and tokens
+	// never reach retransmit size. With the reserve they
+	// accumulate.
 	s.urgentTokens = 0
 	s.urgentPkts = 0
 	s.urgentByt = 0
@@ -281,6 +288,10 @@ func TestDroppableCannotSkimRetransmitReserve(t *testing.T) {
 	if emitted := len(s.unacked) - base; emitted >= 40 {
 		t.Fatalf("all %d PONGs emitted; droppable lane not capped", emitted)
 	}
+	if s.urgentTokens < udpMaxDatagram {
+		t.Fatalf("retransmit reserve spent by PONG skim: tokens=%v", s.urgentTokens)
+	}
+	s.urgentLast = time.Now().Add(-2 * time.Second)
 	if !s.retxAllow(time.Now(), udpMaxDatagram) {
 		t.Fatalf("retransmit starved by PONG skim: tokens=%v", s.urgentTokens)
 	}

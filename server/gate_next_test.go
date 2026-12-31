@@ -164,13 +164,19 @@ func TestRetransmitBucketBoundsMassLoss(t *testing.T) {
 	if sent != 2 {
 		t.Fatalf("mass-loss burst admitted %d packets at once, want 2", sent)
 	}
-	// After ~21ms of refill at the pacing rate one more
-	// packet fits, and only one.
-	if !s.retxAllow(now.Add(21*time.Millisecond), udpMaxDatagram) {
+	// The burst leaves the one-datagram droppable reserve
+	// behind. After ~39ms of refill at the exempt share
+	// (two thirds of the estimate) one more packet fits
+	// above that reserve, and only one.
+	if s.urgentTokens < udpMaxDatagram {
+		t.Fatalf("mass-loss burst spent the droppable reserve: %v",
+			s.urgentTokens)
+	}
+	if !s.retxAllow(now.Add(39*time.Millisecond), udpMaxDatagram) {
 		t.Fatal("retransmit still blocked after refill interval")
 	}
 	s.urgentTokens -= udpMaxDatagram
-	if s.retxAllow(now.Add(21*time.Millisecond), udpMaxDatagram) {
+	if s.retxAllow(now.Add(39*time.Millisecond), udpMaxDatagram) {
 		t.Fatal("retransmit bucket allowed a second burst packet")
 	}
 }
