@@ -247,10 +247,26 @@ func configFilePath() (string, bool) {
 	if explicit {
 		return path, true
 	}
-	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "config.json"), false
+	exe, _ := os.Executable()
+	return defaultConfigPath(exe), false
+}
+
+// defaultConfigPath is config.json beside the resolved
+// executable: a symlinked executable reads the config
+// beside its target, the same place a symlinked script
+// reads its config, not beside whichever link launched
+// it. The invoked path is never consulted, so a link
+// planted in a writable directory cannot redirect the
+// default config (or the dummy created there) into that
+// directory.
+func defaultConfigPath(exe string) string {
+	if exe == "" {
+		return "config.json"
 	}
-	return "config.json", false
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Join(filepath.Dir(exe), "config.json")
 }
 
 // configDefaults are the built-in defaults for every config key
@@ -492,12 +508,41 @@ func parsePlainDecimalFloat(s string) (float64, error) {
 	return strconv.ParseFloat(text, 64)
 }
 
+// serverUnset reports whether a server value is an
+// unset placeholder, including the dummy config's
+// documentation-range address: it is never a routable
+// server, so a real PSK from the environment must not
+// turn the dummy config into a target.
+func serverUnset(s string) bool {
+	return s == "" || s == "YOUR_SERVER_IP" ||
+		s == "REPLACE_ME" || s == "203.0.113.10"
+}
+
+// configMissingParts reports which of the effective
+// server and PSK are still unset placeholders, so the
+// first-run message can name the one the user has not
+// filled in yet instead of claiming both are missing
+// after one was edited. A placeholder server with a
+// real server_ip is complete: the dial target is the
+// server_ip, and the placeholder name is never used.
+func configMissingParts(server, serverIP, psk string) (bool, bool) {
+	return serverUnset(server) && serverIP == "",
+		strings.TrimSpace(psk) == "" ||
+			strings.HasPrefix(strings.TrimSpace(psk), "REPLACE")
+}
+
+func configMissing(server, serverIP, psk string) bool {
+	serverMissing, pskMissing :=
+		configMissingParts(server, serverIP, psk)
+	return serverMissing || pskMissing
+}
+
 // validServerValue reports whether a server value is a
 // usable host or an unset placeholder. A value with
 // whitespace or control characters, or longer than a DNS
 // name, is invalid even when an override masks it.
 func validServerValue(s string) bool {
-	if s == "" || s == "YOUR_SERVER_IP" || s == "REPLACE_ME" {
+	if serverUnset(s) {
 		return true
 	}
 	if !cleanConfigString(s) ||
@@ -1124,11 +1169,9 @@ func loadConfig() {
 			net.ParseIP(cfg.ServerIP) == nil) {
 		log.Fatal("server_ip must be an IP literal")
 	}
-	missing := cfg.Server == "" || cfg.Server == "YOUR_SERVER_IP" ||
-		cfg.Server == "REPLACE_ME" ||
-		strings.TrimSpace(cfg.Psk) == "" ||
-		strings.HasPrefix(strings.TrimSpace(cfg.Psk), "REPLACE")
-	if missing {
+	serverMissing, pskMissing := configMissingParts(
+		cfg.Server, cfg.ServerIP, cfg.Psk)
+	if serverMissing || pskMissing {
 		wrote := false
 		var dummyErr error
 		if !configPresent {
@@ -1146,8 +1189,12 @@ func loadConfig() {
 			msg = fmt.Sprintf("I wrote a dummy config.json next to the app, but could not restrict it to your account (%v) — restrict it before putting a PSK in it, then fill in server/port/psk and run me again.", dummyErr)
 		case dummyErr != nil:
 			msg = fmt.Sprintf("No server/key set, and I could not write a dummy config.json (%v) — create one with server/port/psk and run me again.", dummyErr)
-		default:
+		case serverMissing && pskMissing:
 			msg = "No server/key set — fill in server/port/psk in config.json and run me again."
+		case serverMissing:
+			msg = "No server set — fill in server (and port if needed) in config.json and run me again."
+		default:
+			msg = "No key set — fill in psk in config.json and run me again."
 		}
 		notifyUser("Specter", msg)
 		log.Fatal(msg)
@@ -1199,6 +1246,12 @@ var ticketMu sync.Mutex
 var ticketMem = map[string][]byte{}
 var ticketDirty bool
 var ticketRetryScheduled bool
+
+// ticketPersistWarned latches the persistence-failure
+// warning for one failure episode, so a permanent
+// failure is reported once instead of on every retry
+// and a later success can report the recovery.
+var ticketPersistWarned bool
 var ticketFileMu sync.Mutex
 
 // ticketFresh reports whether a ticket is inside its
@@ -1233,8 +1286,16 @@ func ticketFresh(t []byte) bool {
 func ticketKey(transport, mode byte) string {
 	// The ticket MAC also covers the PSK fingerprint, so the cache key
 	// does too: rotating the PSK must not resurrect a stale ticket.
+	// The host is the effective dial target: with server_ip set,
+	// the ticket was issued by that address, and keying by the
+	// server name alone would present it to a different
+	// server_ip under the same name.
 	fp := sha256.Sum256(psk)
-	return net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port)) +
+	host := cfg.Server
+	if cfg.ServerIP != "" {
+		host = cfg.ServerIP
+	}
+	return net.JoinHostPort(host, strconv.Itoa(cfg.Port)) +
 		"/" + strconv.Itoa(int(transport)) + "/" + strconv.Itoa(int(mode)) +
 		"/" + hex.EncodeToString(fp[:8])
 }
@@ -1344,13 +1405,32 @@ func persistTickets() {
 				// background while the tickets are
 				// still fresh, instead of waiting for
 				// a next save that may come after
-				// they expire.
+				// they expire. The failure is
+				// reported once per episode: a
+				// permanent cause (a replaceable
+				// parent, a hardlinked cache) must
+				// not stay silent while every save
+				// quietly fails to persist.
 				ticketMu.Lock()
 				ticketDirty = true
+				warn := !ticketPersistWarned
+				ticketPersistWarned = true
 				ticketMu.Unlock()
+				if warn {
+					logf(logWarn, "ticket cache %s could not be written; tickets stay in memory and persistence retries while they are fresh",
+						ticketFile())
+				}
 				ticketFileMu.Unlock()
 				scheduleTicketRetry()
 				return
+			}
+			ticketMu.Lock()
+			recovered := ticketPersistWarned
+			ticketPersistWarned = false
+			ticketMu.Unlock()
+			if recovered {
+				logf(logInfo, "ticket cache %s written",
+					ticketFile())
 			}
 		}
 		ticketFileMu.Unlock()
@@ -2051,9 +2131,11 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 		return false, 0, fmt.Errorf("bad reply length %d", len(replyTag))
 	}
 	reply, tag := replyTag[:replyBodyLen], replyTag[replyBodyLen:]
-	if reply[0] != wireVer {
-		return false, 0, errors.New("bad reply version")
-	}
+	// The tag verifies before any reply field is
+	// judged, version included: an unauthenticated
+	// reply gets the same verdict whatever its bytes
+	// claim, so a forged reply cannot probe which
+	// fields the client would have accepted.
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 server-hello"))
 	mac.Write(h.helloC)
@@ -2061,6 +2143,9 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	mac.Write(reply)
 	if !hmac.Equal(mac.Sum(nil)[:16], tag) {
 		return false, 0, errors.New("bad reply tag (wrong PSK?)")
+	}
+	if reply[0] != wireVer {
+		return false, 0, errors.New("bad reply version")
 	}
 	// The pad length is tagged, but its range is still checked
 	// before any pad bytes are consumed: an inflated length
@@ -2390,15 +2475,20 @@ type singleConn struct {
 	readBuf      []byte
 	pending      [][]byte
 	pendingBytes int
-	eof          bool
-	finSent      atomic.Bool
-	closed       atomic.Bool
-	dgMu         sync.Mutex
-	dgHandler    func([]byte)
-	onDead       func()
-	deadOnce     sync.Once
-	lastActivity atomic.Int64
-	deadline     time.Time // establishment deadline override
+	// pendingDG holds datagrams that arrived before
+	// STATUS, before any handler was registered. They
+	// are delivered on registration instead of dropped.
+	pendingDG      [][]byte
+	pendingDGBytes int
+	eof            bool
+	finSent        atomic.Bool
+	closed         atomic.Bool
+	dgMu           sync.Mutex
+	dgHandler      func([]byte)
+	onDead         func()
+	deadOnce       sync.Once
+	lastActivity   atomic.Int64
+	deadline       time.Time // establishment deadline override
 }
 
 func (s *singleConn) touch() { s.lastActivity.Store(time.Now().UnixNano()) }
@@ -2406,7 +2496,39 @@ func (s *singleConn) touch() { s.lastActivity.Store(time.Now().UnixNano()) }
 func (s *singleConn) setDGHandler(h func([]byte)) {
 	s.dgMu.Lock()
 	s.dgHandler = h
+	pending := s.pendingDG
+	s.pendingDG = nil
+	s.pendingDGBytes = 0
 	s.dgMu.Unlock()
+	if h != nil {
+		for _, dg := range pending {
+			h(dg)
+		}
+	}
+}
+
+// bufferPreStatusDG holds a datagram that arrived
+// before STATUS for delivery once a handler registers,
+// bounded like the pre-STATUS data buffer. With a
+// handler already registered it delivers directly.
+func (s *singleConn) bufferPreStatusDG(data []byte) error {
+	s.dgMu.Lock()
+	h := s.dgHandler
+	if h == nil {
+		if len(s.pendingDG) >= 256 ||
+			s.pendingDGBytes+len(data) > 2<<20 {
+			s.dgMu.Unlock()
+			return errors.New(
+				"pre-STATUS datagrams exceed cap")
+		}
+		s.pendingDG = append(s.pendingDG, data)
+		s.pendingDGBytes += len(data)
+	}
+	s.dgMu.Unlock()
+	if h != nil {
+		h(data)
+	}
+	return nil
 }
 
 func (s *singleConn) getDGHandler() func([]byte) {
@@ -2470,6 +2592,29 @@ func (s *singleConn) readRecord() (byte, []byte, error) {
 	if err != nil {
 		return 0, nil, errors.New("record decrypt failed")
 	}
+	// Record shape is validated here so every consumer
+	// sees the same verdict: an unknown type, a FIN
+	// carrying payload, an oversized RST payload, or a
+	// STATUS that is not one byte closes the session
+	// instead of being ignored by one path and acted
+	// on by another.
+	switch typ {
+	case recData, recUDPDG:
+	case recFIN:
+		if len(data) != 0 {
+			return 0, nil, errors.New("FIN with payload")
+		}
+	case recRST:
+		if len(data) > 1 {
+			return 0, nil, errors.New("RST payload too large")
+		}
+	case recStatus:
+		if len(data) != 1 {
+			return 0, nil, errors.New("bad STATUS length")
+		}
+	default:
+		return 0, nil, fmt.Errorf("unknown record type %d", typ)
+	}
 	s.recvSeq++
 	if typ != recData || len(data) > 0 {
 		s.touch()
@@ -2532,7 +2677,9 @@ func (s *singleConn) Read(p []byte) (int, error) {
 				h(data)
 			}
 		default:
-			// STATUS after establishment and unknown types are ignored.
+			// STATUS after establishment is ignored.
+			// Unknown types never reach here:
+			// readRecord refuses them.
 		}
 	}
 	n := copy(p, s.readBuf)
@@ -2736,9 +2883,17 @@ func establishSingle(target []byte) (*singleConn, error) {
 			_ = c.Close()
 			return nil, &statusError{code: 1}
 		case recUDPDG:
-			if h := s.getDGHandler(); h != nil {
-				h(data)
+			// No handler can be registered yet, so
+			// the datagram is held for registration
+			// instead of dropped.
+			if err := s.bufferPreStatusDG(data); err != nil {
+				_ = c.Close()
+				return nil, err
 			}
+		default:
+			_ = c.Close()
+			return nil, fmt.Errorf(
+				"unknown record type %d", typ)
 		}
 	}
 }
@@ -3028,6 +3183,14 @@ type ctrlItem struct {
 	frame  []byte
 	stream *muxStream
 	absent bool
+	// fromRetry marks an essential frame returning from
+	// the retry queue, and retrySince is when it was
+	// first shed. New essential frames queue behind a
+	// retry frame that still cannot be queued, so they
+	// cannot spend the space it is waiting for or pass
+	// it on the wire.
+	fromRetry  bool
+	retrySince time.Time
 }
 
 type winEntry struct {
@@ -3050,15 +3213,21 @@ type muxTrunk struct {
 	rrCursor uint32
 	nextID   uint32
 
-	queued         atomic.Int64
-	control        chan ctrlItem
-	controlMu      sync.Mutex // serializes reserve check + enqueue
-	rstPending     map[uint32]ctrlItem
-	wake           chan struct{}
-	dead           atomic.Bool
-	lastMeaningful atomic.Int64
-	lastActivity   atomic.Int64 // last non-PING frame either direction
-	lastPing       atomic.Int64
+	queued     atomic.Int64
+	control    chan ctrlItem
+	controlMu  sync.Mutex // serializes reserve check + enqueue
+	rstPending map[uint32]ctrlItem
+	// essentialRetry holds SYN/RST frames shed at the
+	// urgent bound, coalesced per sid, type and
+	// incarnation, in shed order. Guarded by controlMu.
+	essentialRetry      map[essentialRetryKey]ctrlItem
+	essentialRetryOrder []essentialRetryKey
+	wake                chan struct{}
+	dead                atomic.Bool
+	lastMeaningful      atomic.Int64
+	lastActivity        atomic.Int64 // last non-PING frame either direction
+	lastPing            atomic.Int64
+	pingOutstanding     atomic.Int64 // timestamp of the PING awaiting its PONG, 0 if none
 
 	winMu      sync.Mutex
 	winPending map[uint32]winEntry
@@ -3240,6 +3409,152 @@ func (t *muxTrunk) takePendingRSTs() []ctrlItem {
 	return frames
 }
 
+// essentialRetryCap bounds SYN/RST frames held for retry
+// at the urgent bound. Two essential types per stream slot
+// cover every live stream; the third slot absorbs resets
+// for sids no stream holds any more. Overflow evicts the
+// oldest RST first, whose stream is already gone locally,
+// and an evicted SYN fails its own open instead of
+// leaving the stream waiting on a frame that will never
+// be sent.
+const essentialRetryCap = 3 * muxMaxStreams
+
+// essentialRetryDeadline bounds how long an essential
+// frame may wait for urgent space. Past it the peer is
+// not acknowledging urgent volume, and the trunk is
+// closed rather than kept half-alive with stream state
+// the peer never received.
+const essentialRetryDeadline = 30 * time.Second
+
+type essentialRetryKey struct {
+	sid    uint32
+	typ    byte
+	stream *muxStream
+	absent bool
+}
+
+func essentialRetryKeyOf(item ctrlItem) (essentialRetryKey, bool) {
+	if len(item.frame) < muxFrameHdr ||
+		(item.frame[4] != muxSYN && item.frame[4] != muxRST) {
+		return essentialRetryKey{}, false
+	}
+	return essentialRetryKey{
+		sid:    binary.BigEndian.Uint32(item.frame[0:4]),
+		typ:    item.frame[4],
+		stream: item.stream,
+		absent: item.absent,
+	}, true
+}
+
+// parkEssentialRetry holds essential frames the urgent
+// bound shed, coalescing duplicates per sid, type and
+// incarnation: the latest frame wins and the earliest
+// shed time is kept, so a duplicate cannot extend the
+// deadline. A shed SYN/RST is never dropped silently and
+// never kills the trunk by itself; the writer retries it
+// as urgent space frees on ACK.
+func (t *muxTrunk) parkEssentialRetry(items []ctrlItem) {
+	now := time.Now()
+	var evictedSYN []*muxStream
+	t.controlMu.Lock()
+	if t.essentialRetry == nil {
+		t.essentialRetry = map[essentialRetryKey]ctrlItem{}
+	}
+	for _, item := range items {
+		key, ok := essentialRetryKeyOf(item)
+		if !ok {
+			continue
+		}
+		item.fromRetry = true
+		if item.retrySince.IsZero() {
+			item.retrySince = now
+		}
+		if prev, exists := t.essentialRetry[key]; exists {
+			if prev.retrySince.Before(item.retrySince) {
+				item.retrySince = prev.retrySince
+			}
+			t.essentialRetry[key] = item
+			continue
+		}
+		for len(t.essentialRetry) >= essentialRetryCap {
+			evicted := false
+			for _, typ := range []byte{muxRST, muxSYN} {
+				for i, k := range t.essentialRetryOrder {
+					if k.typ != typ {
+						continue
+					}
+					old := t.essentialRetry[k]
+					delete(t.essentialRetry, k)
+					t.essentialRetryOrder = append(
+						t.essentialRetryOrder[:i],
+						t.essentialRetryOrder[i+1:]...)
+					if typ == muxSYN && old.stream != nil {
+						evictedSYN = append(evictedSYN,
+							old.stream)
+					}
+					evicted = true
+					break
+				}
+				if evicted {
+					break
+				}
+			}
+			if !evicted {
+				break
+			}
+		}
+		if len(t.essentialRetry) >= essentialRetryCap {
+			continue
+		}
+		t.essentialRetry[key] = item
+		t.essentialRetryOrder = append(
+			t.essentialRetryOrder, key)
+	}
+	t.controlMu.Unlock()
+	for _, s := range evictedSYN {
+		// The SYN was never queued, so the peer holds
+		// no state for it and no RST is owed.
+		t.killStream(s, false)
+	}
+	t.wakeWriter()
+}
+
+// takeEssentialRetry drains the retry queue in shed
+// order for the writer loop, dropping frames whose
+// incarnation has been replaced. expired reports a
+// surviving frame past the retry deadline.
+func (t *muxTrunk) takeEssentialRetry() (
+	items []ctrlItem, expired bool) {
+	t.controlMu.Lock()
+	order := t.essentialRetryOrder
+	held := t.essentialRetry
+	t.essentialRetryOrder = nil
+	t.essentialRetry = nil
+	t.controlMu.Unlock()
+	now := time.Now()
+	for _, key := range order {
+		item, ok := held[key]
+		if !ok || t.ctrlStale(item) {
+			continue
+		}
+		if !item.retrySince.IsZero() &&
+			now.Sub(item.retrySince) >
+				essentialRetryDeadline {
+			expired = true
+		}
+		items = append(items, item)
+	}
+	return items, expired
+}
+
+// essentialRetryPending reports whether essential frames
+// are still held for retry.
+func (t *muxTrunk) essentialRetryPending() bool {
+	t.controlMu.Lock()
+	defer t.controlMu.Unlock()
+	return len(t.essentialRetry) > 0
+}
+
 // ctrlStale reports whether a queued frame's incarnation has
 // been replaced by sid reuse. Stream-bound frames (SYN, WIN,
 // DATA, FIN) with no recorded incarnation are stale: emitting
@@ -3357,6 +3672,8 @@ func (t *muxTrunk) kill() {
 	t.winMu.Unlock()
 	t.controlMu.Lock()
 	t.rstPending = nil
+	t.essentialRetry = nil
+	t.essentialRetryOrder = nil
 	t.controlMu.Unlock()
 	for _, s := range streams {
 		s.killLocal(1)
@@ -3718,6 +4035,20 @@ func (t *muxTrunk) writerLoop() {
 		sealFrame := func(frame []byte, stream *muxStream) {
 			sealItem(ctrlItem{frame: frame, stream: stream})
 		}
+		// Essential frames shed at the urgent bound go
+		// first, ahead of parked RSTs and new control,
+		// so a later frame cannot pass one still
+		// waiting for urgent space. One past the retry
+		// deadline closes the trunk: the peer has not
+		// acknowledged urgent volume for that long.
+		if retry, expired := t.takeEssentialRetry(); expired {
+			logf(logWarn, "mux essential frame could not be queued for %v, killing trunk",
+				essentialRetryDeadline)
+			t.kill()
+			return
+		} else if len(retry) > 0 {
+			pendingControl = append(retry, pendingControl...)
+		}
 		// Parked RSTs (control queue was full when they were issued)
 		// go first so resets are not starved by datagram floods.
 		if rsts := t.takePendingRSTs(); len(rsts) > 0 {
@@ -3786,12 +4117,17 @@ func (t *muxTrunk) writerLoop() {
 			if len(f) >= muxFrameHdr && f[4] == muxUDPDG {
 				dgBytes += len(f)
 			}
-			if len(f) >= muxFrameHdr && f[4] == muxSYN && item.stream != nil {
+			if t.udp == nil && len(f) >= muxFrameHdr &&
+				f[4] == muxSYN && item.stream != nil {
 				// Mark the incarnation the SYN belongs to,
 				// never the stream a sid lookup finds now:
 				// after reuse that would flag the new stream
 				// SYN-sent while its own SYN is still queued,
 				// letting its DATA gather ahead of the SYN.
+				// On UDP the mark waits until the urgent
+				// queue accepts the SYN: a SYN shed to
+				// essential retry has not been sent, and
+				// its DATA must not gather ahead of it.
 				s := item.stream
 				s.mu.Lock()
 				s.synSent = true
@@ -4041,28 +4377,82 @@ func (t *muxTrunk) writerLoop() {
 		}
 		if t.udp != nil {
 			if len(ctrlBatch) > 0 {
-				// Essential frames first; droppable WIN/PING/
-				// PONG may be shed under urgent pressure (WIN
-				// credit is re-queued, never lost).
-				var essential, droppable []byte
+				// Essential frames first, retry frames
+				// ahead of new ones; droppable WIN/PING/
+				// PONG may be shed under urgent pressure
+				// (WIN credit is re-queued, never lost).
+				// An essential frame the urgent bound
+				// sheds parks in essential retry instead
+				// of killing the trunk and every stream
+				// on it, and new essential frames queue
+				// behind a retry frame that still cannot
+				// be queued.
+				var retryEssential, newEssential []ctrlItem
+				var droppable []byte
 				var droppableFrames []ctrlItem
 				for _, item := range ctrlBatch {
 					frame := item.frame
-					if frame[4] == muxSYN || frame[4] == muxRST {
-						essential = appendMuxFrame(essential, frame)
-					} else {
-						droppable = appendMuxFrame(droppable, frame)
-						droppableFrames = append(droppableFrames, item)
+					switch {
+					case frame[4] == muxSYN ||
+						frame[4] == muxRST:
+						if item.fromRetry {
+							retryEssential = append(
+								retryEssential, item)
+						} else {
+							newEssential = append(
+								newEssential, item)
+						}
+					default:
+						droppable = appendMuxFrame(
+							droppable, frame)
+						droppableFrames = append(
+							droppableFrames, item)
 					}
 				}
-				if len(essential) > 0 {
-					if _, err := t.udp.WriteUrgent(essential); err != nil {
+				blocked := false
+				if len(retryEssential) > 0 {
+					b, err := t.emitEssential(
+						retryEssential)
+					if err != nil {
 						logf(logWarn, "udp mux trunk write failed (last RTT %v): %v", t.lastRTT(), err)
 						t.kill()
 						return
 					}
+					blocked = b
 				}
-				if len(droppable) > 0 {
+				if len(newEssential) > 0 {
+					retryWaiting := blocked ||
+						t.essentialRetryPending()
+					if !retryWaiting {
+						for _, item := range pendingControl {
+							if item.fromRetry {
+								retryWaiting = true
+								break
+							}
+						}
+					}
+					if retryWaiting {
+						t.parkEssentialRetry(
+							newEssential)
+						blocked = true
+					} else if b, err := t.emitEssential(
+						newEssential); err != nil {
+						logf(logWarn, "udp mux trunk write failed (last RTT %v): %v", t.lastRTT(), err)
+						t.kill()
+						return
+					} else {
+						blocked = b
+					}
+				}
+				if blocked {
+					// Urgent space frees on ACK, not
+					// on writer wake: re-queue WIN
+					// credit and back off instead of
+					// busy-looping gather/requeue.
+					t.requeueWinFrames(
+						droppableFrames, 0)
+					time.Sleep(10 * time.Millisecond)
+				} else if len(droppable) > 0 {
 					if queued, err := t.udp.WriteUrgent(droppable); err != nil {
 						if errors.Is(err, errUrgentFull) {
 							// Only frames past the queued prefix
@@ -4174,6 +4564,23 @@ func (t *muxTrunk) lastRTT() time.Duration {
 	return t.rttLast
 }
 
+// sendPingAt queues a PING stamped with now and records
+// it as the outstanding PING: only a PONG echoing that
+// exact stamp is a timing sample, so an unsolicited or
+// stale PONG cannot move the RTT estimate. A PING that
+// does not queue leaves no outstanding stamp behind.
+func (t *muxTrunk) sendPingAt(now time.Time) bool {
+	stamp := now.UnixNano()
+	var d [8]byte
+	binary.BigEndian.PutUint64(d[:], uint64(stamp))
+	t.pingOutstanding.Store(stamp)
+	if !t.sendControl(muxFrame(0, muxPING, 0, d[:])) {
+		t.pingOutstanding.CompareAndSwap(stamp, 0)
+		return false
+	}
+	return true
+}
+
 func (t *muxTrunk) keepaliveLoop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -4202,12 +4609,10 @@ func (t *muxTrunk) keepaliveLoop() {
 			now.Sub(time.Unix(0, t.lastPing.Load())) < 25*time.Second {
 			continue
 		}
-		var d [8]byte
-		binary.BigEndian.PutUint64(d[:], uint64(now.UnixNano()))
 		// Record the attempt only when the PING queues: a
 		// droppable-queue drop must not delay the next
 		// keepalive by a full interval.
-		if !t.sendControl(muxFrame(0, muxPING, 0, d[:])) {
+		if !t.sendPingAt(now) {
 			continue
 		}
 		t.lastPing.Store(now.UnixNano())
@@ -4371,7 +4776,11 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 			}
 			sent := int64(binary.BigEndian.Uint64(data))
 			rtt := time.Duration(time.Now().UnixNano() - sent)
-			if rtt >= 0 {
+			// Only the outstanding PING's echo is a
+			// timing sample; an unsolicited, stale or
+			// repeated PONG is ignored for timing.
+			if rtt >= 0 &&
+				t.pingOutstanding.CompareAndSwap(sent, 0) {
 				t.rttMu.Lock()
 				t.rttLast = rtt
 				if t.rttMin == 0 || rtt < t.rttMin {
@@ -4456,6 +4865,10 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 					}
 				}
 			case muxRST:
+				if len(data) != 0 {
+					t.killStream(s, true)
+					return true
+				}
 				t.killStream(s, false)
 			}
 		default:
@@ -4624,9 +5037,7 @@ func createTrunk() (*muxTrunk, error) {
 	// FS proof immediately after the reply: the server kills a mux
 	// trunk with no FS record within 5s of the hello, and a trunk
 	// created for ASSOCIATE may otherwise sit idle past that.
-	var pingData [8]byte
-	binary.BigEndian.PutUint64(pingData[:], uint64(time.Now().UnixNano()))
-	t.sendControl(muxFrame(0, muxPING, 0, pingData[:]))
+	t.sendPingAt(time.Now())
 	return t, nil
 }
 
@@ -4673,9 +5084,7 @@ func createUDPTrunk() (*muxTrunk, error) {
 	go t.writerLoop()
 	go t.readLoop()
 	go t.keepaliveLoop()
-	var pingData [8]byte
-	binary.BigEndian.PutUint64(pingData[:], uint64(time.Now().UnixNano()))
-	t.sendControl(muxFrame(0, muxPING, 0, pingData[:]))
+	t.sendPingAt(time.Now())
 	return t, nil
 }
 
@@ -5167,7 +5576,6 @@ type udpSession struct {
 	ctrlSeq     uint64
 	ctrlWriteMu sync.Mutex      // serializes control allocate+write so counters reach the wire in order
 	ctrlSeen    map[byte]uint64 // last accepted control counter per type
-	dgSeq       uint64
 	dgSeen      map[uint64]bool
 	dgMaxSeen   uint64
 	earlyBytes  int
@@ -5298,7 +5706,7 @@ func (u *udpSession) notifyLocked() {
 }
 
 // nextCtrlSeq allocates a monotonic control counter. Every control
-// datagram (ACK, STATUS, RST, CHALLENGE reply) draws from this one
+// datagram (ACK, STATUS, RST, PATHRESP, UDPDG) draws from this one
 // counter; the type is encoded in the high seq byte at seal time.
 // At the counter ceiling it kills the session and returns 0, which
 // seal refuses, so no datagram is sent with a wrapped counter.
@@ -8816,10 +9224,15 @@ const (
 // WriteUrgent queues whole mux control frames (length-prefixed) as
 // udpMuxCtrl packets: exempt from pacing and the inflight window,
 // dispatched out of band by the receiver. Unacked urgent volume is
-// bounded; droppable frames (WIN/PING/PONG) report errUrgentFull
-// so the caller can drop/coalesce, essential SYN/RST likewise but
-// the caller treats that as trunk failure rather than silent loss.
-// The returned count is bytes actually queued, including on error:
+// bounded, and droppable frames (WIN/PING/PONG) may fill only
+// half the bound: credit grants arrive on a short timer per
+// stream, faster than the droppable share refills on a slow
+// link, so an unbounded droppable lane fills every urgent slot
+// with small WIN packets and the next SYN/RST has nowhere to
+// queue. The reserved half is essential headroom. Frames shed
+// at either bound report errUrgentFull; the caller coalesces
+// droppable credit and parks essential frames for retry. The
+// returned count is bytes actually queued, including on error:
 // frames in that prefix must not be re-queued by the caller, or
 // WIN credit is granted twice. Essential and droppable frames are
 // never packed into one packet: a mixed packet would either carry
@@ -8845,7 +9258,13 @@ func (u *udpSession) WriteUrgent(p []byte) (int, error) {
 		if u.dead {
 			return errors.New("udp session closed")
 		}
-		if u.urgentPkts >= urgentMaxPkts || u.urgentByt+len(pkt) > urgentMaxByt {
+		if essential {
+			if u.urgentPkts >= urgentMaxPkts ||
+				u.urgentByt+len(pkt) > urgentMaxByt {
+				return errUrgentFull
+			}
+		} else if u.urgentPkts >= urgentMaxPkts/2 ||
+			u.urgentByt+len(pkt) > urgentMaxByt/2 {
 			return errUrgentFull
 		}
 		if u.nextSeq >= seqCeiling {
@@ -8885,6 +9304,45 @@ func (u *udpSession) WriteUrgent(p []byte) (int, error) {
 		return queued, err
 	}
 	return queued, nil
+}
+
+// emitEssential queues essential frames on the UDP
+// carrier. Frames past the queued prefix shed at the
+// urgent bound park in essential retry and blocked
+// reports true; they are never dropped and the shed
+// alone never kills the trunk. A queued SYN marks its
+// incarnation SYN-sent, which is what lets the writer
+// gather that stream's DATA on the next pass.
+func (t *muxTrunk) emitEssential(items []ctrlItem) (
+	blocked bool, err error) {
+	var buf []byte
+	for _, item := range items {
+		buf = appendMuxFrame(buf, item.frame)
+	}
+	queued, err := t.udp.WriteUrgent(buf)
+	off := 0
+	var shed []ctrlItem
+	for _, item := range items {
+		encLen := len(item.frame) + 2
+		if off < queued {
+			if item.frame[4] == muxSYN &&
+				item.stream != nil {
+				s := item.stream
+				s.mu.Lock()
+				s.synSent = true
+				s.notifyLocked()
+				s.mu.Unlock()
+			}
+		} else {
+			shed = append(shed, item)
+		}
+		off += encLen
+	}
+	if err != nil && errors.Is(err, errUrgentFull) {
+		t.parkEssentialRetry(shed)
+		return true, nil
+	}
+	return false, err
 }
 
 // requeueWinFrames returns WIN credit from ctrlBatch frames at or
@@ -9070,18 +9528,18 @@ func (u *udpSession) sendDG(data []byte) error {
 	u.ctrlWriteMu.Lock()
 	defer u.ctrlWriteMu.Unlock()
 	u.mu.Lock()
-	if u.dead {
-		u.mu.Unlock()
+	dead := u.dead
+	u.mu.Unlock()
+	if dead {
 		return errors.New("udp session closed")
 	}
-	if u.dgSeq+1 >= ctrlSeqCeiling {
-		u.mu.Unlock()
-		u.kill(errSeqExhausted)
+	// UDPDG draws from the shared control counter, like
+	// every other control type: the receiver's dedup
+	// window is measured in those counter units.
+	seq := u.nextCtrlSeq()
+	if seq == 0 {
 		return errSeqExhausted
 	}
-	u.dgSeq++
-	seq := u.dgSeq
-	u.mu.Unlock()
 	dg := u.seal(udpUDPDG, seq, data, false)
 	_, err := u.conn.Write(dg)
 	return err

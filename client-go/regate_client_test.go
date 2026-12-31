@@ -99,9 +99,10 @@ func TestWinRequeuePartial(t *testing.T) {
 // mid-batch, so the caller can requeue only the remainder.
 func TestWriteUrgentPartialQueuedCount(t *testing.T) {
 	u := testUDPSession(t, modeUDPMux)
-	// Fill all but one urgent slot.
+	// Fill all but one droppable urgent slot: droppable
+	// frames stop at half the bound.
 	win := appendMuxFrame(nil, muxFrame(3, muxWIN, 0, []byte{0, 1, 0, 0}))
-	for i := 0; i < urgentMaxPkts-1; i++ {
+	for i := 0; i < urgentMaxPkts/2-1; i++ {
 		if _, err := u.WriteUrgent(win); err != nil {
 			t.Fatal(err)
 		}

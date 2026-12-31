@@ -158,7 +158,7 @@ func TestBuildReplyFormat(t *testing.T) {
 	defer func() { ticketKey = oldTicketKey }()
 
 	for _, padLen := range []int{0, 37, commonPadMax} {
-		reply := buildReply(psk, helloC, nil, ephS, ip, true, padLen)
+		reply := buildReply(psk, helloC, nil, ephS, ip, true, true, padLen)
 		if len(reply) != replyFixedLen+padLen {
 			t.Fatalf("reply len %d want %d", len(reply), replyFixedLen+padLen)
 		}
@@ -446,13 +446,18 @@ func TestUDPRepeatedHelloResendAccounting(t *testing.T) {
 		sid[i] = byte(0x70 + i)
 	}
 	hello := makeTestHelloSeed(psk, transportUDP, modeUDPStream, commonPadMin, 0x41)
+	target := []byte{1, 127, 0, 0, 1, 0, 80}
 	replyDgram := append(append([]byte{}, sid...), shapedPad(116, 500)...)
 	s := &udpSession{
-		sid:        append([]byte{}, sid...),
-		sidKey:     string(sid),
-		helloNonce: append([]byte{}, hello[7:23]...),
-		ephC:       append([]byte{}, hello[23:55]...),
-		replyDgram: replyDgram,
+		sid:         append([]byte{}, sid...),
+		sidKey:      string(sid),
+		mode:        modeUDPStream,
+		helloNonce:  append([]byte{}, hello[7:23]...),
+		ephC:        append([]byte{}, hello[23:55]...),
+		replyDgram:  replyDgram,
+		earlyTarget: target,
+		helloIP:     netip.MustParseAddr("127.0.0.1"),
+		helloPort:   clientAddr.Port,
 	}
 	// 150 + 132 <= 3*100 allows the resend on actual length; a
 	// fixed 576 charge would deny it.
@@ -467,11 +472,10 @@ func TestUDPRepeatedHelloResendAccounting(t *testing.T) {
 		udpMu.Unlock()
 	}()
 
-	total := commonHelloMin
-	pkt := make([]byte, total)
-	copy(pkt, hello)
-	copy(pkt[len(hello):], sid)
-	pkt[len(hello)+16] = udpHELLO
+	// The repeated hello is the complete authenticated
+	// datagram, not just its plaintext prefix.
+	pkt := buildUDPHelloPkt(t, psk, hello, sid,
+		modeUDPStream, 0, target, commonHelloMin, nil)
 	handleUDPHello(server, clientAddr, pkt)
 	got := server.at(t, 0)
 	if !bytes.Equal(got, replyDgram) {

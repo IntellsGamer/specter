@@ -28,6 +28,7 @@ Wire summary (v4, version byte 0x05):
   nonce  = IV XOR seq (u64be in low 8 bytes); AD binds ver/transport/mode/
            direction/type/seq/sid.
 """
+import base64
 import errno
 import hashlib
 import hmac
@@ -261,8 +262,7 @@ def _config_value_invalid(key, value):
         return not _clean_config_string(value) \
             or len(value.encode("utf-8")) > 255
     if key in ("transport", "mux", "udp_cc"):
-        if not isinstance(value, str) \
-                or _has_surrogate(value):
+        if not _clean_config_string(value):
             return True
         valid = {"transport": ("tcp", "udp", "auto"),
                  "mux": ("on", "off", "auto"),
@@ -2419,13 +2419,25 @@ _darwin_acl_lib = None
 _darwin_acl_unavailable = False
 
 
-def _darwin_acl_allow_broad(perms, write_only):
+def _darwin_acl_allow_broad(perms, write_only, parent=True):
     """True when one Darwin extended-ACL allow entry
     grants access that matters: any data, delete or
     re-ACL access for a file, entry-replacing access for
     a directory. Deny entries are not netted against
-    allow entries by the caller."""
-    if write_only:
+    allow entries by the caller. For a directory that is
+    only an ancestor of the final entry, add-file,
+    add-subdirectory, attribute writes and generic write
+    do not replace the child entry on the path, so only
+    delete, delete-child, re-ACL, ownership and generic
+    all grants count; the final entry's parent is judged
+    on the full entry-planting set."""
+    if write_only and not parent:
+        relevant = (_DARWIN_ACL_DELETE,
+                    _DARWIN_ACL_DELETE_CHILD,
+                    _DARWIN_ACL_WRITE_SECURITY,
+                    _DARWIN_ACL_CHANGE_OWNER,
+                    _DARWIN_ACL_GENERIC_ALL)
+    elif write_only:
         relevant = (_DARWIN_ACL_WRITE, _DARWIN_ACL_DELETE,
                     _DARWIN_ACL_APPEND,
                     _DARWIN_ACL_DELETE_CHILD,
@@ -2473,7 +2485,7 @@ def _darwin_volume_carries_acls(ctypes, lib, fd):
         and not flags & 0x200000
 
 
-def _darwin_acl_broad(fd, write_only, st=None):
+def _darwin_acl_broad(fd, write_only, st=None, parent=True):
     """ACL verdict for an open Darwin fd, from its
     extended ACL. Mode bits do not bound these grants, so
     an allow entry for anyone but the file owner is
@@ -2640,7 +2652,8 @@ def _darwin_acl_broad(fd, write_only, st=None):
                     fail()
                 if granted:
                     perms.add(perm)
-            if not _darwin_acl_allow_broad(perms, write_only):
+            if not _darwin_acl_allow_broad(perms, write_only,
+                                           parent):
                 continue
             qualifier = lib.acl_get_qualifier(entry)
             if not qualifier:
@@ -2658,7 +2671,7 @@ def _darwin_acl_broad(fd, write_only, st=None):
         lib.acl_free(acl)
 
 
-def _unix_acl_broad(fd, write_only, st=None):
+def _unix_acl_broad(fd, write_only, st=None, parent=True):
     """ACL verdict for an open Unix fd. A filesystem whose
     ACLs mode bits cannot bound is broad whatever the
     mode and POSIX ACL xattr show, and an NFSv4 ACL that
@@ -2672,7 +2685,7 @@ def _unix_acl_broad(fd, write_only, st=None):
     on a Unix with neither interface the verdict cannot
     be established and is broad."""
     if sys.platform == "darwin":
-        return _darwin_acl_broad(fd, write_only, st)
+        return _darwin_acl_broad(fd, write_only, st, parent)
     if not sys.platform.startswith("linux"):
         return True
     try:
@@ -2712,7 +2725,8 @@ def _unix_acl_broad(fd, write_only, st=None):
     return _posix_acl_broad(data, write_only)
 
 
-def _unix_dir_broad(fd, st, execute_only=False, path=None):
+def _unix_dir_broad(fd, st, execute_only=False, path=None,
+                    parent=True):
     """True when a traversed Unix directory lets someone
     beyond its owner replace entries in it: another
     user's directory, group/other write without the
@@ -2739,13 +2753,13 @@ def _unix_dir_broad(fd, st, execute_only=False, path=None):
     if execute_only:
         if sys.platform == "darwin":
             try:
-                return _darwin_acl_broad(fd, True, st)
+                return _darwin_acl_broad(fd, True, st, parent)
             except OSError:
                 return True
         if not sys.platform.startswith("linux"):
             return True
         return _unix_acl_unmapped(fd=fd, path=path, st=st)
-    return _unix_acl_broad(fd, True, st)
+    return _unix_acl_broad(fd, True, st, parent)
 
 
 def _unix_open_dir(name, dir_fd=None, follow=False):
@@ -2829,11 +2843,16 @@ def _fd_identity(fd):
 def _unix_traverse(path, mode):
     """Walk a Unix path one component at a time through
     directory fds, expanding every symlink from its own
-    target and evaluating each traversed directory as it
-    is entered: lexical parents, link parents and link
-    targets' parents alike. mode is "open" (final regular
-    file fd), "parent" (parent directory fd and final
-    name, for creating or renaming the final entry),
+    target and evaluating each traversed directory:
+    lexical parents, link parents and link targets'
+    parents alike. The directory holding the final entry
+    is judged as its parent; every other traversed
+    directory is judged as an ancestor, which on Darwin
+    narrows the ACL grants that count to those that can
+    replace the child entry on the path. mode is "open"
+    (final regular file fd), "parent" (parent directory
+    fd and final name, for creating or renaming the
+    final entry),
     "dir" (final directory fd) or "chain" (verdict only,
     final file mode excluded). Returns a dict with fd,
     name, st, broad and check_error; a check that could
@@ -2854,6 +2873,14 @@ def _unix_traverse(path, mode):
         queue = os.getcwd().split("/") + path.split("/")
     broad = False
     check_err = None
+    # Directory verdicts are deferred until the walk
+    # knows which directory holds the final entry: that
+    # one is the parent, the rest are ancestors, and a
+    # directory reached again in the parent role is
+    # upgraded. Each check holds a duplicate descriptor
+    # so the verdict stays bound to the traversed inode
+    # after the walk closes its own handle.
+    checks = {}
 
     def evaluate(fn, fd, st):
         nonlocal broad, check_err
@@ -2864,17 +2891,59 @@ def _unix_traverse(path, mode):
             if check_err is None:
                 check_err = e
 
+    def record(parent):
+        nonlocal check_err
+        fd, st, execute_only = stack[-1]
+        ident = (st.st_dev, st.st_ino)
+        held = checks.get(ident)
+        if held is not None:
+            held[3] = held[3] or parent
+            if held[2] and not execute_only:
+                try:
+                    dup = os.dup(fd)
+                except OSError as e:
+                    if check_err is None:
+                        check_err = e
+                    return
+                if held[0] is not None:
+                    os.close(held[0])
+                held[0] = dup
+                held[1] = st
+                held[2] = execute_only
+            return
+        try:
+            dup = os.dup(fd)
+        except OSError as e:
+            if check_err is None:
+                check_err = e
+            dup = None
+        checks[ident] = [dup, st, execute_only, parent]
+
+    def finish(result):
+        for fd, st, execute_only, parent in \
+                list(checks.values()):
+            if fd is None:
+                continue
+            try:
+                evaluate(
+                    lambda held, held_st, eo=execute_only,
+                    par=parent: _unix_dir_broad(
+                        held, held_st, eo, parent=par),
+                    fd, st)
+            finally:
+                os.close(fd)
+        checks.clear()
+        result["broad"] = broad
+        result["check_error"] = check_err
+        return result
+
     def open_root():
         fd, execute_only = _unix_open_dir("/")
         try:
-            evaluate(
-                lambda held, st: _unix_dir_broad(
-                    held, st, execute_only),
-                fd, os.fstat(fd))
+            return fd, os.fstat(fd), execute_only
         except BaseException:
             os.close(fd)
             raise
-        return fd
 
     stack = [open_root()]
     hops = 0
@@ -2885,24 +2954,34 @@ def _unix_traverse(path, mode):
                 continue
             if comp == "..":
                 if len(stack) > 1:
-                    os.close(stack.pop())
+                    os.close(stack.pop()[0])
                 continue
             final = not any(c not in ("", ".") for c in queue)
             if final and mode == "parent":
-                parent_fd = stack.pop()
-                for fd in stack:
-                    os.close(fd)
+                record(True)
+                parent_fd = stack.pop()[0]
+                for held in stack:
+                    os.close(held[0])
                 stack = []
-                return {"fd": parent_fd, "name": comp,
-                        "st": None, "broad": broad,
-                        "check_error": check_err}
+                return finish({"fd": parent_fd, "name": comp,
+                               "st": None})
             try:
-                st = os.stat(comp, dir_fd=stack[-1],
+                st = os.stat(comp, dir_fd=stack[-1][0],
                              follow_symlinks=False)
             except FileNotFoundError:
                 if final and mode == "chain":
+                    record(True)
                     break
                 raise
+            # The directory holding the final entry is
+            # its parent, unless that entry is a link
+            # being followed: replacing the link needs
+            # delete rights there, while planting entries
+            # beside the target is judged at the target's
+            # own parent.
+            record(final and mode != "dir" and not (
+                statmod.S_ISLNK(st.st_mode)
+                and mode != "parent"))
             if statmod.S_ISLNK(st.st_mode):
                 # A link owned by another user can be
                 # deleted by that user even in a sticky
@@ -2914,10 +2993,10 @@ def _unix_traverse(path, mode):
                     raise OSError(
                         errno.ELOOP,
                         "too many symbolic links: %s" % path)
-                target = os.readlink(comp, dir_fd=stack[-1])
+                target = os.readlink(comp, dir_fd=stack[-1][0])
                 if target.startswith("/"):
-                    for fd in stack:
-                        os.close(fd)
+                    for held in stack:
+                        os.close(held[0])
                     stack = [open_root()]
                 queue = target.split("/") + queue
                 continue
@@ -2933,7 +3012,7 @@ def _unix_traverse(path, mode):
                     | getattr(os, "O_NOFOLLOW", 0)
                     | getattr(os, "O_NONBLOCK", 0)
                     | getattr(os, "O_CLOEXEC", 0),
-                    dir_fd=stack[-1])
+                    dir_fd=stack[-1][0])
                 try:
                     opened = os.fstat(fd)
                     if (opened.st_dev, opened.st_ino) != \
@@ -2951,23 +3030,22 @@ def _unix_traverse(path, mode):
                     # later rewrite the entry bind to this
                     # parent as well.
                     try:
-                        parent_ident = _fd_identity(stack[-1])
+                        parent_ident = _fd_identity(stack[-1][0])
                     except OSError:
                         parent_ident = None
                 except BaseException:
                     os.close(fd)
                     raise
                 for held in stack:
-                    os.close(held)
+                    os.close(held[0])
                 stack = []
-                return {"fd": fd, "name": comp, "st": opened,
-                        "broad": broad,
-                        "check_error": check_err,
-                        "parent_ident": parent_ident}
+                return finish(
+                    {"fd": fd, "name": comp, "st": opened,
+                     "parent_ident": parent_ident})
             if not statmod.S_ISDIR(st.st_mode):
                 raise OSError("not a directory: %s" % path)
             fd, execute_only = _unix_open_dir(
-                comp, dir_fd=stack[-1])
+                comp, dir_fd=stack[-1][0])
             try:
                 opened = os.fstat(fd)
                 if (opened.st_dev, opened.st_ino) != \
@@ -2975,42 +3053,44 @@ def _unix_traverse(path, mode):
                         or not statmod.S_ISDIR(opened.st_mode):
                     raise OSError(
                         "not a directory: %s" % path)
-                evaluate(
-                    lambda held, held_st: _unix_dir_broad(
-                        held, held_st, execute_only),
-                    fd, opened)
             except BaseException:
                 os.close(fd)
                 raise
-            stack.append(fd)
+            stack.append((fd, opened, execute_only))
             if final and mode == "dir":
-                dir_fd = stack.pop()
+                dir_fd = stack.pop()[0]
                 for held in stack:
-                    os.close(held)
+                    os.close(held[0])
                 stack = []
-                return {"fd": dir_fd, "name": comp,
-                        "st": opened, "broad": broad,
-                        "check_error": check_err}
+                return finish({"fd": dir_fd, "name": comp,
+                               "st": opened})
             if final:
                 raise OSError("not a regular file: %s" % path)
         if mode == "dir":
-            dir_fd = stack.pop()
+            dir_fd, dir_st, _eo = stack.pop()
             for held in stack:
-                os.close(held)
+                os.close(held[0])
             stack = []
-            return {"fd": dir_fd, "name": "",
-                    "st": os.fstat(dir_fd), "broad": broad,
-                    "check_error": check_err}
+            return finish({"fd": dir_fd, "name": "",
+                           "st": dir_st})
         if mode == "chain":
-            return {"fd": None, "name": "", "st": None,
-                    "broad": broad, "check_error": check_err}
+            return finish({"fd": None, "name": "",
+                           "st": None})
         raise OSError("not a regular file: %s" % path)
     finally:
-        for fd in stack:
+        for held in stack:
             try:
-                os.close(fd)
+                os.close(held[0])
             except OSError:
                 pass
+        for held in list(checks.values()):
+            if held[0] is None:
+                continue
+            try:
+                os.close(held[0])
+            except OSError:
+                pass
+        checks.clear()
 
 
 def _unix_traverse_fallback(path, mode):
@@ -3033,13 +3113,26 @@ def _unix_traverse_fallback(path, mode):
     if mode == "dir":
         chains.add(os.path.abspath(path))
         chains.add(os.path.realpath(path))
+    # The resolved final entry's parent is judged as the
+    # parent; the lexical parent of a final link and
+    # every other directory in either chain are
+    # ancestors. Without dir_fd support the two chains
+    # cannot be told apart beyond that, so a directory
+    # that is the resolved parent keeps the parent role
+    # even where it also appears as an ancestor.
+    parents = set()
+    if mode != "dir":
+        parents.add(os.path.dirname(
+            os.path.realpath(path)))
     for directory in chains:
+        parent = directory in parents
         try:
             fd, execute_only = _unix_open_dir(
                 directory, follow=True)
             try:
                 if _unix_dir_broad(fd, os.fstat(fd),
-                                   execute_only):
+                                   execute_only,
+                                   parent=parent):
                     broad = True
             finally:
                 os.close(fd)
@@ -3053,7 +3146,8 @@ def _unix_traverse_fallback(path, mode):
                     raise OSError(
                         "not a directory: %s" % directory)
                 if _unix_dir_broad(None, st, True,
-                                   path=directory):
+                                   path=directory,
+                                   parent=parent):
                     broad = True
             except OSError as e:
                 if check_err is None:
@@ -3939,7 +4033,8 @@ def _create_dummy_config(target, content):
         os.close(parent_fd)
 
 
-def _first_run(target, present=False):
+def _first_run(target, present=False, server_missing=True,
+               psk_missing=True):
     wrote = False
     dummy_err = None
     if target and not present:
@@ -3966,11 +4061,29 @@ def _first_run(target, present=False):
         msg = ("No server/key set, and I could not write a "
                "dummy config.json (%s) - create one with "
                "server/port/psk and run me again." % dummy_err)
-    else:
+    elif server_missing and psk_missing:
         msg = ("No server/key set - fill in server/port/psk "
                "in config.json and run me again.")
+    elif server_missing:
+        msg = ("No server set - fill in server (and port "
+               "if needed) in config.json and run me again.")
+    else:
+        msg = ("No key set - fill in psk in config.json "
+               "and run me again.")
     _notify("Specter", msg)
     _fatal(msg)
+
+
+def _default_config_path(script=None):
+    """config.json beside the real script file. A
+    symlinked script resolves to its target first, the
+    same way an executable path resolves, so the config
+    is read from beside the client itself rather than
+    beside whichever link launched it."""
+    return os.path.join(
+        os.path.dirname(os.path.realpath(
+            __file__ if script is None else script)),
+        "config.json")
 
 
 def load_config(argv):
@@ -3988,8 +4101,7 @@ def load_config(argv):
         if arg_path is not None:
             _fatal("unexpected extra argument: %s" % a)
         arg_path = a
-    default_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "config.json")
+    default_path = _default_config_path()
     if os.name == "nt":
         # The script directory is a stored name: a
         # trailing-dot component in it is that directory,
@@ -4058,6 +4170,7 @@ def load_config(argv):
         _fatal("config file not found: %s" % arg_path)
 
     c = Config()
+    c.config_path = path
     env = os.environ
     # An environment variable set to an empty value is an
     # error, never a silent fallback to the config file.
@@ -4083,10 +4196,29 @@ def load_config(argv):
         _fatal("config server is not a valid host")
     raw_psk = env.get("SPECTER_PSK") or cfg.get("psk", "")
     _check_type("psk", raw_psk, str)
-    if (not c.server or c.server in ("YOUR_SERVER_IP", "REPLACE_ME")
-            or not raw_psk.strip()
-            or raw_psk.strip().startswith("REPLACE")):
-        _first_run(path, present)
+    # Trimming plain spaces is accepted, but a control
+    # character is never laundered away by the trim: the
+    # value as written is invalid, from the environment
+    # exactly as from the file.
+    _check_clean_string("psk", raw_psk)
+    # The dummy config's example server is an unset
+    # placeholder, not a target, however the PSK arrived:
+    # editing only the PSK, or supplying one from the
+    # environment, does not complete a file whose server
+    # was never filled in. A real server_ip beside the
+    # placeholder is complete, since the dial target is
+    # the server_ip and the placeholder is never used.
+    server_ip_raw = cfg.get("server_ip", "") or ""
+    _check_type("server_ip", server_ip_raw, str)
+    server_missing = (
+        c.server in ("", "YOUR_SERVER_IP", "REPLACE_ME",
+                     "203.0.113.10")
+        and not server_ip_raw.strip())
+    psk_missing = (not raw_psk.strip()
+                   or raw_psk.strip().startswith("REPLACE"))
+    if server_missing or psk_missing:
+        _first_run(path, present, server_missing,
+                   psk_missing)
     psk_text = raw_psk.strip()
     if len(psk_text) != 64 or not all(
             c in "0123456789abcdefABCDEF" for c in psk_text):
@@ -4130,6 +4262,7 @@ def load_config(argv):
         if not 1 <= cfg["port"] <= 65535:
             _fatal("port must be 1..65535.")
     if env.get("SPECTER_PORT"):
+        _check_clean_string("port", env["SPECTER_PORT"])
         port = _parse_decimal_int(
             "port", env["SPECTER_PORT"].strip())
     else:
@@ -4141,6 +4274,7 @@ def load_config(argv):
     c.transport = (env.get("SPECTER_TRANSPORT")
                    or cfg.get("transport", "auto"))
     _check_type("transport", c.transport, str)
+    _check_clean_string("transport", c.transport)
     c.transport = c.transport.strip().lower()
     if c.transport not in ("tcp", "udp", "auto"):
         _fatal('transport must be "tcp", "udp" or "auto".')
@@ -4151,6 +4285,7 @@ def load_config(argv):
     # here, so one file serves both clients.
     mux = env.get("SPECTER_MUX") or cfg.get("mux", "auto")
     _check_type("mux", mux, str)
+    _check_clean_string("mux", mux)
     mux = mux.strip().lower()
     if mux not in ("off", "auto", "on"):
         _fatal('mux must be "off", "auto" or "on".')
@@ -4206,6 +4341,7 @@ def load_config(argv):
             or not isinstance(udp_mbps, (int, float, str)):
         _fatal("udp_mbps must be a number.")
     if isinstance(udp_mbps, str):
+        _check_clean_string("udp_mbps", udp_mbps)
         text = udp_mbps.strip()
         # Plain decimal notation only: float() would also
         # accept underscores, "nan" and "inf".
@@ -4232,11 +4368,13 @@ def load_config(argv):
     # client's congestion control is the legacy AIMD behavior either way.
     udp_cc = env.get("SPECTER_UDP_CC") or cfg.get("udp_cc", "delay")
     _check_type("udp_cc", udp_cc, str)
+    _check_clean_string("udp_cc", udp_cc)
     udp_cc = udp_cc.strip().lower()
     if udp_cc not in ("delay", "aimd"):
         _fatal('udp_cc must be "delay" or "aimd".')
     c.udp_cc = udp_cc
 
+    _check_clean_string("log", env.get("SPECTER_LOG", "info"))
     lvl = env.get("SPECTER_LOG", "info").strip().lower()
     if lvl not in LOG_LEVELS:
         _fatal("SPECTER_LOG must be error|warn|info|debug.")
@@ -4667,16 +4805,41 @@ def bucket_pad_len(total, max_total, rng, full=False):
     return max(0, min(target, max_total, total + MAX_PAD) - total)
 
 
-# Ticket cache: (server, port, transport, mode, psk fingerprint) -> 24B
-# ticket. Tickets are MAC'd over mode and PSK fingerprint, so neither a
-# mode switch nor a PSK rotation can resurrect a stale ticket.
+# Ticket cache: key -> 24B ticket, in memory and in
+# .specter-tickets.json beside the config. The key covers
+# the effective endpoint (the pinned server address when
+# one is set, the configured server otherwise), port,
+# transport, mode and PSK fingerprint, in the same form
+# the Go client uses, so both clients share cache
+# entries: tickets are MAC'd over mode and PSK
+# fingerprint, and a ticket issued by one endpoint must
+# not be presented to another.
 _ticket_lock = threading.Lock()
 _tickets = {}
+_ticket_dirty = False
+_ticket_persist_lock = threading.Lock()
+_ticket_retry_scheduled = False
+_ticket_retry_timer = None
+_TICKET_CACHE_MAX = 64 * 1024
 
 
 def _ticket_key(transport, mode):
     fp = hashlib.sha256(CFG.psk).digest()[:8]
-    return (CFG.server, CFG.port, transport, mode, fp)
+    server = getattr(CFG, "server_ip", "") or CFG.server
+    host = "[%s]" % server if ":" in server \
+        and not server.startswith("[") else server
+    return "%s:%d/%d/%d/%s" % (
+        host, CFG.port, transport, mode, fp.hex())
+
+
+def _ticket_file_path():
+    config_path = getattr(CFG, "config_path", None)
+    if not config_path:
+        return None
+    parent = os.path.dirname(config_path)
+    if not parent:
+        return ".specter-tickets.json"
+    return os.path.join(parent, ".specter-tickets.json")
 
 
 def _ticket_fresh(ticket):
@@ -4695,6 +4858,69 @@ def _ticket_fresh(ticket):
     return issued <= now + 5 and now - issued <= 120
 
 
+def _decode_ticket_entry(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return raw if _ticket_fresh(raw) else None
+
+
+def _read_ticket_cache(path):
+    """Read the cache file for a load or a merge. Returns
+    (fresh entries, raw bytes, stat, exposed); the last
+    three are None/False when no cache exists. A cache
+    accessible beyond its owner, hardlinked included, is
+    exposed: its entries are dropped rather than
+    presented or merged forward. A cache that cannot be
+    read or parsed raises OSError and is left untouched
+    by the caller."""
+    if not _path_present(path):
+        return {}, None, None, False
+    data, st, broad, check_err = _read_config_bytes(path)
+    if len(data) > _TICKET_CACHE_MAX:
+        raise OSError("ticket cache exceeds %d bytes"
+                      % _TICKET_CACHE_MAX)
+    try:
+        obj = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_object_no_duplicates,
+            parse_constant=lambda s: (_ for _ in ()).throw(
+                ValueError(s)))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise OSError("ticket cache is not valid JSON")
+    if not isinstance(obj, dict) or any(
+            not isinstance(v, str) for v in obj.values()):
+        raise OSError("ticket cache is not a JSON object "
+                      "of ticket strings")
+    if broad or check_err is not None:
+        return {}, data, st, True
+    entries = {k: v for k, v in obj.items()
+               if _decode_ticket_entry(v) is not None}
+    return entries, data, st, False
+
+
+def _load_ticket_from_file(key):
+    path = _ticket_file_path()
+    if path is None:
+        return None
+    try:
+        entries, _data, _st, exposed = \
+            _read_ticket_cache(path)
+    except (OSError, ValueError) as e:
+        log("warn", "could not read ticket cache %s: %s"
+            % (path, e))
+        return None
+    if exposed:
+        log("warn", "ticket cache %s is accessible beyond "
+            "its owner; its tickets are not presented"
+            % path)
+        return None
+    return _decode_ticket_entry(entries.get(key))
+
+
 def get_ticket(transport, mode):
     key = _ticket_key(transport, mode)
     with _ticket_lock:
@@ -4702,13 +4928,527 @@ def get_ticket(transport, mode):
         if ticket is not None and not _ticket_fresh(ticket):
             del _tickets[key]
             ticket = None
-        return ticket if ticket is not None else b"\x00" * 24
+        if ticket is not None:
+            return ticket
+    # File IO runs outside the memory lock so a slow or
+    # swapped cache path cannot stall every handshake.
+    ticket = _load_ticket_from_file(key)
+    if ticket is None:
+        return b"\x00" * 24
+    with _ticket_lock:
+        held = _tickets.get(key)
+        if held is not None and _ticket_fresh(held):
+            return held
+        _tickets[key] = ticket
+        return ticket
 
 
 def put_ticket(ticket, transport, mode):
-    if _ticket_fresh(ticket):
+    global _ticket_dirty
+    if not _ticket_fresh(ticket):
+        return
+    with _ticket_lock:
+        _tickets[_ticket_key(transport, mode)] = bytes(ticket)
+        _ticket_dirty = True
+    _persist_tickets()
+
+
+def _parent_chain_broad(path):
+    """True when a directory traversed to reach path lets
+    someone beyond its owner replace entries in it, on
+    either platform. A check that cannot be made raises
+    OSError."""
+    if os.name != "nt":
+        return _parent_chain_broadly_accessible(path)
+    directory, _name = _win_dummy_parent_name(
+        path, os.getcwd())
+    degraded = [False]
+    res = _win_traverse_dir(directory, degraded)
+    try:
+        return bool(degraded[0]) or \
+            _win_dir_traversal_broadly_accessible(res)
+    finally:
+        _win_close_result(res)
+
+
+def _ticket_target(cache_path):
+    """The file a save replaces: the target of a symlinked
+    cache, so the link itself survives. A dangling link
+    refuses the save rather than creating whatever it
+    points at."""
+    if not _path_present(cache_path):
+        return cache_path
+    target = _resolve_config_target(cache_path)
+    if not _path_present(target):
+        raise OSError("ticket cache link target does not "
+                      "exist; not writing through it")
+    return target
+
+
+def _acquire_ticket_lock(target):
+    """Take the cross-process lock beside the cache so
+    two clients cannot merge from the same snapshot and
+    lose each other's tickets. Returns a release
+    callable; contention past a short wait, a broad or
+    hardlinked lock file, and any check failure raise
+    OSError for the caller to log and retry."""
+    parent = os.path.dirname(target)
+    lock_path = os.path.join(
+        parent, ".specter-tickets.lock") if parent \
+        else ".specter-tickets.lock"
+    if os.name == "nt":
+        import msvcrt
+        if not _path_present(lock_path):
+            _create_dummy_config(lock_path, b"")
+        elif _config_broadly_accessible(lock_path):
+            raise OSError(
+                "ticket cache lock file is accessible "
+                "beyond its owner; refusing it untouched")
+        fd = os.open(lock_path, os.O_RDWR
+                     | getattr(os, "O_BINARY", 0))
+        try:
+            st = os.fstat(fd)
+            if not statmod.S_ISREG(st.st_mode) \
+                    or st.st_nlink != 1:
+                raise OSError("ticket cache lock is not a "
+                              "single regular file")
+            for _attempt in range(50):
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+            else:
+                raise OSError("ticket cache lock is held "
+                              "by another process")
+        except BaseException:
+            os.close(fd)
+            raise
+        released = []
+
+        def release_win():
+            if released:
+                return
+            released.append(True)
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            os.close(fd)
+
+        return release_win
+    import fcntl
+    walked = _unix_traverse(lock_path, "parent")
+    parent_fd = walked["fd"]
+    fd = None
+    try:
+        if walked["check_error"] is not None:
+            raise walked["check_error"]
+        if walked["broad"]:
+            raise OSError(
+                "ticket cache parent directory is "
+                "accessible or replaceable beyond its owner")
+        fd = os.open(walked["name"],
+                     os.O_RDWR | os.O_CREAT
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0),
+                     0o600, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        if not statmod.S_ISREG(st.st_mode) \
+                or st.st_nlink != 1:
+            raise OSError("ticket cache lock is not a "
+                          "single regular file")
+        if statmod.S_IMODE(st.st_mode) & 0o077:
+            os.fchmod(fd, 0o600)
+            st = os.fstat(fd)
+        if _unix_file_broad(fd, st):
+            raise OSError(
+                "ticket cache lock file is accessible "
+                "beyond its owner; refusing it untouched")
+        for _attempt in range(50):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX
+                            | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.01)
+        else:
+            raise OSError("ticket cache lock is held by "
+                          "another process")
+        entry = os.stat(walked["name"], dir_fd=parent_fd,
+                        follow_symlinks=False)
+        if (entry.st_dev, entry.st_ino) != \
+                (st.st_dev, st.st_ino) \
+                or entry.st_nlink != 1:
+            raise OSError("ticket cache lock changed "
+                          "while it was taken")
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        os.close(parent_fd)
+        raise
+    released = []
+
+    def release_unix():
+        if released:
+            return
+        released.append(True)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+        os.close(parent_fd)
+
+    return release_unix
+
+
+def _prune_ticket_entries(merged, keep):
+    """Bound the stored cache well under the read cap.
+    Expired and malformed entries were dropped on read;
+    entries this process holds are evicted last."""
+    def size():
+        return 2 + sum(len(k) + len(v) + 6
+                       for k, v in merged.items())
+
+    while len(merged) > 128 or size() > 48 * 1024:
+        candidates = sorted(k for k in merged
+                            if k not in keep) \
+            or sorted(merged)
+        if not candidates:
+            break
+        del merged[candidates[0]]
+
+
+def _ticket_source_unchanged(target, before, before_st):
+    if before is None:
+        if _path_present(target):
+            raise OSError("ticket cache appeared while "
+                          "it was being saved; not "
+                          "overwriting it")
+        return
+    _entries, data, st, _exposed = \
+        _read_ticket_cache(target)
+    if data != before or st is None or (
+            st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns) != (
+            before_st.st_dev, before_st.st_ino,
+            before_st.st_size, before_st.st_mtime_ns):
+        raise OSError("ticket cache changed while it was "
+                      "being saved; not overwriting it")
+
+
+def _publish_ticket_cache(target, content, before,
+                          before_st):
+    """Publish the merged cache restricted to the owner:
+    the temp file is created restricted and verified
+    before ticket bytes land in it, then renamed over
+    the target under the held parent, which also breaks
+    a hard link instead of writing new tickets through
+    it. The merge source is rechecked immediately before
+    the rename."""
+    if os.name == "nt":
+        import msvcrt
+        if before is None and not _path_present(target):
+            _create_dummy_config(target, content)
+            return
+        directory, name = _win_dummy_parent_name(
+            target, os.getcwd())
+        sd, sid = _win_user_only_sd()
+        handle = None
+        tmp_path = None
+        tmp_ident = None
+        published = False
+        try:
+            handle, tmp_path = \
+                _win_create_temp_with_security(
+                    directory, ".specter-tickets-",
+                    sd.value, 0x80)
+            tmp_ident = _win_handle_identity(handle)
+            if _win_handle_broadly_accessible(
+                    handle, _ACE_FILE, sid):
+                raise OSError(
+                    "ticket cache temp file cannot be "
+                    "restricted to the owner")
+            fd = msvcrt.open_osfhandle(
+                handle, os.O_RDWR
+                | getattr(os, "O_BINARY", 0))
+            handle = None
+            try:
+                _write_all(fd, content)
+                os.fsync(fd)
+                if _win_handle_broadly_accessible(
+                        msvcrt.get_osfhandle(fd),
+                        _ACE_FILE, sid):
+                    raise OSError(
+                        "ticket cache temp file cannot "
+                        "be restricted to the owner")
+            finally:
+                os.close(fd)
+            _ticket_source_unchanged(target, before,
+                                     before_st)
+            degraded = [False]
+            dir_res = _win_traverse_dir(directory,
+                                        degraded)
+            try:
+                if degraded[0] or \
+                        _win_dir_traversal_broadly_accessible(
+                            dir_res):
+                    raise OSError(
+                        "ticket cache parent directory "
+                        "is accessible or replaceable "
+                        "beyond its owner")
+                full = _win_join(dir_res["resolved"], name)
+                kernel32, _advapi32, _user32 = _win_dlls()
+                # MOVEFILE_REPLACE_EXISTING |
+                # MOVEFILE_WRITE_THROUGH. The temp file's
+                # owner-only descriptor travels with it;
+                # no access is merged from the replaced
+                # cache.
+                if not kernel32.MoveFileExW(
+                        _win_long_path_form(tmp_path),
+                        _win_long_path_form(full),
+                        0x1 | 0x8):
+                    raise _win_error()
+                published = True
+            finally:
+                _win_close_result(dir_res)
+        finally:
+            if handle is not None:
+                _win_delete_handle(handle)
+                _win_close(handle)
+            if not published and tmp_path is not None:
+                _win_remove_temp(tmp_path, tmp_ident)
+            kernel32, _advapi32, _user32 = _win_dlls()
+            kernel32.LocalFree(sd)
+        return
+    walked = _unix_traverse(target, "parent")
+    parent_fd = walked["fd"]
+    fd = None
+    scrub_fd = None
+    tmp_name = None
+    tmp_ident = None
+    published = False
+    try:
+        if walked["check_error"] is not None:
+            raise walked["check_error"]
+        if walked["broad"]:
+            raise OSError(
+                "ticket cache parent directory is "
+                "accessible or replaceable beyond its owner")
+        for _attempt in range(100):
+            tmp_name = ".specter-tickets-%s.tmp" \
+                % secrets.token_hex(8)
+            try:
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600, dir_fd=parent_fd)
+                break
+            except FileExistsError:
+                continue
+        if fd is None:
+            raise OSError("cannot create ticket cache "
+                          "temp file")
+        st = os.fstat(fd)
+        tmp_ident = (st.st_dev, st.st_ino)
+        scrub_fd = os.dup(fd)
+        os.fchmod(fd, 0o600)
+        st = os.fstat(fd)
+        if not statmod.S_ISREG(st.st_mode) \
+                or st.st_nlink != 1 \
+                or statmod.S_IMODE(st.st_mode) != 0o600 \
+                or _unix_file_broad(fd, st):
+            raise OSError(
+                "ticket cache temp file cannot be "
+                "restricted to the owner")
+        _write_all(fd, content)
+        os.fsync(fd)
+        st = os.fstat(fd)
+        if st.st_size != len(content) \
+                or st.st_nlink != 1 \
+                or statmod.S_IMODE(st.st_mode) != 0o600 \
+                or _unix_file_broad(fd, st):
+            raise OSError(
+                "ticket cache temp file cannot be "
+                "restricted to the owner")
+        os.close(fd)
+        fd = None
+        _ticket_source_unchanged(target, before, before_st)
+        # The rename binds to the held parent; the target
+        # path must still resolve to that same parent, or
+        # a flipped parent link would publish into a
+        # directory the cache was never read from.
+        again = _unix_traverse(target, "parent")
+        try:
+            if again["check_error"] is not None:
+                raise again["check_error"]
+            if again["broad"] or again["name"] != \
+                    walked["name"] or _fd_identity(
+                        again["fd"]) != _fd_identity(
+                        parent_fd):
+                raise OSError(
+                    "ticket cache parent directory "
+                    "changed while it was being saved")
+        finally:
+            os.close(again["fd"])
+        os.rename(tmp_name, walked["name"],
+                  src_dir_fd=parent_fd,
+                  dst_dir_fd=parent_fd)
+        published = True
+        try:
+            os.fsync(parent_fd)
+        except OSError:
+            pass
+    finally:
+        if scrub_fd is not None:
+            if not published:
+                try:
+                    os.ftruncate(scrub_fd, 0)
+                    os.fsync(scrub_fd)
+                except OSError:
+                    pass
+            os.close(scrub_fd)
+        if fd is not None:
+            os.close(fd)
+        if not published and tmp_name is not None \
+                and tmp_ident is not None:
+            try:
+                entry = os.stat(tmp_name, dir_fd=parent_fd,
+                                follow_symlinks=False)
+                if (entry.st_dev, entry.st_ino) == tmp_ident:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+
+def _write_ticket_file(snapshot):
+    """Merge the snapshot into the cache file under the
+    lock file. A parent chain someone else can replace
+    entries in refuses the save before the cache link is
+    followed or a lock or temp file is planted. Raises
+    OSError on any failure; the caller logs it and keeps
+    the dirty flag for a background retry."""
+    cache_path = _ticket_file_path()
+    if cache_path is None:
+        return
+    for _attempt in range(3):
+        if _parent_chain_broad(cache_path):
+            raise OSError(
+                "ticket cache parent directory is "
+                "accessible or replaceable beyond its owner")
+        target = _ticket_target(cache_path)
+        if _parent_chain_broad(target):
+            raise OSError(
+                "ticket cache parent directory is "
+                "accessible or replaceable beyond its owner")
+        release = _acquire_ticket_lock(target)
+        try:
+            if _ticket_target(cache_path) != target:
+                continue
+            if _parent_chain_broad(cache_path) \
+                    or _parent_chain_broad(target):
+                raise OSError(
+                    "ticket cache parent directory is "
+                    "accessible or replaceable beyond "
+                    "its owner")
+            entries, before, before_st, _exposed = \
+                _read_ticket_cache(target)
+            merged = dict(entries)
+            for key, ticket in snapshot.items():
+                merged[key] = base64.b64encode(
+                    ticket).decode("ascii")
+            _prune_ticket_entries(merged, set(snapshot))
+            content = json.dumps(
+                merged, sort_keys=True).encode("utf-8")
+            if len(content) > _TICKET_CACHE_MAX:
+                raise OSError("ticket cache exceeds %d "
+                              "bytes" % _TICKET_CACHE_MAX)
+            _publish_ticket_cache(target, content, before,
+                                  before_st)
+            return
+        finally:
+            release()
+    raise OSError("ticket cache target kept changing "
+                  "while it was being saved")
+
+
+def _schedule_ticket_retry(path):
+    global _ticket_retry_scheduled, _ticket_retry_timer
+    with _ticket_lock:
+        if _ticket_retry_scheduled:
+            return
+        _ticket_retry_scheduled = True
+        timer = threading.Timer(2.0, _ticket_retry,
+                                args=(path,))
+        timer.daemon = True
+        _ticket_retry_timer = timer
+    timer.start()
+
+
+def _ticket_retry(path):
+    global _ticket_retry_scheduled, _ticket_retry_timer
+    with _ticket_lock:
+        _ticket_retry_scheduled = False
+        _ticket_retry_timer = None
+        dirty = _ticket_dirty
+    # Bound to the cache file that failed: a config
+    # change in between does not redirect the retry.
+    if dirty and _ticket_file_path() == path:
+        _persist_tickets()
+
+
+def _persist_tickets():
+    """Write the memory cache merged into the cache file.
+    A failed save is logged and retried in the
+    background while the tickets are still fresh, never
+    silently dropped."""
+    global _ticket_dirty
+    path = _ticket_file_path()
+    if path is None:
         with _ticket_lock:
-            _tickets[_ticket_key(transport, mode)] = bytes(ticket)
+            _ticket_dirty = False
+        return
+    while True:
+        if not _ticket_persist_lock.acquire(
+                blocking=False):
+            return
+        try:
+            while True:
+                with _ticket_lock:
+                    snapshot = {}
+                    for key, ticket in list(
+                            _tickets.items()):
+                        if _ticket_fresh(ticket):
+                            snapshot[key] = bytes(ticket)
+                        else:
+                            del _tickets[key]
+                    _ticket_dirty = False
+                if not snapshot:
+                    return
+                try:
+                    _write_ticket_file(snapshot)
+                except Exception as e:
+                    with _ticket_lock:
+                        _ticket_dirty = True
+                    log("warn", "could not save ticket "
+                        "cache %s: %s" % (path, e))
+                    _schedule_ticket_retry(path)
+                    return
+                with _ticket_lock:
+                    if not _ticket_dirty:
+                        return
+        finally:
+            _ticket_persist_lock.release()
+        # A save that raced the final dirty check is not
+        # left unpersisted until the next save.
+        with _ticket_lock:
+            if not _ticket_dirty:
+                return
 
 
 # ---------------- server resolution ----------------
@@ -5180,8 +5920,11 @@ class UDPSession:
         self.next_seq = 1
         self.unacked = {}
         self.unacked_bytes = 0
-        self.ack_counter = 0
-        self.dgram_seq = 1
+        # The shared control counter starts at 1; counter
+        # 0 is never sent and never accepted.
+        self.ack_counter = 1
+        self.presented_ticket = False
+        self.cookie_presented = False
         self.early_sent_bytes = 0
         self.early_sent_dgrams = 0
         # receiver state
@@ -5358,9 +6101,11 @@ class UDPSession:
         self.nonce = os.urandom(16)
         self.eph_priv = bytearray(os.urandom(32))
         eph_pub = x25519_pub(self.eph_priv)
+        ticket = get_ticket(TR_UDP, self.mode)
+        self.presented_ticket = ticket != b"\x00" * 24
         self.hello_c, self.hello_tag = build_hello(
             CFG.psk, TR_UDP, self.mode, self.nonce, eph_pub,
-            get_ticket(TR_UDP, self.mode))
+            ticket)
         self.early = derive_early(CFG.psk, self.hello_c, self.nonce)
         self.hello_started = time.monotonic()
         self.sock.settimeout(0.25)
@@ -5411,8 +6156,10 @@ class UDPSession:
                 return
             self.last_hello_at = time.monotonic()
             self.last_send_at = self.last_hello_at
-            if cookie and not self.cookie_sent_at:
-                self.cookie_sent_at = self.last_hello_at
+            if cookie:
+                self.cookie_presented = True
+                if not self.cookie_sent_at:
+                    self.cookie_sent_at = self.last_hello_at
 
     def wait_status(self, timeout=12):
         deadline = time.monotonic() + timeout
@@ -5464,7 +6211,8 @@ class UDPSession:
         return self.expect, sack, rwnd
 
     def _next_ctrl_seq_locked(self, typ):
-        """Monotonic control counter shared by ACK/STATUS/RST/PATHRESP.
+        """Monotonic control counter shared by
+        ACK/STATUS/RST/PATHRESP/UDPDG.
         Caller must hold self.lock. At the ceiling the session is
         marked dead and None returned; _seal/_send_raw refuse it, so
         no datagram is sent with a wrapped counter."""
@@ -5607,12 +6355,14 @@ class UDPSession:
             cost = UDP_HDR + 2 + len(payload) + 16
             if self.assoc_tokens < cost:
                 return False
-            if self.dgram_seq >= CTRL_SEQ_CEILING:
-                self._set_dead_locked()
+            # UDPDG draws from the shared control counter,
+            # like every other control type: the
+            # receiver's dedup window is measured in
+            # those counter units.
+            seq = self._next_ctrl_seq_locked(DG_UDPDG)
+            if seq is None:
                 return False
             self.assoc_tokens -= cost
-            seq = (DG_UDPDG << 56) | self.dgram_seq
-            self.dgram_seq += 1
             dg = self._seal(DG_UDPDG, seq, payload)
             self.last_activity = now
         return self._send_raw(dg)
@@ -5738,7 +6488,16 @@ class UDPSession:
                 # Early acceptance is DATA-only; FIN waits for FS keys.
                 if typ != DG_DATA:
                     return
-                if (self.early_sent_bytes >= EARLY_MAX_BYTES
+                # Without a presented ticket the server
+                # cannot deliver early DATA (a cookie
+                # permits dialing, not DATA delivery), so
+                # sending it would expose the first bytes
+                # under early keys for no benefit; buffer
+                # until FS keys arrive instead. The same
+                # buffering applies past the early window.
+                if (not self.presented_ticket
+                        or self.hello_started is None
+                        or self.early_sent_bytes >= EARLY_MAX_BYTES
                         or self.early_sent_dgrams >= EARLY_MAX_DGRAMS
                         or now - self.hello_started > EARLY_MAX_SEC):
                     return  # buffered until FS keys arrive
@@ -5935,6 +6694,16 @@ class UDPSession:
                                     < wait_hint):
                                 wait_hint = self._token_wait(cost, now)
                         elif now >= pkt.deadline:
+                            if pkt.early and self.keys is None \
+                                    and (self.hello_started is None
+                                         or now - self.hello_started
+                                         > EARLY_MAX_SEC):
+                                # Past the early window an
+                                # early datagram is not sent
+                                # again; it is re-sealed
+                                # under FS keys after the
+                                # reply.
+                                continue
                             if now - pkt.first_sent > 30:
                                 log("warn", "udp stream retry budget "
                                     "exhausted, closing")
@@ -5961,7 +6730,14 @@ class UDPSession:
                             and now - self.last_probe_at > self.srtt):
                         oldest = self.unacked[min(self.unacked)]
                         if (oldest.wire is not None
-                                and now - oldest.first_sent <= 30):
+                                and now - oldest.first_sent <= 30
+                                and not (oldest.early
+                                         and self.keys is None
+                                         and (self.hello_started
+                                              is None
+                                              or now
+                                              - self.hello_started
+                                              > EARLY_MAX_SEC))):
                             self.last_probe_at = now
                             oldest.retries += 1
                             self._loss_event_locked(now)
@@ -6213,7 +6989,7 @@ class UDPSession:
         if seq >> 56 != typ:
             return False
         counter = seq & ((1 << 56) - 1)
-        if counter <= self.last_ctrl_seq.get(typ, -1):
+        if counter <= self.last_ctrl_seq.get(typ, 0):
             return False
         self.last_ctrl_seq[typ] = counter
         return True
@@ -6354,11 +7130,20 @@ class UDPSession:
                     and not self.early_retired \
                     and not self._early_zeroized \
                     and not self._keys_zeroized:
+                # Early data is accepted only inside the
+                # tighter of hello+3s and reply+2s, and
+                # once the reply is known only when it was
+                # accepted or a cookie was presented (a
+                # cookie permits early server-to-client
+                # data without setting the accepted flag).
                 early_ok = (
                     self.early_recv_dgrams < EARLY_MAX_DGRAMS
-                    and now - self.hello_started <= EARLY_MAX_SEC + 2
+                    and self.hello_started is not None
+                    and now - self.hello_started <= EARLY_MAX_SEC
                     and (self.reply_at is None
-                         or now - self.reply_at <= 2))
+                         or (now - self.reply_at <= 2
+                             and (self.early_accepted
+                                  or self.cookie_presented))))
                 if early_ok:
                     try:
                         pt = aead_open(
@@ -6420,7 +7205,8 @@ class UDPSession:
                 # seen; anything older is rejected as ancient, so a
                 # replay cannot re-enter once it leaves the window.
                 counter = seq & ((1 << 56) - 1)
-                fresh = (counter not in self.seen_dgram
+                fresh = (counter > 0
+                         and counter not in self.seen_dgram
                          and counter + 1024 > self.max_dgram_counter)
             else:
                 fresh = self._ctrl_fresh_locked(typ, seq)

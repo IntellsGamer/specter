@@ -31,6 +31,34 @@ func parseTestConfig(t *testing.T, path string, searchDirs []string, env map[str
 	t.Helper()
 	oldPort, oldIP := listenPort, listenIP
 	defer func() { listenPort, listenIP = oldPort, oldIP }()
+	// Ancestors above the temp tree may sit on an
+	// unverifiable filesystem (overlayfs root), which
+	// the trust checks refuse; pin the mapped class so
+	// these tests exercise config handling, not the
+	// host filesystem.
+	oldFSType := fileFSType
+	defer func() { fileFSType = oldFSType }()
+	fileFSType = func(*os.File) (int64, error) {
+		return 0x01021994, nil // tmpfs
+	}
+	// Test temp directories can be group-writable
+	// under a permissive umask; the trust checks
+	// refuse those, so privatize the directories a
+	// test hands over at exactly that default mode.
+	// A directory a test deliberately widened further
+	// keeps its mode and its refusal.
+	privatize := func(dir string) {
+		if fi, err := os.Stat(dir); err == nil &&
+			fi.IsDir() && fi.Mode().Perm() == 0o770 {
+			_ = os.Chmod(dir, 0o700)
+		}
+	}
+	if path != "" {
+		privatize(lexicalDir(path))
+	}
+	for _, dir := range searchDirs {
+		privatize(dir)
+	}
 	return parseConfigInternal(path, searchDirs, envMap(env))
 }
 
@@ -297,5 +325,33 @@ func TestConfigDefaultsWithoutFile(t *testing.T) {
 		c.statsEvery != 300*time.Second || !c.udpCCDelay ||
 		c.udpMbps != 400 || c.udpGlobalMbps != 1600 {
 		t.Fatalf("defaults changed: %+v", c)
+	}
+}
+
+// Auto-discovery looks beside the resolved binary, not
+// beside a symlink that launched it.
+func TestResolvedExeDirSymlink(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	linkDir := filepath.Join(base, "link")
+	for _, dir := range []string{realDir, linkDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe := filepath.Join(realDir, "specter-server")
+	if err := os.WriteFile(exe, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(linkDir, "specter-server")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolvedExeDir(link); got != resolvedDir {
+		t.Fatalf("linked exe dir %q, want %q", got, resolvedDir)
 	}
 }

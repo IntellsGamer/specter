@@ -2,6 +2,7 @@
 """Unit tests for the Python client's handshake shaping, cached
 hello concurrency and config migration.
 Run: python3 -m unittest test_client -v (from client/)."""
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -391,7 +392,7 @@ class ConfigMigrationTest(unittest.TestCase):
 
     def test_v3_config_migrates_on_load(self):
         old = {"mux": "off", "psk": "ab" * 32,
-               "server": "203.0.113.10", "transport": "udp"}
+               "server": "198.51.100.7", "transport": "udp"}
         path = self._write(json.dumps(old))
         with self._clean_env():
             cfg = client.load_config([path])
@@ -452,7 +453,7 @@ class ConfigMigrationTest(unittest.TestCase):
         # here as single-stream; migration writes "auto", which
         # the Go client reads as mux on.
         for body in ({"mux": "on"}, {}):
-            cfg_body = {"server": "203.0.113.10", "psk": "ab" * 32}
+            cfg_body = {"server": "198.51.100.7", "psk": "ab" * 32}
             cfg_body.update(body)
             path = self._write(json.dumps(cfg_body))
             with self._clean_env():
@@ -481,7 +482,7 @@ class ConfigMigrationTest(unittest.TestCase):
         self.assertEqual(s._hello_datagram(), first)
 
     def test_null_values_normalize_once_then_untouched(self):
-        body = {"server": "203.0.113.10", "psk": "ab" * 32,
+        body = {"server": "198.51.100.7", "psk": "ab" * 32,
                 "port": None, "transport": None, "mux": None,
                 "mux_trunks": None, "early_reply": None,
                 "socks_listen": None, "socks_user": None,
@@ -2114,7 +2115,7 @@ class ConfigMigrationTest(unittest.TestCase):
             path = os.path.join(directory, "config.json")
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(
-                    {"server": "203.0.113.10",
+                    {"server": "198.51.100.7",
                      "port": 43117, "transport": "tcp",
                      "mux": "off", "mux_trunks": 4,
                      "early_reply": False,
@@ -2280,7 +2281,7 @@ class ConfigMigrationTest(unittest.TestCase):
         # unmigrated rather than rewritten under the
         # effective user's ownership; loading still works
         # and only warns about the skipped update.
-        old = {"server": "203.0.113.10", "psk": "ab" * 32}
+        old = {"server": "198.51.100.7", "psk": "ab" * 32}
         content = json.dumps(old)
         path = self._write(content)
         other_uid = os.stat(path).st_uid + 1
@@ -3081,6 +3082,477 @@ class AppWriterQueueTest(unittest.TestCase):
             writer.cond.notify_all()
         writer.wait_drained(no_progress_timeout=2)
         self.assertEqual(app.events, [("shutdown", socket.SHUT_WR)])
+
+
+class EarlyAndControlTest(unittest.TestCase):
+    def _cfg(self):
+        old = client.CFG
+        cfg = client.Config()
+        cfg.idle_timeout = 180
+        cfg.udp_mbps = 400
+        client.CFG = cfg
+        self.addCleanup(setattr, client, "CFG", old)
+        return cfg
+
+    def test_control_counter_starts_at_one(self):
+        s = make_udp_session()
+        with s.lock:
+            first = s._next_ctrl_seq_locked(client.DG_ACK)
+            second = s._next_ctrl_seq_locked(client.DG_STATUS)
+        self.assertEqual(first, (client.DG_ACK << 56) | 1)
+        self.assertEqual(second, (client.DG_STATUS << 56) | 2)
+        with s.lock:
+            # Counter 0 is never accepted, counter 1 is
+            # fresh once, and a replay is not fresh again.
+            self.assertFalse(s._ctrl_fresh_locked(
+                client.DG_ACK, client.DG_ACK << 56))
+            self.assertTrue(s._ctrl_fresh_locked(
+                client.DG_ACK, (client.DG_ACK << 56) | 1))
+            self.assertFalse(s._ctrl_fresh_locked(
+                client.DG_ACK, (client.DG_ACK << 56) | 1))
+
+    def _packetize_session(self, presented, hello_age=0.0):
+        self._cfg()
+        s = make_udp_session()
+        s.sock = _FakeSock()
+        s.peer = ("127.0.0.1", 43117)
+        now = time.monotonic()
+        s.hello_started = now - hello_age
+        s.presented_ticket = presented
+        s.out_buf = bytearray(b"hello")
+        s.cwnd = float(client.UNACKED_MAX_BYTES)
+        s.peer_rwnd = client.UNACKED_MAX_BYTES
+        s.tokens = 65536.0
+        s.last_token_at = now
+        with s.cond:
+            s._packetize_locked(now)
+        return s
+
+    def test_early_data_only_with_presented_ticket(self):
+        # Without a ticket early DATA cannot be delivered,
+        # so it stays buffered for FS keys.
+        s = self._packetize_session(presented=False)
+        self.assertEqual(s.sock.sent, [])
+        self.assertEqual(bytes(s.out_buf), b"hello")
+        # With a ticket it goes out early, inside the
+        # hello+3s window only.
+        s = self._packetize_session(presented=True)
+        self.assertEqual(len(s.sock.sent), 1)
+        self.assertTrue(s.unacked[1].early)
+        s = self._packetize_session(presented=True,
+                                    hello_age=4.0)
+        self.assertEqual(s.sock.sent, [])
+        self.assertEqual(bytes(s.out_buf), b"hello")
+
+    def _early_datagram(self, s):
+        data = struct.pack(">IQQI", 0, 1, 0, 1024) + b"hi"
+        pt = struct.pack(">H", len(data)) + data
+        pt += b"\x00" * (87 - len(pt))
+        ad = client.make_ad(client.TR_UDP, s.mode, 1,
+                            client.DG_DATA, 1, s.sid)
+        ct = client.aead_seal(
+            s.early["early_s2c_key"],
+            client.make_nonce(s.early["early_s2c_iv"], 1),
+            pt, ad)
+        return s.sid + bytes((client.DG_DATA,)) \
+            + struct.pack(">Q", 1) + ct
+
+    def _early_session(self, now, hello_age, reply_age=None,
+                       accepted=0, cookie=False):
+        s = make_udp_session()
+        s.peer = ("127.0.0.1", 43117)
+        s.sock = _FakeSock()
+        s.hello_started = now - hello_age
+        s.keys = {"c2s_key": bytearray(b"K" * 32),
+                  "c2s_iv": bytearray(b"I" * 12),
+                  "s2c_key": bytearray(b"S" * 32),
+                  "s2c_iv": bytearray(b"J" * 12)}
+        if reply_age is not None:
+            s.reply_at = now - reply_age
+            s.early_accepted = accepted
+            s.cookie_presented = cookie
+        return s
+
+    def test_early_receive_window_and_acceptance(self):
+        now = time.monotonic()
+        # Past hello+3s, even before any reply.
+        s = self._early_session(now, hello_age=4.0)
+        self.assertEqual(s._handle_datagram(
+            self._early_datagram(s), s.peer, now), [])
+        # Reply known, not accepted, no cookie presented.
+        s = self._early_session(now, hello_age=1.0,
+                                reply_age=0.5, accepted=0)
+        self.assertEqual(s._handle_datagram(
+            self._early_datagram(s), s.peer, now), [])
+        # A presented cookie permits early s2c data
+        # without the accepted flag.
+        s = self._early_session(now, hello_age=1.0,
+                                reply_age=0.5, accepted=0,
+                                cookie=True)
+        self.assertEqual(s._handle_datagram(
+            self._early_datagram(s), s.peer, now),
+            [(client.DG_DATA, b"hi")])
+        # Accepted, but past reply+2s.
+        s = self._early_session(now, hello_age=2.9,
+                                reply_age=2.5, accepted=1)
+        self.assertEqual(s._handle_datagram(
+            self._early_datagram(s), s.peer, now), [])
+
+    def test_hello_and_retry_seq_forms(self):
+        s = make_udp_session()
+        s.peer = ("127.0.0.1", 43117)
+        s.sock = _FakeSock()
+        first = s._hello_datagram()
+        self.assertEqual(hello_seq(s, first), 0)
+        s.cookie = (int(time.time()) + 60, bytes([7]) * 32)
+        self.assertEqual(hello_seq(s, s._hello_datagram()), 1)
+        # A RETRY is only the seq-0 form; any other seq is
+        # ignored rather than selecting a cookie form.
+        s2 = make_udp_session()
+        s2.peer = ("127.0.0.1", 43117)
+        s2.sock = _FakeSock()
+        s2._hello_datagram()
+        now = time.monotonic()
+        s2.last_hello_at = now
+        for seq, want_cookie in ((1, False), (0, True)):
+            retry = bytearray(b"\xAB" * s2.hello_total)
+            retry[0:16] = s2.sid
+            retry[16] = client.DG_RETRY
+            retry[17:25] = struct.pack(">Q", seq)
+            struct.pack_into(">I", retry, 25,
+                             int(time.time()) + 60)
+            s2._handle_retry(bytes(retry), s2.peer, seq, now)
+            self.assertEqual(s2.cookie is not None,
+                             want_cookie)
+
+
+class ConfigRegressionTest(unittest.TestCase):
+    def _write(self, content):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def _env(self, **extra):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("SPECTER_")}
+        env.update(extra)
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_nested_duplicate_keys_fatal_when_overridden(self):
+        # A duplicate inside a nested value is fatal even
+        # when an environment override masks that key.
+        content = ('{"server": "198.51.100.7", "psk": "%s", '
+                   '"transport": {"x": 1, "x": 2}}'
+                   % ("ab" * 32))
+        path = self._write(content)
+        with self._env(SPECTER_TRANSPORT="tcp"):
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
+        content = ('{"server": "198.51.100.7", '
+                   '"server": "198.51.100.8", "psk": "%s"}'
+                   % ("ab" * 32))
+        path = self._write(content)
+        with self._env(SPECTER_SERVER="198.51.100.9"):
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
+
+    def test_dummy_server_not_completed_by_env_psk(self):
+        dummy = json.dumps(
+            {"server": "203.0.113.10", "port": 43117,
+             "transport": "auto", "mux": "off",
+             "psk": "REPLACE_WITH_64_HEX_CHARS_FROM_SERVER"})
+        path = self._write(dummy)
+        with self._env(SPECTER_PSK="ab" * 32):
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), dummy)
+        # A complete environment still bypasses the dummy.
+        with self._env(SPECTER_PSK="ab" * 32,
+                       SPECTER_SERVER="198.51.100.7"):
+            cfg = client.load_config([path])
+        self.assertEqual(cfg.server, "198.51.100.7")
+        self.assertEqual(cfg.config_path, path)
+        # Editing only the PSK in the file does not
+        # complete the placeholder server either.
+        edited = json.dumps(
+            {"server": "203.0.113.10", "port": 43117,
+             "transport": "auto", "mux": "off",
+             "psk": "ab" * 32})
+        path = self._write(edited)
+        with self._env():
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
+        # A real server_ip beside the placeholder is
+        # complete: the placeholder is never dialed.
+        pinned = json.dumps(
+            {"server": "203.0.113.10", "port": 43117,
+             "transport": "auto", "mux": "off",
+             "server_ip": "198.51.100.7",
+             "psk": "ab" * 32})
+        path = self._write(pinned)
+        with self._env():
+            cfg = client.load_config([path])
+        self.assertEqual(cfg.server_ip, "198.51.100.7")
+
+    def test_control_characters_not_strip_laundered(self):
+        body = {"server": "198.51.100.7", "psk": "ab" * 32,
+                "mux": "off"}
+        path = self._write(json.dumps(body))
+        for extra in ({"SPECTER_PSK": "\t" + "ab" * 32},
+                      {"SPECTER_PSK": "ab" * 32 + "\n"},
+                      {"SPECTER_TRANSPORT": "\ntcp"},
+                      {"SPECTER_MUX": "\toff"},
+                      {"SPECTER_UDP_CC": "delay\r"}):
+            with self.subTest(extra=extra):
+                with self._env(**extra):
+                    with self.assertRaises(SystemExit):
+                        client.load_config([path])
+        # The same value in the file is invalid even when
+        # the environment masks it.
+        body["transport"] = "\ttcp"
+        path = self._write(json.dumps(body))
+        with self._env(SPECTER_TRANSPORT="udp"):
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
+        # Plain-space trimming still works.
+        body["transport"] = " tcp "
+        path = self._write(json.dumps(body))
+        with self._env():
+            cfg = client.load_config([path])
+        self.assertEqual(cfg.transport, "tcp")
+
+    def test_default_config_beside_real_script(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, base)
+        real_dir = os.path.join(base, "real")
+        link_dir = os.path.join(base, "link")
+        os.mkdir(real_dir)
+        os.mkdir(link_dir)
+        self.addCleanup(os.rmdir, real_dir)
+        self.addCleanup(os.rmdir, link_dir)
+        script = os.path.join(real_dir, "client.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("")
+        self.addCleanup(os.unlink, script)
+        link = os.path.join(link_dir, "client.py")
+        try:
+            os.symlink(script, link)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        self.addCleanup(os.unlink, link)
+        self.assertEqual(
+            client._default_config_path(link),
+            os.path.join(os.path.realpath(real_dir),
+                         "config.json"))
+
+
+class DarwinAncestorTest(unittest.TestCase):
+    def test_ancestor_acl_grants(self):
+        allow = client._darwin_acl_allow_broad
+        for perm in (client._DARWIN_ACL_WRITE,
+                     client._DARWIN_ACL_APPEND,
+                     client._DARWIN_ACL_WRITE_ATTRS,
+                     client._DARWIN_ACL_WRITE_EXTATTRS,
+                     client._DARWIN_ACL_GENERIC_WRITE):
+            self.assertTrue(allow({perm}, True, parent=True))
+            self.assertFalse(allow({perm}, True,
+                                   parent=False))
+        for perm in (client._DARWIN_ACL_DELETE,
+                     client._DARWIN_ACL_DELETE_CHILD,
+                     client._DARWIN_ACL_WRITE_SECURITY,
+                     client._DARWIN_ACL_CHANGE_OWNER,
+                     client._DARWIN_ACL_GENERIC_ALL):
+            self.assertTrue(allow({perm}, True,
+                                  parent=False))
+
+    @unittest.skipIf(os.name == "nt", "unix traversal")
+    def test_traverse_marks_only_final_parent(self):
+        base = tempfile.mkdtemp()
+        sub = os.path.join(base, "sub")
+        os.mkdir(sub)
+        path = os.path.join(sub, "config.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.addCleanup(os.rmdir, base)
+        self.addCleanup(os.rmdir, sub)
+        self.addCleanup(os.unlink, path)
+        seen = {}
+
+        def record(fd, st, execute_only=False, path=None,
+                   parent=True):
+            seen[(st.st_dev, st.st_ino)] = parent
+            return False
+
+        with mock.patch.object(client, "_unix_dir_broad",
+                               record):
+            res = client._unix_traverse(path, "open")
+            os.close(res["fd"])
+        sub_st = os.stat(sub)
+        base_st = os.stat(base)
+        self.assertTrue(seen[(sub_st.st_dev, sub_st.st_ino)])
+        self.assertFalse(
+            seen[(base_st.st_dev, base_st.st_ino)])
+
+
+class TicketCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.old_cfg = client.CFG
+        self.dir = tempfile.mkdtemp()
+        os.chmod(self.dir, 0o700)
+        cfg = client.Config()
+        cfg.server = "198.51.100.7"
+        cfg.port = 43117
+        cfg.psk = PSK
+        cfg.server_ip = ""
+        cfg.config_path = os.path.join(self.dir,
+                                       "config.json")
+        client.CFG = cfg
+        client._tickets.clear()
+        client._ticket_dirty = False
+        self.cache = os.path.join(self.dir,
+                                  ".specter-tickets.json")
+
+    def tearDown(self):
+        timer = client._ticket_retry_timer
+        if timer is not None:
+            timer.cancel()
+        client._ticket_retry_timer = None
+        client._ticket_retry_scheduled = False
+        client._ticket_dirty = False
+        client._tickets.clear()
+        client.CFG = self.old_cfg
+        for name in os.listdir(self.dir):
+            os.unlink(os.path.join(self.dir, name))
+        os.rmdir(self.dir)
+
+    def _ticket(self, fill):
+        return struct.pack(">I", int(time.time())) \
+            + bytes([fill]) * 16 + b"\x00" * 4
+
+    def test_persistence_roundtrip_restricted(self):
+        ticket = self._ticket(1)
+        client.put_ticket(ticket, client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        self.assertTrue(os.path.exists(self.cache))
+        self.assertEqual(
+            stat.S_IMODE(os.stat(self.cache).st_mode), 0o600)
+        self.assertTrue(os.path.exists(os.path.join(
+            self.dir, ".specter-tickets.lock")))
+        client._tickets.clear()
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            ticket)
+
+    def test_key_covers_server_ip(self):
+        client.CFG.server_ip = "198.51.100.1"
+        ticket = self._ticket(2)
+        client.put_ticket(ticket, client.TR_TCP,
+                          client.MODE_SINGLE)
+        client.CFG.server_ip = "198.51.100.2"
+        self.assertEqual(
+            client.get_ticket(client.TR_TCP,
+                              client.MODE_SINGLE),
+            b"\x00" * 24)
+        client.CFG.server_ip = "198.51.100.1"
+        self.assertEqual(
+            client.get_ticket(client.TR_TCP,
+                              client.MODE_SINGLE),
+            ticket)
+        # The key names the effective endpoint only, in
+        # the Go client's form: renaming the configured
+        # server under the same pinned address keeps the
+        # entry, and the pinned address is the host part.
+        client.CFG.server = "example.com"
+        self.assertEqual(
+            client.get_ticket(client.TR_TCP,
+                              client.MODE_SINGLE),
+            ticket)
+        self.assertTrue(client._ticket_key(
+            client.TR_TCP, client.MODE_SINGLE).startswith(
+                "198.51.100.1:%d/" % client.CFG.port))
+
+    def test_hardlinked_cache_not_presented_and_replaced(self):
+        old = self._ticket(3)
+        client.put_ticket(old, client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        other = os.path.join(self.dir, "other.json")
+        os.link(self.cache, other)
+        with open(other, "rb") as f:
+            old_bytes = f.read()
+        client._tickets.clear()
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            b"\x00" * 24)
+        new = self._ticket(4)
+        client.put_ticket(new, client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        self.assertEqual(os.stat(self.cache).st_nlink, 1)
+        with open(other, "rb") as f:
+            self.assertEqual(f.read(), old_bytes)
+        client._tickets.clear()
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            new)
+
+    def test_broad_cache_not_presented(self):
+        ticket = self._ticket(5)
+        key = client._ticket_key(client.TR_UDP,
+                                 client.MODE_UDP_STREAM)
+        with open(self.cache, "w", encoding="utf-8") as f:
+            json.dump({key: base64.b64encode(
+                ticket).decode("ascii")}, f)
+        os.chmod(self.cache, 0o644)
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            b"\x00" * 24)
+
+    def test_save_failure_logged_dirty_and_retried(self):
+        ticket = self._ticket(6)
+        with mock.patch.object(
+                client, "_write_ticket_file",
+                side_effect=OSError("disk full")), \
+                mock.patch.object(client, "log") as log:
+            client.put_ticket(ticket, client.TR_UDP,
+                              client.MODE_UDP_STREAM)
+        self.assertTrue(any(
+            "could not save ticket cache" in str(call)
+            for call in log.call_args_list))
+        self.assertTrue(client._ticket_dirty)
+        self.assertTrue(client._ticket_retry_scheduled)
+        timer = client._ticket_retry_timer
+        if timer is not None:
+            timer.cancel()
+        client._ticket_retry_timer = None
+        client._ticket_retry_scheduled = False
+        # The background retry path persists once the
+        # failure clears, without another save.
+        client._persist_tickets()
+        self.assertFalse(client._ticket_dirty)
+        client._tickets.clear()
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            ticket)
+
+    def test_corrupt_cache_left_untouched_on_save(self):
+        with open(self.cache, "w", encoding="utf-8") as f:
+            f.write("not json")
+        os.chmod(self.cache, 0o600)
+        with mock.patch.object(client, "log") as log:
+            client.put_ticket(self._ticket(7), client.TR_UDP,
+                              client.MODE_UDP_STREAM)
+        self.assertTrue(any(
+            "could not save ticket cache" in str(call)
+            for call in log.call_args_list))
+        with open(self.cache, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "not json")
 
 
 if __name__ == "__main__":

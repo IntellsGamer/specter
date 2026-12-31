@@ -363,8 +363,9 @@ func TestCredentialsPrecedenceAndEmpty(t *testing.T) {
 }
 
 // Auto-discovery refuses a planted symlink target in a
-// writable directory and a dangling symlink, while an
-// explicit path to the same target still works.
+// writable directory and a dangling symlink, and an
+// explicit path to the same target is refused too:
+// naming a planted path does not waive the trust checks.
 func TestAutoConfigPlantedSymlinkRefused(t *testing.T) {
 	binDir := t.TempDir()
 	if err := os.Chmod(binDir, 0o700); err != nil {
@@ -395,8 +396,8 @@ func TestAutoConfigPlantedSymlinkRefused(t *testing.T) {
 	if _, err := parseTestConfig(t, "", []string{binDir}, nil); err == nil {
 		t.Fatal("auto-discovered symlink into writable directory accepted")
 	}
-	if _, err := parseTestConfig(t, target, nil, nil); err != nil {
-		t.Fatalf("explicit config rejected: %v", err)
+	if _, err := parseTestConfig(t, target, nil, nil); err == nil {
+		t.Fatal("explicit config in writable directory accepted")
 	}
 	// Auto-discovered config containing a PSK must not be
 	// group/world readable.
@@ -411,7 +412,10 @@ func TestAutoConfigPlantedSymlinkRefused(t *testing.T) {
 }
 
 // The ACL parser sees named-user/group write grants that
-// mode bits hide, and respects the mask.
+// mode bits hide, including grants the mask currently
+// suppresses: a group-bits chmod rewrites the mask and
+// makes a masked grant effective without touching the
+// ACL, so it is a latent grant.
 func TestACLGrantsParser(t *testing.T) {
 	mk := func(entries ...[3]uint16) []byte {
 		buf := make([]byte, 4)
@@ -436,7 +440,8 @@ func TestACLGrantsParser(t *testing.T) {
 	if !aclGrantsBytes(grant, 0o2) {
 		t.Fatal("named-user ACL write grant not seen")
 	}
-	// Same grant masked to read-only is not a write grant.
+	// Same grant masked to read-only is a latent write
+	// grant: widening the group bits unmasks it.
 	masked := mk(
 		[3]uint16{0x01, 0o7, 0},
 		[3]uint16{0x02, 0o6, 1000},
@@ -444,8 +449,8 @@ func TestACLGrantsParser(t *testing.T) {
 		[3]uint16{0x10, 0o4, 0},
 		[3]uint16{0x20, 0o0, 0},
 	)
-	if aclGrantsBytes(masked, 0o2) {
-		t.Fatal("masked ACL entry counted as write grant")
+	if !aclGrantsBytes(masked, 0o2) {
+		t.Fatal("masked ACL entry not counted as latent write grant")
 	}
 	if !aclGrantsBytes(masked, 0o4) {
 		t.Fatal("masked ACL read grant not seen")

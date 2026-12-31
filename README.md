@@ -21,8 +21,15 @@ added in 4.1.0 likewise needs a 4.1.0+ server (an older server
 silently rejects it and the client fails honestly, with no fallback).
 A version mismatch therefore looks like a handshake timeout on the
 client. When the hello's wire-version byte itself differs, the
-server logs the rejected version, rate-limited, on both TCP and
-UDP, so the operator can tell it apart from a blocked port. A
+server may log the rejected version, rate-limited, on both TCP and
+UDP — but only for a complete hello whose tag verifies under a
+configured PSK, so the line is authenticated evidence that a
+PSK-holding peer (or a replay of its captured hello) presented
+another wire version, never a reaction to arbitrary traffic.
+Its absence proves nothing: the rate limit can suppress the
+genuine entry, and a hello that never reaches the server logs
+nothing, so a missing line does not distinguish a version
+mismatch from a blocked port. A
 4.0.x/4.1.0 mismatch speaks the same wire version with different
 hello framing, so it fails parsing or authentication silently and
 cannot be logged as a version mismatch; it looks like a timeout
@@ -35,13 +42,23 @@ in the server log as well.
   `specter-client-windows-amd64.exe`, `specter-client-windows-arm64.exe`
 - Server: `specter-server-linux-amd64`, `specter-server-linux-arm64`
 
-Run the client once and it writes a dummy `config.json` next to itself,
-created restricted to your account (with a popup when a display is
-present) — fill in your server details. If the directory is
+Run the client once and it writes a dummy `config.json` at its
+default location — beside the resolved Go client binary, beside
+the real `client.py` for the Python client (a symlinked client
+reads and writes beside its target, never beside the link), and
+never in the working directory — created
+restricted to your account (with a popup when a display is
+present) — fill in your server details. The dummy's server address
+is `203.0.113.10`, a documentation-range placeholder, with a
+placeholder PSK: both are recognized as unset, the client refuses
+to dial the placeholder address even after only the PSK has been
+edited (the message then names the server as the missing piece,
+and vice versa), and a complete environment
+configuration can bypass the dummy instead. If the directory is
 replaceable beyond its owner (group/other-writable without sticky
 protection, or the Windows equivalent), the dummy is refused rather
 than left swappable: create the config manually in a private
-directory instead.
+directory instead and pass its path explicitly.
 
 > **Warning:** Specter has real forward secrecy (X25519 + HKDF per
 > connection) and authenticated frames, but it is NOT independently audited.
@@ -240,11 +257,14 @@ Early keys have no forward secrecy, so they are bounded hard:
   nonce and ephemeral, the session id, the mode, and the target,
   and expires 60 s after issue; it allows the early dial only
   with a fresh nonce, and never authorizes delivery of the
-  client's early data or pre-proof mux SYN dialing. A
-  **replayed** hello never re-dials the target and early data is never
-  re-delivered: within the nonce-cache window (130 s) the nonce is not
-  fresh, and after it the captured ticket has expired (120 s validity,
-  per-boot key, so restarts invalidate it too). The session is
+  client's early data or pre-proof mux SYN dialing. A replay of a
+  hello whose nonce the server has already recorded never re-dials
+  the target and early data is never re-delivered: within the
+  nonce-cache window (130 s) the nonce is not fresh, after it the
+  captured ticket has expired (120 s validity, per-boot ticket and
+  cookie keys, so restarts invalidate both too), and a nonce that
+  cannot be recorded because the cache is full is not fresh on any
+  path, so a full cache cannot launder a replay into a second dial. The session is
   established under forward-secret keys and dialing waits for the
   client to re-send under FS keys. Answering a hello with RETRY
   records its nonce as issued to the presenting address, so a
@@ -260,8 +280,12 @@ Early keys have no forward secrecy, so they are bounded hard:
   FIN/mux-control frames are not acted on, and a FIN waits for
   forward-secret proof instead of being sealed under early keys.
 - Caps: at most 16 KiB / 64 datagrams of early data each direction,
-  within 3 s of the hello and at most 2 s after the reply,
-  then the sender pauses until forward-secret keys are proven. No FS
+  inside one time window that closes at the earlier of 3 s from the
+  hello and 2 s after the reply is sent or processed — neither bound
+  extends the other, the clocks are local and unsynchronized, and
+  early data arriving after the receiver's window closes is dropped
+  and recovered under FS keys, not delivered late. Then the sender
+  pauses until forward-secret keys are proven. No FS
   proof within 5 s of the hello kills the session, so an attacker dropping
   FS packets cannot pin a session on early keys.
 - On the first FS packet, early keys are zeroized and early packets are
@@ -305,8 +329,12 @@ shares and deficit-round-robin stream scheduling, and TCP trunk
 socket buffers start small and grow only on proven-fast links, so a
 bulk stream cannot starve interactive ones or a new stream behind
 seconds of kernel queue, and a slow target cannot block the trunk. FIN is a real half-close in both directions; errors RST the
-stream, not the trunk. Idle trunks PING every 25 s (NAT survival) and the
-client tracks RTT.
+stream, not the trunk. The client PINGs an idle trunk every 25 s
+(NAT survival; the server only ever replies PONG, and malformed
+PING/PONG handling follows the SPEC Section 7.1 table — ignored by
+the server where the table says so, not a blanket trunk violation)
+and tracks RTT from the reply. UDP sessions without a mux layer
+keep alive with an ACK datagram on the same idle interval instead.
 
 ### UDP
 
@@ -315,7 +343,13 @@ Datagrams are at most 1280 bytes: `sid(16) | type u8 | seq u64 | AEAD(...)`.
 retransmission with Jacobson/Karels RTO, fast retransmit, congestion
 window with pacing, and FIN/RST semantics — both directions. Holes are
 filled by retransmission or the stream is reset; bytes are never spliced
-across a gap. Sessions can roam to a new client address only after a
+across a gap. Control datagrams (ACK, STATUS, CHALLENGE, PATHRESP,
+RST, UDPDG) carry `(type << 56) | counter` from one shared counter
+per session and direction; a re-sent STATUS or repeated STATUS
+request is a new datagram with a fresh counter, never a
+byte-identical resend, which the receiver would discard as a
+replay (UDPDG counters are duplicate suppression only, with a
+window below the highest seen). Sessions can roam to a new client address only after a
 challenge/response proves the FS keys from that address; replayed packets
 cannot move a session.
 
@@ -334,7 +368,16 @@ retry from a bounded queue (768 entries) with incarnation checks at
 emission, so a reused stream id never receives stale state and
 overflow never kills the trunk; an undeliverable SYNACK fails its
 stream honestly instead of leaving a zombie, and WIN credit is held
-until its SYNACK is emitted. Pacing-exempt lanes (control,
+until its SYNACK is emitted. The client mirrors this with its own
+essential set (SYN and RST): its WIN credit must not push
+unacknowledged MUXCTRL volume past the half bound (64 of 128
+datagrams) — at or above it, credit is held and coalesced for
+re-grant, with a single owed WIN first-turn packet allowed to cross
+once so a gated retransmission can progress — and essential SYN/RST
+frames that cannot be sequenced at once shed to a bounded,
+incarnation-checked retry queue instead of being silently dropped,
+queueing new essential frames behind waiting entries; overflow
+fails the affected stream, never the trunk. Pacing-exempt lanes (control,
 retransmissions, standalone ACKs, server STATUS/RST) share one
 aggregate budget at both ends refilling at two thirds of the
 rate — the effective rate estimate on the server, floored at
@@ -620,7 +663,8 @@ session carries every stream, so opening a connection costs a SYN
 frame instead of a handshake plus slow-start. The hello target is
 unused; streams dial via SYN under the same caps and address policy
 as TCP mux, and only after FS proof or valid-ticket early acceptance,
-so a replayed hello never re-dials. A dead session kills its streams;
+so a replay of an already-recorded hello never re-dials (SPEC
+Section 5.3 states the exact bound). A dead session kills its streams;
 the pool replaces it lazily.
 
 Congestion control on reliable-UDP sessions is delay-based by default
@@ -691,14 +735,23 @@ RETRY cookie and must echo it before the server allocates session
 state or dials; the issuance records the hello nonce against the
 presenting address, so the echo is fresh only from that address.
 Until a peer is **validated** — by presenting a valid cookie or by
-proving the forward-secret keys — total server-to-client bytes (data,
-ACKs, status, resets, challenges and NAT replies combined) are capped
-at 3× the credited bytes received from that peer — a bounded ratio,
-not zero amplification, and replays earn no credit. Credit and
+proving the forward-secret keys; a ticket alone does not validate —
+total server-to-client bytes to that address and port (reply, data,
+ACKs, status, resets, challenges and NAT replies combined, no lane
+exempt) are capped at 3× the credited bytes received from it: a
+bounded ratio, not zero amplification. Credit is earned only by
+authenticated, length-valid datagrams that are actually processed
+or buffered; replays, duplicates, malformed datagrams, and early
+data dropped because early acceptance did not hold earn none, and
+credit or validation earned at one address or port authorizes no
+sends to another, migration candidates included. Credit and
 charges are actual wire lengths, shaped padding included: the hello
-counts once at its drawn total, the reply is charged at its actual
-length, and a RETRY is capped at the hello length. Returning
-clients with a ticket skip the cookie exchange and keep 0-RTT.
+counts once at its drawn total (repeated hellos add none), the
+reply is charged at its actual length inside the same cumulative
+cap, and a RETRY is capped at the length of the hello that
+triggered it, at most 1:1 reflection per triggering datagram.
+Returning clients with a ticket skip the cookie exchange and keep
+0-RTT, still inside the cap until they prove the FS keys.
 
 `SPECTER_UDP_MBPS` is a pacing ceiling in **true Mbit/s** (default 400).
 Note the semantics change from 3.x, where the same variable was
@@ -709,14 +762,19 @@ server UDP egress across sessions.
 ## Run the server
 
 The server is configured by environment variables (see
-`server/env.example`), by an optional JSON config file, or both.
-With `-config path` the file at that path is used and must exist;
-without it, `specter-server.json` beside the binary is used when
-present and its use is logged. The working directory is never
-searched, so a stray config there cannot silently shadow the
-operator's configuration. The server never creates a config file
-unasked: with no file present it runs on environment variables
-and defaults alone.
+`server/env.example`, a template that is never loaded itself), by
+an optional JSON config file, or both. Those are the only config
+locations: with `-config path` the file at that path is used and
+must exist (a relative path resolves against the working
+directory, and a missing explicit file is a startup error, never a
+fallback); without it, `specter-server.json` beside the resolved
+binary is used when present (a symlinked binary discovers beside
+its target, not beside the link) and its use is logged. The
+working directory is
+never searched for a default config, so a stray config there cannot
+silently shadow the operator's configuration. The server never
+creates a config file unasked: with no file present it runs on
+environment variables and defaults alone.
 
 A config file writable by group or others — by mode bits or by
 an ACL grant to a named user or group — is refused however it
@@ -737,11 +795,12 @@ config or PSK file on such a filesystem, an unknown type
 included, is refused even when its grants are in fact private,
 and must move to a known local filesystem (or arrive as a
 systemd credential) instead; naming it with `-config`
-explicitly does not bypass this refusal. An auto-discovered file must pass
-more: the resolved file must be regular, owned by root or the
-server user, not group/world-writable by mode or ACL, and mode
-0600 (no group/world access by mode or ACL) when it contains a
-PSK; every ancestor directory of the link and its target —
+explicitly does not bypass this refusal. However a config or
+PSK file is named — auto-discovered, named with `-config`,
+named by `psk_file` or `SPECTER_PSK_FILE`, or installed as the
+systemd credential — the resolved file must be regular, owned
+by root or the server user, and not group/world-writable by
+mode or ACL; every ancestor directory of the link and its target —
 including the parents of every symlink traversed to reach
 it — must be owned by root or the server user and must not let others
 replace entries in it (a sticky directory owned by root or the
@@ -760,13 +819,24 @@ the check closed whatever its mode bits show, openable
 or not and sticky or not, and a directory that cannot be opened
 or stat'ed fails the check closed), and the file identity is
 re-checked after loading so a symlink swapped mid-read is
-refused. A dangling symlink beside the binary is treated as a
-discovered config and refused loudly, never silently skipped
-as if no file existed. Pass `-config` explicitly to use a file
-that fails the auto-discovery ownership, ancestor-directory, or
-PSK-access checks — those checks scope to auto-discovery — but
-the group/world-writable and unverifiable-filesystem refusals
-apply to the config and PSK files themselves either way.
+refused. A dangling symlink beside the resolved binary is
+treated as a discovered config and refused loudly, never
+silently skipped as if no file existed. Naming a file with
+`-config` explicitly relaxes none of the ownership,
+ancestor-directory, group/world-writable or
+unverifiable-filesystem checks above: a file owned by anyone
+other than root or the account running the server is refused,
+explicit path or not, because its owner can rewrite or
+re-permit it whatever its current mode says. The systemd
+credential is not exempt either; it passes the same checks
+because systemd installs it into the service's private
+credentials directory on tmpfs, owned by the service user
+under root-owned ancestors. What auto-discovery adds is the
+PSK-access refusal: an auto-discovered config containing a
+PSK must be mode 0600 (no group/world access by mode or ACL),
+and a group/world-accessible PSK file named by one is refused,
+where an explicitly named config or PSK file only draws a
+warning for that readability (below).
 
 Environment variables override config file values, key by key;
 an environment variable set to an empty value is fatal rather
@@ -823,13 +893,21 @@ file to mode 0600 and its parent to 0700 (`chmod 600` /
 `chmod 700`), remove ACL grants beyond the owner (`setfacl -b`
 on Linux, `chmod -N` on macOS, `icacls <file> /inheritance:r
 /grant:r <user>:F` on Windows), and make sure the owner is the
-account that runs the server or client. A file on a filesystem
-whose ACLs cannot be verified — NFS, SMB, FUSE, exFAT, a macOS
-volume with ignore-ownership enabled or a non-APFS/HFS volume,
-or an unknown filesystem type — cannot be fixed by mode bits
-alone: move it to a known local filesystem (APFS/HFS without
-ignore-ownership on macOS) or supply the PSK as a systemd
-credential instead. A leftover migration temporary file
+account that runs the server or client (or root, for the server).
+A file on a filesystem whose ACLs cannot be verified — NFS, SMB,
+FUSE, exFAT, overlayfs, a macOS volume with ignore-ownership
+enabled or a non-APFS/HFS volume, or an unknown filesystem type —
+cannot be fixed by mode bits or ACL edits at all, and naming it
+explicitly does not help: on overlayfs in particular (the usual
+container root filesystem) `chmod` and `setfacl` through the
+overlay cannot prove what the upper filesystem grants, so do not
+try to remediate in place, and do not reach into the overlay's
+upper directory directly. Move or bind-mount the config and PSK
+files onto a known local filesystem (APFS/HFS without
+ignore-ownership on macOS; a tmpfs mount qualifies, which is why
+the systemd credentials directory is unaffected), or drop the
+JSON config file and configure by environment variables with the
+PSK supplied as a systemd credential instead. A leftover migration temporary file
 (`.specter-server.json.tmp-*` beside a server config,
 `.config-*.tmp` beside a client config) after a crash holds a
 copy of the config, PSK included: delete it, and rotate the
@@ -868,9 +946,15 @@ spellings are invalid), and the rest strings. For example, a
 `specter-server.json` beside the binary with just
 `{"psk_file": "psk.txt", "listen": ":43117"}` is a complete
 starting point: the first start fills in every other key with its
-default (a relative `psk_file` resolves beside the config file),
-and `./specter-server -config /etc/specter/server.json` points at
-a file elsewhere.
+default, and `./specter-server -config /etc/specter/server.json`
+points at a file elsewhere. A relative `psk_file` in a config file
+always resolves beside that config file — beside the symlink
+itself when the config path is a symlink, not beside its target,
+and beside the binary for an auto-discovered config — never
+against the working directory; a relative `SPECTER_PSK_FILE`, by
+contrast, resolves against the working directory, since no config
+file anchors it. A `psk_file` value made inert by an environment
+PSK source is not resolved or opened at all.
 
 PSK sources: exactly one environment source may be set —
 `SPECTER_PSK`, `SPECTER_PSK_FILE`, or the systemd credential
@@ -884,12 +968,16 @@ credentials directory without the `specter-psk` credential, and
 an empty credential are all fatal rather than a fallthrough to
 the config file. At most 64 PSKs. A PSK file writable by group
 or others (mode or ACL) is refused — anyone who can write it
-can replace the credential — while group/world readability
+can replace the credential — and a PSK file owned by anyone
+other than root or the account running the server is refused
+however it was named, explicitly included, the systemd
+credential included (above), while group/world readability
 draws a loud warning, since some deployments share the file
 with a service group (a group/world-accessible PSK file named
 by an auto-discovered config is refused instead). An explicitly named config file
 containing a PSK that is group/world-readable likewise draws a
-warning (an auto-discovered one is refused, above). Prefer a
+warning (an auto-discovered one is refused, above); its owner
+is still checked either way. Prefer a
 file or credential over the env var: environment variables are
 visible to same-user processes via `/proc`.
 
@@ -956,11 +1044,24 @@ consider firewall prefix rules upstream if that is not enough.
 ## Run the client
 
 Two clients, same `config.json`, same SOCKS5 on `127.0.0.1:10867` by
-default:
+default. The default config location is beside the resolved
+client itself — beside the Go binary's target, beside the real
+`client.py` for the Python client, never beside a symlink that
+launched either one — and the working directory is never
+searched for a default config, so launching from elsewhere
+cannot pick up a stray file. An explicitly passed config path
+is used as given (relative paths resolve against the working
+directory), must exist, and is never replaced by a dummy; the
+dummy is created only at the default location, only when no
+file is there. `client/config.example.json` is a template to
+copy and edit, never a file either client loads by default:
 
 ```bash
-cp client/config.example.json config.json
-# edit config.json: server, port, psk, transport
+cp client/config.example.json client/config.json
+# edit client/config.json: server, port, psk, transport
+# the Python client reads it there by default; for the Go
+# client, copy it beside the resolved binary or pass its
+# path explicitly
 ```
 
 **Go client (fast, use this):** download the `specter-client-*` binary for
@@ -968,7 +1069,8 @@ your platform, put it next to `config.json`, run it (double-click works on
 Windows). Or build: `(cd client-go && go build -o ../specter-client .)`.
 
 **Python client (legacy, portable, slower):** `client/client.py` — same
-config file, with one change: it speaks single-stream TCP and UDP modes
+config file at the same kind of default location (beside the
+script), with one change: it speaks single-stream TCP and UDP modes
 and has **no mux at all** — neither TCP mux nor UDP mux — and no trunk
 pool. The `mux` key means the same in the shared file for both
 clients: `"on"` and `"auto"` select mux in the Go client and
@@ -1001,7 +1103,12 @@ is fatal whether or not an environment override masks it, so a
 masked typo cannot wait for a later start without the override
 to take effect. The unset placeholders for `server` and `psk`
 are the one exception, so a dummy file can be bypassed by a
-complete environment. Both clients read the same file the same
+complete environment: the placeholder server address
+`203.0.113.10` (documentation range, also the address in
+`config.example.json`) and the placeholder PSK are treated as
+unset and are never dialed or used as a credential — with no
+environment replacement the client stops and asks for the config
+to be filled in, rather than connecting to the placeholder. Both clients read the same file the same
 way: a `null` defaulted key means unset, and an explicit zero,
 empty string, or wrong type for a key whose default is neither
 zero nor empty is fatal in both, never silently replaced by a
@@ -1042,11 +1149,20 @@ directory the walk never judged and a rewrite by rename would
 leave the old bytes behind at that name; temp and dummy files
 are verified to have exactly one link before they are
 published or reported. An owner other
-than you or root, and every traversed directory — the parent,
+than you or root — checked the same way for an explicitly passed
+config path as for the default location, since naming a file does
+not make another owner's file safe to trust — and every traversed directory — the parent,
 ancestors, the parents of every symlink traversed, and
 link-target ancestors — that is group/other-writable, a
 sticky writable directory passing only when both its owner
-and the child entry's owner are trusted; on Windows, the
+and the child entry's owner are trusted (on macOS an
+ancestor's extended ACL is judged on the rights that can
+replace the child entry — delete, delete-child, re-ACL,
+ownership, generic-all — so an add-file or generic-write
+grant there, which cannot replace the child, does not by
+itself make the config broadly accessible, while the same
+grant on the parent does; both clients judge it this way);
+on Windows, the
 owner and the
 DACL — read, write, delete, `WRITE_DAC` and `WRITE_OWNER`
 grants to anyone but you or a privileged principal (Everyone,
@@ -1065,7 +1181,9 @@ silent fallback to the file. Remediation for a broad-access
 warning is the same as for the server, above: restrict the
 file and its parent directory to the owner, remove ACL grants
 beyond the owner, and move the config off a filesystem whose
-ACLs cannot be verified rather than disabling strict mode.
+ACLs cannot be verified — overlayfs included, where mode and ACL
+edits through the overlay cannot clear the check — rather than
+disabling strict mode.
 
 An existing config file that is missing keys is auto-migrated
 once, after it parses and validates: every missing key that has a
@@ -1152,9 +1270,14 @@ normalization in the Python client. Device-namespace paths, UNC named-pipe share
 escaping above a share root), reserved device names (`CON`,
 `CONIN$`, `CONOUT$`, `COM0`–`COM9`, `LPT0`–`LPT9` and friends,
 with extensions or alternate-data-stream suffixes) and a link
-swapped to a pipe or device are likewise refused. The Go
-client's ticket cache (`.specter-tickets.json` beside the
-config) is written the same restricted way — and the
+swapped to a pipe or device are likewise refused. Both
+clients keep a ticket cache (`.specter-tickets.json` beside the
+config, in the same key form so they share entries) keyed by
+the effective server endpoint — the pinned
+`server_ip` when one is set, the configured `server` otherwise,
+with the port — plus transport, mode, and PSK fingerprint, so
+changing `server_ip`, `server`, or `port` never presents a ticket
+issued by a different endpoint, and it is written the same restricted way — and the
 restriction is verified before ticket bytes land, so a volume
 that cannot carry it refuses the save — merged under a
 `.specter-tickets.lock` lock file so two client processes
@@ -1199,13 +1322,19 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_UDP_MBPS` here is the client pacing ceiling in true Mbit/s —
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
-PSK. The repo `.gitignore` covers `config.json` at the root and in
-`client/`, `client-go/`, and `server/`, plus `specter-server.json`
-and the ticket cache `.specter-tickets.json` with its
-`.specter-tickets.lock` lock file, `psk.txt`, and migration
-temporaries `.specter-server.json.tmp-*` and `.config-*.tmp`
-at any level; check before
-committing a config placed anywhere else.
+PSK. The repo `.gitignore` covers, at any level, `config.json`,
+`specter-server.json`, and `specter-client.json`; the ticket cache
+`.specter-tickets.json` with its `.specter-tickets.lock` lock file
+and their temporaries and backups; PSK files under their common
+names (`psk`, `specter-psk`, `*.psk`, `*psk.txt`, `*psk.json`);
+migration and editor temporaries and backups (`.config-*.tmp`,
+`.specter-server.json.tmp-*`, `*.tmp`, `*.bak`, `*.orig`, `*~`);
+`.env` files; and built binaries including release-style names
+(`specter-server`, `specter-client`, `specter-server-*-*`,
+`specter-client-*-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`). The
+checked-in examples match none of those patterns.
+Still check before committing a config or PSK file placed under a
+name none of them cover.
 
 If `server` is a hostname it is resolved by your local resolver, which
 leaks the name and can be poisoned; the client warns about this at

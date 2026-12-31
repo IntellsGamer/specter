@@ -67,13 +67,16 @@ func setupTicketCache(t *testing.T) {
 	oldCfg, oldCfgPath, oldPsk := cfg, cfgPath, psk
 	ticketMu.Lock()
 	oldMem, oldDirty := ticketMem, ticketDirty
+	oldWarned := ticketPersistWarned
 	ticketMem = map[string][]byte{}
 	ticketDirty = false
+	ticketPersistWarned = false
 	ticketMu.Unlock()
 	t.Cleanup(func() {
 		cfg, cfgPath, psk = oldCfg, oldCfgPath, oldPsk
 		ticketMu.Lock()
 		ticketMem, ticketDirty = oldMem, oldDirty
+		ticketPersistWarned = oldWarned
 		ticketMu.Unlock()
 	})
 	psk = bytes.Repeat([]byte{0xab}, 32)

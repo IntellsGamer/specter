@@ -67,7 +67,8 @@ func TestUDPStreamSeqCeiling(t *testing.T) {
 
 func TestUDPDGSeqCeiling(t *testing.T) {
 	u := seqTestSession(t)
-	u.dgSeq = ctrlSeqCeiling - 1
+	// UDPDG draws from the shared control counter.
+	u.ctrlSeq = ctrlSeqCeiling - 1
 	if err := u.sendDG([]byte{1, 127, 0, 0, 1, 0, 53, 'x'}); err != errSeqExhausted {
 		t.Fatalf("sendDG at ceiling err = %v", err)
 	}

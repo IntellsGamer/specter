@@ -823,10 +823,22 @@ func createRestrictedTemp(dir, prefix string,
 // bytes are written into it, and verifies the restriction
 // on the created handle. The temp parent must be the
 // directory bound identifies, captured before the config
-// was read for the rewrite.
+// was read for the rewrite. A config owned by someone
+// other than the effective user is refused: the
+// replacement would carry the effective user's
+// ownership, so a run under sudo would leave a
+// root-owned config the owner can no longer read, and
+// the reverse would hand a root-owned config to the
+// user. The file is left unmigrated instead.
 func createMigratedTemp(target string, before os.FileInfo,
 	mode os.FileMode, bound parentIdentity) (
 	*heldTemp, func(*os.File) error, error) {
+	st, ok := before.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		return nil, nil, errors.New(
+			"config file owner cannot be preserved; " +
+				"not rewriting")
+	}
 	tmp, err := createRestrictedTemp(
 		lexicalParentDir(target), ".config-", mode, false,
 		bound)
@@ -1069,13 +1081,15 @@ func replaceMigratedFile(t *heldTemp, target string,
 
 // publishTicketTemp renames the ticket temp file over the
 // cache file under the held parent directory. A
-// hardlinked cache is replaced rather than refused: its
-// entries were already treated as exposed and dropped,
-// and the replacement breaks the link instead of writing
-// new tickets through it.
+// hardlinked cache is refused: replacement would leave
+// the old tickets behind at the other name, in a
+// directory this walk never judged, while the cache
+// name moved on to fresh tickets. Its entries are
+// already treated as exposed and never presented, and
+// the save stays dirty until the extra link is removed.
 func publishTicketTemp(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	return publishHeld(t, target, tmpInfo, targetInfo, false)
+	return publishHeld(t, target, tmpInfo, targetInfo, true)
 }
 
 // configBroadlyAccessible reports whether the config file

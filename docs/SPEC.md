@@ -200,9 +200,16 @@ a captured one.
 `earlyAccepted` is exactly 0x00 or 0x01; any other value is treated
 as 0x00. The client caches `ticket'` for use in later hellos to the
 same server. Because the ticket MAC covers the mode and the PSK
-fingerprint, the cache is keyed by server, transport, mode, and PSK
-fingerprint; a ticket issued for one mode or PSK never verifies for
-another.
+fingerprint, the cache is keyed by the effective server endpoint,
+transport, mode, and PSK fingerprint; a ticket issued for one mode
+or PSK never verifies for another. The endpoint part of the key is
+the address the hello is actually sent to: the pinned address
+(`server_ip` in the reference client config) when one is set, the
+configured server address otherwise, in either case with the port.
+Changing the pinned address, the configured address, or the port
+therefore selects a different cache entry: a ticket issued by one
+endpoint is never presented to another, even when both are reached
+under the same configured name or share a PSK.
 
 ### 3.3 Ephemeral validation
 
@@ -256,8 +263,9 @@ another NAT-mate who holds the PSK. Tickets are not single-use; the
 same ticket may be presented in many hellos until it expires, each
 still requiring a fresh nonce for early acceptance. Treat a ticket
 as a short-lived routability hint, never as a credential.
-A client that persists tickets to disk (the Go client keeps
-`.specter-tickets.json` beside its config) treats the cache
+A client that persists tickets to disk (both reference clients
+keep `.specter-tickets.json` beside the config, in the same
+key form) treats the cache
 file as credential-adjacent: it is created restricted to the
 owner, with the restriction verified before ticket bytes are
 written, merged under a lock so concurrent client processes
@@ -323,7 +331,9 @@ cookie = HMAC-SHA256(cookieKey,
   mode || SHA256(target)[0:16] || expiry)
 ```
 
-under a server-held cookie key; `expiry` is 60 seconds after issue.
+under a server-held cookie key generated per server boot, like
+the ticket key, so cookies do not survive a restart either;
+`expiry` is 60 seconds after issue.
 `clientIP` is the 4- or 16-byte address form with IPv4-mapped IPv6
 addresses unmapped, in both the ticket and cookie formulas. For
 modes with an empty target (udp-dgram and udp-mux), `target` is
@@ -337,13 +347,18 @@ the total datagram size is the same drawn total as the first hello
 re-sent hello is sealed
 with sequence number 1 under the hello key (Section 5.2); the first
 hello uses sequence number 0. The server verifies the cookie and its
-expiry before allocating state. A valid cookie proves return
+expiry before allocating state on the cookie path; the one
+exception is a hello that also presents a valid ticket, where
+an invalid cookie is ignored and state is allocated on the
+ticket path instead, with the peer unvalidated (Section 5.2).
+A valid cookie proves return
 routability for the purposes of Sections 5.3 and 11; it does not
 by itself prove hello freshness, so early dialing on a cookie still
 requires a fresh nonce (Section 5.3): the nonce must either be
 unseen, or have been recorded only as a RETRY issuance to the same
 address that now presents the cookie. A cookie presented from any
-other address establishes at most an FS session. A cookie never
+other address does not verify and, without a valid ticket,
+establishes nothing. A cookie never
 authorizes delivery of the client's early DATA or pre-FS-proof
 udp-mux SYN dialing. The cookie is
 bound to the client port as well as the address: if a NAT rebinds the
@@ -458,17 +473,26 @@ exists so the behavior is defined rather than accidental.
 
 The UDP hello datagram payload and the TCP single-mode early record are
 sealed under the hello key. The first hello uses sequence number 0. A
-cookie-retry hello (Section 3.5) uses sequence number 1. The server
-attempts sequence 0 over the whole ciphertext first; if that fails
-and at least 36 bytes are present, it strips the last 36 bytes as
-the appended `expiry || cookie` and attempts sequence 1 over the
-remainder. The cookie is validated only for that sequence-1 form,
-after opening, because the cookie binds the target inside the
-plaintext. Appending a cookie to a captured sequence-0 hello opens
-under neither attempt: the appended bytes break the sequence-0 tag,
-and the stripped ciphertext was never sealed at sequence 1. The
-server must not strip a cookie and then retry sequence 0; that
-would accept exactly that append.
+cookie-retry hello (Section 3.5) uses sequence number 1. On UDP
+the datagram's `seq` field alone selects the form, and there is
+exactly one opening attempt: `seq` 0 opens the whole ciphertext
+at sequence 0, `seq` 1 strips the last 36 bytes as the appended
+`expiry || cookie` and opens the remainder at sequence 1, and
+any other `seq` value is dropped. The server must not trial-open
+the other form when the selected one fails, and must not strip a
+cookie and then retry sequence 0. A datagram whose seal does not
+match its `seq` field is therefore dropped: appending a cookie
+to a captured sequence-0 hello breaks the sequence-0 tag, and
+flipping the `seq` field on either form selects a slicing and
+sequence the ciphertext was never sealed under. The cookie is
+validated only for the sequence-1 form, after opening, because
+the cookie binds the target inside the plaintext. An invalid
+cookie beside a valid ticket is ignored: the hello proceeds on
+the ticket path, the peer is not validated by the cookie, and
+no RETRY issuance record is consumed. An invalid cookie with
+no valid ticket is dropped with no RETRY and no session state,
+so a stale or misbound cookie cannot loop; the client falls
+back to a fresh hello (Section 3.5).
 
 The hello plaintext (UDP) is `dlen u16 || data || shaped pad`,
 where `data` is the target address (udp-stream) or empty
@@ -521,16 +545,24 @@ target as the first FS DATA record (Section 6.3). There is no
 STATUS-request message on TCP.
 
 Early acceptance on both transports requires a fresh nonce and a
-valid ticket (Section 5.3). Within the nonce-cache window (130
-seconds from first sight, same server boot), a replayed hello never
-re-dials a target and early data is never re-delivered:
-`earlyAccepted` is 0 and the early record is not acted on. After the
-cache entry expires, the ticket in a captured hello has also expired
-(120-second validity, shorter than the cache window), and tickets do
-not survive a server restart (per-boot key), so a captured TCP hello
-cannot early-dial again; it establishes an FS session only, and the
-attacker cannot read or inject FS traffic without the ephemeral
-private key. On UDP, answering a hello with RETRY records its nonce
+valid ticket (Section 5.3). The no-re-dial bound is exactly this,
+and no stronger claim is made: once a hello's nonce has been
+recorded by a server, a replay of that hello to the same server
+never causes a second early dial and early data is never
+re-delivered — within the nonce-cache window (130 seconds from
+first sight, same server boot) `earlyAccepted` is 0 and the early
+record is not acted on; after the cache entry expires, the ticket
+in a captured hello has also expired (120-second validity, shorter
+than the cache window), and tickets and cookies do not survive a
+server restart (per-boot keys), so a captured hello cannot
+early-dial again on that server; it establishes an FS session only,
+and the attacker cannot read or inject FS traffic, or trigger the
+post-reply dial, without the ephemeral private key. A captured
+hello whose first presentation to a server is the replay itself is
+not a re-dial and is not excluded: it is indistinguishable from the
+original client appearing at a new address (below), and the same
+applies across distinct server instances, whose per-boot ticket and
+cookie keys in any case reject each other's tickets and cookies. On UDP, answering a hello with RETRY records its nonce
 as issued to the presenting address (Section 3.5), so a captured
 hello replayed from another address cannot combine with a cookie
 issued to the replaying address to dial early; such a presentation
@@ -563,10 +595,13 @@ affected: it additionally requires the ephemeral secret.
 The server records a hello nonce in its nonce cache only after the
 hello tag, ephemeral, and AEAD validation succeed; a RETRY answer
 records the nonce as issued to the presenting address. The cache
-retains nonces for 130 seconds and holds at most 262144 entries;
-when full, RETRY issuance goes unrecorded and cookie freshness is
-refused by the same bound, so a full cache cannot launder a replay
-into a fresh cookie presentation. Cache entries are keyed by a hash
+retains nonces for 130 seconds and holds at most 262144 entries.
+Freshness requires a successful recording: when the cache is full
+and a nonce cannot be recorded, that hello is not fresh for early
+acceptance on any path — ticket, cookie, or RETRY issuance — so a
+full cache cannot launder a replay into a fresh presentation or a
+second early dial. The session may still be established and dial
+after FS proof. Cache entries are keyed by a hash
 of the nonce and the matched PSK's fingerprint only, not the client
 address: the same nonce under the same PSK is one entry from any
 address. A ticket or TCP presentation is fresh only when the nonce
@@ -577,12 +612,23 @@ presenting address, and either presentation consumes the record.
 ### 5.4 Early bounds and retirement
 
 Each direction, early data is bounded to at most 16 KiB of stream
-bytes (the 24-byte reliability prefix is not counted), 64 datagrams
-(UDP), and 3 seconds from the hello. A receiver enforces the same
-caps on early DATA it accepts, and accepts early DATA only within
-3 seconds of the hello and at most 2 seconds after sending or
-processing the reply, whichever bound is tighter in that direction.
-A sender that reaches a bound pauses until FS keys are proven. If
+bytes (the 24-byte reliability prefix is not counted) and 64
+datagrams (UDP), and by one time window with two bounds, whichever
+closes first in that direction: 3 seconds from the hello, and
+2 seconds after the reply is sent (server-to-client) or processed
+(client-to-server). The 3-second bound is not a sending allowance
+that outlives the 2-second bound, nor the reverse: a sender must
+not seal or send new early data after the earlier of the two, and
+a receiver accepts early DATA only while both bounds are still
+open at arrival. The clocks are local and unsynchronized — the
+client measures from sending the hello, the server from receiving
+it, and each side measures the reply bound from its own sending or
+processing of the reply — so early data sealed inside the sender's
+window can still arrive after the receiver's window has closed.
+Such data is dropped, not delivered late, and is recovered by FS
+retransmission (below); the window bounds exposure, it does not
+guarantee delivery. A sender that reaches a bound pauses until FS
+keys are proven. If
 the server receives no FS-sealed message within 5 seconds of the
 hello, it terminates the session; this applies on TCP (single and
 mux) as well as UDP, and the early record alone does not count as
@@ -961,10 +1007,22 @@ Immediately after the reply, the client sends one PING as its
 forward-secret proof record (Section 5.4), so an idle trunk is not
 killed by the proof deadline before its first stream. After that,
 the client sends PING only when the trunk has been idle for
-25 seconds (no record in either direction), with 8 bytes of
-timestamp data; the server replies PONG echoing the data. PING or
-PONG with a non-zero sid or a data length other than 8 is a protocol
-violation.
+25 seconds (no record or datagram in either direction), with 8
+bytes of timestamp data; the server replies PONG echoing the data.
+PING is client-initiated and PONG is only its reply: the server
+never originates PING and never answers a PONG, and a PONG received
+by the client that matches no outstanding PING is ignored for
+timing purposes. Malformed PING/PONG handling is exactly the table
+in Section 7.1, which is the normative statement — in particular a
+non-zero `sid` PONG and a PING/PONG whose data length is not 8 are
+ignored by the server (no PONG is sent) and close the trunk at the
+client, while a non-zero `sid` PING closes the trunk at either end.
+There is no broader "any malformed PING/PONG is a trunk violation"
+rule. On UDP sessions without a mux layer (udp-stream, udp-dgram)
+there are no PING/PONG frames; the 25-second idle keepalive there
+is an ACK datagram instead. PING/PONG frames never consume a UDP
+control counter (Section 9.1): on the udp-mux carrier they consume
+the stream sequence number of the MUXCTRL datagram carrying them.
 
 Reference timers, in one place (values are implementation choices
 unless a section above makes them normative; peers must not depend
@@ -973,13 +1031,13 @@ on exact values, only on the bounds):
 | Timer | Value | Where |
 |-------|-------|-------|
 | FS proof deadline | 5 s from hello | Section 5.4 |
-| Early data window | 3 s / 16 KiB / 64 datagrams | Section 5.4 |
+| Early data window | earlier of 3 s from hello and 2 s after reply; 16 KiB / 64 datagrams | Section 5.4 |
 | Ticket validity | 120 s (+5 s future skew) | Section 3.4 |
 | Nonce cache retention | 130 s | Section 5.3 |
 | RETRY cookie expiry | 60 s | Section 3.5 |
 | Handshake completion (server) | 10 s | Section 13 |
 | Mux PING when trunk idle | 25 s | this section |
-| UDP session keepalive ACK | 25 s idle | this section |
+| UDP session keepalive | 25 s idle: mux PING in udp-mux, ACK datagram in udp-stream/udp-dgram | this section |
 | Trunk idle close | 180 s (server and client default; client `idle_timeout_sec`) | this section |
 | UDP session idle close (server) | 120 s without authenticated activity; keepalive ACKs refresh the session, not streams | Section 9.8 |
 | Stream idle timeout | 180 s, activity either direction | this section |
@@ -1071,19 +1129,46 @@ of this form.
 
 For DATA, FIN and MUXCTRL, `seq` is the stream sequence number: the
 hello uses sequence 0 and data sequence numbers start at 1,
-incrementing per datagram. FIN consumes a sequence number. For ACK, STATUS, CHALLENGE,
-PATHRESP, RST, and UDPDG, `seq` is `(type << 56) | counter`, where
-`counter` comes from one per-sender monotonic counter shared across
-all control types, starting at 1 and incrementing per control
-datagram sent; this keeps AEAD nonces unique across types.
-Receivers decrypt using the `seq` field as received and track the
-highest counter seen per type: a control datagram whose counter is
-not greater than the highest already recorded for its type is a
-replay and is not acted on again. Payload length is validated
-before the counter is recorded, so a malformed datagram cannot burn
-a counter value. UDPDG is the exception: its counters are used for
-duplicate suppression only (Section 9.6), not monotonic freshness.
-RST sequence numbers come from the same shared control counter.
+incrementing per datagram. FIN consumes a sequence number. HELLO
+(seq 0, or 1 for the cookie retry, Section 3.5) and the plaintext
+RETRY (seq 0) are the only other forms; neither uses the control
+counter below, and mux PING/PONG frames are not datagram types at
+all (Section 7.5).
+
+For ACK, STATUS, CHALLENGE, PATHRESP, RST, and UDPDG, `seq` is
+`(type << 56) | counter`, where `counter` comes from one monotonic
+counter per session and per direction — the client's counter and
+the server's counter are independent — shared across all six
+control types, starting at 1 and incrementing by one per control
+datagram sent; this keeps AEAD nonces unique across types. The
+counter never resets or reuses a value within a session, and the
+sender terminates the session before it would reach 2^55
+(Section 5.1) rather than letting it approach the type bits.
+Every control datagram that is sent again — a re-sent STATUS, a
+repeated STATUS request, a repeated CHALLENGE, a deferred ACK sent
+at last — is a new datagram with a fresh counter value, never a
+byte-identical resend of the earlier one: byte-identical
+retransmission applies to stream-sequence datagrams (DATA, FIN,
+MUXCTRL), whose duplicate suppression is by stream sequence, and
+would be discarded as a replay here.
+
+Receivers decrypt using the `seq` field as received. For ACK,
+STATUS, CHALLENGE, PATHRESP, and RST the receiver tracks the
+highest counter recorded per type: a datagram whose counter is not
+greater than the highest already recorded for its type is a replay
+and is not acted on again, even though counters of other types in
+between have advanced the shared counter past it. The counter is
+recorded only after the AEAD verifies and the datagram's length
+and payload shape for its type validate, so a malformed or
+undecryptable datagram cannot burn a counter value or block the
+genuine datagram behind it. UDPDG is the exception: its counters
+are used for duplicate suppression only (Section 9.6), with a
+window below the highest seen rather than monotonic freshness, so
+an out-of-order UDPDG inside that window is still delivered; the
+window is measured in shared-counter units, so intervening control
+datagrams of other types consume window span without being
+duplicates of anything. RST sequence numbers come from the same
+shared control counter in both directions.
 Datagrams shorter than 64 bytes total are dropped on receive.
 
 ### 9.2 Reliability payloads (udp-stream)
@@ -2038,6 +2123,33 @@ a reused stream id never receives stale state. A sender does not
 sequence MUXCTRL after its FIN: the peer's cumulative ACK stops at
 the FIN, so such a packet could never be acknowledged.
 
+The same bounds apply at the client, with its own essential set.
+Client essential frames are SYN and RST; WIN, PING, and PONG are
+droppable there as at the server. Unacknowledged MUXCTRL volume is
+bounded at the client as at the server (reference: 128 datagrams /
+64 KiB), and droppable WIN credit must not push that unacknowledged
+volume past its half bound (64 datagrams): at or above the half
+bound, new WIN credit is held and coalesced for re-grant instead of
+being sequenced, so credit return cannot crowd out the essential
+frames and retransmissions that drain the volume. The one exception
+is a single owed WIN first-turn packet (Section 9.4), which may
+cross the half bound once so a gated retransmission waiting on that
+WIN send can progress; the full bound and the token and share
+gates still apply, and further WIN waits for acknowledgements to
+drain volume below the half bound. Client essential SYN and RST
+frames that cannot be sequenced at once — bound reached, pacing
+gate closed — are not silently dropped: they shed to a bounded
+essential retry queue, incarnation-checked at emission exactly as
+at the server, flushed in shed order within the pacing-exempt
+budget, and a new essential frame queues behind waiting retry
+entries instead of bypassing them. Overflow of that queue fails
+the affected stream honestly (a shed SYN that is evicted fails its
+stream rather than leaving it pending forever; an evicted RST
+leaves the peer to recover by timeout or a later frame), and never
+tears down the trunk. Held WIN credit is re-granted only after any
+held SYN for that stream has been emitted, mirroring the server's
+SYNACK ordering.
+
 Pre-FS-proof frames, exactly: mux frames can only arrive early as
 the stream bytes of early DATA datagrams. Such datagrams are
 delivered to the frame demultiplexer only under early acceptance
@@ -2055,7 +2167,9 @@ nor early acceptance holds is answered SYNFAIL (general) and not
 dialed or queued. Early bounds (Section 5.4) count the frame-stream
 bytes of early DATA datagrams — length prefixes and frame headers
 included, the 24-byte reliability prefix excluded — against the
-16 KiB / 64-datagram / 3-second caps, in each direction. The client
+16 KiB / 64-datagram caps and the Section 5.4 time window (earlier
+of 3 seconds from the hello and 2 seconds after the reply), in each
+direction. The client
 learns from `earlyAccepted` in the reply whether its early frames
 were acted on: if 0, it re-sends the same frame-stream bytes under
 FS keys reusing the same stream sequence numbers (Section 5.4), and
@@ -2063,7 +2177,9 @@ the server's shared delivered-set deduplicates anything that did
 arrive early, so no SYN is dialed twice. The reference client sends
 no early frames at all: it establishes the session, proves FS keys,
 and only then sends SYN, so a cold trunk costs one handshake round
-trip and a warm trunk costs none. A replayed hello never re-dials.
+trip and a warm trunk costs none. A replay of a hello whose nonce
+the server has already recorded never re-dials (Section 5.3 states
+the exact bound, including the first-presentation case).
 
 STATUS follows Section 9.5 with an empty target: the server sends
 STATUS 0 as soon as the session is established (before any SYN),
@@ -2105,28 +2221,53 @@ peer are bounded by 3 times the bytes received from it: the server
 must not send a datagram that would make cumulative sent bytes
 exceed 3× cumulative credited received bytes. This is a bound on
 the ratio, not a promise that 3× is always available — rate limits,
-early bounds, and pacing may send less. Received bytes earn credit
-only when a datagram is accepted into the session: authenticated
-(AEAD verifies), length-valid, and not a replay. Credit and charges
-are the actual wire lengths, shaped padding included: the hello
-counts once at its actual drawn total (Section 9.3), repeated
-hellos add no credit, and the reply is charged at its actual
-`92 + padLen` length (Section 3.2), which is itself capped within
-three times the hello datagram. A RETRY is sent before any session
-exists and is capped at the hello length (Section 3.5), so it does
-not amplify either. Undecryptable, malformed, duplicate, or
-replayed datagrams earn no credit, so replaying captured datagrams
-cannot inflate the allowance.
+early bounds, and pacing may send less, and it is a bound, not zero
+amplification: an unvalidated peer can still elicit up to three
+bytes per credited byte, which is why the handshake rate limit
+also applies. A peer here is one destination address and port:
+credit earned from one address or port does not authorize sends to
+another, and validation does not transfer across a port change.
+Received bytes earn credit only when a datagram is accepted into
+the session: authenticated (AEAD verifies), length-valid, not a
+replay or duplicate, and actually processed or buffered for
+delivery. Undecryptable, malformed, duplicate, replayed, or
+dropped-without-processing datagrams — including early DATA
+dropped because early acceptance did not hold — earn no credit, so
+replaying captured datagrams cannot inflate the allowance. Credit
+and charges are the actual wire lengths, shaped padding included:
+the hello counts once at its actual drawn total (Section 9.3),
+repeated hellos add no credit, and the reply is charged at its
+actual `92 + padLen` length (Section 3.2). That reply length is
+also capped within three times the hello datagram on its own
+(Section 3.2), but that per-datagram cap is not an allowance: the
+cumulative bound governs, and reply, early data, STATUS, and ACKs
+together must fit inside it. A RETRY is sent before any session
+exists, is charged against no session credit, and is capped at
+the length of the hello that triggered it (Section 3.5), so each
+RETRY is at most 1:1 reflection of its triggering datagram;
+repeated spoofed hellos can each elicit one, bounded by the
+per-address handshake rate limit, not by this cap.
 Credit is cumulative for the session's unvalidated phase and is not
 refunded. Sent bytes count every datagram type at full actual wire
 length: reply, DATA, ACK, STATUS, RST, CHALLENGE, and NAT replies,
-including retransmissions and reply resends. A peer becomes validated by
-presenting a valid RETRY cookie or by FS proof (Section 5.4); a
-ticket alone does not validate. Stream data beyond the cap stays
-queued in the sender buffer (bounded by the 2 MiB unacknowledged
-cap) rather than sent; NAT replies beyond the cap are dropped, not
-queued. A CHALLENGE to an unproven candidate address is never larger
-than the datagram that triggered it.
+including retransmissions and reply resends; no lane — essential
+retry, STATUS/RST, or reply resend included — bypasses the cap.
+A peer becomes validated by presenting a valid RETRY cookie or by
+FS proof (Section 5.4); a ticket alone does not validate, so a
+ticket early dial still sends its early data inside the cap. The
+datagram that itself carries the valid cookie or the FS proof
+validates the peer on receipt, after verification; sends after
+that point are outside the cap, sends before it were not. Stream
+data beyond the cap stays queued in the sender buffer (bounded by
+the 2 MiB unacknowledged cap) rather than sent, and control beyond
+the cap is deferred or dropped under its own rules rather than
+sent over it; NAT replies beyond the cap are dropped, not queued.
+Address migration does not move validation: a candidate address is
+an unvalidated peer, bulk traffic keeps going to the old address,
+and a CHALLENGE to the candidate is never larger than the datagram
+that triggered it and is bounded by the challenge rate and count
+limits of Section 9.7, until a valid PATHRESP validates the new
+address.
 
 ## 12. UDP ASSOCIATE
 
@@ -2184,10 +2325,15 @@ Invalid input is handled without protocol error messages:
 - A hello with a wire version other than 0x05, an invalid
   transport/mode combination, a bad tag, or an invalid ephemeral is
   silently dropped (UDP) or the connection is closed (TCP). The
-  reference server logs a differing wire-version byte rate-limited
-  on both transports; a same-version framing mismatch (Section 15)
-  fails parsing or authentication and is not distinguishable as a
-  version mismatch in the log.
+  reference server may log a differing wire-version byte,
+  rate-limited, on both transports, as an operator hint only: the
+  byte is unauthenticated, any sender can forge it, the rate limit
+  can suppress the genuine entry, and a hello that never reaches
+  the server logs nothing, so neither the presence nor the absence
+  of that log line proves a version mismatch or a blocked port. A
+  same-version framing mismatch (Section 15) fails parsing or
+  authentication and is not distinguishable as a version mismatch
+  in the log.
 - A record or datagram that fails AEAD decryption, exceeds size caps,
   has non-zero padding, or violates frame rules closes the connection
   or session, or resets the affected stream where Section 7 defines
@@ -2220,7 +2366,8 @@ limitation of the reference server, stated so deployments can add
 prefix filtering upstream if they need it.
 
 Other enforced caps, for completeness: nonce cache 262144 entries /
-130 s (Section 5.3); early data 16 KiB / 64 datagrams / 3 s per
+130 s (Section 5.3); early data 16 KiB / 64 datagrams and the
+earlier of 3 s from the hello and 2 s after the reply, per
 direction (Section 5.4); mux 256 streams per trunk, 64 pending
 streams, 1024 parked chunks, 256 KiB outbound queue per stream,
 4096 chunks per queue, 18 MiB queued per trunk / 24 MiB per client

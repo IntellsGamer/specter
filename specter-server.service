@@ -9,14 +9,27 @@ Type=exec
 ExecStart=/usr/local/bin/specter-server
 # Optional JSON config instead of (or under) the environment below:
 # ExecStart=/usr/local/bin/specter-server -config /etc/specter/specter-server.json
-# Without -config, specter-server.json beside the binary (never
-# the working directory) is used when present; it must be owned by
-# root or the service user, not group/world writable, under
-# ancestor directories (including the parents of every symlink
-# traversed to reach it) owned by root or the service user that
-# others cannot replace entries in, and with no group/world access
-# (mode or ACL) if it contains a PSK. An explicit -config file
-# containing a PSK only warns on group/world access.
+# Without -config, specter-server.json beside the resolved
+# binary (never the working directory, and never beside a
+# symlink that launched it) is used when present. However a
+# config or PSK file is named, it must be owned by root or the
+# service user, not group/world writable, and under ancestor
+# directories (including the parents of every symlink traversed
+# to reach it) owned by root or the service user that others
+# cannot replace entries in; an auto-discovered config must
+# also have no group/world access (mode or ACL) if it contains
+# a PSK. An explicit -config path relaxes none of those
+# checks; it only warns on group/world access to a PSK the
+# config contains instead of refusing it. The LoadCredential
+# PSK below is not exempt from the checks; it passes them
+# because systemd installs it into the service's private
+# credentials directory on tmpfs. A config or PSK file that is
+# group/world writable or sits on a filesystem whose ACLs
+# cannot be verified (overlayfs included, where mode or ACL
+# edits cannot clear the check) is refused either way. Move or
+# bind-mount such files onto
+# a known local filesystem, or use environment variables plus the
+# credential and no JSON config at all.
 # Environment variables override config file values key by key:
 # the SPECTER_LISTEN and SPECTER_TRANSPORT lines below override
 # the JSON listen and transport keys. The LoadCredential PSK
@@ -35,10 +48,13 @@ ExecStart=/usr/local/bin/specter-server
 # either keep it non-PSK and world-readable in a traversable
 # directory (migration then warns and defaults stay in
 # memory), load it as a credential (-config %d/specter.json
-# with a second LoadCredential; a relative psk_file then
-# resolves beside the credentials directory, not
-# /etc/specter, and the migration rewrite always fails
-# there, warn-only), or replace DynamicUser with
+# with a second LoadCredential; a relative psk_file always
+# resolves beside the config file as named — beside the
+# symlink itself, not its target — so there it resolves
+# beside the credentials directory, not /etc/specter, and
+# the migration rewrite always fails there, warn-only; a
+# relative SPECTER_PSK_FILE, by contrast, resolves against
+# the working directory), or replace DynamicUser with
 # a static User= that owns /etc/specter. See server/env.example
 # for the keys.
 DynamicUser=yes

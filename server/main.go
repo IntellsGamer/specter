@@ -277,6 +277,10 @@ func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 // either environment source is set, the file keys are ignored.
 // Within one source, psk and psk_file are mutually exclusive. A
 // relative config psk_file resolves beside the config file.
+// Path components are joined without lexical cleaning: a ".."
+// after a symlink resolves against the link target in the
+// kernel, and cleaning it away first would name a different
+// directory than the one the config was read from.
 func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir string, autoConfig bool) ([][]byte, error) {
 	fileRaw, fileSet := getenv("SPECTER_PSK_FILE")
 	envRaw, envSet := getenv("SPECTER_PSK")
@@ -306,7 +310,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		if file != "" || env != "" {
 			return nil, errors.New("CREDENTIALS_DIRECTORY credential and SPECTER_PSK/SPECTER_PSK_FILE are both set; set only one PSK source")
 		}
-		p := filepath.Join(dir, "specter-psk")
+		p := dir + string(filepath.Separator) + "specter-psk"
 		if _, err := os.Stat(p); err != nil {
 			return nil, fmt.Errorf("CREDENTIALS_DIRECTORY is set but %s is missing: %w", p, err)
 		}
@@ -324,8 +328,10 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		if filePSK != "" && filePath != "" {
 			return nil, errors.New("config psk and psk_file are both set; set only one")
 		}
-		if filePath != "" && !filepath.IsAbs(filePath) {
-			filePath = filepath.Join(configDir, filePath)
+		if filePath != "" && !filepath.IsAbs(filePath) &&
+			configDir != "" {
+			filePath = configDir +
+				string(filepath.Separator) + filePath
 		}
 		file, env = filePath, filePSK
 		configSourcedFile = filePath != ""
@@ -343,24 +349,28 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		// Group/world readability stays a warning: some
 		// deployments share the file with a service group.
 		if fi.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
+			problem := accessProblem("PSK file", file,
+				fi.Mode().Perm(), 0o022, 0o2, f)
 			f.Close()
-			return nil, fmt.Errorf("PSK file %s is group/world writable (mode %o); chmod 600 it", file, fi.Mode().Perm())
+			return nil, errors.New(problem)
 		}
 		if fi.Mode().Perm()&0o077 != 0 || aclGrantsFile(f, 0o4) {
+			problem := accessProblem("PSK file", file,
+				fi.Mode().Perm(), 0o077, 0o4, f)
 			if autoConfig && configSourcedFile {
 				f.Close()
-				return nil, fmt.Errorf("PSK file %s named by an auto-discovered config is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", file, fi.Mode().Perm())
+				return nil, fmt.Errorf("%s (named by an auto-discovered config)", problem)
 			}
-			log.Printf("warn: PSK file %s is group/world accessible (mode %o)", file, fi.Mode().Perm())
+			log.Printf("warn: %s", problem)
 		}
-		if autoConfig && configSourcedFile {
-			// The auto-discovery trust boundary covers the
-			// PSK file the config names, wherever it points:
-			// owner, symlink components, and ancestors get
-			// the same checks as the config itself, so an
-			// escaped or planted path cannot supply an
-			// attacker's PSK.
-			checked, err := checkAutoConfig(file)
+		{
+			// Every PSK file source gets the same trust
+			// boundary, explicit paths included: owner,
+			// symlink components, and ancestors are
+			// checked, so a file planted by another
+			// account cannot supply the credential to a
+			// process running as a different user.
+			checked, err := checkTrustedPath(file, "PSK file")
 			if err != nil {
 				f.Close()
 				return nil, err
@@ -389,11 +399,14 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 				return fmt.Errorf("read PSK file: %w", err)
 			}
 			if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
-				return fmt.Errorf("PSK file %s is group/world writable (mode %o); chmod 600 it", file, fi2.Mode().Perm())
+				return errors.New(accessProblem("PSK file",
+					file, fi2.Mode().Perm(), 0o022, 0o2, f))
 			}
 			if autoConfig && configSourcedFile &&
 				(fi2.Mode().Perm()&0o077 != 0 || aclGrantsFile(f, 0o4)) {
-				return fmt.Errorf("PSK file %s named by an auto-discovered config is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", file, fi2.Mode().Perm())
+				return fmt.Errorf("%s (named by an auto-discovered config)",
+					accessProblem("PSK file", file,
+						fi2.Mode().Perm(), 0o077, 0o4, f))
 			}
 			return nil
 		}
@@ -656,10 +669,11 @@ func (fc *fileConfig) fillMissingDefaults() bool {
 // to detect a config path being replaced between read and
 // migration rewrite.
 type fileIdentity struct {
-	dev uint64
-	ino uint64
-	uid uint32
-	gid uint32
+	dev   uint64
+	ino   uint64
+	uid   uint32
+	gid   uint32
+	nlink uint64
 }
 
 func identityOf(fi os.FileInfo) (fileIdentity, bool) {
@@ -669,7 +683,7 @@ func identityOf(fi os.FileInfo) (fileIdentity, bool) {
 	}
 	return fileIdentity{
 		dev: uint64(st.Dev), ino: uint64(st.Ino),
-		uid: st.Uid, gid: st.Gid,
+		uid: st.Uid, gid: st.Gid, nlink: uint64(st.Nlink),
 	}, true
 }
 
@@ -680,8 +694,11 @@ func identityOf(fi os.FileInfo) (fileIdentity, bool) {
 // grants, and the group mode bits show the ACL mask
 // rather than the owning-group entry, so a file can be
 // writable by another account while its mode looks
-// private. Entries are masked by the mask entry when
-// present. The ACL read is bound to one file identity:
+// private. A grant the mask currently suppresses still
+// counts: a later chmod of the group bits rewrites the
+// mask and makes the grant effective without touching
+// the ACL, so a masked grant is a latent grant. The ACL
+// read is bound to one file identity:
 // it must name the inode the caller already validated,
 // not whatever a swapped pathname resolves to afterwards.
 // A mismatch or an open failure fails closed.
@@ -723,8 +740,6 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 	}
 	type entry struct{ tag, perm uint16 }
 	var entries []entry
-	mask := uint16(0o7)
-	hasMask := false
 	seen := map[uint16]bool{}
 	for off := 4; off+8 <= len(buf); off += 8 {
 		tag := binary.LittleEndian.Uint16(buf[off:])
@@ -744,9 +759,6 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 			seen[tag] = true
 		}
 		entries = append(entries, entry{tag, p})
-		if tag == 0x10 { // ACL_MASK
-			mask, hasMask = p, true
-		}
 	}
 	// A repeated named entry for one user or group is
 	// a second reading that could contradict the first.
@@ -766,11 +778,10 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 	for _, e := range entries {
 		switch e.tag {
 		case 0x02, 0x04, 0x08, 0x20: // named user, group, named group, other
-			p := e.perm
-			if hasMask && e.tag != 0x20 {
-				p &= mask
-			}
-			if p&perm != 0 {
+			// The mask entry does not clear a grant
+			// here: it only suppresses it until a
+			// group-bits chmod rewrites the mask.
+			if e.perm&perm != 0 {
 				return true
 			}
 		}
@@ -822,18 +833,58 @@ func readACLBytesFile(f *os.File) ([]byte, error) {
 // here even though the overlay type itself is mapped.
 // An unreadable answer counts as present, so callers
 // fail closed rather than clearing the file on a
-// synthesized or absent POSIX ACL.
+// synthesized or absent POSIX ACL. An unsupported
+// interface counts as absent only where the filesystem
+// cannot carry an NFSv4 ACL: on CephFS and Lustre it
+// can, so EOPNOTSUPP there proves nothing about the
+// grants that apply and fails closed.
 func nfs4ACLPresent(f *os.File) bool {
 	_, err := unix.Fgetxattr(int(f.Fd()),
 		"system.nfs4_acl", nil)
 	if err == nil {
 		return true
 	}
-	return !errors.Is(err, syscall.ENODATA) &&
-		!errors.Is(err, syscall.EOPNOTSUPP)
+	typ, terr := fileFSType(f)
+	if terr != nil && errors.Is(err, syscall.EOPNOTSUPP) {
+		return true
+	}
+	return nfs4PresentVerdict(err, typ)
 }
 
-func aclGrantsFile(f *os.File, perm uint16) bool {
+// nfs4PresentVerdict judges one NFSv4 ACL xattr answer
+// on a filesystem of the given type.
+func nfs4PresentVerdict(err error, typ int64) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, syscall.ENODATA) {
+		return false
+	}
+	if errors.Is(err, syscall.EOPNOTSUPP) {
+		switch typ {
+		case 0x00C36400, 0x0BD00BD0: // CephFS, Lustre
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+// aclVerdict is the reason an ACL check cleared or
+// refused a file, so a refusal can name the remedy that
+// actually applies: chmod fixes mode bits, not an
+// unverifiable filesystem or an NFSv4 ACL.
+type aclVerdict int
+
+const (
+	aclNoGrant aclVerdict = iota
+	aclGrant
+	aclUnverifiableFS
+	aclNFS4Present
+	aclUnreadable
+)
+
+func aclVerdictFile(f *os.File, perm uint16) aclVerdict {
 	// On a filesystem whose ACLs do not map onto the
 	// POSIX mask and other mode bits, the POSIX ACL
 	// xattr does not describe the grants that apply, so
@@ -845,17 +896,67 @@ func aclGrantsFile(f *os.File, perm uint16) bool {
 	// a mapped filesystem it was expected to answer.
 	class, ok := fileACLClass(f)
 	if !ok || class == fsACLUnverifiable {
-		return true
+		return aclUnverifiableFS
 	}
 	if nfs4ACLPresent(f) {
-		return true
+		return aclNFS4Present
 	}
 	buf, err := readACLBytesFile(f)
 	if err != nil {
-		return !(class == fsACLModeOnly &&
-			errors.Is(err, syscall.EOPNOTSUPP))
+		if class == fsACLModeOnly &&
+			errors.Is(err, syscall.EOPNOTSUPP) {
+			return aclNoGrant
+		}
+		return aclUnreadable
 	}
-	return aclGrantsBytes(buf, perm)
+	if aclGrantsBytes(buf, perm) {
+		// A malformed record also lands here; it is
+		// not a readable grant, and removing or
+		// repairing the ACL is the remedy either way.
+		if buf != nil && (len(buf) < 4 ||
+			(len(buf)-4)%8 != 0 ||
+			binary.LittleEndian.Uint32(buf[0:4]) != 2) {
+			return aclUnreadable
+		}
+		return aclGrant
+	}
+	return aclNoGrant
+}
+
+func aclGrantsFile(f *os.File, perm uint16) bool {
+	return aclVerdictFile(f, perm) != aclNoGrant
+}
+
+// accessProblem describes why a file's mode or ACL does
+// not clear it, naming the remedy for that reason. A
+// mode-bits grant is fixed by chmod; an ACL grant is
+// not, since chmod only rewrites the mask and the grant
+// returns when the group bits widen again; and no chmod
+// makes an unverifiable filesystem verifiable.
+func accessProblem(what, path string, mode os.FileMode,
+	modeMask os.FileMode, perm uint16, f *os.File) string {
+	verb := "accessible"
+	if perm == 0o2 {
+		verb = "writable"
+	}
+	if mode&modeMask != 0 {
+		return fmt.Sprintf("%s %s is group/world %s (mode %o); chmod 600 it",
+			what, path, verb, mode)
+	}
+	switch aclVerdictFile(f, perm) {
+	case aclUnverifiableFS:
+		return fmt.Sprintf("%s %s is on a filesystem whose ACLs cannot be verified (mode %o); move it to a filesystem with POSIX ACLs or mode-only semantics",
+			what, path, mode)
+	case aclNFS4Present:
+		return fmt.Sprintf("%s %s carries an NFSv4 ACL that cannot be verified (mode %o); remove the NFSv4 ACL or move the file",
+			what, path, mode)
+	case aclUnreadable:
+		return fmt.Sprintf("%s %s has an ACL that cannot be read (mode %o); repair or remove the ACL, or move the file",
+			what, path, mode)
+	default:
+		return fmt.Sprintf("%s %s is %s through an ACL grant (mode %o); remove the ACL grant",
+			what, path, verb, mode)
+	}
 }
 
 func readACLFile(f *os.File) []byte {
@@ -1110,16 +1211,25 @@ func dirWritableByOthers(dir string) bool {
 // the writable verdict came from. Anything that cannot
 // be opened or stat'ed fails closed with no info.
 func checkDir(dir string) (os.FileInfo, bool) {
+	fi, verdict := checkDirVerdict(dir)
+	return fi, verdict != aclNoGrant
+}
+
+// checkDirVerdict is checkDir with the refusal reason:
+// a directory on an unverifiable filesystem is not a
+// group/world-writable directory, and the remedy
+// differs.
+func checkDirVerdict(dir string) (os.FileInfo, aclVerdict) {
 	f, fi, aclReadable, err := openDirForCheck(dir)
 	if err != nil || !fi.IsDir() {
 		if f != nil {
 			f.Close()
 		}
-		return nil, true
+		return nil, aclUnreadable
 	}
 	defer f.Close()
 	if fileACLUnmapped(f) {
-		return fi, true
+		return fi, aclUnverifiableFS
 	}
 	// An NFSv4 ACL is judged before the sticky bit and
 	// the mode bits: a delete-child grant there replaces
@@ -1131,46 +1241,49 @@ func checkDir(dir string) (os.FileInfo, bool) {
 	// readable handle.
 	if aclReadable {
 		if nfs4ACLPresent(f) {
-			return fi, true
+			return fi, aclNFS4Present
 		}
 	} else {
 		typ, err := fileFSType(f)
 		if err != nil {
-			return fi, true
+			return fi, aclUnreadable
 		}
 		switch typ {
 		case 0x00C36400, 0x0BD00BD0:
-			return fi, true
+			return fi, aclNFS4Present
 		}
 	}
 	if fi.Mode()&os.ModeSticky != 0 {
-		return fi, false
+		return fi, aclNoGrant
 	}
 	if fi.Mode().Perm()&0o022 != 0 {
-		return fi, true
+		return fi, aclGrant
 	}
 	if !aclReadable {
 		// Execute-only: the mode bits bound any POSIX
-		// ACL grant, and an unverifiable filesystem
-		// already failed closed above.
-		return fi, false
+		// ACL grant's current effect, and an
+		// unverifiable filesystem already failed
+		// closed above.
+		return fi, aclNoGrant
 	}
-	return fi, aclGrantsFile(f, 0o2)
+	return fi, aclVerdictFile(f, 0o2)
 }
 
 // createConfigTemp creates the migration temp file in
-// dir, unnamed where the filesystem supports it. The
-// named fallback is for filesystems without unnamed
-// creation; its inherited ACLs are stripped by the
-// caller immediately on creation.
-func createConfigTemp(dir string) (*os.File, string, bool, error) {
+// the held parent directory dfd, unnamed where the
+// filesystem supports it. The named fallback is for
+// filesystems without unnamed creation; its inherited
+// ACLs are stripped by the caller immediately on
+// creation. The returned name is the entry name within
+// dfd, never a pathname a swapped parent could redirect.
+func createConfigTemp(dfd int) (*os.File, string, bool, error) {
 	// No O_EXCL: that form of unnamed file cannot be
 	// linked into the directory afterwards.
-	fd, err := unix.Open(dir,
+	fd, err := unix.Openat(dfd, ".",
 		unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC,
 		0o600)
 	if err == nil {
-		return os.NewFile(uintptr(fd), dir), "", true, nil
+		return os.NewFile(uintptr(fd), "config-temp"), "", true, nil
 	}
 	if !errors.Is(err, syscall.EOPNOTSUPP) &&
 		!errors.Is(err, syscall.EINVAL) &&
@@ -1178,24 +1291,30 @@ func createConfigTemp(dir string) (*os.File, string, bool, error) {
 		!errors.Is(err, syscall.EISDIR) {
 		return nil, "", false, err
 	}
-	tmp, err := os.CreateTemp(dir, ".specter-server.json.tmp-*")
-	if err != nil {
-		return nil, "", false, err
+	for i := 0; i < 100; i++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, "", false, err
+		}
+		name := ".specter-server.json.tmp-" +
+			hex.EncodeToString(suffix[:])
+		fd, err := unix.Openat(dfd, name,
+			unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|
+				unix.O_CLOEXEC, 0o600)
+		if err == nil {
+			return os.NewFile(uintptr(fd), name), name, false, nil
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			return nil, "", false, err
+		}
 	}
-	return tmp, tmp.Name(), false, nil
+	return nil, "", false, errors.New("create config temp entry: name collision")
 }
 
 // linkConfigTemp gives an unnamed temp file its
-// temporary entry in dir, under a random name no
-// existing entry uses.
-func linkConfigTemp(dir string, tmp *os.File) (string, error) {
-	dfd, err := unix.Open(dir,
-		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|
-			unix.O_CLOEXEC, 0)
-	if err != nil {
-		return "", err
-	}
-	defer unix.Close(dfd)
+// temporary entry in the held parent directory dfd,
+// under a random name no existing entry uses.
+func linkConfigTemp(dfd int, tmp *os.File) (string, error) {
 	for i := 0; i < 100; i++ {
 		var suffix [8]byte
 		if _, err := rand.Read(suffix[:]); err != nil {
@@ -1216,7 +1335,7 @@ func linkConfigTemp(dir string, tmp *os.File) (string, error) {
 				dfd, name, unix.AT_SYMLINK_FOLLOW)
 		}
 		if err == nil {
-			return filepath.Join(dir, name), nil
+			return name, nil
 		}
 		if !errors.Is(err, syscall.EEXIST) {
 			return "", err
@@ -1243,10 +1362,53 @@ func linkConfigTemp(dir string, tmp *os.File) (string, error) {
 // file it replaces. The rename does not silently drop an
 // ACL or change the owner. verify, when set, runs
 // immediately before the rename and must still hold for
-// the replacement to proceed.
+// the replacement to proceed. Every entry operation is
+// bound to a held descriptor for the parent directory,
+// so a parent pathname swapped after the temp file is
+// created cannot redirect the rename into another
+// directory; parentID, when set, pins that descriptor
+// to the directory the config was read from.
 func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdentity, acl []byte, verify func() bool) error {
+	return rewriteConfigFileParent(path, data, mode, id, acl, verify, nil)
+}
+
+func rewriteConfigFileParent(path string, data []byte, mode os.FileMode, id fileIdentity, acl []byte, verify func() bool, parentID *fileIdentity) error {
 	dir := filepath.Dir(path)
-	tmp, tmpName, unnamed, err := createConfigTemp(dir)
+	base := filepath.Base(path)
+	if base == "." || base == string(filepath.Separator) {
+		return fmt.Errorf("config file %s: no file name", path)
+	}
+	// A readable parent gets a real descriptor, which
+	// also syncs after the rename; a write-and-execute
+	// parent refuses that open, so it is held by path
+	// descriptor instead, which still binds every entry
+	// operation below to the same directory inode.
+	dfd, derr := unix.Open(dir,
+		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|
+			unix.O_CLOEXEC, 0)
+	syncable := derr == nil
+	if derr != nil {
+		dfd, derr = unix.Open(dir,
+			unix.O_PATH|unix.O_DIRECTORY|unix.O_NONBLOCK|
+				unix.O_CLOEXEC, 0)
+		if derr != nil {
+			return derr
+		}
+	}
+	parent := os.NewFile(uintptr(dfd), dir)
+	defer parent.Close()
+	if parentID != nil {
+		pfi, err := parent.Stat()
+		if err != nil {
+			return err
+		}
+		pid, ok := identityOf(pfi)
+		if !ok || pid.dev != parentID.dev ||
+			pid.ino != parentID.ino {
+			return errors.New("config directory changed since the config was read")
+		}
+	}
+	tmp, tmpName, unnamed, err := createConfigTemp(dfd)
 	if err != nil {
 		return err
 	}
@@ -1268,12 +1430,12 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 			_ = tmp.Truncate(0)
 			_ = tmp.Sync()
 			if tmpIDOK && tmpName != "" {
-				if fi, err := os.Lstat(tmpName); err == nil {
-					if fid, ok := identityOf(fi); ok &&
-						fid.dev == tmpID.dev &&
-						fid.ino == tmpID.ino {
-						os.Remove(tmpName)
-					}
+				var st unix.Stat_t
+				if err := unix.Fstatat(dfd, tmpName, &st,
+					unix.AT_SYMLINK_NOFOLLOW); err == nil &&
+					uint64(st.Dev) == tmpID.dev &&
+					uint64(st.Ino) == tmpID.ino {
+					_ = unix.Unlinkat(dfd, tmpName, 0)
 				}
 			}
 		}
@@ -1292,6 +1454,7 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 			tmpID = fileIdentity{
 				dev: uint64(st.Dev), ino: uint64(st.Ino),
 				uid: st.Uid, gid: st.Gid,
+				nlink: uint64(st.Nlink),
 			}
 			tmpIDOK = true
 		}
@@ -1382,7 +1545,7 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 	if unnamed {
 		// Publish the temp entry only now, with the
 		// final owner, ACL, mode, and content in place.
-		name, err := linkConfigTemp(dir, tmp)
+		name, err := linkConfigTemp(dfd, tmp)
 		if err != nil {
 			return err
 		}
@@ -1392,38 +1555,34 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 		return errors.New("config file changed since it was read")
 	}
 	// The temp entry must still name the file that was
-	// written; a swapped or moved entry is refused
-	// instead of renamed into place, and the cleanup
-	// above empties the created file by descriptor.
-	if fi, err := os.Lstat(tmpName); err != nil {
+	// written, and the target entry in the held parent
+	// must still name the file that was read; a swapped
+	// or moved entry is refused instead of renamed into
+	// place, and the cleanup above empties the created
+	// file by descriptor.
+	var tst unix.Stat_t
+	if err := unix.Fstatat(dfd, tmpName, &tst,
+		unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
-	} else if fid, ok := identityOf(fi); !ok ||
-		fid.dev != tmpID.dev || fid.ino != tmpID.ino ||
-		!fi.Mode().IsRegular() {
+	} else if uint64(tst.Dev) != tmpID.dev ||
+		uint64(tst.Ino) != tmpID.ino ||
+		tst.Mode&unix.S_IFMT != unix.S_IFREG {
 		return errors.New("temp file changed since it was written")
 	}
-	// Open the directory before the rename so the sync
-	// afterwards names the directory the rename was
-	// issued against, not a pathname swapped since.
-	// O_DIRECTORY with O_NONBLOCK keeps a FIFO swapped
-	// in for the directory from blocking the open.
-	dfd, derr := unix.Open(dir,
-		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|
-			unix.O_CLOEXEC, 0)
-	var d *os.File
-	if derr == nil {
-		d = os.NewFile(uintptr(dfd), dir)
+	var ost unix.Stat_t
+	if err := unix.Fstatat(dfd, base, &ost,
+		unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	} else if uint64(ost.Dev) != id.dev ||
+		uint64(ost.Ino) != id.ino {
+		return errors.New("config file changed since it was read")
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		if derr == nil {
-			d.Close()
-		}
+	if err := unix.Renameat(dfd, tmpName, dfd, base); err != nil {
 		return err
 	}
 	renamed = true
-	if derr == nil {
-		d.Sync()
-		d.Close()
+	if syncable {
+		parent.Sync()
 	}
 	return nil
 }
@@ -1545,10 +1704,19 @@ type loadedConfig struct {
 	orig []byte
 	id   fileIdentity
 	acl  []byte
+	// parentID pins the migration rename to the directory
+	// the rewrite target was read from.
+	parentID *fileIdentity
+	// hardlinked marks a config with other hard links:
+	// a rename migration would leave the old contents,
+	// PSK included, behind under those names.
+	hardlinked bool
 	// noMigrate marks a config whose rewrite target could not
 	// be pinned to the file that was read.
 	noMigrate bool
 }
+
+const configMaxBytes = 65536
 
 // unchanged reports whether path still names the same file
 // with the same content, mode, owner, group, and access ACL
@@ -1575,7 +1743,7 @@ func (lc *loadedConfig) unchanged() bool {
 	if !bytes.Equal(readACLFile(f), lc.acl) {
 		return false
 	}
-	cur, err := io.ReadAll(io.LimitReader(f, 65537))
+	cur, err := io.ReadAll(io.LimitReader(f, configMaxBytes+1))
 	if err != nil || !bytes.Equal(cur, lc.orig) {
 		return false
 	}
@@ -1650,7 +1818,14 @@ func (lc *loadedConfig) migratedBytes() ([]byte, error) {
 // read-only directory) warns and startup continues with the
 // in-memory defaults.
 func (lc *loadedConfig) migrate() {
-	if lc == nil || !lc.missing || lc.noMigrate {
+	if lc == nil {
+		return
+	}
+	if lc.hardlinked {
+		log.Printf("warn: config file %s has multiple hard links; not rewriting it, and the other links keep its current contents", lc.path)
+		return
+	}
+	if !lc.missing || lc.noMigrate {
 		return
 	}
 	if !lc.unchanged() {
@@ -1666,7 +1841,13 @@ func (lc *loadedConfig) migrate() {
 		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
 		return
 	}
-	if err := rewriteConfigFile(lc.path, data, mode, lc.id, lc.acl, lc.unchanged); err != nil {
+	if len(data) > configMaxBytes {
+		// Writing the expansion would produce a file
+		// the next start refuses as too large.
+		log.Printf("warn: config file %s would expand past %d bytes with defaults filled in; not rewriting it", lc.path, configMaxBytes)
+		return
+	}
+	if err := rewriteConfigFileParent(lc.path, data, mode, lc.id, lc.acl, lc.unchanged, lc.parentID); err != nil {
 		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
 	}
 }
@@ -1690,8 +1871,10 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	// is refused whether it was named explicitly or
 	// auto-discovered.
 	if fi.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
+		problem := accessProblem("config file", path,
+			fi.Mode().Perm(), 0o022, 0o2, f)
 		f.Close()
-		return nil, fmt.Errorf("config file %s is group/world writable (mode %o); chmod 600 it", path, fi.Mode().Perm())
+		return nil, errors.New(problem)
 	}
 	id, idOK := identityOf(fi)
 	// Migration rewrites the resolved target so a symlinked
@@ -1714,8 +1897,23 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	} else {
 		noMigrate = true
 	}
+	// Pin the rewrite parent now: the migration rename
+	// is bound to this directory inode, not to whatever
+	// the parent pathname resolves to at rewrite time.
+	var parentID *fileIdentity
+	if pf, pfi, _, perr := openDirForCheck(
+		filepath.Dir(rewritePath)); perr == nil {
+		if pid, ok := identityOf(pfi); ok && pfi.IsDir() {
+			parentID = &pid
+		} else {
+			noMigrate = true
+		}
+		pf.Close()
+	} else {
+		noMigrate = true
+	}
 	acl := readACLFile(f)
-	b, err := io.ReadAll(io.LimitReader(f, 65537))
+	b, err := io.ReadAll(io.LimitReader(f, configMaxBytes+1))
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("config file %s: %w", path, err)
@@ -1730,14 +1928,20 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 		f.Close()
 		return nil, fmt.Errorf("config file %s: %w", path, serr)
 	} else if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
+		problem := accessProblem("config file", path,
+			fi2.Mode().Perm(), 0o022, 0o2, f)
 		f.Close()
-		return nil, fmt.Errorf("config file %s is group/world writable (mode %o); chmod 600 it", path, fi2.Mode().Perm())
+		return nil, errors.New(problem)
 	} else {
 		fi = fi2
+		if id2, ok := identityOf(fi2); ok &&
+			id2.dev == id.dev && id2.ino == id.ino {
+			id = id2
+		}
 		acl = readACLFile(f)
 	}
 	f.Close()
-	if len(b) > 65536 {
+	if len(b) > configMaxBytes {
 		return nil, fmt.Errorf("config file %s is too large", path)
 	}
 	if err := checkConfigObjectShape(b); err != nil {
@@ -1778,7 +1982,11 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	}
 	if fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" &&
 		(fi.Mode().Perm()&0o077 != 0 || aclGrantsBytes(acl, 0o4)) {
-		log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o)", path, fi.Mode().Perm())
+		if fi.Mode().Perm()&0o077 != 0 {
+			log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it", path, fi.Mode().Perm())
+		} else {
+			log.Printf("warn: config file %s contains a PSK and is accessible through an ACL grant (mode %o); remove the ACL grant", path, fi.Mode().Perm())
+		}
 	}
 	// Classify present values before defaults are filled in:
 	// a present null counts as missing, and a present invalid
@@ -1803,11 +2011,13 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 		invalid["psk_file"] = true
 	}
 	missing := fc.fillMissingDefaults()
+	hardlinked := id.nlink > 1
 	return &loadedConfig{
 		fc: &fc, path: rewritePath, mode: fi.Mode().Perm(),
 		missing: missing, errs: errs, invalid: invalid, raw: raw,
-		orig: b, id: id, acl: acl,
-		noMigrate: noMigrate,
+		orig: b, id: id, acl: acl, parentID: parentID,
+		hardlinked: hardlinked,
+		noMigrate:  noMigrate || hardlinked,
 	}, nil
 }
 
@@ -1815,7 +2025,11 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 // data. Duplicate keys are ambiguous about which value the
 // operator meant, and a decoder that keeps the last one
 // would let an appended block_private=false silently win
-// over the value earlier in the file.
+// over the value earlier in the file. The check recurses
+// into nested values: a nested object is an invalid value
+// for every key, but an environment override makes it
+// inert and migration preserves it verbatim, so a
+// duplicate inside it must not pass unseen either.
 func checkConfigObjectShape(b []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	tok, err := dec.Token()
@@ -1824,6 +2038,26 @@ func checkConfigObjectShape(b []byte) error {
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return errors.New("must be a JSON object")
+	}
+	if err := checkConfigObjectBody(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing data after JSON object")
+		}
+		return err
+	}
+	return nil
+}
+
+// checkConfigObjectBody consumes one object body whose
+// opening brace was already read, through its closing
+// brace, rejecting duplicate keys at this level and in
+// every nested value.
+func checkConfigObjectBody(dec *json.Decoder, depth int) error {
+	if depth > 1000 {
+		return errors.New("JSON nested too deeply")
 	}
 	seen := map[string]bool{}
 	for dec.More() {
@@ -1839,21 +2073,43 @@ func checkConfigObjectShape(b []byte) error {
 			return fmt.Errorf("duplicate key %q", key)
 		}
 		seen[key] = true
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
+		if err := checkConfigValue(dec, depth+1); err != nil {
 			return err
 		}
 	}
-	if _, err := dec.Token(); err != nil {
+	_, err := dec.Token()
+	return err
+}
+
+// checkConfigValue consumes one JSON value, recursing
+// into objects and arrays so no nested duplicate key
+// hides inside an overridden invalid value.
+func checkConfigValue(dec *json.Decoder, depth int) error {
+	if depth > 1000 {
+		return errors.New("JSON nested too deeply")
+	}
+	tok, err := dec.Token()
+	if err != nil {
 		return err
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		if err == nil {
-			return errors.New("trailing data after JSON object")
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch d {
+	case '{':
+		return checkConfigObjectBody(dec, depth)
+	case '[':
+		for dec.More() {
+			if err := checkConfigValue(dec, depth+1); err != nil {
+				return err
+			}
 		}
+		_, err := dec.Token()
 		return err
+	default:
+		return errors.New("must be a JSON object")
 	}
-	return nil
 }
 
 const defaultConfigName = "specter-server.json"
@@ -1882,10 +2138,22 @@ func findDefaultConfig(searchDirs []string) string {
 	return ""
 }
 
+// resolvedExeDir is the directory of the resolved
+// executable: a symlinked binary discovers its config
+// beside the target, not beside whichever link launched
+// it, so a link in a writable directory cannot redirect
+// auto-discovery into that directory.
+func resolvedExeDir(exe string) string {
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Dir(exe)
+}
+
 func defaultConfigSearchDirs() []string {
 	var dirs []string
 	if exe, err := os.Executable(); err == nil {
-		dirs = append(dirs, filepath.Dir(exe))
+		dirs = append(dirs, resolvedExeDir(exe))
 	}
 	return dirs
 }
@@ -1913,19 +2181,23 @@ func parseConfig(configPath string) config {
 	return c
 }
 
-// checkAutoConfig validates an auto-discovered config path
-// and returns the resolved file's identity: the file must be
-// regular, owned by root or the effective user, and not
-// writable by group or others. Every ancestor directory of
-// the link, of the target, and of every symlink traversed
-// on the way must likewise be owned by root
-// or the effective user and must not let others replace
-// entries: checking only the immediate directory left a
-// writable or foreign-owned ancestor free to rename the
-// whole subtree and plant a config (block_private=false, a
-// swapped PSK) the operator never named. A sticky ancestor
-// owned by root or the effective user still protects the
-// entries below it from replacement by others.
+// checkTrustedPath validates a config or PSK file path,
+// however it was named, and returns the resolved file's
+// identity: the file must be regular, owned by root or
+// the effective user, and not writable by group or
+// others. Every ancestor directory of the link, of the
+// target, and of every symlink traversed on the way must
+// likewise be owned by root or the effective user and
+// must not let others replace entries: checking only the
+// immediate directory left a writable or foreign-owned
+// ancestor free to rename the whole subtree and plant a
+// file (block_private=false, a swapped PSK) the process
+// then reads with its own privileges. Naming a path
+// explicitly does not waive this: a service definition
+// can point at a path another account planted. A sticky
+// ancestor owned by root or the effective user still
+// protects the entries below it from replacement by
+// others.
 // resolveCheckedSymlinks resolves path component by
 // component, owner-checking every symlink encountered,
 // including intermediate links inside a target directory
@@ -1990,10 +2262,10 @@ func resolveCheckedSymlinksParents(path string) (string,
 		}
 		lid, ok := identityOf(lfi)
 		if !ok {
-			return "", nil, fmt.Errorf("passes through symlink %s whose identity is unavailable; pass -config explicitly to use it", candidate)
+			return "", nil, fmt.Errorf("passes through symlink %s whose identity is unavailable", candidate)
 		}
 		if int(lid.uid) != 0 && int(lid.uid) != euid {
-			return "", nil, fmt.Errorf("passes through symlink %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", candidate, lid.uid, euid)
+			return "", nil, fmt.Errorf("passes through symlink %s owned by uid %d, not root or uid %d", candidate, lid.uid, euid)
 		}
 		links++
 		if links > 40 {
@@ -2013,62 +2285,119 @@ func resolveCheckedSymlinksParents(path string) (string,
 }
 
 func checkAutoConfig(path string) (fileIdentity, error) {
+	return checkTrustedPath(path, "config file")
+}
+
+// lexicalDir returns the directory part of path without
+// cleaning it: filepath.Dir cleans away a ".." after a
+// symlink, naming a different directory than the kernel
+// resolves the path through.
+func lexicalDir(path string) string {
+	i := strings.LastIndex(path, string(filepath.Separator))
+	if i < 0 {
+		return "."
+	}
+	if i == 0 {
+		return string(filepath.Separator)
+	}
+	return path[:i]
+}
+
+// ancestorPrefixes returns every ancestor directory of
+// dir as a pathname prefix, built without lexical
+// cleaning: a ".." after a symlink names the link
+// target's parent in the kernel, and cleaning the path
+// first would check a different directory than the one
+// the file was reached through.
+func ancestorPrefixes(dir string) ([]string, error) {
+	abs := dir
+	if !filepath.IsAbs(abs) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		abs = cwd + string(filepath.Separator) + dir
+	}
+	sep := string(filepath.Separator)
+	prefixes := []string{sep}
+	cur := ""
+	for _, part := range strings.Split(abs, sep) {
+		if part == "" {
+			continue
+		}
+		cur += sep + part
+		prefixes = append(prefixes, cur)
+	}
+	return prefixes, nil
+}
+
+func checkTrustedPath(path, what string) (fileIdentity, error) {
 	resolved, linkParents, err :=
 		resolveCheckedSymlinksParents(path)
 	if err != nil {
-		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
 	}
 	// Owner, mode, and ACL are judged on the opened
 	// file, so a pathname swapped after a stat cannot
 	// substitute a clean replacement for the checks.
 	rf, fi, err := openRegularFile(resolved)
 	if err != nil {
-		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
 	}
 	id, idOK := identityOf(fi)
 	euid := os.Geteuid()
 	if !idOK {
 		rf.Close()
-		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s identity unavailable; pass -config explicitly to use it", path)
+		return fileIdentity{}, fmt.Errorf("%s %s identity unavailable", what, path)
 	}
 	if int(id.uid) != 0 && int(id.uid) != euid {
 		rf.Close()
-		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, id.uid, euid)
+		return fileIdentity{}, fmt.Errorf("%s %s is owned by uid %d, not root or uid %d", what, path, id.uid, euid)
 	}
 	if fi.Mode().Perm()&0o022 != 0 || aclGrantsFile(rf, 0o2) {
+		problem := accessProblem(what, path,
+			fi.Mode().Perm(), 0o022, 0o2, rf)
 		rf.Close()
-		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
+		return fileIdentity{}, errors.New(problem)
 	}
 	rf.Close()
-	starts := append([]string{filepath.Dir(path),
-		filepath.Dir(resolved)}, linkParents...)
+	starts := append([]string{lexicalDir(path),
+		lexicalDir(resolved)}, linkParents...)
+	seenDirs := map[string]bool{}
 	for _, start := range starts {
-		dir, err := filepath.Abs(start)
+		prefixes, err := ancestorPrefixes(start)
 		if err != nil {
-			return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
+			return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
 		}
-		for {
+		for _, dir := range prefixes {
+			if seenDirs[dir] {
+				continue
+			}
+			seenDirs[dir] = true
 			// Owner and writable verdicts come from
 			// the same opened directory inode.
-			dfi, writable := checkDir(dir)
+			dfi, verdict := checkDirVerdict(dir)
 			if dfi == nil {
-				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under directory %s that cannot be checked; pass -config explicitly to use it", path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s that cannot be checked", what, path, dir)
 			}
 			did, ok := identityOf(dfi)
 			if !ok {
-				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under directory %s whose identity is unavailable; pass -config explicitly to use it", path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s whose identity is unavailable", what, path, dir)
 			}
 			if int(did.uid) != 0 && int(did.uid) != euid {
-				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under directory %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, dir, did.uid, euid)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s owned by uid %d, not root or uid %d", what, path, dir, did.uid, euid)
 			}
-			if writable {
-				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under group/world-writable directory %s; pass -config explicitly to use it", path, dir)
+			switch verdict {
+			case aclNoGrant:
+			case aclUnverifiableFS:
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s on a filesystem whose ACLs cannot be verified; move it to a filesystem with POSIX ACLs or mode-only semantics", what, path, dir)
+			case aclNFS4Present:
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s carrying an NFSv4 ACL that cannot be verified; remove the NFSv4 ACL or move the file", what, path, dir)
+			case aclUnreadable:
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s whose ACL cannot be read; repair or remove the ACL, or move the file", what, path, dir)
+			default:
+				return fileIdentity{}, fmt.Errorf("%s %s sits under group/world-writable directory %s", what, path, dir)
 			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
 		}
 	}
 	return id, nil
@@ -2076,23 +2405,33 @@ func checkAutoConfig(path string) (fileIdentity, error) {
 
 func parseConfigInternal(configPath string, searchDirs []string, getenv func(string) (string, bool)) (config, error) {
 	var c config
-	path := strings.TrimSpace(configPath)
+	// A whitespace-only -config is an operator error,
+	// not an unset flag: trimming it to empty would
+	// silently fall back to auto-discovery.
+	if configPath != "" && strings.TrimSpace(configPath) == "" {
+		return c, errors.New("-config path is whitespace only")
+	}
+	path := configPath
 	autoConfig := false
 	if path == "" {
 		path = findDefaultConfig(searchDirs)
 		autoConfig = path != ""
 	}
 	if autoConfig {
-		// An auto-discovered config is never silent, and a
-		// planted one is refused: anyone who can write it
-		// could set block_private=false or swap the PSK
-		// without the operator naming the file. The file (or
-		// a symlink target) must be owned by root or this
-		// process, writable by neither group nor others by
-		// mode or ACL, and sit in directories others cannot
-		// replace entries in.
+		// An auto-discovered config is never silent.
 		log.Printf("warn: using auto-discovered config file %s (pass -config to choose explicitly)", path)
-		if _, err := checkAutoConfig(path); err != nil {
+	}
+	if path != "" {
+		// Anyone who can write the config could set
+		// block_private=false or swap the PSK, and a
+		// planted file read with this process's
+		// privileges is the same risk whether it was
+		// auto-discovered or named explicitly: the
+		// file (or a symlink target) must be owned by
+		// root or this process, writable by neither
+		// group nor others by mode or ACL, and sit in
+		// directories others cannot replace entries in.
+		if _, err := checkTrustedPath(path, "config file"); err != nil {
 			return c, err
 		}
 	}
@@ -2106,19 +2445,19 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		}
 		loaded = lc
 		fc = lc.fc
-		if autoConfig {
+		{
 			// Re-validate after the load and require the
 			// same file identity: a symlink or ancestor
 			// swapped between the first check and the open
 			// must not substitute a config the checks never
 			// saw.
-			id, err := checkAutoConfig(path)
+			id, err := checkTrustedPath(path, "config file")
 			if err != nil {
 				return c, err
 			}
 			if id.dev != lc.id.dev || id.ino != lc.id.ino ||
 				id.uid != lc.id.uid {
-				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
+				return c, fmt.Errorf("config file %s changed while it was being read", path)
 			}
 		}
 		if autoConfig && fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" {
@@ -2132,24 +2471,30 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			// actually read.
 			pf, fi, err := openRegularFile(path)
 			if err != nil {
-				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
+				return c, fmt.Errorf("config file %s changed while it was being read", path)
 			}
 			id, ok := identityOf(fi)
 			mode := fi.Mode().Perm()
 			grants := aclGrantsFile(pf, 0o4)
-			pf.Close()
-			if !ok || id != lc.id {
-				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
-			}
+			problem := ""
 			if mode&0o077 != 0 || grants {
-				return c, fmt.Errorf("auto-discovered config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", path, mode)
+				problem = accessProblem("config file",
+					path, mode, 0o077, 0o4, pf)
+			}
+			pf.Close()
+			if !ok || id.dev != lc.id.dev ||
+				id.ino != lc.id.ino || id.uid != lc.id.uid {
+				return c, fmt.Errorf("config file %s changed while it was being read", path)
+			}
+			if problem != "" {
+				return c, fmt.Errorf("%s (contains a PSK and was auto-discovered)", problem)
 			}
 		}
-		if abs, err := filepath.Abs(path); err == nil {
-			configDir = filepath.Dir(abs)
-		} else {
-			configDir = filepath.Dir(path)
-		}
+		// The lexical directory, uncleaned: a relative
+		// psk_file joined onto it resolves through the
+		// same symlink and ".." components the kernel
+		// resolved the config path through.
+		configDir = lexicalDir(path)
 	}
 	// An environment variable set to an empty value is an
 	// error, never a silent fallback to the config file: an
@@ -3040,8 +3385,12 @@ func (nc *nonceCacheT) pruneLocked(now time.Time) {
 // authentication has succeeded. Where the record must
 // precede a later admission check (the TCP reply carries
 // the freshness flag), the caller rolls back with
-// unrecord if admission then fails, so a replayed hello
-// that never proves itself cannot burn the nonce. A nonce
+// unrecord if admission then fails before any early dial
+// or AEAD validation, so a replayed hello that never
+// proves itself cannot burn the nonce. Once an early
+// target has been dialed on the record it stands: rolling
+// it back would let the same captured hello dial again.
+// A nonce
 // previously seen only as a RETRY issuance is not fresh
 // on this path; the cookie path below is the one that
 // presentation was issued for.
@@ -3066,34 +3415,62 @@ func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 	return true
 }
 
-// recordRetryIssued notes that a RETRY cookie was issued
+// recordRetryIssued reserves the RETRY issuance binding
 // for this nonce to clientIP, the first address to
-// present the hello. The first binding stands: a replay
-// from another address earns its own cookie for that
-// address, but presenting it does not make the nonce
-// fresh there. When the cache is full the issuance goes
-// unrecorded and the cookie presentation is refused
-// freshness by the same cap, so a full cache cannot be
-// used to launder a replay into a fresh nonce.
+// present the hello, and reports whether this call
+// created the binding. The caller sends the RETRY after
+// reserving, so a cookie presentation racing the send
+// still finds the binding, and rolls the reservation
+// back with unrecordRetryIssued when the RETRY does not
+// reach the wire: a binding for a cookie never sent
+// would let a presenter burn the nonce's freshness for
+// the legitimate address without earning a response.
+// The first binding stands: a replay from another
+// address earns its own cookie for that address, but
+// presenting it does not make the nonce fresh there.
+// When the cache is full the issuance goes unrecorded
+// and the cookie presentation is refused freshness by
+// the same cap, so a full cache cannot be used to
+// launder a replay into a fresh nonce.
 func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
-	clientIP netip.Addr) {
+	clientIP netip.Addr) bool {
 	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 	nc.pruneLocked(now)
 	if _, seen := nc.m[k]; seen {
-		return
+		return false
 	}
 	if len(nc.m) >= nonceCacheCap {
 		statInc("nonce_cache_full")
-		return
+		return false
 	}
 	exp := now.Add(nonceCacheWindow)
 	nc.m[k] = nonceRecord{
 		exp: exp, issuedIP: clientIP.Unmap(), issued: true,
 	}
 	nc.order = append(nc.order, nonceEntry{k, exp})
+	return true
+}
+
+// unrecordRetryIssued rolls back a reservation created
+// by recordRetryIssued when the RETRY was not sent. It
+// removes the record only while it is still the
+// unconsumed issuance to the same address, so a cookie
+// presentation that already consumed it stands.
+func (nc *nonceCacheT) unrecordRetryIssued(nonce, identity []byte,
+	clientIP netip.Addr) {
+	k := nonceKey(nonce, identity)
+	nc.mu.Lock()
+	if rec, seen := nc.m[k]; seen && rec.issued &&
+		rec.issuedIP == clientIP.Unmap() {
+		delete(nc.m, k)
+		if len(nc.order) > 2*len(nc.m)+1024 {
+			nc.compactLocked()
+		}
+	}
+	nc.mu.Unlock()
 }
 
 // checkAndRecordCookie is checkAndRecord for a hello
@@ -4085,14 +4462,23 @@ func parseHello(hello []byte) (*helloInfo, bool) {
 // buildReply returns the 76-byte fixed reply (60-byte body plus
 // 16-byte tag) followed by padLen shaped padding bytes. The body
 // carries padLen masked with ephS[0:2]; the tag covers the body.
-func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted bool, padLen int) []byte {
+// A fresh ticket is minted only for a fresh hello nonce: the
+// reply precedes FS proof, so minting on a replayed hello
+// would renew a ticket for a presenter who proved nothing
+// beyond holding a captured hello. A replay earns the zero
+// ticket, which no later hello can present as valid.
+func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted, mintTicket bool, padLen int) []byte {
 	if padLen < 0 {
 		padLen = 0
 	}
 	reply := make([]byte, 0, replyFixedLen+padLen)
 	reply = append(reply, wireVer)
 	reply = append(reply, ephS...)
-	reply = append(reply, makeTicket(psk, clientIP, helloC[2])...)
+	if mintTicket {
+		reply = append(reply, makeTicket(psk, clientIP, helloC[2])...)
+	} else {
+		reply = append(reply, make([]byte, 24)...)
+	}
 	if earlyAccepted {
 		reply = append(reply, 1)
 	} else {
@@ -9370,7 +9756,7 @@ func (s *singleSession) targetPump() {
 	}
 }
 
-func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool, helloTime, handshakeDeadline time.Time, releaseNonce, releaseUnauth func()) {
+func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool, helloTime, replyTime, handshakeDeadline time.Time, releaseNonce, consumeNonce, releaseUnauth func()) {
 	if !reserveCounter(&globalStreams, globalStreamCap) {
 		releaseNonce()
 		c.Close()
@@ -9401,15 +9787,43 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 		handshakeDeadline.Before(fsDeadline) {
 		fsDeadline = handshakeDeadline
 	}
-	c.SetReadDeadline(fsDeadline)
+	// The early record is early data: it is acted on
+	// only within 3s of the hello and at most 2s after
+	// the reply, whichever bound is tighter. Reading it
+	// under the 5s FS deadline let a delayed record
+	// dial outside that window.
+	earlyDeadline := helloTime.Add(3 * time.Second)
+	if helloTime.IsZero() {
+		earlyDeadline = time.Now().Add(3 * time.Second)
+	}
+	if !replyTime.IsZero() &&
+		replyTime.Add(2*time.Second).Before(earlyDeadline) {
+		earlyDeadline = replyTime.Add(2 * time.Second)
+	}
+	if fsDeadline.Before(earlyDeadline) {
+		earlyDeadline = fsDeadline
+	}
+	c.SetReadDeadline(earlyDeadline)
 	earlyReader := newRecordReader(br, sk, &sk.hello, 16384)
 	typ, earlyData, err := earlyReader.read()
-	if err != nil || typ != recData {
-		// No valid early record: the hello alone must not burn the nonce.
+	if err != nil || typ != recData || time.Now().After(earlyDeadline) {
+		// No valid early record in the window: the
+		// hello alone must not burn the nonce, and a
+		// late record is not dialed on.
 		releaseNonce()
 		statInc("tcp_hs_reject")
 		return
 	}
+	// The early record's AEAD validated in the window:
+	// the nonce record stands from here. Rolling it
+	// back when FS proof then fails would make the
+	// same captured hello and early record fresh
+	// again, and each replay would dial the target
+	// once more before withholding proof.
+	if consumeNonce != nil {
+		consumeNonce()
+	}
+	c.SetReadDeadline(fsDeadline)
 	// Early/hello keys retire once the early record is consumed.
 	sk.earlyC2S.zeroize()
 	sk.earlyS2C.zeroize()
@@ -9425,7 +9839,8 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 		// must not make a prompt proof look late either.
 		// STATUS and any target bytes still wait for the
 		// proof; without it the dialed connection is
-		// closed unused and the nonce record rolled back.
+		// closed unused, and the nonce stays consumed
+		// so the same hello cannot dial again.
 		earlyDial := make(chan earlyDialResult, 1)
 		go func() {
 			earlyDial <- dialEarlyTarget(s.clientIP,
@@ -9433,8 +9848,6 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 		}()
 		typ, data, err := fsReader.read()
 		if err != nil {
-			// A replayed early record without FS proof burns nothing.
-			releaseNonce()
 			statInc("tcp_no_fs_proof")
 			go func() {
 				if r := <-earlyDial; r.target != nil {
@@ -9610,6 +10023,36 @@ func (s *singleSession) runRelay(rr *recordReader, targetData []byte, first *pen
 
 // ---- TCP handshake ----
 
+// genuineVersionMismatch reports whether hello is a
+// complete, tag-valid hello for transport speaking a
+// different wire version. The version byte alone proves
+// nothing: any garbage or crafted packet carries one,
+// and logging it as a mismatched client misleads the
+// operator. Only a hello whose tag verifies under a
+// configured PSK is evidence of a real peer on another
+// version.
+func genuineVersionMismatch(hello []byte, transport byte) bool {
+	if len(hello) < helloFixedLen+helloTagLen ||
+		hello[0] == wireVer || hello[1] != transport {
+		return false
+	}
+	mode := hello[2]
+	valid := (transport == transportTCP &&
+		(mode == modeMux || mode == modeSingle)) ||
+		(transport == transportUDP &&
+			(mode == modeUDPStream || mode == modeUDPDgram ||
+				mode == modeUDPMux))
+	if !valid {
+		return false
+	}
+	padLen, ok := decodeHelloPadLen(hello)
+	if !ok || len(hello) != helloFixedLen+padLen+helloTagLen {
+		return false
+	}
+	return matchPSK(hello[:helloFixedLen+padLen],
+		hello[helloFixedLen+padLen:]) != nil
+}
+
 func handleTCP(c net.Conn, releaseUnauth func()) {
 	clientIP := remoteIP(c.RemoteAddr())
 	acceptTime := time.Now()
@@ -9617,12 +10060,31 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	br := bufio.NewReaderSize(c, 64<<10)
 	c.SetReadDeadline(acceptTime.Add(handshakeTimeout))
 	if first, err := br.Peek(1); err != nil || first[0] != wireVer {
-		// Silent on the wire (no version oracle), but logged
-		// rate-limited so an operator can see a mismatched
-		// client instead of a bare timeout.
+		// Silent on the wire (no version oracle). A
+		// mismatched version is logged rate-limited
+		// only once the whole hello proves genuine:
+		// the first byte of arbitrary traffic is not
+		// evidence of a mismatched client. The probe
+		// read is short; a real client sent the whole
+		// hello at once, and the connection is refused
+		// either way.
 		if err == nil {
-			logRL("hs_version", logWarn, time.Minute,
-				"tcp hello with wire version %#x rejected (this server speaks %#x; both ends must run the same 4.x wire version)", first[0], wireVer)
+			ver := first[0]
+			c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			prefix := make([]byte, helloFixedLen)
+			if _, rerr := io.ReadFull(br, prefix); rerr == nil {
+				if padLen, padOK := decodeHelloPadLen(prefix); padOK {
+					hello := make([]byte,
+						helloFixedLen+padLen+helloTagLen)
+					copy(hello, prefix)
+					if _, rerr := io.ReadFull(br,
+						hello[helloFixedLen:]); rerr == nil &&
+						genuineVersionMismatch(hello, transportTCP) {
+						logRL("hs_version", logWarn, time.Minute,
+							"tcp hello with wire version %#x rejected (this server speaks %#x; both ends must run the same 4.x wire version)", ver, wireVer)
+					}
+				}
+			}
 		}
 		statInc("tcp_hs_reject")
 		c.Close()
@@ -9683,21 +10145,28 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
 	earlyAccepted := freshNonce && validTicket(hi.ticket, hi.psk, clientIP, hi.helloC[2])
 	// The reply below must carry the freshness flag, so the record
-	// precedes early-record AEAD verification and FS proof. If either
-	// fails, releaseNonce rolls the record back (once, and only if this
-	// session recorded it) so a captured hello cannot burn the nonce.
+	// precedes early-record AEAD verification and FS proof.
+	// releaseNonce rolls the record back (once, and only if this
+	// session recorded it) when admission fails before the
+	// early record validates, so a captured hello alone cannot
+	// burn the nonce. consumeNonce marks the record as spent
+	// once the early record has validated and its target may
+	// dial: from there a rollback would let the same captured
+	// hello dial again on every replay.
 	released := false
+	consumed := false
 	releaseNonce := func() {
-		if freshNonce && !released {
+		if freshNonce && !released && !consumed {
 			released = true
 			nonceCache.unrecord(hi.nonce, identity)
 		}
 	}
+	consumeNonce := func() { consumed = true }
 	helloTime := time.Now()
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, nil, shared)
 	clear(shared)
 	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted,
-		commonPadLen())
+		freshNonce, commonPadLen())
 	// The handshake deadline is absolute from acceptance:
 	// the reply write and the FS proof share the same
 	// bound the hello read started under, instead of
@@ -9714,6 +10183,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		c.Close()
 		return
 	}
+	replyTime := time.Now()
 	statInc("tcp_hs_ok")
 	if hi.helloC[2] == modeMux {
 		tuneTrunkTCP(c)
@@ -9746,7 +10216,8 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		return
 	}
 	handleSingle(c, br, sk, clientIP, earlyAccepted, helloTime,
-		handshakeDeadline, releaseNonce, releaseUnauth)
+		replyTime, handshakeDeadline, releaseNonce, consumeNonce,
+		releaseUnauth)
 }
 
 // ---- UDP ----
@@ -9873,6 +10344,13 @@ type udpSession struct {
 	helloNonce []byte
 	ephC       []byte
 	replyDgram []byte
+	// helloIP and helloPort are the immutable source
+	// address the session hello arrived from, the only
+	// address its cookie or FS proof validated for a
+	// reply resend. peer moves on migration and is
+	// actor-owned, so the resend path cannot read it.
+	helloIP    netip.Addr
+	helloPort  int
 	helloMu    sync.Mutex
 	lastResend time.Time
 	resendCnt  int
@@ -16771,9 +17249,16 @@ func (s *udpSession) tick() {
 		// Bound the retransmit burst per tick: every due packet at
 		// once dumps up to the whole unacked window (urgent pacer
 		// debt included) into the bottleneck queue in one instant.
-		// The rest stay due for the next 10ms tick.
+		// The rest stay due for the next 10ms tick. The
+		// age-protected head is exempt from the break: on a
+		// delayed tick a supply of due packets ahead of it
+		// spent the whole budget and the break never reached
+		// it, tick after tick, defeating the protection. One
+		// protected packet over the budget is bounded, and
+		// its buckets still charge in full.
 		burstBudget := retransmitBudget(s.cwnd, s.estRate, s.srtt)
 		burstBytes := 0
+		protectedSeq, _, hasProtected := s.protectedRetx()
 		for _, seq := range seqs {
 			pkt := s.unacked[seq]
 			rto := s.rto
@@ -16786,7 +17271,17 @@ func (s *udpSession) tick() {
 			// soon as refill affords it, instead of
 			// holding its priority hold until the RTO.
 			if now.Sub(pkt.sentAt) > rto || s.retxWaiting[seq] {
-				if burstBytes > 0 && burstBytes+len(pkt.wire) > burstBudget {
+				if burstBytes > 0 &&
+					burstBytes+len(pkt.wire) > burstBudget &&
+					!(hasProtected && seq == protectedSeq) {
+					if hasProtected &&
+						s.retxWaiting[protectedSeq] {
+						// Keep scanning for the
+						// protected head; every
+						// other packet stays due
+						// for the next tick.
+						continue
+					}
 					break
 				}
 				if s.retransmit(pkt) {
@@ -17018,13 +17513,23 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	}
 	if pkt[0] != wireVer {
 		// Silent on the wire, logged rate-limited for
-		// the operator, as on the TCP path. A peer
-		// speaking the same wire version with
-		// different hello framing fails parsing or
-		// authentication below and is not
-		// distinguishable as a version mismatch.
-		logRL("udp_hs_version", logWarn, time.Minute,
-			"udp hello with wire version %#x rejected (this server speaks %#x; both ends must run the same 4.x wire version)", pkt[0], wireVer)
+		// the operator, as on the TCP path, but only
+		// for a complete tag-valid hello: the version
+		// byte of arbitrary or crafted datagrams is
+		// not evidence of a mismatched client, and
+		// logging it as one misleads the operator.
+		if padLen, padOK := decodeHelloPadLen(pkt); padOK {
+			helloLen := helloFixedLen + padLen + helloTagLen
+			if helloLen+25 <= len(pkt) &&
+				pkt[helloLen+16] == udpHELLO &&
+				binary.BigEndian.Uint64(
+					pkt[helloLen+17:helloLen+25]) <= 1 &&
+				genuineVersionMismatch(pkt[:helloLen],
+					transportUDP) {
+				logRL("udp_hs_version", logWarn, time.Minute,
+					"udp hello with wire version %#x rejected (this server speaks %#x; both ends must run the same 4.x wire version)", pkt[0], wireVer)
+			}
+		}
 		statInc("udp_hello_reject")
 		return
 	}
@@ -17055,17 +17560,78 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	}
 	sidKey := string(sid)
 
+	// Open the hello target first: the cookie is bound to mode and
+	// target, and the nonce is recorded only after AEAD validation.
+	// The first hello seals at seq 0; a cookie-retry hello seals
+	// the shorter plaintext at seq 1 with expiry|cookie as the
+	// last 36 bytes. The datagram total stays in the common UDP
+	// hello range either way. The seq field alone selects
+	// the form: seq 0 opens the whole ciphertext at
+	// sequence 0, seq 1 strips the last 36 bytes and opens
+	// the remainder at sequence 1, and there is no trial
+	// fallback to the other form. A datagram whose seal
+	// does not match its seq field is dropped, so an
+	// appended cookie on a captured seq-0 hello, or a
+	// flipped seq field on either form, opens nothing.
+	mode := hi.helloC[2]
+	earlyC2S, earlyS2C, helloKeys := deriveEarlyKeys(hi.psk, hi.helloC)
+	earlyC2S.zeroize()
+	earlyS2C.zeroize()
+	shell := &sessionKeys{transport: transportUDP, mode: mode, sid: append([]byte{}, sid...)}
+	ct := pkt[helloLen+25:]
+	cookieForm := helloSeq == 1
+	var pt []byte
+	var err error
+	if cookieForm {
+		if len(ct) < 36 {
+			helloKeys.zeroize()
+			statInc("udp_hello_reject")
+			return
+		}
+		pt, err = openWith(shell, &helloKeys, 0,
+			udpHELLO, 1, ct[:len(ct)-36])
+	} else {
+		pt, err = openWith(shell, &helloKeys, 0, udpHELLO, 0, ct)
+	}
+	helloKeys.zeroize()
+	if err != nil {
+		statInc("udp_hello_reject")
+		return
+	}
+	targetData, ok := parseHelloPtData(pt)
+	if !ok {
+		statInc("udp_hello_reject")
+		return
+	}
+	targetData = append([]byte{}, targetData...)
+
+	// A repeated hello for a live session earns a reply
+	// resend only now, after the whole datagram has
+	// authenticated: matching the plaintext nonce and
+	// ephemeral alone let a crafted datagram with a
+	// garbage tail and a spoofed source draw the cached
+	// reply as reflection. The amplification cap is
+	// lifted only for the validated peer address
+	// itself; a resend to any other source stays under
+	// the cap, with no receive credit for the repeat.
 	udpMu.Lock()
 	existing := udpSessions[sidKey]
 	udpMu.Unlock()
 	if existing != nil {
-		if bytes.Equal(existing.helloNonce, hi.nonce) && bytes.Equal(existing.ephC, hi.ephC) {
-			// Repeated hellos earn no further amplification credit;
-			// only the first hello counted.
+		if existing.mode == mode &&
+			bytes.Equal(existing.helloNonce, hi.nonce) &&
+			bytes.Equal(existing.ephC, hi.ephC) &&
+			bytes.Equal(existing.earlyTarget, targetData) {
 			existing.helloMu.Lock()
 			replyLen := int64(len(existing.replyDgram))
-			ampOK := existing.fsProvenAtom.Load() || existing.cookieValid ||
-				existing.bytesSent.Load()+replyLen <= 3*existing.bytesRecv.Load()
+			samePeer := existing.helloPort == addr.Port &&
+				existing.helloIP == clientIP
+			validated := samePeer &&
+				(existing.fsProvenAtom.Load() ||
+					existing.cookieValid)
+			ampOK := validated ||
+				existing.bytesSent.Load()+replyLen <=
+					3*existing.bytesRecv.Load()
 			if ampOK && existing.resendCnt < 10 && time.Since(existing.lastResend) >= 100*time.Millisecond &&
 				resendBuckets.allow(ipKey(clientIP)) && udpGlobalBucket.tryTake(int(replyLen)) {
 				if _, err := conn.WriteToUDP(existing.replyDgram, addr); err == nil {
@@ -17084,45 +17650,12 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		return
 	}
 
-	// Open the hello target first: the cookie is bound to mode and
-	// target, and the nonce is recorded only after AEAD validation.
-	// The first hello seals at seq 0; a cookie-retry hello seals
-	// the shorter plaintext at seq 1 with expiry|cookie as the
-	// last 36 bytes. The datagram total stays in the common UDP
-	// hello range either way. Sequence 0 over the whole
-	// ciphertext is attempted first; only when that fails is
-	// the last 36 bytes treated as expiry|cookie and sequence
-	// 1 attempted over the rest. Appending a cookie to a
-	// captured seq-0 hello therefore opens under neither
-	// attempt: the appended bytes break the seq-0 tag, and
-	// the stripped ciphertext was never sealed at seq 1.
-	mode := hi.helloC[2]
-	earlyC2S, earlyS2C, helloKeys := deriveEarlyKeys(hi.psk, hi.helloC)
-	earlyC2S.zeroize()
-	earlyS2C.zeroize()
-	shell := &sessionKeys{transport: transportUDP, mode: mode, sid: append([]byte{}, sid...)}
-	ct := pkt[helloLen+25:]
-	pt, err := openWith(shell, &helloKeys, 0, udpHELLO, 0, ct)
-	cookieForm := false
-	if err != nil && len(ct) >= 36 {
-		if pt1, err1 := openWith(shell, &helloKeys, 0,
-			udpHELLO, 1, ct[:len(ct)-36]); err1 == nil {
-			pt, err, cookieForm = pt1, nil, true
-		}
-	}
-	helloKeys.zeroize()
-	if err != nil {
-		statInc("udp_hello_reject")
-		return
-	}
-	targetData, ok := parseHelloPtData(pt)
-	if !ok {
-		statInc("udp_hello_reject")
-		return
-	}
-	targetData = append([]byte{}, targetData...)
-
 	ticketValid := validTicket(hi.ticket, hi.psk, clientIP, mode)
+	// An invalid cookie beside a valid ticket is ignored:
+	// the ticket path proceeds, the peer stays
+	// unvalidated, and no issuance record is consumed.
+	// Without a valid ticket it is dropped below, with
+	// no RETRY, so a stale cookie cannot loop.
 	cookieValid := false
 	if cookieForm {
 		expiry := binary.BigEndian.Uint32(pkt[len(pkt)-36 : len(pkt)-32])
@@ -17136,15 +17669,21 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			return
 		}
 		// RETRY: no session state and no dial. The nonce
-		// issuance is recorded against this address, the
+		// issuance is bound against this address, the
 		// first to present the hello, so a cookie obtained
 		// by replaying the hello from another address does
 		// not make the nonce fresh there; the retry from
-		// this address remains fresh. The total is drawn
-		// from the common range and capped at the hello
-		// length; shaped padding fills past the cookie.
-		nonceCache.recordRetryIssued(hi.nonce,
-			pskFingerprint(hi.psk), clientIP)
+		// this address remains fresh. The binding is
+		// reserved before the send so a racing cookie
+		// presentation finds it, and rolled back when
+		// the RETRY does not reach the wire, so an
+		// unsent cookie cannot burn the nonce. The total
+		// is drawn from the common range and capped at
+		// the hello length; shaped padding fills past
+		// the cookie.
+		identity := pskFingerprint(hi.psk)
+		reserved := nonceCache.recordRetryIssued(hi.nonce,
+			identity, clientIP)
 		expiry, cookie := makeCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
 		retry := make([]byte, retryTotalLen(len(pkt)))
 		copy(retry[0:16], sid)
@@ -17152,12 +17691,18 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		binary.BigEndian.PutUint32(retry[25:29], expiry)
 		copy(retry[29:61], cookie)
 		copy(retry[61:], shapedPad(len(retry)-61, serverPadOnes()))
+		sent := false
 		if udpGlobalBucket.tryTake(len(retry)) {
 			if _, err := conn.WriteToUDP(retry, addr); err == nil {
+				sent = true
 				statInc("udp_retry_sent")
 			} else {
 				udpGlobalBucket.refund(len(retry))
 			}
+		}
+		if !sent && reserved {
+			nonceCache.unrecordRetryIssued(hi.nonce,
+				identity, clientIP)
 		}
 		return
 	}
@@ -17211,7 +17756,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	canDialEarly := freshNonce && (ticketValid || cookieValid)
 
 	reply := buildReply(hi.psk, hi.helloC, sid, ephS, clientIP, earlyAccepted,
-		replyPadLenForUDP(len(pkt)))
+		freshNonce, replyPadLenForUDP(len(pkt)))
 	// Reply datagram is sid || reply, where the reply carries its
 	// own shaped padding within the amplification cap.
 	replyDgram := make([]byte, 0, 16+len(reply))
@@ -17222,7 +17767,8 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		sid: append([]byte{}, sid...), sidKey: sidKey, sk: sk,
 		mode: mode, clientIP: clientIP, countedIP: clientIP, peer: addr, conn: conn,
 		helloNonce: append([]byte{}, hi.nonce...), ephC: append([]byte{}, hi.ephC...),
-		replyDgram:   replyDgram,
+		replyDgram: replyDgram,
+		helloIP:    clientIP, helloPort: addr.Port,
 		inbox:        make(chan udpEvent, 256),
 		targetChunks: make(chan []byte, 8),
 		targetDone:   make(chan error, 1),

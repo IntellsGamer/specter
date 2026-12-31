@@ -1548,8 +1548,10 @@ func replaceMigratedFileWin(t *heldTemp, target string,
 // held parent. A temp path swapped for a link or another
 // file, or a parent flipped to a junction naming another
 // directory, is refused instead of being renamed into
-// place. A cache in a drive or share root publishes
-// relative to the held root handle the same way.
+// place, and a hardlinked cache is refused so its old
+// tickets do not survive at the other name. A cache in
+// a drive or share root publishes relative to the held
+// root handle the same way.
 func publishTicketTempWin(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
 	if t.published || t.released {
@@ -1572,6 +1574,15 @@ func publishTicketTempWin(t *heldTemp, target string,
 	var destParent any
 	if targetRes != nil {
 		defer closeWinResult(targetRes, false)
+		// A hardlinked cache keeps its old tickets at
+		// the other name after replacement, in a
+		// directory this walk never judged.
+		if info, err := winHandleInfo(
+			targetRes.handle.(windows.Handle)); err != nil ||
+			info.NumberOfLinks != 1 {
+			return errors.New(
+				"ticket cache is hardlinked; not rewriting")
+		}
 		if h, ok := targetRes.handle.(windows.Handle); ok && h != 0 {
 			_ = windows.CloseHandle(h)
 			targetRes.handle = windows.Handle(0)

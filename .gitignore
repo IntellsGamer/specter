@@ -1,15 +1,49 @@
+# Binaries, including release-style names with a platform suffix.
 specter-server
 specter-client
+specter-server-*-*
+specter-client-*-*
 *.exe
+*.dll
+*.so
+*.dylib
 __pycache__/
 *.pyc
-client/config.json
+
+# Config files, wherever they are placed. The checked-in examples
+# (config.example.json, env.example) do not match these patterns.
 config.json
-client-go/config.json
-server/config.json
 specter-server.json
+specter-client.json
+.env
+.env.*
+
+# PSK material under its common names.
+psk
+specter-psk
+*.psk
+psk.txt
+*psk.txt
+psk.json
+*psk.json
+
+# Ticket cache, its lock, and their temporaries.
 .specter-tickets.json
 .specter-tickets.lock
-psk.txt
+.specter-tickets.json.tmp-*
+.specter-tickets.*.tmp
+.specter-tickets.json.bak*
+
+# Migration and editor temporaries and backups of any of the above.
 .specter-server.json.tmp-*
+.specter-server.json.tmp*
 .config-*.tmp
+.config.json.tmp-*
+config.json.tmp-*
+specter-server.json.tmp-*
+*.tmp
+*.bak
+*.bak.*
+*.orig
+*~
+*.swp

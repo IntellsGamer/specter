@@ -55,12 +55,18 @@ func laneTickLanesRetry(s *udpSession, trunk *muxTrunk,
 	})
 	burstBudget := retransmitBudget(s.cwnd, s.estRate, s.srtt)
 	burstBytes := 0
+	protectedSeq, _, hasProtected := s.protectedRetx()
 	for _, pkt := range ordered {
 		if !s.retxWaiting[pkt.seq] {
 			continue
 		}
 		if burstBytes > 0 &&
-			burstBytes+len(pkt.wire) > burstBudget {
+			burstBytes+len(pkt.wire) > burstBudget &&
+			!(hasProtected && pkt.seq == protectedSeq) {
+			if hasProtected &&
+				s.retxWaiting[protectedSeq] {
+				continue
+			}
 			break
 		}
 		if s.retransmit(pkt) {

@@ -9,23 +9,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// On Unix platforms other than Linux and macOS the
-// mode and owner checks are the access verdict.
-// Platform ACLs are not inspected: an ACL can grant a
-// named user or group access that the mode bits do not
-// show, and there is no portable interface here to read
-// it, so such a grant is a residual the verdict does
-// not cover. An execute-only directory on these
-// platforms cannot be held for traversal, so a path
-// through one fails to open rather than passing
+// On Unix platforms other than Linux and macOS there
+// is no interface here to read platform ACLs, and an
+// ACL can grant a named user or group access that the
+// mode bits do not show. The verdict therefore fails
+// closed, as it does for an unreadable ACL on Linux
+// and macOS: the object is treated as accessible
+// beyond its owner, which refuses a temp, lock or
+// dummy creation, drops a ticket cache, and makes a
+// config broadly accessible. An execute-only directory
+// on these platforms cannot be held for traversal, so
+// a path through one fails to open rather than passing
 // unchecked.
 func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
-	return false
+	return true
 }
 
 func dirACLAccessBeyondOwnerHeld(f *os.File,
 	pathOnly, parent bool, perm uint16) bool {
-	return false
+	return true
 }
 
 // openHeldDirAt opens the directory named by name under
