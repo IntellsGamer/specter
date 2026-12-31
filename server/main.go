@@ -762,6 +762,32 @@ func pathWritableByOthers(path string, fi os.FileInfo) bool {
 	return aclGrantsIdentity(path, id, 0o2)
 }
 
+// aclUnmappedFSType reports whether a filesystem type
+// carries ACLs that do not map onto the POSIX mask and
+// other mode bits: NFS and CIFS/SMB ACL grants can allow
+// writing a directory whose mode bits show no group or
+// other write, and the POSIX ACL xattr does not describe
+// them. Mode bits alone cannot clear such a directory.
+func aclUnmappedFSType(typ int64) bool {
+	switch typ {
+	case unix.NFS_SUPER_MAGIC, unix.CIFS_SUPER_MAGIC,
+		unix.SMB2_SUPER_MAGIC, unix.SMB_SUPER_MAGIC:
+		return true
+	}
+	return false
+}
+
+// dirACLUnmapped reports whether dir sits on a filesystem
+// whose ACLs mode bits cannot bound. A statfs failure
+// fails closed.
+func dirACLUnmapped(dir string) bool {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return true
+	}
+	return aclUnmappedFSType(int64(st.Type))
+}
+
 // dirWritableByOthers reports whether group or others can
 // replace entries in dir. A sticky directory still protects
 // files owned by someone else from replacement, so it does
@@ -770,12 +796,15 @@ func pathWritableByOthers(path string, fi os.FileInfo) bool {
 // (0711) refuses the open but grants no write, so entries
 // cannot be replaced, while write-and-execute (0733)
 // refuses the open and does grant replacement. Mode bits
-// also bound ACL grants: a named-user or group write
+// also bound POSIX ACL grants: a named-user or group write
 // grant is effective only through the mask, which is the
 // group write bit, and the other entry is the other write
 // bit, so no group/other write bit means no effective
-// ACL write grant either. Anything that cannot even be
-// stat'ed fails closed.
+// ACL write grant either. That bound does not hold where
+// ACLs do not map onto the mask and other bits, so an
+// unopenable directory on such a filesystem fails closed
+// whatever its mode bits show. Anything that cannot even
+// be stat'ed fails closed.
 func dirWritableByOthers(dir string) bool {
 	// Check the opened directory, not the pathname: a
 	// swap between stat and ACL read must not validate a
@@ -784,6 +813,9 @@ func dirWritableByOthers(dir string) bool {
 	if err != nil {
 		fi, serr := os.Stat(dir)
 		if serr != nil || !fi.IsDir() {
+			return true
+		}
+		if dirACLUnmapped(dir) {
 			return true
 		}
 		if fi.Mode()&os.ModeSticky != 0 {
@@ -9778,6 +9810,24 @@ func (s *udpSession) shedWinFirstTurn() bool {
 	return len(s.shedWin) > 0 && s.winFirstTurnOwed()
 }
 
+// owedWinPacket reports whether payload carries the WIN
+// first transmission owed the next share turn. That one
+// packet is the WIN lane's turn however it is packed:
+// mixed with essential frames it does not shed its WIN
+// frames behind the retransmission hold or the essential
+// retry queue, queue behind the retry barrier, coalesce
+// behind a duplicate essential frame, or shed at half
+// the urgent bound, since the gated retransmission
+// cannot progress until it sends and unacked volume
+// cannot drain while it waits. Sending it ends the owed
+// state, so the exemptions cover one packet per episode
+// and a WIN or essential supply cannot skim behind them.
+// The full urgent bound and the token and share gates
+// still apply.
+func (s *udpSession) owedWinPacket(payload []byte) bool {
+	return payloadHasWin(payload) && s.winFirstTurnOwed()
+}
+
 // droppableRetxShareGate is the share charge of the
 // largest gated droppable retransmission, the level
 // droppable first transmissions leave affordable in the
@@ -10171,8 +10221,12 @@ func (s *udpSession) sendACKMode(migration bool) {
 		}
 		// A write error keeps the charge but serves no
 		// turn: the datagram never reached the wire, so
-		// no lane was alternated with.
+		// no lane was alternated with. A served flag
+		// earned by an earlier datagram does not
+		// survive the failed attempt, or it releases
+		// the reserve of the ACK now waiting.
 		s.ackWaiting = true
+		s.ackServedTurn = false
 		if s.ackDeadline.IsZero() {
 			s.ackDeadline = time.Now().Add(25 * time.Millisecond)
 		}
@@ -10248,8 +10302,14 @@ func (s *udpSession) sendRST(code byte) {
 	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
 		s.pacerTakeUrgent(len(wire))
 		s.markStatusServed()
-	} else if !attempted {
-		s.refundExemptGate(len(wire))
+	} else {
+		if !attempted {
+			s.refundExemptGate(len(wire))
+		}
+		// A failed RST serves no turn, and a served
+		// flag earned earlier does not survive it to
+		// release a waiting STATUS reserve.
+		s.statusServedTurn = false
 	}
 }
 
@@ -12483,12 +12543,19 @@ func (s *udpSession) synackRetryPending(sid uint32, queue *outQueue) bool {
 
 // flushShedWin re-grants held WIN credit once urgent volume has
 // drained below half the bound, so the re-grant is not shed
-// again immediately. Called from tick.
+// again immediately. Held credit owed the WIN first turn
+// re-grants at the half bound as well: its packet crosses
+// the half bound once, and waiting for volume to drain
+// deadlocks it against the gated retransmission that
+// cannot progress until the WIN packet sends. Called
+// from tick.
 func (s *udpSession) flushShedWin() {
 	if len(s.shedWin) == 0 || s.mux == nil || s.finSent {
 		return
 	}
-	if s.urgentPkts >= urgentMaxPkts/2 || s.urgentByt >= urgentMaxByt/2 {
+	if (s.urgentPkts >= urgentMaxPkts/2 ||
+		s.urgentByt >= urgentMaxByt/2) &&
+		!s.shedWinFirstTurn() {
 		return
 	}
 	for sid, e := range s.shedWin {
@@ -13068,7 +13135,18 @@ func (s *udpSession) flushEssentialRetry() {
 	if s.finSent {
 		return
 	}
-	if s.urgentPkts >= urgentMaxPkts/2 || s.urgentByt >= urgentMaxByt/2 {
+	// At half the urgent bound the flush normally waits
+	// for volume to drain. The exception is a SYNACK
+	// entry blocking held WIN credit owed the first
+	// turn: that credit cannot re-grant ahead of its
+	// SYNACK, its packet is the one the gated
+	// retransmission waits for, and volume cannot drain
+	// while both wait, so the blocking SYNACK entries
+	// flush across the half bound and every other entry
+	// stays behind it.
+	halfBound := s.urgentPkts >= urgentMaxPkts/2 ||
+		s.urgentByt >= urgentMaxByt/2
+	if halfBound && !s.shedWinFirstTurn() {
 		return
 	}
 	// Bounded FIFO flush: at most 32 entries or 16KiB per
@@ -13135,6 +13213,17 @@ func (s *udpSession) flushEssentialRetry() {
 		return
 	}
 	order := append([]essentialKey{}, s.essentialRetryOrder...)
+	if halfBound {
+		blocking := order[:0]
+		for _, key := range order {
+			if key.typ == muxSYNACK {
+				if _, held := s.shedWin[key.sid]; held {
+					blocking = append(blocking, key)
+				}
+			}
+		}
+		order = blocking
+	}
 	flushed, flushedBytes, flushedWire := 0, 0, 0
 	admitted := false
 	for _, key := range order {
@@ -13448,12 +13537,13 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		retxHold := s.droppableRetxWaiting &&
 			(!payloadHasWin(payload) || s.droppableRetxWinServed) &&
 			!(payloadHasWin(payload) && s.winFirstTurnOwed())
+		owedWin := s.owedWinPacket(payload)
 		if droppable && (retxHold || keepaliveOnly ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
 			s.droppableTokens < float64(dropCharge) ||
 			!s.shareFirstAllowedWin(dropCharge, payloadHasWin(payload)) ||
-			s.urgentPkts >= urgentMaxPkts/2 ||
-			s.urgentByt+wireLen > urgentMaxByt/2) {
+			(!owedWin && (s.urgentPkts >= urgentMaxPkts/2 ||
+				s.urgentByt+wireLen > urgentMaxByt/2))) {
 			// Rate bound, not just unacked bound: ACKs freeing
 			// the unacked cap must not let each writer pass
 			// dump another pacing-exempt batch ahead of data.
@@ -13492,7 +13582,13 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// shed essential frame is waiting for those
 			// refills, shed the WIN/PING/PONG frames here,
 			// WIN credit held for re-grant, and let the
-			// essential frames proceed alone. When the
+			// essential frames proceed alone. The packet
+			// carrying the owed WIN first turn is exempt
+			// from the waiting-lane split and the half
+			// bound: splitting it shed the owed WIN frame
+			// on every essential churn cycle while the
+			// gated retransmission waited for that send,
+			// so neither lane progressed. When the
 			// bounds pass, the whole wire length is
 			// charged to the share bucket below.
 			mixedReserve := float64(udpMaxDatagram)
@@ -13513,11 +13609,11 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				mixedReserve = s.winGate()
 			}
 			if ((s.droppableRetxWaiting || s.essentialWaiting) &&
-				dropCharge > 0) || keepaliveOnly ||
+				dropCharge > 0 && !owedWin) || keepaliveOnly ||
 				s.urgentTokens < float64(wireLen)+mixedReserve ||
 				s.droppableTokens < float64(dropCharge) ||
-				s.urgentPkts >= urgentMaxPkts/2 ||
-				s.urgentByt+wireLen > urgentMaxByt/2 {
+				(!owedWin && (s.urgentPkts >= urgentMaxPkts/2 ||
+					s.urgentByt+wireLen > urgentMaxByt/2)) {
 				if kept, keptIDs, shed, shedIDs, mixed :=
 					splitDroppableCtrl(payload, payloadIDs); mixed {
 					statInc("udp_mux_ctrl_urgent_shed")
@@ -13529,6 +13625,12 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 					}
 					wireLen = paddedWireLen(24 + len(payload))
 					dropCharge = 0
+					// The WIN frames shed here, so the
+					// essential remainder is not the
+					// owed packet and keeps the
+					// duplicate, barrier, and reserve
+					// checks below.
+					owedWin = s.owedWinPacket(payload)
 				}
 			}
 			// Essential control is rate-bounded too: it
@@ -13554,7 +13656,8 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// spend only above this gate and
 			// retransmissions leave the full floor
 			// behind, so refill reaches this gate.
-			if s.essentialCtrlDuplicate(payload, payloadIDs) {
+			if !owedWin &&
+				s.essentialCtrlDuplicate(payload, payloadIDs) {
 				statInc("udp_mux_ctrl_essential_coalesced")
 				s.noteShedWinPayload(payload, payloadIDs)
 				s.syncEssentialWaiting()
@@ -13571,8 +13674,15 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// retry flush share bound entirely and skimmed
 			// every increment at the essential gate, below
 			// the other lanes' gates. The retry flush
-			// itself bypasses the barrier.
-			if !fromRetry && len(s.essentialRetry) > 0 &&
+			// itself bypasses the barrier, as does the
+			// one packet carrying the owed WIN first
+			// turn: queueing it behind the retry queue
+			// shed its WIN frame on every churn cycle
+			// while the gated retransmission waited for
+			// that send, and the essential frames riding
+			// it proceed with it once per episode.
+			if !owedWin && !fromRetry &&
+				len(s.essentialRetry) > 0 &&
 				hasEssentialCtrl(payload) {
 				statInc("udp_mux_ctrl_essential_shed")
 				s.noteShedWinPayload(payload, payloadIDs)
@@ -13610,7 +13720,13 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				s.winGate() > essentialReserve {
 				essentialReserve = s.winGate()
 			}
-			if s.droppableRetxWaiting &&
+			// The owed WIN packet does not leave the
+			// gated retransmission's gate affordable:
+			// that packet cannot progress until this
+			// send, and a maximum-size mixed packet
+			// above that reserve needs more than the
+			// bucket cap.
+			if !owedWin && s.droppableRetxWaiting &&
 				s.droppableRetxGateMax() > essentialReserve {
 				essentialReserve = s.droppableRetxGateMax()
 			}
@@ -13656,16 +13772,27 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// against the surviving payload: shed the
 		// WIN/PING/PONG frames, credit held, and let any
 		// surviving essential frames proceed alone.
+		owedWin = s.owedWinPacket(payload)
+		recheckReserve := dropReserve
+		if owedWin && !muxCtrlDroppable(payload) {
+			// A surviving mixed owed packet already
+			// passed the essential gate above its
+			// reserve; rechecking it against the
+			// droppable reserve shed its WIN frames
+			// in the token window essential churn
+			// leaves behind.
+			recheckReserve = ackExemptFloor()
+		}
 		if dropCharge > 0 && ((s.droppableRetxWaiting &&
 			(!payloadHasWin(payload) || s.droppableRetxWinServed) &&
-			!(payloadHasWin(payload) && s.winFirstTurnOwed())) ||
+			!owedWin) ||
 			(!payloadHasWin(payload) &&
 				(winRemaining > 0 || s.winWaiting())) ||
-			s.urgentTokens < float64(wireLen)+dropReserve ||
+			s.urgentTokens < float64(wireLen)+recheckReserve ||
 			s.droppableTokens < float64(dropCharge) ||
 			!s.shareFirstAllowedWin(dropCharge, payloadHasWin(payload)) ||
-			s.urgentPkts >= urgentMaxPkts/2 ||
-			s.urgentByt+wireLen > urgentMaxByt/2) {
+			(!owedWin && (s.urgentPkts >= urgentMaxPkts/2 ||
+				s.urgentByt+wireLen > urgentMaxByt/2))) {
 			kept, keptIDs, shed, shedIDs, mixed :=
 				splitDroppableCtrl(payload, payloadIDs)
 			statInc("udp_mux_ctrl_urgent_shed")
@@ -13812,12 +13939,18 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		}
 		if (frame[4] == muxWIN || frame[4] == muxPING ||
 			frame[4] == muxPONG) &&
+			!(frame[4] == muxWIN && s.winFirstTurnOwed()) &&
 			(s.urgentPkts >= urgentMaxPkts/2 ||
 				s.urgentByt+paddedWireLen(24+len(payload)+encLen) > urgentMaxByt/2) {
 			// Shed droppable credit/keepalive frames at half
 			// the urgent bound, reserving the rest for
 			// essential frames in this and later batches.
 			// WIN credit is held for re-grant, not lost.
+			// A WIN frame carrying the owed first turn
+			// packs instead: its one packet crosses the
+			// half bound, and shedding it here held the
+			// credit against a gated retransmission
+			// that cannot progress until it sends.
 			statInc("udp_mux_ctrl_urgent_shed")
 			s.noteShedWinGen(frame, id.queue, id.gen)
 			if frame[4] == muxWIN {
@@ -14511,9 +14644,19 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			// every migration. The migration ACK below
 			// charges the existing balance instead of
 			// waiting out the gate refill at the floor
-			// rate before credit progress resumes.
+			// rate before credit progress resumes. The
+			// droppable share balance carries over on
+			// the same terms, clamped to the burst at
+			// the rate that survives the reset:
+			// resetting it to zero left a maximum-size
+			// share gate seconds of slow refill away,
+			// past the gated lanes' deadlines, and the
+			// clamp keeps repeated migrations from
+			// minting share tokens past the burst.
 			s.urgentLast = time.Now()
-			s.droppableTokens = 0
+			if burst := s.droppableBurst(); s.droppableTokens > burst {
+				s.droppableTokens = burst
+			}
 			s.droppableLast = time.Now()
 			s.validated = true
 			s.lastSeen = time.Now()

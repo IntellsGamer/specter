@@ -187,38 +187,283 @@ def _object_no_duplicates(pairs):
     return obj
 
 
+_CONFIG_MAX_BYTES = 1 << 20
+
+
+def _reserved_device_stem(component):
+    """True when one path component names a Windows device
+    once the extension and trailing dots or spaces that
+    Win32 normalization strips are removed."""
+    stem = component.rstrip(". ").split(".", 1)[0].rstrip(". ")
+    stem = stem.upper()
+    if stem in ("CON", "PRN", "AUX", "NUL", "CLOCK$",
+                "CONIN$", "CONOUT$"):
+        return True
+    return (len(stem) == 4 and stem[:3] in ("COM", "LPT")
+            and stem[3] in "0123456789¹²³")
+
+
+def _check_windows_components(path, components):
+    for component in components:
+        if component in ("", ".", ".."):
+            continue
+        if ":" in component or _reserved_device_stem(component):
+            raise OSError("not a regular file: %s" % path)
+
+
+def _check_unc_components(path, components):
+    # components are server, share, then the file path. The
+    # pipe and IPC shares are the named-pipe namespace for
+    # every host, including localhost and IP literals,
+    # never a file share.
+    if len(components) < 3 or not components[0] \
+            or not components[1]:
+        raise OSError("not a regular file: %s" % path)
+    share = components[1].rstrip(". ").split(".", 1)[0]
+    share = share.rstrip(". ").upper()
+    if share in ("PIPE", "PIPE$", "IPC$"):
+        raise OSError("not a regular file: %s" % path)
+    _check_windows_components(path, components)
+
+
 def _reject_windows_device_path(path):
-    """Refuse a Windows device-namespace or reserved-device
-    path before any open: opening one can connect to a named
-    pipe or block on a device instead of reading a file.
-    Ordinary drive, UNC and long-path forms pass."""
+    """Refuse a Windows device-namespace, named-pipe or
+    reserved-device path before any open: opening one can
+    connect to a named pipe or block on a device instead of
+    reading a file. Ordinary drive, UNC file-share and
+    long-path forms pass."""
     p = path.replace("/", "\\")
     lower = p.lower()
     if lower.startswith("\\\\.\\") or lower.startswith("\\??\\"):
         raise OSError("not a regular file: %s" % path)
     if lower.startswith("\\\\?\\"):
-        rest = p[4:]
-        drive = (len(rest) >= 3 and rest[1] == ":"
-                 and rest[2] == "\\" and rest[0].isalpha())
-        if not drive and not rest.lower().startswith("unc\\"):
-            raise OSError("not a regular file: %s" % path)
-    base = p.rsplit("\\", 1)[-1]
-    if ":" in base:
-        # An alternate data stream or a drive-relative name,
-        # never the plain file the caller named.
+        components = p[4:].split("\\")
+        if len(components) >= 2 and len(components[0]) == 2 \
+                and components[0][1] == ":" \
+                and components[0][0].isalpha():
+            _check_windows_components(path, components[1:])
+            return
+        if len(components) >= 3 \
+                and components[0].upper() == "UNC":
+            _check_unc_components(path, components[1:])
+            return
         raise OSError("not a regular file: %s" % path)
-    name = base.rstrip(". ").split(".", 1)[0].upper()
-    if name in ("CON", "PRN", "AUX", "NUL") or (
-            len(name) == 4 and name[:3] in ("COM", "LPT")
-            and name[3] in "123456789"):
-        raise OSError("not a regular file: %s" % path)
+    if p.startswith("\\\\"):
+        _check_unc_components(path, p[2:].split("\\"))
+        return
+    components = p.split("\\")
+    if len(components) >= 2 and len(components[0]) == 2 \
+            and components[0][1] == ":" \
+            and components[0][0].isalpha():
+        # Drive-absolute form. A drive-relative form keeps
+        # its colon in the first component and is refused
+        # by the component check below.
+        _check_windows_components(path, components[1:])
+        return
+    _check_windows_components(path, components)
 
 
-def _win_create_file(path, access):
-    """CreateFileW with FILE_FLAG_OPEN_REPARSE_POINT: the
-    handle names the object at path itself, never the target
-    of a link swapped in after a check, so a link to a pipe
-    or device is inspected instead of connected to."""
+def _is_broad_sid(sid):
+    """True for a SID naming a group whose membership is
+    effectively everyone who can log on or reach the
+    machine, rather than a specific user or a deliberately
+    chosen group."""
+    if sid in ("S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2",
+               "S-1-5-4", "S-1-5-7", "S-1-5-11",
+               "S-1-5-32-545", "S-1-5-32-546"):
+        return True
+    return sid.startswith("S-1-5-21-") and (
+        sid.endswith("-513") or sid.endswith("-515"))
+
+
+def _ace_grants_broad_read(ace_type, mask, sid):
+    """True when one DACL entry grants file-data read
+    access to a broad group. Only allow entries count;
+    deny entries are not netted against them."""
+    if ace_type not in (0, 5, 9, 11):
+        return False
+    read_bits = 0x00000001 | 0x80000000 | 0x10000000
+    return bool(mask & read_bits) and _is_broad_sid(sid)
+
+
+def _sid_string(data, offset):
+    """Render the binary SID at offset in data, or None
+    when it does not fit."""
+    if offset + 8 > len(data):
+        return None
+    revision = data[offset]
+    count = data[offset + 1]
+    end = offset + 8 + 4 * count
+    if end > len(data):
+        return None
+    authority = int.from_bytes(data[offset + 2:offset + 8], "big")
+    parts = ["S", str(revision), str(authority)]
+    for i in range(count):
+        start = offset + 8 + 4 * i
+        parts.append(str(int.from_bytes(
+            data[start:start + 4], "little")))
+    return "-".join(parts)
+
+
+def _dacl_broadly_readable(sd):
+    """True when a self-relative security descriptor's DACL
+    grants read access to a broad group, or there is no
+    DACL at all (which grants everyone full access). A
+    descriptor that cannot be parsed raises ValueError so
+    the caller can fail closed instead of assuming the
+    file is narrowly readable."""
+    if len(sd) < 20:
+        raise ValueError("short security descriptor")
+    control = struct.unpack_from("<H", sd, 2)[0]
+    dacl_offset = struct.unpack_from("<I", sd, 16)[0]
+    if not control & 0x0004 or dacl_offset == 0:
+        return True  # SE_DACL_PRESENT unset: null DACL
+    if dacl_offset + 8 > len(sd):
+        raise ValueError("bad DACL offset")
+    ace_count = struct.unpack_from("<H", sd, dacl_offset + 4)[0]
+    offset = dacl_offset + 8
+    for _ in range(ace_count):
+        if offset + 8 > len(sd):
+            raise ValueError("short ACE")
+        ace_type = sd[offset]
+        ace_size = struct.unpack_from("<H", sd, offset + 2)[0]
+        if ace_size < 8 or offset + ace_size > len(sd):
+            raise ValueError("bad ACE size")
+        mask = struct.unpack_from("<I", sd, offset + 4)[0]
+        sid_offset = offset + 8
+        if ace_type in (5, 11):
+            # Object entries carry a flags word and up to
+            # two GUIDs between the mask and the SID.
+            if ace_size < 12:
+                raise ValueError("short object ACE")
+            flags = struct.unpack_from("<I", sd, offset + 8)[0]
+            sid_offset += 4
+            if flags & 0x1:
+                sid_offset += 16
+            if flags & 0x2:
+                sid_offset += 16
+        sid = _sid_string(sd, sid_offset) \
+            if sid_offset < offset + ace_size else None
+        if sid is None:
+            # An allow entry whose trustee cannot be
+            # identified is treated as broad.
+            if _ace_grants_broad_read(ace_type, mask, "S-1-1-0"):
+                return True
+        elif _ace_grants_broad_read(ace_type, mask, sid):
+            return True
+        offset += ace_size
+    return False
+
+
+# Windows file attribute bits used by the migration plan.
+_WIN_ATTR_READONLY = 0x00000001
+_WIN_ATTR_HIDDEN = 0x00000002
+_WIN_ATTR_SYSTEM = 0x00000004
+_WIN_ATTR_DIRECTORY = 0x00000010
+_WIN_ATTR_ARCHIVE = 0x00000020
+_WIN_ATTR_DEVICE = 0x00000040
+_WIN_ATTR_NORMAL = 0x00000080
+_WIN_ATTR_TEMPORARY = 0x00000100
+_WIN_ATTR_SPARSE = 0x00000200
+_WIN_ATTR_REPARSE = 0x00000400
+_WIN_ATTR_COMPRESSED = 0x00000800
+_WIN_ATTR_OFFLINE = 0x00001000
+_WIN_ATTR_NOT_INDEXED = 0x00002000
+_WIN_ATTR_ENCRYPTED = 0x00004000
+_WIN_ATTR_INTEGRITY = 0x00008000
+_WIN_ATTR_VIRTUAL = 0x00010000
+_WIN_ATTR_NO_SCRUB = 0x00020000
+_WIN_ATTR_RECALL_OPEN = 0x00040000
+_WIN_ATTR_PINNED = 0x00080000
+_WIN_ATTR_UNPINNED = 0x00100000
+_WIN_ATTR_RECALL_DATA = 0x00400000
+
+
+def _windows_attr_plan(attrs):
+    """Map the attributes of the file being migrated to
+    (creation flags, basic attributes to apply after the
+    content is written, make-sparse flag). Attributes that
+    describe a cloud placeholder or another state a plain
+    replacement cannot reproduce raise OSError instead of
+    being dropped."""
+    refuse = (_WIN_ATTR_DIRECTORY | _WIN_ATTR_DEVICE
+              | _WIN_ATTR_REPARSE | _WIN_ATTR_OFFLINE
+              | _WIN_ATTR_INTEGRITY | _WIN_ATTR_VIRTUAL
+              | _WIN_ATTR_NO_SCRUB | _WIN_ATTR_RECALL_OPEN
+              | _WIN_ATTR_PINNED | _WIN_ATTR_UNPINNED
+              | _WIN_ATTR_RECALL_DATA)
+    if attrs & refuse or (attrs & _WIN_ATTR_ENCRYPTED
+                          and attrs & _WIN_ATTR_COMPRESSED):
+        raise OSError("config file attributes %#x cannot be "
+                      "preserved; not rewriting" % attrs)
+    create_keep = (_WIN_ATTR_HIDDEN | _WIN_ATTR_SYSTEM
+                   | _WIN_ATTR_ARCHIVE | _WIN_ATTR_TEMPORARY
+                   | _WIN_ATTR_NOT_INDEXED | _WIN_ATTR_ENCRYPTED
+                   | _WIN_ATTR_COMPRESSED)
+    create_flags = attrs & create_keep or _WIN_ATTR_NORMAL
+    basic_keep = (_WIN_ATTR_READONLY | _WIN_ATTR_HIDDEN
+                  | _WIN_ATTR_SYSTEM | _WIN_ATTR_ARCHIVE
+                  | _WIN_ATTR_TEMPORARY | _WIN_ATTR_NOT_INDEXED)
+    basic_attrs = attrs & basic_keep or _WIN_ATTR_NORMAL
+    return create_flags, basic_attrs, bool(attrs & _WIN_ATTR_SPARSE)
+
+
+def _parse_reparse_target(data, link_path):
+    """Parse a REPARSE_DATA_BUFFER read from a symlink or
+    junction handle and return the target as a path the
+    next hop can open. A target in the device namespace is
+    returned as-is so the device-path check refuses it
+    before any open. Other reparse types raise OSError."""
+    if len(data) < 16:
+        raise OSError("short reparse data")
+    tag = struct.unpack_from("<I", data, 0)[0]
+    if tag == 0xA000000C:  # IO_REPARSE_TAG_SYMLINK
+        header_len = 20
+    elif tag == 0xA0000003:  # IO_REPARSE_TAG_MOUNT_POINT
+        header_len = 16
+    else:
+        raise OSError("not a regular file: %s" % link_path)
+    if len(data) < header_len:
+        raise OSError("short reparse data")
+    sub_off, sub_len = struct.unpack_from("<HH", data, 8)
+    start = header_len + sub_off
+    end = start + sub_len
+    if sub_len == 0 or sub_len % 2 or end > len(data):
+        raise OSError("bad reparse target")
+    target = data[start:end].decode("utf-16-le")
+    if target.startswith("\\??\\UNC\\"):
+        return "\\\\" + target[len("\\??\\UNC\\"):]
+    if target.startswith("\\??\\"):
+        rest = target[len("\\??\\"):]
+        if len(rest) >= 3 and rest[1] == ":" and rest[2] == "\\":
+            return rest
+        return target
+    if target.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + target[len("\\\\?\\UNC\\"):]
+    if target.startswith("\\\\") or (
+            len(target) >= 3 and target[1] == ":"
+            and target[2] == "\\"):
+        return target
+    if len(target) >= 2 and target[1] == ":":
+        raise OSError("not a regular file: %s" % link_path)
+    if target.startswith("\\"):
+        drive = link_path[:2] if len(link_path) >= 2 \
+            and link_path[1] == ":" else ""
+        return drive + target if drive else target
+    # Relative target: resolve against the link's directory
+    # with Windows separators regardless of host platform.
+    parent = link_path.replace("/", "\\").rpartition("\\")[0]
+    return parent + "\\" + target if parent else target
+
+
+def _win_create_file(path, access, share=0x1 | 0x2 | 0x4,
+                     disposition=3, flags=0x00200000 | 0x02000000,
+                     security=None):
+    """CreateFileW, by default with
+    FILE_FLAG_OPEN_REPARSE_POINT: the handle names the
+    object at path itself, never the target of a link
+    swapped in after a check, so a link to a pipe or device
+    is inspected instead of connected to."""
     import ctypes
     kernel32 = ctypes.windll.kernel32
     kernel32.CreateFileW.restype = ctypes.c_void_p
@@ -227,11 +472,29 @@ def _win_create_file(path, access):
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
         ctypes.c_void_p]
     handle = kernel32.CreateFileW(
-        path, access, 0x1 | 0x2 | 0x4, None, 3,  # OPEN_EXISTING
-        0x00200000 | 0x02000000, None)  # OPEN_REPARSE_POINT|BACKUP
+        path, access, share, security, disposition,
+        flags, None)
     if not handle or handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     return handle
+
+
+def _win_reparse_target(handle, link_path):
+    """Read the target of the symlink or junction named by
+    an open reparse-point handle. The target is read from
+    the link itself; resolving it through the filesystem
+    would follow it into whatever it points at."""
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(16 * 1024)
+    returned = ctypes.c_uint32()
+    # FSCTL_GET_REPARSE_POINT
+    if not kernel32.DeviceIoControl(
+            ctypes.c_void_p(handle), 0x000900A8, None, 0,
+            buf, len(buf), ctypes.byref(returned), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return _parse_reparse_target(buf.raw[:returned.value],
+                                 link_path)
 
 
 def _win_file_attributes(handle):
@@ -257,28 +520,26 @@ def _win_file_attributes(handle):
     return info
 
 
-def _win_open_regular_fd(path):
+def _win_open_regular_fd(path, access=0x80000000):
     """Open a regular file on Windows without ever following
     a link into a pipe or device: each hop is opened as a
-    reparse point, links are resolved by name and rechecked,
-    and the final handle must be a disk file, not a
-    directory, pipe or device. Bounded hops refuse loops."""
+    reparse point, links are resolved from their reparse
+    data and rechecked, and the final handle must be a disk
+    file, not a directory, pipe or device. Bounded hops
+    refuse loops."""
     import ctypes
     import msvcrt
     kernel32 = ctypes.windll.kernel32
     cur = path
     for _hop in range(40):
         _reject_windows_device_path(cur)
-        handle = _win_create_file(cur, 0x80000000)  # GENERIC_READ
+        handle = _win_create_file(cur, access)
         try:
             info = _win_file_attributes(handle)
             if info.attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
-                resolved = os.path.realpath(cur)
-                if resolved == cur:
-                    raise OSError("not a regular file: %s" % path)
+                cur = _win_reparse_target(handle, cur)
                 kernel32.CloseHandle(ctypes.c_void_p(handle))
                 handle = None
-                cur = resolved
                 continue
             if info.attrs & 0x10:  # FILE_ATTRIBUTE_DIRECTORY
                 raise OSError("not a regular file: %s" % path)
@@ -287,68 +548,256 @@ def _win_open_regular_fd(path):
             return msvcrt.open_osfhandle(
                 handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         except BaseException:
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            if handle is not None:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
             raise
     raise OSError("too many symbolic links: %s" % path)
 
 
-def _win_preserve_acl(target, ident, tmp_path, tmp_fd):
-    """Copy the owner and DACL of the verified config file
-    onto the migration temp file before any config bytes are
-    written, so the rewrite is never more readable than the
-    original (a fresh temp file would otherwise inherit the
-    directory ACL). Any failure raises OSError and the
-    caller leaves the original untouched."""
+def _win_resolve_link_target(path):
+    """Return the file a symlinked or junction path points
+    at, resolving each hop from the reparse data of a
+    handle opened on the link itself, so a link to a pipe
+    or device is refused before it is ever connected to. A
+    path that is not a link resolves to itself."""
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    cur = path
+    for _hop in range(40):
+        _reject_windows_device_path(cur)
+        handle = _win_create_file(cur, 0x80000000)
+        try:
+            info = _win_file_attributes(handle)
+            if not info.attrs & 0x400:
+                return cur
+            cur = _win_reparse_target(handle, cur)
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    raise OSError("too many symbolic links: %s" % path)
+
+
+def _win_set_basic_attrs(handle, attrs):
+    """Set the basic file attributes on an open handle
+    (FileBasicInfo); zero timestamps leave times unchanged."""
+    import ctypes
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [("created", ctypes.c_int64),
+                    ("accessed", ctypes.c_int64),
+                    ("written", ctypes.c_int64),
+                    ("changed", ctypes.c_int64),
+                    ("attrs", ctypes.c_uint32),
+                    ("reserved", ctypes.c_uint32)]
+
+    info = _Basic(attrs=attrs)
+    kernel32 = ctypes.windll.kernel32
+    if not kernel32.SetFileInformationByHandle(
+            ctypes.c_void_p(handle), 0, ctypes.byref(info),
+            ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _win_create_migrated_temp(target, ident):
+    """Create the migration temp file carrying the verified
+    config file's owner, group, DACL and mandatory label
+    from the moment it is created, so config bytes are
+    never written under wider access than the original. A
+    temp file created under the directory ACL and
+    restricted afterwards could already have been opened
+    by a directory grantee, and that handle would keep its
+    access after the restriction. Returns (fd, tmp_path,
+    basic_attrs); any failure raises OSError and leaves
+    the original untouched."""
     import ctypes
     import msvcrt
     kernel32 = ctypes.windll.kernel32
     advapi32 = ctypes.windll.advapi32
-    src_fd = _win_open_regular_fd(target)
+    # GENERIC_READ | READ_CONTROL
+    src_fd = _win_open_regular_fd(target, 0x80000000 | 0x20000)
     try:
         st = os.fstat(src_fd)
         if (st.st_dev, st.st_ino, st.st_mtime_ns,
                 st.st_size) != ident:
             raise OSError("config changed since it was read; "
                           "not rewriting")
-        owner = ctypes.c_void_p()
-        dacl = ctypes.c_void_p()
+        src_handle = msvcrt.get_osfhandle(src_fd)
+        attrs = _win_file_attributes(src_handle).attrs
+        create_flags, basic_attrs, sparse = \
+            _windows_attr_plan(attrs)
         sd = ctypes.c_void_p()
+        # OWNER | GROUP | DACL | LABEL
         rc = advapi32.GetSecurityInfo(
-            ctypes.c_void_p(msvcrt.get_osfhandle(src_fd)), 1,
-            0x1 | 0x4, ctypes.byref(owner), None,
-            ctypes.byref(dacl), None, ctypes.byref(sd))
+            ctypes.c_void_p(src_handle), 1,
+            0x1 | 0x2 | 0x4 | 0x10, None, None, None, None,
+            ctypes.byref(sd))
         if rc:
             raise OSError(rc, "cannot read config ACL")
         try:
-            # The temp handle from mkstemp may not carry
-            # WRITE_DAC/WRITE_OWNER; reopen by name as a
-            # reparse point and verify it is the same file
-            # before changing its security.
-            handle = _win_create_file(
-                tmp_path, 0x20000 | 0x40000 | 0x80000)
+            # The copied DACL and label are complete as
+            # read; protect them from inheriting directory
+            # entries the original did not have.
+            # SE_DACL_PROTECTED | SE_SACL_PROTECTED
+            if not advapi32.SetSecurityDescriptorControl(
+                    sd, 0x1000 | 0x2000, 0x1000 | 0x2000):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            class _SecurityAttributes(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_uint32),
+                            ("descriptor", ctypes.c_void_p),
+                            ("inherit", ctypes.c_int32)]
+
+            security = _SecurityAttributes(
+                length=ctypes.sizeof(_SecurityAttributes),
+                descriptor=sd, inherit=0)
+            directory = os.path.dirname(os.path.abspath(target))
+            for _attempt in range(100):
+                tmp_path = os.path.join(
+                    directory, ".config-%s.tmp"
+                    % secrets.token_hex(8))
+                try:
+                    # GENERIC_READ | GENERIC_WRITE, no
+                    # sharing, CREATE_NEW.
+                    handle = _win_create_file(
+                        tmp_path,
+                        0x80000000 | 0x40000000,
+                        share=0, disposition=1,
+                        flags=create_flags | 0x02000000,
+                        security=ctypes.byref(security))
+                    break
+                except OSError as e:
+                    if e.errno not in (80, 183):  # exists
+                        raise
+            else:
+                raise OSError("cannot create temp file")
             try:
-                info = _win_file_attributes(handle)
-                tmp_st = os.fstat(tmp_fd)
-                index = (info.index_high << 32) | info.index_low
-                if info.attrs & (0x400 | 0x10) \
-                        or info.volume != tmp_st.st_dev \
-                        or index != tmp_st.st_ino:
-                    raise OSError("migration temp file changed; "
-                                  "not rewriting")
-                flags = 0x4 | 0x80000000  # DACL, protected
-                if owner:
-                    flags |= 0x1  # OWNER
-                rc = advapi32.SetSecurityInfo(
-                    ctypes.c_void_p(handle), 1, flags, owner,
-                    None, dacl, None)
-                if rc:
-                    raise OSError(rc, "cannot preserve config ACL")
-            finally:
-                kernel32.CloseHandle(ctypes.c_void_p(handle))
+                if sparse:
+                    returned = ctypes.c_uint32()
+                    # FSCTL_SET_SPARSE
+                    if not kernel32.DeviceIoControl(
+                            ctypes.c_void_p(handle), 0x000900C4,
+                            None, 0, None, 0,
+                            ctypes.byref(returned), None):
+                        raise ctypes.WinError(
+                            ctypes.get_last_error())
+                # Verify the attributes that protect the
+                # content at rest actually took effect on
+                # this volume before any content is written.
+                tmp_attrs = _win_file_attributes(handle).attrs
+                at_rest = (_WIN_ATTR_ENCRYPTED
+                           | _WIN_ATTR_COMPRESSED
+                           | _WIN_ATTR_SPARSE)
+                if tmp_attrs & at_rest != attrs & at_rest:
+                    raise OSError(
+                        "config file attributes cannot be "
+                        "preserved; not rewriting")
+                fd = msvcrt.open_osfhandle(
+                    handle,
+                    os.O_RDWR | getattr(os, "O_BINARY", 0))
+                handle = None
+                return fd, tmp_path, basic_attrs
+            except BaseException:
+                if handle is not None:
+                    kernel32.CloseHandle(ctypes.c_void_p(handle))
+                _win_remove_temp(tmp_path)
+                raise
         finally:
             kernel32.LocalFree(sd)
     finally:
         os.close(src_fd)
+
+
+def _win_replace_file(tmp_path, target):
+    """Publish the migration temp file over the config file
+    with ReplaceFile, which merges the original file's
+    attributes and ACLs (including the audit SACL and
+    security resource attributes that cannot be read
+    without privilege) onto the replacement. The
+    merge-error-ignore flags are not used, so a merge that
+    cannot be done fails and leaves the original untouched
+    instead of silently dropping that state."""
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.ReplaceFileW.restype = ctypes.c_int32
+    kernel32.ReplaceFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+        ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+    if not kernel32.ReplaceFileW(target, tmp_path, None,
+                                 0, None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _win_remove_temp(path):
+    """Remove a temp file that was not published, clearing
+    a read-only attribute first. The path is reopened as a
+    reparse point and must be a plain disk file, so a
+    swapped temp path cannot redirect the attribute change
+    or the delete."""
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    try:
+        # DELETE plus attribute access only: a read-only
+        # temp file cannot be opened for write, and
+        # clearing its attributes makes it removable.
+        handle = _win_create_file(path, 0x10000 | 0x100 | 0x80)
+    except OSError:
+        return
+    try:
+        info = _win_file_attributes(handle)
+        if info.attrs & (_WIN_ATTR_REPARSE | _WIN_ATTR_DIRECTORY):
+            return
+        if kernel32.GetFileType(ctypes.c_void_p(handle)) != 1:
+            return
+        try:
+            _win_set_basic_attrs(handle, _WIN_ATTR_NORMAL)
+        except OSError:
+            pass
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _win_config_broadly_readable(path):
+    """True when the config file's DACL grants read access
+    to a broad group, or the file has no DACL at all. The
+    DACL is read from a handle verified to be a regular
+    disk file; an unreadable DACL raises OSError so the
+    caller can fail closed under strict mode."""
+    import ctypes
+    import msvcrt
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+    fd = _win_open_regular_fd(path, 0x80000000 | 0x20000)
+    try:
+        sd = ctypes.c_void_p()
+        rc = advapi32.GetSecurityInfo(
+            ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 1, 0x4,
+            None, None, None, None, ctypes.byref(sd))
+        if rc:
+            raise OSError(rc, "cannot read config ACL")
+        try:
+            length = advapi32.GetSecurityDescriptorLength(sd)
+            data = ctypes.string_at(sd.value, length)
+        finally:
+            kernel32.LocalFree(sd)
+    finally:
+        os.close(fd)
+    try:
+        return _dacl_broadly_readable(data)
+    except ValueError as e:
+        raise OSError("cannot parse config ACL: %s" % e)
+
+
+def _config_broadly_readable(path):
+    """True when the config file is readable beyond its
+    owner: mode bits on Unix, the DACL on Windows."""
+    if os.name == "nt":
+        return _win_config_broadly_readable(path)
+    with _open_regular(path) as f:
+        mode = os.fstat(f.fileno()).st_mode
+    return bool(mode & 0o077)
 
 
 def _open_regular(path):
@@ -367,6 +816,59 @@ def _open_regular(path):
     return os.fdopen(fd, encoding="utf-8")
 
 
+def _read_config_bytes(path):
+    """Read the config file through the regular-file opener,
+    bounded at the same limit the Go client uses. A file
+    longer than the limit is an error, never a silent
+    truncation or an unbounded read into memory. Returns
+    (data, fstat of the opened file)."""
+    if os.name == "nt":
+        fd = _win_open_regular_fd(path)
+    else:
+        fd = os.open(path,
+                     os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not statmod.S_ISREG(st.st_mode):
+            raise OSError("not a regular file: %s" % path)
+        chunks = []
+        remaining = _CONFIG_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > _CONFIG_MAX_BYTES:
+            raise OSError("config file %s exceeds %d bytes"
+                          % (path, _CONFIG_MAX_BYTES))
+        return data, st
+    finally:
+        os.close(fd)
+
+
+def _parse_config_bytes(data):
+    """Parse config JSON bytes, refusing duplicate keys and
+    NaN/Infinity literals (not JSON, and they would migrate
+    back into the file)."""
+    return json.loads(
+        data.decode("utf-8"),
+        object_pairs_hook=_object_no_duplicates,
+        parse_constant=lambda s: (_ for _ in ()).throw(
+            ValueError(s)))
+
+
+def _resolve_config_target(path):
+    """The file a migration rewrites: the target of a
+    symlinked config, so the link itself stays a link. On
+    Windows each hop is resolved from reparse data, never
+    by following the link into whatever it points at."""
+    if os.name == "nt":
+        return _win_resolve_link_target(path)
+    return os.path.realpath(path)
+
+
 def _migrate_config(path, cfg):
     """Rewrite the config file once, filling every missing or null
     defaulted key with its built-in default and preserving the
@@ -375,8 +877,9 @@ def _migrate_config(path, cfg):
     changed-since-read check compares like with like and a
     normalized file is left untouched on later runs. A complete
     file is left untouched. Returns True iff the file was
-    rewritten. The write is atomic (temp file in the same
-    directory, then rename) and keeps the file mode."""
+    rewritten. The write is atomic (restricted temp file in
+    the same directory, then rename; ReplaceFile on
+    Windows)."""
     fill = {k: v for k, v in _CONFIG_DEFAULTS.items()
             if cfg.get(k) is None}
     if not fill:
@@ -385,94 +888,115 @@ def _migrate_config(path, cfg):
     merged.update(fill)
     # Rewrite the resolved target so a symlinked config stays a
     # symlink, and refuse when the file changed since it was
-    # read so a concurrent edit is never clobbered. The mode
-    # is capped owner-only; on Windows the original owner and
-    # DACL are copied to the temp file instead, and migration
-    # is refused when they cannot be preserved.
-    target = os.path.realpath(path)
+    # read so a concurrent edit is never clobbered. The temp
+    # file is created restricted (owner-only mode capped
+    # like the Go client; on Windows with the original
+    # owner, group, DACL and mandatory label applied at
+    # creation), and migration is refused when that cannot
+    # be done.
+    target = _resolve_config_target(path)
     try:
-        # Stat before opening so a FIFO or device swapped in
-        # is refused instead of blocking the rewrite.
-        if not statmod.S_ISREG(os.stat(target).st_mode):
-            raise OSError("config is not a regular file; "
+        data, before = _read_config_bytes(target)
+        if _parse_config_bytes(data) != cfg:
+            raise OSError("config changed since it was read; "
                           "not rewriting")
-        with _open_regular(target) as f:
-            before = os.fstat(f.fileno())
-            if json.load(f, object_pairs_hook=_object_no_duplicates) != cfg:
-                raise OSError("config changed since it was read; "
-                              "not rewriting")
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, UnicodeDecodeError):
         raise OSError("config changed since it was read; not rewriting")
     mode = before.st_mode & 0o777
     ident = (before.st_dev, before.st_ino, before.st_mtime_ns,
              before.st_size)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(target)),
-                               prefix=".config-", suffix=".tmp")
+    fd = None
+    tmp = None
+    basic_attrs = None
     try:
         if os.name == "nt":
-            # Before any config bytes land: the temp file
-            # inherits the directory ACL at creation, so copy
-            # the original owner and DACL onto it first.
-            _win_preserve_acl(target, ident, tmp, fd)
+            fd, tmp, basic_attrs = _win_create_migrated_temp(
+                target, ident)
         else:
-            # mkstemp creates the temp file owner-only; keep it
-            # that way while it holds the PSK, whatever the
-            # final mode is.
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(os.path.abspath(target)),
+                prefix=".config-", suffix=".tmp")
+            # mkstemp creates the temp file owner-only; keep
+            # it that way while it holds the PSK, whatever
+            # the final mode is.
             try:
                 os.fchmod(fd, 0o600)
             except (AttributeError, OSError):
                 pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None  # the file object owns it now
             json.dump(merged, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
-            # Final mode on the temp fd before rename, capped
-            # owner-only like the Go client: a pathname chmod
-            # after rename could widen a swapped-in file. On
-            # Windows the copied ACL governs instead.
-            if os.name != "nt":
+            if os.name == "nt":
+                # Final attributes (read-only, hidden, ...)
+                # on the temp handle before it is published.
+                import msvcrt
+                _win_set_basic_attrs(
+                    msvcrt.get_osfhandle(f.fileno()), basic_attrs)
+            else:
+                # Final mode on the temp fd before rename,
+                # capped owner-only like the Go client: a
+                # pathname chmod after rename could widen a
+                # swapped-in file.
                 try:
                     os.fchmod(f.fileno(), (mode & 0o600) | 0o400)
                 except (AttributeError, OSError):
                     pass
             os.fsync(f.fileno())
-        # Re-check identity and the symlink target immediately
-        # before the rename, narrowing the window in which a
-        # concurrent edit or repointed symlink could be clobbered.
+        # Re-check identity, contents and the symlink target
+        # immediately before publishing, narrowing the
+        # window in which a concurrent edit or repointed
+        # symlink could be clobbered. A change inside the
+        # final window can still be lost; no portable
+        # atomic compare-and-rename exists.
         try:
-            now = os.stat(target)
+            now_data, now = _read_config_bytes(target)
+            unchanged = (
+                now_data == data
+                and (now.st_dev, now.st_ino, now.st_mtime_ns,
+                     now.st_size) == ident
+                and _resolve_config_target(path) == target)
         except OSError:
-            now = None
-        if now is None or os.path.realpath(path) != target \
-                or (now.st_dev, now.st_ino, now.st_mtime_ns,
-                    now.st_size) != ident:
+            unchanged = False
+        if not unchanged:
             raise OSError("config changed since it was read; "
                           "not rewriting")
-        os.replace(tmp, target)
+        if os.name == "nt":
+            _win_replace_file(tmp, target)
+        else:
+            os.replace(tmp, target)
         tmp = None
-        try:
-            dfd = os.open(os.path.dirname(os.path.abspath(target)),
-                          os.O_RDONLY)
+        if os.name != "nt":
             try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass
+                dfd = os.open(
+                    os.path.dirname(os.path.abspath(target)),
+                    os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
     except RecursionError:
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
         raise OSError("config is nested too deeply; not rewriting")
-    except BaseException:
-        if tmp is not None:
+    finally:
+        # The temp fd is closed on every path that did not
+        # hand it to the file object, and an unpublished
+        # temp file is removed.
+        if fd is not None:
             try:
-                os.unlink(tmp)
+                os.close(fd)
             except OSError:
                 pass
-        raise
+        if tmp is not None:
+            if os.name == "nt":
+                _win_remove_temp(tmp)
+            else:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     return True
 
 
@@ -516,7 +1040,12 @@ def _notify(title, msg):
 
 def _first_run(target):
     wrote = False
-    if target and not os.path.exists(target):
+    try:
+        os.lstat(target)
+        present = True
+    except OSError:
+        present = False
+    if target and not present:
         try:
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -548,23 +1077,23 @@ def load_config(argv):
     cfg = {}
     raw_cfg = {}
     cfg_from_file = False
-    if os.path.exists(path):
-        # Stat before opening so a FIFO or device is refused
-        # instead of blocking startup forever.
+    # Lstat first, then read through the regular-file
+    # opener, bounded: following the path with a plain stat
+    # or open could connect to a pipe or block on a device
+    # a link was swapped to, and a dangling link is a
+    # present but unreadable config, never a missing one to
+    # replace with a dummy.
+    try:
+        os.lstat(path)
+        present = True
+    except FileNotFoundError:
+        present = False
+    except OSError as e:
+        _fatal("cannot read config file %s: %s." % (path, e))
+    if present:
         try:
-            regular = statmod.S_ISREG(os.stat(path).st_mode)
-        except OSError:
-            regular = False
-        if not regular:
-            _fatal("config file %s is not a regular file." % path)
-        try:
-            with _open_regular(path) as f:
-                # Reject NaN/Infinity literals: they are not
-                # JSON and would migrate back into the file.
-                cfg = json.load(
-                    f, object_pairs_hook=_object_no_duplicates,
-                    parse_constant=lambda s: (_ for _ in ()).throw(
-                        ValueError(s)))
+            data, _st = _read_config_bytes(path)
+            cfg = _parse_config_bytes(data)
         except RecursionError:
             # Deeply nested JSON exhausts the parser stack;
             # that is a config error, not a crash.
@@ -573,8 +1102,10 @@ def load_config(argv):
             if str(e).startswith("duplicate config key"):
                 _fatal("%s in %s." % (e, path))
             _fatal("cannot parse %s (must be valid JSON)." % path)
-        except OSError:
+        except UnicodeDecodeError:
             _fatal("cannot parse %s (must be valid JSON)." % path)
+        except OSError as e:
+            _fatal("cannot read config file %s: %s." % (path, e))
         cfg_from_file = True
         if not isinstance(cfg, dict):
             _fatal("config must be a JSON object.")
@@ -625,18 +1156,29 @@ def load_config(argv):
     if len(c.psk) != 32:
         _fatal("psk must decode to exactly 32 bytes.")
     # Warn whenever the file holds a PSK, even when the
-    # environment overrides it: the file copy is still on disk.
+    # environment overrides it: the file copy is still on
+    # disk. The check runs on every platform (mode bits on
+    # Unix, the DACL on Windows), and a check that cannot
+    # be made is fatal under strict mode rather than a
+    # silent pass.
     if cfg_from_file and cfg.get("psk"):
+        strict = env.get("SPECTER_STRICT_CONFIG") == "1"
         try:
-            mode = os.stat(path).st_mode
-        except OSError:
-            mode = 0
-        if os.name != "nt" and mode & 0o077:
-            msg = ("config file %s is group/world-readable and holds the PSK; "
-                   "chmod 600 it" % path)
-            if env.get("SPECTER_STRICT_CONFIG") == "1":
+            broad = _config_broadly_readable(path)
+        except OSError as e:
+            msg = ("cannot verify who can read config file %s, "
+                   "which holds the PSK: %s" % (path, e))
+            if strict:
                 _fatal(msg)
             log("warn", msg)
+        else:
+            if broad:
+                msg = ("config file %s is readable beyond its "
+                       "owner and holds the PSK; restrict it "
+                       "to the owner" % path)
+                if strict:
+                    _fatal(msg)
+                log("warn", msg)
 
     port = env.get("SPECTER_PORT") or cfg.get("port", DEFAULT_PORT)
     if isinstance(port, str):
@@ -1715,6 +2257,13 @@ class UDPSession:
         # most once per form and a cookie transition cannot store a
         # datagram under the wrong form.
         with self._hello_lock:
+            if self._closed or self.dead.is_set() \
+                    or self._early_zeroized \
+                    or self._keys_zeroized:
+                # Closed, or the early keys retired: neither
+                # a fresh seal nor a cached datagram may go
+                # out again.
+                raise ValueError("session closed")
             cookie = self.cookie
             if cookie and self._hello_dg1 is not None:
                 return (self._hello_dg1
@@ -1763,9 +2312,7 @@ class UDPSession:
                         # Closed, or the early keys retired
                         # after a reply while this cookie hello
                         # was still unbuilt: never seal the
-                        # target under a zeroed hello key. A
-                        # cached datagram above is resent
-                        # byte-identically instead.
+                        # target under a zeroed hello key.
                         raise ValueError("early keys retired")
                     ct = aead_seal(self.early["hello_key"],
                                    make_nonce(self.early["hello_iv"],
@@ -1823,11 +2370,14 @@ class UDPSession:
         # fallback seq-0 hello cannot be overtaken by a stale
         # cookie hello. The socket timeout bounds the send.
         with self._hello_lock:
-            if self.dead.is_set() or self.reply_event.is_set():
-                # The handshake already resolved (reply) or
-                # the session died: a hello built now could
-                # only seal under retired early keys, and a
-                # cached one has nowhere useful to go.
+            if self._closed or self.dead.is_set() \
+                    or self.reply_event.is_set() \
+                    or self._early_zeroized:
+                # The handshake already resolved (reply), the
+                # session died, or the early keys retired: a
+                # hello built now could only seal under
+                # retired early keys, and a cached one has
+                # nowhere useful to go.
                 return
             cookie = self.cookie
             try:
@@ -1878,11 +2428,17 @@ class UDPSession:
     def _zeroize_early(self):
         """Zeroize the early keys and bar every later early
         or hello seal/open, atomically with the seals and
-        opens that check the flag under the crypto lock."""
-        with self._crypto_lock:
-            self._early_zeroized = True
-            if getattr(self, "early", None) is not None:
-                _zeroize(self.early)
+        opens that check the flag under the crypto lock.
+        The cached sealed hellos are dropped under the hello
+        lock, so a retransmit racing retirement either
+        completes before it or sends nothing."""
+        with self._hello_lock:
+            self._hello_dg0 = None
+            self._hello_dg1 = None
+            with self._crypto_lock:
+                self._early_zeroized = True
+                if getattr(self, "early", None) is not None:
+                    _zeroize(self.early)
 
     # -- sealing --
     def _ack_fields(self):
@@ -2067,6 +2623,12 @@ class UDPSession:
             self._closed = True
             was_dead = self.dead.is_set()
             self._set_dead_locked()
+        # Drop the cached sealed hellos under the hello
+        # lock: a retransmit racing close either completes
+        # before this or sends nothing.
+        with self._hello_lock:
+            self._hello_dg0 = None
+            self._hello_dg1 = None
         self.status_event.set()
         if send_rst and not was_dead and self.keys \
                 and self.sock is not None:

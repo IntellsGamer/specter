@@ -335,8 +335,16 @@ func TestMigrationAckSingleChargeKeepsSlowRate(t *testing.T) {
 		t.Fatalf("migration ACK tokens=%v, want one charge below 4224",
 			s.urgentTokens)
 	}
-	if s.droppableTokens > 1 {
-		t.Fatalf("droppable share not reset: %v", s.droppableTokens)
+	// The droppable share balance carries over like the
+	// aggregate balance, clamped to the burst at the
+	// carried-over rate: resetting it to zero left a
+	// maximum-size share gate unreachable for seconds at
+	// the slow refill rate, past the gated lanes'
+	// deadlines, while repeated migrations could still
+	// not mint share tokens past the clamp.
+	if s.droppableTokens < 1279 || s.droppableTokens > 1281 {
+		t.Fatalf("droppable share balance=%v, want carried-over 1280",
+			s.droppableTokens)
 	}
 }
 

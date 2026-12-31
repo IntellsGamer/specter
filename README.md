@@ -408,7 +408,17 @@ episode is owed its own WIN first packet — exempt from the
 retransmission hold and from the packed-WIN reserve, with
 other lanes leaving its gate affordable — so two maximum-size
 retransmissions and re-granted shed WIN credit cannot cycle
-with neither lane able to progress. One WIN send ends the
+with neither lane able to progress. That packet sends however
+it is packed: mixed with essential frames it does not shed
+its WIN frames behind the hold or the essential retry queue,
+queue behind the retry barrier, or coalesce behind a
+duplicate essential frame, and held shed credit owed the
+turn re-grants and crosses half the urgent bound (64
+datagrams) once, with a SYNACK entry blocking that credit
+flushing across the half bound ahead of it, since unacked
+volume cannot drain while the gated retransmission waits
+for the WIN send. The full urgent bound and the token and
+share gates still apply. One WIN send ends the
 owed state, so a WIN supply still cannot skim the refill. While essential
 frames or held WIN
 credit wait, packed droppable frames are split to the budget
@@ -595,8 +605,11 @@ replacement, does not count; an execute-only ancestor with no
 group/other write bit, such as mode 0711, cannot replace
 entries and passes, while a write-and-execute ancestor that
 cannot be opened for reading, such as mode 0733, is refused,
-and a directory that cannot be stat'ed fails the check
-closed), and the file identity is
+an ancestor that cannot be opened on a filesystem whose
+ACLs do not map onto the POSIX mask and other mode bits,
+such as NFS or CIFS/SMB, fails the check closed whatever
+its mode bits show, and a directory that cannot be stat'ed
+fails the check closed), and the file identity is
 re-checked after loading so a symlink swapped mid-read is
 refused. A dangling symlink beside the binary is treated as a
 discovered config and refused loudly, never silently skipped
@@ -709,7 +722,16 @@ sudo systemctl daemon-reload && sudo systemctl enable --now specter-server
 
 Port 43117 is unprivileged, so the unit needs no `CAP_NET_BIND_SERVICE`.
 If you need LAN targets, uncomment `SPECTER_BLOCK_PRIVATE=off` in the unit
-and re-read the PSK warning at the top of this file.
+and re-read the PSK warning at the top of this file. The unit sets
+`SPECTER_LISTEN` and `SPECTER_TRANSPORT` in the environment, which
+override those keys in any JSON config, and its `LoadCredential` PSK
+overrides a config `psk`/`psk_file`; with no `-config` argument a
+`specter-server.json` beside the binary (`/usr/local/bin/`) is
+auto-discovered under the checks above. Under `ProtectSystem=strict`
+with `DynamicUser`, the one-time config migration rewrite cannot
+write beside the binary or into a root-owned `/etc/specter`, so it
+warns and the defaults stay in memory; the unit file's comments
+cover the options for running with a JSON config.
 
 ### Server hardening notes
 
@@ -771,13 +793,19 @@ non-object document, trailing data after the object, unknown
 fields, wrong types and out-of-range values are fatal when
 effective, not silently ignored, and duplicate keys are fatal
 whether or not an environment override masks the duplicated
-key. A config path that is not a regular file is refused rather
-than opened. A file that fails to parse or validate is left
-byte-identical. A config file containing a
-PSK that is group/world-readable draws a warning even when the
-environment overrides the PSK
+key. The config read is bounded at 1 MiB in both clients. A
+config path that is not a regular file is refused rather than
+opened, and a dangling symlink is a present but unreadable
+config, never a missing one replaced with a dummy. A file that
+fails to parse or validate is left byte-identical. A config
+file containing a PSK that is readable beyond its owner draws
+a warning even when the environment overrides the PSK
 (`SPECTER_STRICT_CONFIG=1` makes it fatal; the variable accepts
-only `0` or `1`). An environment
+only `0` or `1`). The check runs on every platform — mode bits
+on Unix, the DACL on Windows (a grant to Everyone, Users,
+Authenticated Users or a similarly broad group, or no DACL at
+all) — and a check that cannot be made is fatal under strict
+mode rather than a silent pass. An environment
 variable set to an empty value is fatal in both clients, never a
 silent fallback to the file.
 
@@ -810,24 +838,45 @@ effective value.
 
 Migration rewrites a symlinked config's target and refuses to
 overwrite a file that changed since it was read, rechecking
-identity and contents immediately before the rename; a change
+identity and contents immediately before publishing; a change
 inside that final window can still be lost, since no portable
 atomic compare-and-rename exists. The temporary file is
-owner-only before any config bytes land in it in both clients,
-so the PSK never sits in a wider-mode temp file. On Unix the Go
-client leaves the rewritten file owner-only (group and world
+created restricted before any config bytes land in it in both
+clients, so the PSK never sits in a wider-access temp file —
+including one a directory grantee opened before a later
+restriction could be applied, since that handle would keep its
+access. On Unix both clients leave the rewritten file
+owner-only, capped from the original mode (group and world
 access and the original inode's ACLs and ownership are not
-carried over) and the Python client restores the original file
-mode after the rename (ACLs and ownership are not carried over
-there either). On Windows both clients copy the original
-owner and access ACL (DACL, protected from inheritance) onto
-the temporary file before writing any config bytes, and refuse
-the migration — original untouched, warning only — if that
-cannot be done, so the rewritten file is never readable by
-directory grantees who could not read the original. Config and
-ticket files on Windows are opened as reparse points and must
-resolve, hop by hop, to a regular disk file; a link swapped to
-a pipe or device is refused without ever connecting to it.
+carried over). On Windows both clients create the temporary
+file with the original owner, group, DACL (protected from
+inheritance) and mandatory label already applied, carry the
+file attributes over (read-only, hidden, system, archive,
+temporary, not-content-indexed, sparse, and encryption or
+compression where the volume supports them), and publish with
+`ReplaceFile` without its merge-error-ignore flags, so the
+original's audit SACL, security resource attributes, named
+streams and remaining attributes are merged by the system or
+the migration fails. A config whose attributes describe a
+cloud placeholder or another state a replacement cannot
+reproduce, or whose security cannot be preserved, refuses the
+migration — original untouched, warning only — so the
+rewritten file is never readable by directory grantees who
+could not read the original. Config and ticket files on
+Windows are opened as reparse points and must resolve, hop by
+hop from the reparse data itself, to a regular disk file;
+device-namespace paths, UNC named-pipe shares (`\\host\pipe\…`
+and `\\host\IPC$\…` for every host, including `localhost`, in
+plain and long-path form), reserved device names (`CON`,
+`CONIN$`, `CONOUT$`, `COM0`–`COM9`, `LPT0`–`LPT9` and friends,
+with extensions or alternate-data-stream suffixes) and a link
+swapped to a pipe or device are refused without ever
+connecting to it. The Go client's ticket cache
+(`.specter-tickets.json` beside the config) is written the
+same restricted way, merged under a `.specter-tickets.lock`
+lock file so two client processes cannot lose each other's
+tickets; a dangling cache symlink, or a cache that cannot be
+read for the merge, is left untouched rather than overwritten.
 
 | Field | Default | Meaning |
 |-------|---------|---------|

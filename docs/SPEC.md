@@ -256,6 +256,12 @@ another NAT-mate who holds the PSK. Tickets are not single-use; the
 same ticket may be presented in many hellos until it expires, each
 still requiring a fresh nonce for early acceptance. Treat a ticket
 as a short-lived routability hint, never as a credential.
+A client that persists tickets to disk (the Go client keeps
+`.specter-tickets.json` beside its config) treats the cache
+file as credential-adjacent: it is created restricted to the
+owner, merged under a lock so concurrent client processes
+cannot lose each other's entries, and a cache that cannot be
+read for the merge is left untouched rather than overwritten.
 
 ### 3.5 RETRY cookie (UDP)
 
@@ -1125,7 +1131,9 @@ byte-identically, and a cookie-retry hello reuses the same sealed
 bytes with only the appended expiry and cookie differing:
 rebuilding would seal fresh shaped padding under the same hello
 key and sequence, reusing the AEAD nonce with different
-plaintext. The hello total (576–1214 bytes) can IP-fragment on
+plaintext. Once the session closes or the early keys retire,
+neither form is sent again: the cached datagrams are dropped
+and no fresh seal is made under the retired hello key. The hello total (576–1214 bytes) can IP-fragment on
 paths with a smaller MTU; there is no shrink-and-retry fallback,
 since the server drops totals below 576 bytes.
 
@@ -1255,6 +1263,17 @@ Sender rules:
   its gate affordable, so two maximum-size retransmissions
   and re-granted shed WIN credit cannot cycle with neither
   lane able to progress; one WIN send ends the owed state.
+  That packet sends however it is packed: mixed with
+  essential frames it does not shed its WIN frames behind
+  the hold or the essential retry queue, queue behind the
+  retry barrier, or coalesce behind a duplicate essential
+  frame, and held shed credit owed the turn re-grants and
+  crosses half the urgent bound (64 datagrams) once, with
+  a SYNACK entry blocking that credit flushing across the
+  half bound ahead of it, since unacked volume cannot
+  drain while the gated retransmission waits for the WIN
+  send. The full urgent bound and the token and share
+  gates still apply.
   A keepalive-only packet
   likewise sheds behind waiting WIN credit instead of skimming
   the share bucket ahead of it. While essential frames or held
@@ -1270,8 +1289,9 @@ Sender rules:
   the droppable bounds (or while a droppable retransmission
   or shed essential frame waits) the WIN/PING/PONG frames
   are shed, WIN credit held for re-grant, and the essential
-  frames proceed alone; a mixed retransmission waits for
-  the bounded refill rather than shedding. Standalone ACK
+  frames proceed alone, except the one packet carrying the
+  owed WIN first turn above; a mixed retransmission waits
+  for the bounded refill rather than shedding. Standalone ACK
   (128 bytes on the wire) and STATUS/RST (64 bytes)
   datagrams gate on their wire length above a 2560-byte
   floor (3968 bytes while essential frames wait) and
@@ -1771,7 +1791,12 @@ with a matching nonce before expiry moves the session peer address,
 and congestion window and RTT estimates reset. The exempt-bucket
 balance carries over and the confirming ACK charges it exactly
 once instead of waiting for the gate, so repeated migrations
-cannot mint exempt tokens. A measured rate estimate below the
+cannot mint exempt tokens; the droppable share balance
+carries over on the same terms, clamped to the share burst
+at the rate that survives the reset, so a maximum-size
+share gate stays reachable at a slow refill rate and
+repeated migrations cannot mint share tokens past the
+burst. A measured rate estimate below the
 probe rate carries over as a ceiling until fresh samples prove
 the new path faster (bounded growth), rather than resetting to
 the probe rate on every migration; an estimate at or above the

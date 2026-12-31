@@ -647,15 +647,203 @@ class ConfigMigrationTest(unittest.TestCase):
         for path in (r"\\.\pipe\evil", r"\\?\pipe\evil",
                      r"\??\pipe\evil", r"C:\dir\NUL",
                      r"C:\dir\com1.json", r"config.json:stream",
-                     "CON"):
+                     "CON",
+                     # UNC named-pipe shares, every host form
+                     r"\\localhost\pipe\evil",
+                     r"\\LOCALHOST\PIPE\evil",
+                     "//localhost/pipe/evil",
+                     r"\\127.0.0.1\pipe\evil",
+                     r"\\server\pipe\evil",
+                     r"\\localhost\pipe.\evil",
+                     r"\\localhost\IPC$\evil",
+                     r"\\?\UNC\localhost\pipe\evil",
+                     r"\\?\GLOBALROOT\Device\NamedPipe\evil",
+                     # Console devices, extensions and streams
+                     r"C:\dir\CONIN$", r"C:\dir\conout$.txt",
+                     r"C:\dir\CONIN$::$DATA", "CONIN$", "conout$",
+                     r"C:\CONIN$\config.json",
+                     r"C:\dir\COM0", "C:\\dir\\COM¹",
+                     r"C:\dir:stream\config.json",
+                     r"C:config.json",
+                     r"\\server\share\CONIN$",
+                     r"\\?\C:\dir\AUX"):
             with self.assertRaises(OSError, msg=path):
                 client._reject_windows_device_path(path)
         for path in (r"C:\dir\config.json",
+                     r"C:\pipe\config.json",
                      r"\\server\share\config.json",
+                     r"\\localhost\C$\dir\config.json",
                      r"\\?\C:\dir\config.json",
                      r"\\?\UNC\server\share\config.json",
+                     r"C:\dir\console.json",
                      "config.json"):
             client._reject_windows_device_path(path)
+
+    def test_oversized_config_refused_and_preserved(self):
+        # The config read is bounded at the same limit as the
+        # Go client, at load and at migration re-read.
+        body = {"server": "203.0.113.10", "psk": "ab" * 32,
+                "socks_user": "x" * (client._CONFIG_MAX_BYTES)}
+        content = json.dumps(body)
+        path = self._write(content)
+        with self._clean_env():
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
+        with self.assertRaises(OSError):
+            client._migrate_config(path, {"server": "x"})
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
+    def test_dangling_symlink_config_refused(self):
+        # A dangling link is a present but unreadable config,
+        # never a missing one replaced with a dummy.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            missing = os.path.join(d, "missing.json")
+            try:
+                os.symlink(missing, path)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self._clean_env():
+                with self.assertRaises(SystemExit):
+                    client.load_config([path])
+            self.assertFalse(os.path.exists(missing))
+            self.assertTrue(os.path.islink(path))
+
+    def test_migration_failure_leaks_no_fd(self):
+        # A failure after the temp file is created closes
+        # its fd and removes the temp file.
+        old = {"server": "203.0.113.10", "psk": "ab" * 32}
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(old))
+
+            def fd_count():
+                return len(os.listdir("/proc/self/fd"))
+
+            if not os.path.isdir("/proc/self/fd"):
+                self.skipTest("no /proc/self/fd")
+            before = fd_count()
+            with mock.patch.object(
+                    client.os, "fdopen",
+                    side_effect=OSError("fdopen failed")):
+                with self.assertRaises(OSError):
+                    client._migrate_config(path, dict(old))
+            self.assertEqual(fd_count(), before)
+            self.assertEqual(os.listdir(d), ["config.json"])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), old)
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_strict_config_broad_mode_fatal(self):
+        path = self._write(json.dumps(
+            {"server": "203.0.113.10", "psk": "ab" * 32}))
+        os.chmod(path, 0o644)
+        self.assertTrue(client._config_broadly_readable(path))
+        with self._clean_env():
+            with mock.patch.dict(
+                    os.environ, {"SPECTER_STRICT_CONFIG": "1"}):
+                with self.assertRaises(SystemExit):
+                    client.load_config([path])
+        os.chmod(path, 0o600)
+        self.assertFalse(client._config_broadly_readable(path))
+
+    def test_dacl_broadly_readable_parse(self):
+        def sid_bytes(*parts):
+            # revision, count, authority (6 bytes BE), RIDs
+            out = bytes((1, len(parts) - 2)) \
+                + parts[1].to_bytes(6, "big")
+            for rid in parts[2:]:
+                out += rid.to_bytes(4, "little")
+            return out
+
+        def descriptor(aces, present=True):
+            acl = struct.pack("<BBHHH", 2, 0, 8 + sum(
+                len(a) for a in aces), len(aces), 0) \
+                + b"".join(aces)
+            header = struct.pack(
+                "<BBHIIII", 1, 0, 0x8004 if present else 0x8000,
+                0, 0, 0, 20 if present else 0)
+            return header + acl
+
+        def ace(ace_type, mask, sid):
+            body = struct.pack("<I", mask) + sid
+            return struct.pack("<BBH", ace_type, 0,
+                               4 + len(body)) + body
+
+        everyone = sid_bytes(1, 1, 0)
+        user = sid_bytes(1, 5, 21, 1, 2, 3, 1001)
+        self.assertTrue(client._dacl_broadly_readable(
+            descriptor([ace(0, 0x1, everyone)])))
+        self.assertFalse(client._dacl_broadly_readable(
+            descriptor([ace(0, 0x1, user)])))
+        self.assertFalse(client._dacl_broadly_readable(
+            descriptor([ace(1, 0x1, everyone)])))
+        self.assertFalse(client._dacl_broadly_readable(
+            descriptor([ace(0, 0x2, everyone)])))
+        # No DACL at all grants everyone full access.
+        self.assertTrue(client._dacl_broadly_readable(
+            descriptor([], present=False)))
+        with self.assertRaises(ValueError):
+            client._dacl_broadly_readable(b"\x01\x00")
+
+    def test_windows_attr_plan(self):
+        create, basic, sparse = client._windows_attr_plan(
+            client._WIN_ATTR_HIDDEN | client._WIN_ATTR_ARCHIVE
+            | client._WIN_ATTR_READONLY)
+        self.assertEqual(create, client._WIN_ATTR_HIDDEN
+                         | client._WIN_ATTR_ARCHIVE)
+        self.assertEqual(basic, create
+                         | client._WIN_ATTR_READONLY)
+        self.assertFalse(sparse)
+        create, basic, sparse = client._windows_attr_plan(
+            client._WIN_ATTR_ENCRYPTED | client._WIN_ATTR_SPARSE)
+        self.assertEqual(create, client._WIN_ATTR_ENCRYPTED)
+        self.assertTrue(sparse)
+        for attrs in (client._WIN_ATTR_OFFLINE,
+                      client._WIN_ATTR_RECALL_OPEN,
+                      client._WIN_ATTR_ENCRYPTED
+                      | client._WIN_ATTR_COMPRESSED):
+            with self.assertRaises(OSError):
+                client._windows_attr_plan(attrs)
+
+    def test_parse_reparse_target(self):
+        def buffer(tag, target):
+            encoded = target.encode("utf-16-le")
+            header_len = 20 if tag == 0xA000000C else 16
+            names = encoded + encoded
+            head = struct.pack("<IHH", tag, header_len - 8
+                               + len(names), 0)
+            head += struct.pack("<HHHH", 0, len(encoded),
+                                len(encoded), len(encoded))
+            if tag == 0xA000000C:
+                head += struct.pack("<I", 0)
+            return head + names
+
+        # A junction to the pipe namespace resolves to a UNC
+        # pipe path, which the device check then refuses.
+        target = client._parse_reparse_target(
+            buffer(0xA0000003, r"\??\UNC\localhost\pipe\evil"),
+            r"C:\dir\config.json")
+        self.assertEqual(target, r"\\localhost\pipe\evil")
+        with self.assertRaises(OSError):
+            client._reject_windows_device_path(target)
+        target = client._parse_reparse_target(
+            buffer(0xA000000C, r"\??\C:\dir\CONIN$"),
+            r"C:\dir\config.json")
+        with self.assertRaises(OSError):
+            client._reject_windows_device_path(target)
+        target = client._parse_reparse_target(
+            buffer(0xA000000C, r"real\config.json"),
+            r"C:\dir\config.json")
+        self.assertEqual(
+            target.replace("/", "\\"),
+            r"C:\dir\real\config.json")
+        with self.assertRaises(OSError):
+            client._parse_reparse_target(
+                buffer(0xA0000019, r"C:\dir\config.json"),
+                r"C:\dir\config.json")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "no mkfifo")
     def test_fifo_config_refused(self):
@@ -891,22 +1079,42 @@ class CondFinZeroizeTest(unittest.TestCase):
     def test_cookie_hello_after_early_retire_refuses(self):
         # The cookie form was never built before the reply
         # retired (zeroized) the early keys: building it now
-        # would seal the target under an all-zero hello key.
-        # It must refuse, cache nothing, and leave the cached
-        # seq-0 datagram byte-identical.
+        # would seal the target under an all-zero hello key,
+        # and the cached seq-0 datagram must not go out
+        # again either. Both forms refuse and the caches are
+        # dropped.
         s = make_udp_session()
         first = s._hello_datagram()
+        self.assertTrue(first)
         s.early_retired = True
         s._zeroize_early()
+        self.assertIsNone(s._hello_dg0)
         s.cookie = (int(time.time()) + 60, bytes([5]) * 32)
         with self.assertRaises(ValueError):
             s._hello_datagram()
         self.assertIsNone(s._hello_dg1)
         s.cookie = None
-        self.assertEqual(s._hello_datagram(), first)
+        with self.assertRaises(ValueError):
+            s._hello_datagram()
         # Early DATA seals refuse the same way.
         self.assertIsNone(s._seal(client.DG_DATA, 1, b"x" * 24,
                                   early=True))
+
+    def test_cached_hello_after_close_not_sent(self):
+        # A cached sealed hello is not resent after close,
+        # and close drops the caches.
+        s = make_udp_session()
+        s.peer = ("127.0.0.1", 43117)
+        s.sock = _FakeSock()
+        s._send_hello()
+        self.assertEqual(len(s.sock.sent), 1)
+        s.close()
+        self.assertIsNone(s._hello_dg0)
+        self.assertIsNone(s._hello_dg1)
+        s._send_hello()
+        self.assertEqual(len(s.sock.sent), 1)
+        with self.assertRaises(ValueError):
+            s._hello_datagram()
 
     def test_retry_after_reply_and_retire_sends_nothing(self):
         # A RETRY racing the reply: once the reply landed and

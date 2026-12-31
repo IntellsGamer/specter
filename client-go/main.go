@@ -23,7 +23,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -448,13 +447,18 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	// not exist, so a change inside that final window can
 	// still be lost. The rewritten file is never more
 	// readable than the original: it contains the PSK, so
-	// the temp file is restricted before any config bytes
-	// land in it (owner-only mode, or on Windows the
-	// original owner and DACL copied over, refusing the
-	// rewrite when they cannot be preserved).
-	target := path
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		target = resolved
+	// the temp file is created restricted before any config
+	// bytes land in it (owner-only mode, or on Windows with
+	// the original owner, group, DACL and mandatory label
+	// applied at creation, refusing the rewrite when they
+	// cannot be preserved). Creating it restricted matters:
+	// a temp file created under the directory ACL and
+	// restricted afterwards could already have been opened
+	// by a directory grantee, and that handle would keep
+	// its access after the restriction.
+	target, err := resolveLinkTarget(path)
+	if err != nil {
+		return false, errors.New("config is not a regular file; not rewriting")
 	}
 	before, err := os.Lstat(target)
 	if err != nil || !before.Mode().IsRegular() {
@@ -465,19 +469,12 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
 	mode := before.Mode().Perm()&0600 | 0400
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".config-*.tmp")
+	tmp, finalize, err := createMigratedTemp(target, before, mode)
 	if err != nil {
 		return false, err
 	}
 	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	// Restrict the temp file before any config bytes land
-	// in it, so the PSK never sits in a file broader than
-	// the original.
-	if err := prepareMigratedTemp(tmp, target, before, mode); err != nil {
-		_ = tmp.Close()
-		return false, err
-	}
+	defer removeTempFile(tmpName)
 	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
 		return false, err
@@ -485,6 +482,12 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return false, err
+	}
+	if finalize != nil {
+		if err := finalize(tmp); err != nil {
+			_ = tmp.Close()
+			return false, err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return false, err
@@ -500,7 +503,11 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		!bytes.Equal(cur, data) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	if resolved, err := resolveLinkTarget(path); err != nil ||
+		resolved != target {
+		return false, errors.New("config changed since it was read; not rewriting")
+	}
+	if err := replaceMigratedFile(tmpName, target); err != nil {
 		return false, err
 	}
 	if d, err := os.Open(filepath.Dir(target)); err == nil {
@@ -519,17 +526,23 @@ func loadConfig() {
 		log.Fatal("SPECTER_STRICT_CONFIG must be 0 or 1")
 	}
 	cfgPath = configFilePath()
-	// Stat before opening so a FIFO or device is refused
-	// instead of blocking startup forever.
+	// Lstat first, then read through the regular-file
+	// opener: following the path with a plain stat or open
+	// could connect to a pipe or block on a device a link
+	// was swapped to, and a dangling link is a present but
+	// unreadable config, never a missing one to replace
+	// with a dummy.
 	var data []byte
 	var err error
-	if st, serr := os.Stat(cfgPath); serr == nil {
-		if !st.Mode().IsRegular() {
-			log.Fatalf("config %s is not a regular file", cfgPath)
-		}
+	if _, serr := os.Lstat(cfgPath); serr == nil {
 		data, err = readRegularFile(cfgPath, 1<<20)
-	} else {
+		if err != nil {
+			log.Fatalf("config %s: %v", cfgPath, err)
+		}
+	} else if os.IsNotExist(serr) {
 		err = serr
+	} else {
+		log.Fatalf("config %s: %v", cfgPath, serr)
 	}
 	var configData []byte
 	if err == nil {
@@ -550,10 +563,22 @@ func loadConfig() {
 		if _, err := dec.Token(); err != io.EOF {
 			log.Fatalf("config %s: trailing data after JSON object", cfgPath)
 		}
-		if runtime.GOOS != "windows" && cfg.Psk != "" {
-			if st, err := os.Stat(cfgPath); err == nil && st.Mode().Perm()&0o077 != 0 {
-				msg := fmt.Sprintf("config %s is group/world accessible (mode %o) and contains a PSK; chmod 600 it", cfgPath, st.Mode().Perm())
-				if os.Getenv("SPECTER_STRICT_CONFIG") == "1" {
+		if cfg.Psk != "" {
+			// The check runs on every platform: mode bits
+			// on Unix, the DACL on Windows. A check that
+			// cannot be made is fatal under strict mode
+			// rather than a silent pass.
+			broad, err := configBroadlyReadable(cfgPath)
+			strict := os.Getenv("SPECTER_STRICT_CONFIG") == "1"
+			if err != nil {
+				msg := fmt.Sprintf("cannot verify who can read config %s, which contains a PSK: %v", cfgPath, err)
+				if strict {
+					log.Fatal(msg)
+				}
+				logf(logWarn, "warning: %s", msg)
+			} else if broad {
+				msg := fmt.Sprintf("config %s is readable beyond its owner and contains a PSK; restrict it to the owner", cfgPath)
+				if strict {
 					log.Fatal(msg)
 				}
 				logf(logWarn, "warning: %s", msg)
@@ -878,18 +903,89 @@ func pruneTicketCache(m map[string]string, keep map[string][]byte) {
 	}
 }
 
-// writeTicketFile persists the snapshot merged into the
-// cache file and reports whether the file was written, so
-// the caller can keep the dirty flag on failure. A
+// ticketTarget resolves the cache file a save replaces. A
 // symlinked cache file is followed to its target, which is
 // what gets replaced, so the link itself survives the save
-// the same way it survives a load.
-func writeTicketFile(snapshot map[string][]byte) bool {
-	m := map[string]string{}
-	if data, err := readRegularFile(ticketFile(), 64<<10); err == nil {
-		if json.Unmarshal(data, &m) != nil || m == nil {
-			m = map[string]string{}
+// the same way it survives a load. A dangling link, or a
+// link to anything but a regular file, refuses the save:
+// the merge read of a dangling link looks like an absent
+// cache, and writing through it would create or overwrite
+// whatever the link was pointed at.
+func ticketTarget() (string, bool) {
+	target := ticketFile()
+	if _, err := os.Lstat(target); err != nil {
+		if os.IsNotExist(err) {
+			return target, true
 		}
+		return "", false
+	}
+	resolved, err := resolveLinkTarget(target)
+	if err != nil {
+		return "", false
+	}
+	if st, err := os.Lstat(resolved); err != nil ||
+		!st.Mode().IsRegular() {
+		return "", false
+	}
+	return resolved, true
+}
+
+// writeTicketFile persists the snapshot merged into the
+// cache file and reports whether the file was written, so
+// the caller can keep the dirty flag on failure. The
+// read-merge-write cycle runs under a lock file beside
+// the cache, so two client processes sharing one cache
+// cannot merge from the same snapshot and lose each
+// other's tickets, and a cache that cannot be read for
+// the merge (corrupt, oversized, not a regular file) is
+// left untouched instead of being overwritten with only
+// this process's entries.
+func writeTicketFile(snapshot map[string][]byte) bool {
+	for attempt := 0; attempt < 3; attempt++ {
+		target, ok := ticketTarget()
+		if !ok {
+			return false
+		}
+		release, ok := acquireFileLock(filepath.Join(
+			filepath.Dir(target), ".specter-tickets.lock"))
+		if !ok {
+			return false
+		}
+		// The link may have been repointed while the lock
+		// was taken; only proceed under the lock that
+		// belongs to the current target.
+		current, ok := ticketTarget()
+		if !ok || current != target {
+			release()
+			if !ok {
+				return false
+			}
+			continue
+		}
+		written := writeTicketFileLocked(snapshot, target)
+		release()
+		return written
+	}
+	return false
+}
+
+func writeTicketFileLocked(snapshot map[string][]byte,
+	target string) bool {
+	m := map[string]string{}
+	var before os.FileInfo
+	var beforeData []byte
+	data, err := readRegularFile(target, 64<<10)
+	if err == nil {
+		if json.Unmarshal(data, &m) != nil || m == nil {
+			return false
+		}
+		beforeData = data
+		if before, err = os.Lstat(target); err != nil ||
+			!before.Mode().IsRegular() {
+			return false
+		}
+	} else if !os.IsNotExist(err) {
+		return false
 	}
 	for k, v := range snapshot {
 		m[k] = base64.StdEncoding.EncodeToString(v)
@@ -899,40 +995,61 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 	if err != nil {
 		return false
 	}
-	target := ticketFile()
-	if fi, err := os.Lstat(target); err == nil &&
-		fi.Mode()&os.ModeSymlink != 0 {
-		resolved, err := filepath.EvalSymlinks(target)
-		if err != nil {
-			return false
-		}
-		if st, err := os.Lstat(resolved); err != nil ||
-			!st.Mode().IsRegular() {
-			return false
-		}
-		target = resolved
-	}
-	// Random exclusive temp name: a predictable one can be
-	// planted as a symlink and the write would follow it.
-	tmp, err := os.CreateTemp(filepath.Dir(target),
-		".specter-tickets-*.tmp")
+	// The temp file is created restricted (owner-only mode,
+	// or a current-user DACL applied at creation on
+	// Windows): a temp file created under the directory
+	// ACL and restricted afterwards could already have
+	// been opened by a directory grantee, and that handle
+	// would keep its access to the ticket bytes.
+	tmp, err := createTicketTemp(filepath.Dir(target))
 	if err != nil {
 		return false
 	}
 	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if err := prepareTicketTemp(tmp); err != nil {
+	defer removeTempFile(tmpName)
+	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
 		return false
 	}
-	if _, err := tmp.Write(out); err != nil {
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return false
 	}
 	if err := tmp.Close(); err != nil {
 		return false
 	}
-	return os.Rename(tmpName, target) == nil
+	// Recheck the merge source immediately before the
+	// rename. The lock excludes cooperating processes; a
+	// writer that ignores it, or a swapped target, is
+	// refused here instead of clobbered, leaving the
+	// dirty flag set for a later save to merge again. A
+	// change inside the final window before the rename
+	// can still be lost, as with config migration.
+	if before == nil {
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			return false
+		}
+	} else {
+		after, err := os.Lstat(target)
+		if err != nil || !after.Mode().IsRegular() ||
+			!os.SameFile(before, after) ||
+			after.Size() != before.Size() ||
+			!after.ModTime().Equal(before.ModTime()) {
+			return false
+		}
+		cur, err := readRegularFile(target, 64<<10)
+		if err != nil || !bytes.Equal(cur, beforeData) {
+			return false
+		}
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return false
+	}
+	if d, err := os.Open(filepath.Dir(target)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return true
 }
 
 type keySet struct {
@@ -8393,6 +8510,13 @@ func (u *udpSession) sendDG(data []byte) error {
 // different plaintexts never share a key+seq, and reuses the total
 // drawn for the first hello.
 func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []byte) []byte {
+	// Once the early keys are retired (reply proof, close),
+	// neither a fresh seal nor a cached datagram may go
+	// out again.
+	helloAEAD, helloIV := h.ks.helloSnapshot()
+	if helloAEAD == nil {
+		return nil
+	}
 	if len(target) > maxHelloTarget {
 		// Over the longest target form the hello total
 		// would leave the accepted range; fail honestly
@@ -8441,7 +8565,6 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], seq)
 	out = append(out, b[:]...)
-	helloAEAD, helloIV := h.ks.helloSnapshot()
 	out = helloAEAD.Seal(out, nonceFor(helloIV, seq), pt,
 		adFor(transportUDP, mode, 0, udpHello, seq, sid))
 	if cookie != nil {
@@ -8570,11 +8693,14 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 				(!bytes.Equal(c, cookie) && cookieTries >= 2 &&
 					time.Since(cookieSince) > 500*time.Millisecond))
 			if accept {
+				if dg := buildHelloDatagram(h, sid, mode,
+					target, c); dg != nil {
+					hello = dg
+				}
 				cookie = c
 				cookieSince = time.Now()
 				cookieTries = 0
 				retryAccepted++
-				hello = buildHelloDatagram(h, sid, mode, target, cookie)
 				// Cookie hello goes out promptly, still paced at
 				// least 100ms after the previous hello write.
 				if t := lastHelloWrite.Add(100 * time.Millisecond); t.Before(nextHelloWrite) {
@@ -8628,7 +8754,10 @@ handshake:
 					// to be accepted.
 					cookie = nil
 					cookieTries = 0
-					hello = buildHelloDatagram(h, sid, mode, target, nil)
+					if dg := buildHelloDatagram(h, sid,
+						mode, target, nil); dg != nil {
+						hello = dg
+					}
 				}
 			}
 		}
