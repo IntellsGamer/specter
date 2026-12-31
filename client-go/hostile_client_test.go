@@ -543,7 +543,7 @@ func TestWriterDataRoomAndSynPriority(t *testing.T) {
 		var sawData, sawSyn bool
 		for _, p := range u.unacked {
 			if p.urgent {
-				if frames, ok := parseMuxCtrlFrames(p.data); ok {
+				if frames, ok := parseMuxCtrlFrames(p.data, false); ok {
 					for _, f := range frames {
 						if f[4] == muxSYN {
 							sawSyn = true

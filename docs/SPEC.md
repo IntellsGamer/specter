@@ -153,7 +153,7 @@ The server reply body `reply` is 60 bytes:
 |---------------|------|-------|
 | ver           | 1    | 0x05 |
 | ephS          | 32   | server X25519 ephemeral public key |
-| ticket'       | 24   | fresh ticket (Section 3.4) |
+| ticket'       | 24   | fresh ticket (Section 3.4), or 24 zero bytes when no ticket is minted (below) |
 | earlyAccepted | 1    | 0x00 or 0x01 (Section 5.3) |
 | padLenMasked  | 2    | `padLen XOR u16(ephS[0:2])`, big-endian |
 
@@ -198,8 +198,14 @@ server address never moves for the life of the session (Section
 not accepted, so an off-path sender cannot inject a reply even with
 a captured one.
 `earlyAccepted` is exactly 0x00 or 0x01; any other value is treated
-as 0x00. The client caches `ticket'` for use in later hellos to the
-same server. Because the ticket MAC covers the mode and the PSK
+as 0x00. The server mints `ticket'` only when the hello nonce is
+fresh (Section 5.3): a reply to a replayed or otherwise non-fresh
+hello carries the all-zero ticket instead, so a replay cannot
+harvest a fresh ticket for a later early dial, and the zero
+ticket is never valid when presented back (Section 3.4). The
+client caches a non-zero `ticket'` for use in later hellos to the
+same server, and never caches, persists, or presents the zero
+ticket. Because the ticket MAC covers the mode and the PSK
 fingerprint, the cache is keyed by the effective server endpoint,
 transport, mode, and PSK fingerprint; a ticket issued for one mode
 or PSK never verifies for another. The endpoint part of the key is
@@ -243,7 +249,26 @@ address in its unmapped byte form: 4 bytes for IPv4 (including
 IPv4-mapped IPv6, which is unmapped first) and 16 bytes for IPv6,
 with no length prefix; the variable length is unambiguous because
 `mode` is the final byte and the preceding fields are fixed-size.
-The client sends 24 zero bytes when it holds no ticket.
+That binding is to the exact address: for IPv6 the full 16 bytes
+enter the MAC, so a ticket issued to one address in a /64 does not
+verify from another address in the same /64 (the /64 aggregation of
+Section 13 applies to rate and accounting limits, not to ticket or
+cookie binding; cookies likewise bind the exact address, and the
+port as well). The client sends 24 zero bytes when it holds no
+ticket. The all-zero ticket is simply absent, never a wildcard or a
+special valid value: its `issuedAt` is the epoch, so it fails the
+age check (and its MAC does not verify), and it is treated exactly
+like any other invalid ticket. In particular a replayed captured
+hello carrying the zero ticket can never become early-accepted by
+waiting: on TCP it establishes at most an FS session with
+`earlyAccepted` 0, with no early dial and no early-data delivery,
+however old the nonce-cache entry is; on UDP in sequence-0 form it
+draws at most a RETRY (Section 3.5), allocates no session and dials
+nothing, and the replaying party cannot turn it into the
+sequence-1 cookie form without the PSK, because that form is
+re-sealed under the hello key at a different sequence with a
+shorter plaintext. Only a fresh hello from a PSK holder presenting
+a valid ticket (or, on UDP, a valid cookie) can early-dial.
 
 **A ticket is a plaintext bearer token.** It travels unencrypted in
 the client hello and in the server reply, so any observer of either
@@ -273,9 +298,9 @@ cannot lose each other's entries, and a cache that cannot be
 read for the merge is left untouched rather than overwritten.
 The client applies the same validity window before presenting
 a cached ticket as the server does on receipt: a ticket older
-than 120 seconds, dated more than 5 seconds in the future, or
-with nonzero reserved bytes is treated as absent and is not
-persisted or merged forward. A cache file accessible beyond
+than 120 seconds, dated more than 5 seconds in the future, with
+nonzero reserved bytes, or all zero is treated as absent and is
+not persisted or merged forward. A cache file accessible beyond
 its owner is not presented from; the next save replaces it
 with a restricted file holding only fresh entries. On
 Windows, the cache, its lock file and the config file are
@@ -634,7 +659,29 @@ hello, it terminates the session; this applies on TCP (single and
 mux) as well as UDP, and the early record alone does not count as
 FS proof.
 
-The server counts any FS-sealed datagram or record as FS proof. The
+The server counts an FS-sealed datagram or record as FS proof
+only when it is accepted as a message of its type: the AEAD
+verifies under the FS keys, the length and payload shape for the
+type validate (for example an ACK is exactly 24 bytes, a STATUS
+request exactly one zero byte, a DATA/FIN/MUXCTRL payload carries
+the 24-byte reliability prefix within the chunk cap, and padding
+is within the Section 9.1 bound), the type is legal in that
+mode and direction (a CHALLENGE or PATHRESP from the established
+peer, or a UDPDG whose payload is not a valid ASSOCIATE
+datagram, is not), and, for control datagrams, the counter is
+fresh; a duplicate DATA/MUXCTRL sequence likewise proves
+nothing. A malformed, wrong-mode, unknown-type, or replayed
+FS-sealed datagram is
+dropped without proving anything: it does not retire the early
+keys, does not validate the peer for the amplification cap
+(Section 11), does not refresh session liveness, and does not
+stop the 5-second proof deadline; the session still dies at that
+deadline if no well-formed FS message arrives. The same holds on
+TCP, where the proof record must open under the FS keys and parse
+as a record of a type legal in the mode; on a mux trunk it must
+additionally be a frame that counts as activity (Section 7.5),
+so an empty DATA frame or a frame for an unknown stream is not
+proof there. The
 reference client sends proof immediately after the reply, per mode,
 even when it has no application data: on UDP (all modes) an FS-sealed
 ACK datagram; on TCP mux a PING frame inside an FS record; on TCP
@@ -803,34 +850,49 @@ is exactly 4; SYNFAIL data length is exactly 1, and reason codes are
 clamped to the defined range (Section 10) before use.
 
 Invalid frames are handled per level. "Reset stream" means the
-receiver kills that stream and sends RST for its `sid` (rate-limited,
-Section 7.4); "close trunk" means the whole trunk/session is torn
-down. The two directions differ for unknown types, deliberately:
-the server treats any frame type a client may not send as a trunk
-violation, while the client resets only the named stream so one bad
-frame cannot kill unrelated streams.
+receiver kills that stream (or pending stream) and sends RST for
+its `sid` (rate-limited, Section 7.4); "close trunk" means the
+whole trunk/session is torn down. Checks apply in this order:
+carrier/frame length first, then flags, then type-and-`sid`
+placement, then payload shape; where a row below distinguishes a
+known stream from an unknown `sid`, that distinction is part of
+the rule, not an implementation detail. The two directions differ
+for unknown and direction-forbidden types, deliberately: the
+server treats any frame type a client may not send as a trunk
+violation, while the client resets only the named stream so one
+bad frame cannot kill unrelated streams. Every violation class
+is listed for both directions; "ignored" and "dropped" both leave
+the trunk up and act on nothing.
 
 | Violation | Server receiving | Client receiving |
 |-----------|------------------|------------------|
-| frame shorter than 8 bytes, or `dlen` not matching the frame length | close trunk | close trunk |
+| frame shorter than 8 bytes, `dlen` not matching the frame length, or frame over the 8192-byte carrier bound | close trunk | close trunk |
 | invalid flags, `sid` = 0 | close trunk | close trunk |
-| invalid flags, `sid` ≠ 0 | reset stream | reset stream |
+| invalid flags, `sid` ≠ 0 | reset stream (RST for an unknown `sid`) | reset stream (RST for an unknown `sid`, rate-limited; over the RST rate the frame is ignored) |
 | unknown type, `sid` = 0 | close trunk | close trunk |
 | unknown type, `sid` ≠ 0 | close trunk | reset stream |
-| SYNACK/SYNFAIL from client (any `sid`) | close trunk | n/a |
-| stream-only type (SYN/DATA/FIN/RST/WIN/SYNACK/SYNFAIL) on `sid` 0 | close trunk, except WIN which is ignored | close trunk |
-| trunk-only type (PING/PONG/UDPDG) on `sid` ≠ 0 | close trunk, except PONG which is ignored | close trunk |
-| DATA payload over the frame data cap (8184) | reset stream (silently dropped if the stream is unknown) | close trunk (frame length check) |
-| FIN with non-empty payload | reset stream | reset stream |
-| WIN payload length ≠ 4 | ignored | reset stream |
-| SYNFAIL payload length ≠ 1 | n/a | close trunk |
-| SYNACK payload length ≠ 4 | n/a | reset stream |
-| PING/PONG payload length ≠ 8 | PING: ignored (no PONG); PONG: ignored | close trunk |
-| UDPDG payload over the frame data cap | dropped, trunk stays up | delivered to association layer, which drops oversize |
+| SYNACK/SYNFAIL from the client (any `sid`, any payload length) | close trunk | — (the client is the sender) |
+| SYN from the server | — (the server is the sender) | `sid` = 0: close trunk; `sid` ≠ 0: reset stream |
+| SYN with a malformed target address | RST for that `sid`, no dial, trunk stays up | as SYN from the server, above |
+| stream-only type (SYN/DATA/FIN/RST/WIN/SYNACK/SYNFAIL) on `sid` 0 | close trunk, except WIN, which is ignored | close trunk (WIN included) |
+| trunk-only type (PING/PONG/UDPDG) on `sid` ≠ 0 | close trunk, except PONG, which is ignored | close trunk (PONG included) |
+| DATA payload over the frame data cap (8184) | reset stream; silently dropped if the stream is unknown | close trunk (frame length check, before dispatch) |
+| FIN with non-empty payload | reset stream; silently dropped, with no RST, if the stream is unknown | reset stream; RST for an unknown `sid` |
+| RST with non-empty payload | stream/pending torn down with no RST reply, payload ignored; unknown `sid` ignored | reset stream (RST reply sent); unknown `sid` ignored |
+| WIN payload length ≠ 4 | ignored, any `sid` | `sid` = 0: close trunk; known stream: reset stream; unknown `sid`: ignored |
+| SYNFAIL payload length ≠ 1 | close trunk (direction-forbidden type, above) | `sid` = 0 or known stream: close trunk; unknown `sid`: ignored |
+| SYNACK payload length ≠ 4 | close trunk (direction-forbidden type, above) | `sid` = 0: close trunk; known stream: reset stream (a malformed duplicate SYNACK included); unknown `sid`: ignored |
+| PING payload length ≠ 8 | `sid` = 0: ignored, no PONG sent; `sid` ≠ 0: close trunk | close trunk, any `sid` |
+| PONG payload length ≠ 8 | ignored, any `sid` | close trunk, any `sid` |
+| UDPDG payload over the frame data cap (8184) | dropped, trunk stays up (`sid` ≠ 0: close trunk, above) | close trunk (frame length check, before dispatch); a within-cap UDPDG whose address-plus-payload exceeds the association payload cap is dropped by the association layer, trunk stays up |
+| frame type not legal on the MUXCTRL lane for that direction (Section 9.8), or malformed MUXCTRL length prefix | close session, nothing from the datagram dispatched | close session, nothing from the datagram dispatched |
 
 Frames for an unknown `sid` that are otherwise well-formed: DATA and
 FIN are answered with RST (rate-limited); RST, WIN, SYNACK, and
-SYNFAIL for unknown ids are ignored.
+SYNFAIL for unknown ids are ignored. The malformed-payload rows
+above state their own unknown-`sid` handling where it differs
+(FIN, WIN, SYNACK, and SYNFAIL in particular), and those rows win
+over this paragraph.
 
 ### 7.2 Stream establishment
 
@@ -924,7 +986,7 @@ target window since the last growth and (server side) global queued
 bytes are below half the global cap. The reference client ceiling is
 16 MiB; the reference server additionally reserves growth against
 outstanding-window budgets (16 MiB inbound / 2 MiB outbound per trunk,
-16 MiB / 8 MiB per client address, 48 MiB / 16 MiB global), so a server
+16 MiB / 8 MiB per per-address key (Section 13), 48 MiB / 16 MiB global), so a server
 window can stop well below 16 MiB when many streams share a trunk, an
 address, or the server. Initial windows are the minimum of the 1 MiB
 initial window and fair shares of those budgets across trunk, address,
@@ -969,7 +1031,7 @@ Per-stream queued data is capped (256 KiB outbound per stream at the
 writer; inbound at the window plus 16 KiB slack). Queues are capped
 by chunk count as well as bytes. Overflow resets the offending stream,
 not the trunk. The reference server caps queued data at 18 MiB per
-trunk, 24 MiB per client address across trunks, and 64 MiB globally,
+trunk, 24 MiB per per-address key (Section 13) across trunks, and 64 MiB globally,
 partitioned by direction and reserved at stream admission;
 a stream that would exceed a cap is reset. The reference client caps
 its trunk queue at 64 MiB.
@@ -1007,8 +1069,30 @@ Immediately after the reply, the client sends one PING as its
 forward-secret proof record (Section 5.4), so an idle trunk is not
 killed by the proof deadline before its first stream. After that,
 the client sends PING only when the trunk has been idle for
-25 seconds (no record or datagram in either direction), with 8
-bytes of timestamp data; the server replies PONG echoing the data.
+25 seconds, with 8 bytes of timestamp data; the server replies
+PONG echoing the data. Idle here, and for the idle-close timers
+below, counts meaningful activity only. At the server, a mux
+frame counts as activity — refreshing the trunk idle deadline
+and, as the first FS record, proving FS keys — only when it is
+well-formed and acts on something live: a SYN with a valid
+target address, DATA/FIN/RST/WIN naming an existing stream or
+pending dial (DATA after a received FIN does not count), a
+well-formed PING or PONG, or a UDPDG with a valid destination
+and a non-empty payload. An empty DATA frame (or empty DATA
+record), a malformed frame, a frame naming an unknown stream, a
+SYN or UDPDG with an invalid target, and an empty-payload UDPDG
+count as neither activity nor FS proof, so invalid traffic
+cannot keep an idle trunk alive or stand in for proof; a flood
+of empty DATA frames closes the trunk instead (reference: more
+than 1000 in a second at the server), and empty DATA does not
+refresh a stream's idle clock either. PING/PONG and keepalive
+ACKs refresh the trunk or UDP session they keep alive, never an
+individual stream; and outbound activity alone does not prove
+the peer alive, so the client's trunk idle close is anchored at
+the last meaningful inbound frame, PONGs included. A stream's
+idle clock is refreshed by activity on that stream in either
+direction (data delivered toward the target or read from it,
+FIN, WIN credit), not by trunk keepalive or by other streams.
 PING is client-initiated and PONG is only its reply: the server
 never originates PING and never answers a PONG, and a PONG received
 by the client that matches no outstanding PING is ignored for
@@ -1036,12 +1120,12 @@ on exact values, only on the bounds):
 | Nonce cache retention | 130 s | Section 5.3 |
 | RETRY cookie expiry | 60 s | Section 3.5 |
 | Handshake completion (server) | 10 s | Section 13 |
-| Mux PING when trunk idle | 25 s | this section |
+| Mux PING when trunk idle | 25 s without meaningful activity (empty DATA does not count) | this section |
 | UDP session keepalive | 25 s idle: mux PING in udp-mux, ACK datagram in udp-stream/udp-dgram | this section |
-| Trunk idle close | 180 s (server and client default; client `idle_timeout_sec`) | this section |
-| UDP session idle close (server) | 120 s without authenticated activity; keepalive ACKs refresh the session, not streams | Section 9.8 |
-| Stream idle timeout | 180 s, activity either direction | this section |
-| ASSOCIATE destination expiry | 120 s idle | Section 12 |
+| Trunk idle close | 180 s (server and client default; client `idle_timeout_sec`); client anchored at last meaningful inbound frame | this section |
+| UDP session idle close (server) | 120 s without accepted authenticated activity (replays and malformed datagrams do not refresh it); keepalive ACKs refresh the session, not streams | Section 9.8 |
+| Stream idle timeout | 180 s, activity on that stream in either direction; trunk keepalive does not refresh it | this section |
+| ASSOCIATE destination expiry | 120 s with no traffic in either direction | Section 12 |
 | Migration candidate lifetime | 10 s, ≤3 challenges, ≤1/s | Section 9.7 |
 | STATUS re-request (client) | every 500 ms until STATUS | Section 9.5 |
 | STATUS resend rate limit (server) | once per 50 ms | Sections 9.5, 9.8 |
@@ -1091,9 +1175,25 @@ and multicast, multicast, unspecified, and the prefixes
 198.51.100.0/24, 203.0.113.0/24, 198.18.0.0/15, 240.0.0.0/4,
 2001:db8::/32, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, 2001::/32,
 2001:20::/28, 2001:2::/48, and ::/96. IPv4-mapped IPv6 addresses are
-unmapped before the check. The server's own listen address is always
-blocked, even with private blocking off; with blocking on, every own
-interface address is blocked on all ports.
+unmapped before the check. The server's own listen endpoint is
+always blocked, even with private blocking off, and the check
+matches the actual listen socket exactly: the destination port
+must be the listen port, and the destination address must be an
+address that socket is bound to — a specific listen address
+matches only itself (another interface address at the same port
+is not the listen socket and is not blocked by this rule), an
+IPv4 wildcard listen matches every local IPv4 address, loopback
+aliases included, and no IPv6 address, and a dual-stack wildcard
+listen (including an empty or hostname listen host, which binds
+the dual-stack wildcard) matches every local address of either
+family, loopback included. No destination can therefore be
+dialed back into the server itself. That always-on rule is
+port-specific: with private blocking off, an own interface
+address at some other port, or a non-listen interface address at
+the listen port under a specific listen address, is an ordinary
+destination. With blocking on, every own interface address is
+additionally blocked on all ports (and most such addresses are
+already blocked as loopback, private, or link-local above).
 
 ## 9. UDP wire format
 
@@ -1106,8 +1206,15 @@ plaintext = dlen u16 || data || zero pad
 
 The header is 25 bytes. Total datagram size is at most 1280 bytes and
 at least 64 bytes. `dlen` is the length of `data`; padding is zero
-bytes, verified by the receiver, sized in 64-byte bucket steps as in
-Section 6.1. Stream data is chunked at 1200 bytes of payload per
+bytes and at most 512 bytes, both verified by the receiver, which
+drops a datagram with non-zero padding or padding over 512 bytes
+(the same receiver bound as TCP records, Section 6.1; the
+1280-byte total cap does not widen it, so a short `data` cannot be
+padded out to a near-maximum datagram). Sender bucketing is an
+implementation choice within those bounds: the reference server
+pads to the next 64-byte step, the reference clients bucket-pad
+with jitter as in Section 6.1, and a datagram already at the
+1280-byte cap carries no padding. Stream data is chunked at 1200 bytes of payload per
 datagram. The HELLO datagram (Section 9.3), the
 RETRY datagram (Section 3.5), and the UDP server reply
 (Section 3.2) have their own layouts with shaped padding instead
@@ -1200,7 +1307,17 @@ In the sack mask, bit `i` indicates receipt of sequence
 `ackNext + 1 + i`. `ackNext` values beyond the highest sent sequence
 are clamped, and acknowledgement fields whose `ackNext` is older
 than the newest already processed are ignored entirely, including
-their `rwnd`. `rwnd` is clamped to at most 2 MiB. The initial
+their `rwnd` and sack mask: a stale ACK describes an older
+receiver state and moves no sender state. A duplicate ACK — one
+that neither advances `ackNext` nor acknowledges any new bytes,
+by cumulative ACK or by sack — may reopen the window but must
+not shrink it: its `rwnd` is applied only when it is larger than
+the current window, so a reordered ACK carrying a small `rwnd`
+cannot pin the sender at that small window, while a window
+update that acknowledges nothing new can still unblock it. An
+ACK that advances cumulative state or acknowledges new bytes
+carries a fresh window reading and may shrink `rwnd`, including
+to 0. `rwnd` is clamped to at most 2 MiB. The initial
 `ackNext` is 1 (the hello consumed sequence 0). When FIN at sequence
 `f` is delivered, `ackNext` advances to `f + 1`; a buffered FIN
 behind a hole is reported in the sack mask like buffered data.
@@ -1612,7 +1729,11 @@ Sender rules:
   non-zero; duplicate counting is independent of sack progress.
   Fast retransmit fires on 3 duplicate ACKs or a SACK hole with at
   least 3 later datagrams acknowledged, at most once per hole per
-  RTO.
+  RTO. Duplicate-ACK counting and the `rwnd` update are separate:
+  a duplicate ACK's `rwnd` may reopen the window but never shrink
+  it, an ACK acknowledging new bytes may shrink it, and a stale
+  ACK, whose `ackNext` is behind the newest already processed,
+  has its `rwnd` ignored entirely (Section 9.2).
 - Tail-loss probe: when exactly one datagram is unacknowledged and
   2 times the smoothed RTT passes without acknowledgement, it is
   retransmitted once; the probe counts as a retry for the 30-second
@@ -2188,7 +2309,9 @@ client STATUS request (exactly one zero byte). STATUS 0 in udp-mux
 means only "session established"; it never reports a target dial,
 and per-stream results ride SYNACK/SYNFAIL. A client that sends a
 STATUS request before FS proof gets no dial from it; the request
-itself, if FS-sealed, is FS proof. Keepalive is the mux
+itself, if FS-sealed and well-formed (exactly one zero byte, fresh
+counter), is FS proof, and a malformed one proves nothing
+(Section 5.4). Keepalive is the mux
 PING/PONG of Section 7.5 plus the UDP session idle rules; session
 failure tears down all its streams and associations, and a client
 pool replaces the session lazily. UDP ASSOCIATE rides UDPDG frames
@@ -2306,11 +2429,22 @@ These are the carrier data cap minus the largest address encoding
 1280 − 25 header − 16 tag − 2 dlen − 19. With a shorter address
 encoding the payload may use the saved bytes up to the carrier cap.
 Larger datagrams are dropped, not fragmented; empty payloads are
-dropped.
+dropped in both directions: an empty client datagram creates no
+destination and is not forwarded, and an empty reply datagram
+from a destination is not relayed to the client and does not
+refresh that destination's idle expiry. Neither empty form
+consumes the association allowance below.
 
 Each association is rate-limited by a token bucket at the configured
 UDP ceiling, shared between inbound and outbound datagrams (one
-bucket, not one per direction). Excess datagrams are dropped.
+bucket, not one per direction; reference burst is 10 ms of the
+ceiling clamped to [8 KiB, 64 KiB], charged at wire size including
+address and framing overhead). Only a datagram actually accepted
+for forwarding or actually queued as a reply is charged: a
+datagram dropped for an empty or oversize payload, a blocked or
+unresolvable destination, a destination/pending/write-queue cap,
+or a closed table burns no allowance, and a reply dropped at the
+queue is refunded. Excess datagrams are dropped.
 Replies have no priority over other traffic on the carrier and are
 subject to the same pacing and, on UDP, the amplification cap
 (Section 11). NAT destinations count against the server's global
@@ -2326,14 +2460,20 @@ Invalid input is handled without protocol error messages:
   transport/mode combination, a bad tag, or an invalid ephemeral is
   silently dropped (UDP) or the connection is closed (TCP). The
   reference server may log a differing wire-version byte,
-  rate-limited, on both transports, as an operator hint only: the
-  byte is unauthenticated, any sender can forge it, the rate limit
+  rate-limited (at most once per minute per transport), on both
+  transports — but only for a complete hello whose tag verifies
+  under a configured PSK, with a transport/mode combination valid
+  for that transport and framing that parses to its exact length.
+  The presence of that log line is therefore authenticated
+  evidence that a PSK-holding peer (or a replay of its captured
+  hello) presented another wire version; arbitrary or crafted
+  traffic carrying a foreign version byte is never logged as a
+  version mismatch. Its absence proves nothing: the rate limit
   can suppress the genuine entry, and a hello that never reaches
-  the server logs nothing, so neither the presence nor the absence
-  of that log line proves a version mismatch or a blocked port. A
-  same-version framing mismatch (Section 15) fails parsing or
-  authentication and is not distinguishable as a version mismatch
-  in the log.
+  the server logs nothing, so a missing line does not distinguish
+  a version mismatch from a blocked port. A same-version framing
+  mismatch (Section 15) fails parsing or authentication and is
+  not distinguishable as a version mismatch in the log.
 - A record or datagram that fails AEAD decryption, exceeds size caps,
   has non-zero padding, or violates frame rules closes the connection
   or session, or resets the affected stream where Section 7 defines
@@ -2350,34 +2490,68 @@ within 10 seconds of connection acceptance — one absolute deadline
 covering the hello read, the reply write, and the FS proof, with the
 unauthenticated-handshake slot held until that proof, since a hello
 tag alone can be a captured hello replayed without the ephemeral —
-at most 4096 UDP sessions
-globally and 256 per client address, and global budgets for streams
-(4096), queued bytes (64 MiB), target connections (8192), and
-concurrent dials (256). Excess work is refused with a STATUS or
-SYNFAIL code, or dropped on UDP. At most 64 PSKs may be configured.
+at most 1024 concurrent TCP connections, 256 concurrent
+unauthenticated handshakes globally and 32 per per-address key
+(below), 4096 UDP sessions globally and 256 per per-address key,
+and global budgets for streams (4096), queued bytes (64 MiB),
+target connections (8192), and concurrent dials (256). Excess
+work is refused with a STATUS or SYNFAIL code, or dropped on UDP.
+At most 64 PSKs may be configured.
 
-Per-address limits (handshake and dial rate buckets, per-address
-session counts) key on the exact client address with IPv4-mapped
-forms unmapped; they are not aggregated by prefix. An attacker who
-can rotate through many source addresses (for example across an
-IPv6 /64) therefore gets the per-address allowance per address, and
-only the global budgets bound aggregate load. This is an accepted
-limitation of the reference server, stated so deployments can add
-prefix filtering upstream if they need it.
+Per-address limits key on a per-address key derived from the
+client address exactly as follows: IPv4-mapped IPv6 forms are
+unmapped first; an IPv4 address keys on the exact address; an
+IPv6 address keys on its first 64 bits — the whole /64 prefix,
+host bits ignored. Every per-address limit uses that one key:
+the handshake, dial, and reply-resend rate buckets; the
+unauthenticated-handshake count (32) and the UDP session count
+(256); and the queued-byte and admission-reservation accounting
+(24 MiB queued per key, Section 7.3). Rotating source addresses
+inside one IPv6 /64 therefore earns no fresh allowance — the
+whole /64 shares one bucket and one set of counts — while
+rotating across distinct /64 prefixes (or distinct IPv4
+addresses) does, so only the global budgets bound an attacker
+who controls many prefixes. Ticket and cookie binding are not
+per-address limits and do not use this key: they bind the exact
+address (Section 3.4), so a ticket does not verify from another
+address in its /64 even though that address shares the rate
+allowance. Address migration re-keys session accounting to the
+new address's key, subject to that key's caps.
 
-Other enforced caps, for completeness: nonce cache 262144 entries /
-130 s (Section 5.3); early data 16 KiB / 64 datagrams and the
-earlier of 3 s from the hello and 2 s after the reply, per
-direction (Section 5.4); mux 256 streams per trunk, 64 pending
-streams, 1024 parked chunks, 256 KiB outbound queue per stream,
-4096 chunks per queue, 18 MiB queued per trunk / 24 MiB per client
-address / 64 MiB global queued, 128 control
-frames queued per trunk; UDP unacknowledged 2 MiB / 1024 datagrams,
-delivery queue 2 MiB, out-of-order caps per Section 9.4; ASSOCIATE
-64 destinations, 120 s idle expiry (Section 12); handshake rate
-burst 240 refill 80/s per address, dial rate burst 300 refill 60/s
-per address and burst 1500 refill 300/s globally, 256 concurrent
-unauthenticated handshakes.
+Other enforced caps, for completeness (reference server unless a
+client bound is named; per-address means per per-address key,
+above): nonce cache 262144 entries / 130 s (Section 5.3); early
+data 16 KiB / 64 datagrams and the earlier of 3 s from the hello
+and 2 s after the reply, per direction (Section 5.4); handshake
+padding receiver bound 1024 bytes, record and datagram zero
+padding at most 512 bytes (Sections 3.1, 6.1, 9.1); mux 256
+streams per trunk, 64 pending streams, 1024 parked chunks per
+pending stream, 256 KiB outbound queue per stream, 4096 chunks
+per queue, 18 MiB queued per trunk / 24 MiB per per-address key /
+64 MiB global queued, admission reservations 16 MiB inbound /
+2 MiB outbound per trunk, 16 MiB / 8 MiB per key, 48 MiB / 16 MiB
+global, 128 control frames queued per trunk of which droppable
+frames may fill at most 64, 4096 retained stream generations per
+trunk, RST and SYNFAIL emission at most 100/s per trunk, empty
+DATA flood over 1000/s closes the trunk; UDP unacknowledged
+2 MiB / 1024 datagrams, delivery queue 2 MiB, out-of-order
+(reorder) cap 256 datagrams / 512 KiB, unacknowledged MUXCTRL
+128 datagrams / 64 KiB, UDPDG duplicate-suppression window 1024
+counter units, aggregate server control datagrams 4 MiB/s with a
+256 KiB burst, plus the configured per-session and global UDP
+ceilings; ASSOCIATE 64 destinations per table, 8 pending
+datagrams / 32 KiB per destination while it resolves, 32 queued
+writes per destination, 120 s idle expiry (Section 12); DNS
+cache 10000 entries / 60 s, 1024 concurrent lookups, retained
+resolved list 32 addresses per family and dial set 4 (Section 8);
+handshake rate burst 240 refill 80/s per key, dial rate burst
+300 refill 60/s per key and burst 1500 refill 300/s globally,
+reply-resend rate burst 20 refill 5/s per key (and at most 10
+resends per session, Section 9.3), each rate-bucket map holding
+at most 10000 keys with further keys sharing one overflow bucket
+until a full bucket is evicted, so key flooding cannot reset a
+victim's allowance; config file read bound 64 KiB at the server
+and 1 MiB at both clients.
 
 Client transport selection `auto` is a client-side race, not a wire
 feature: the client starts a TCP leg (mux or single) and a UDP leg

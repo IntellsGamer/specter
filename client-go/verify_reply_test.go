@@ -15,7 +15,7 @@ import (
 // private key: after bad replies, the genuine reply still verifies and
 // derives the same FS keys as the server side.
 func TestVerifyReplyForgedFirst(t *testing.T) {
-	setupPSK(t)
+	setupTicketCache(t)
 	h, err := makeHello(transportUDP, modeUDPStream)
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestVerifyReplyForgedFirst(t *testing.T) {
 	}
 	reply := []byte{wireVer}
 	reply = append(reply, ephS...)
-	reply = append(reply, make([]byte, 24)...)
+	reply = append(reply, freshTicket(0x42)...)
 	reply = append(reply, 1)
 	masked := uint16(200) ^ binary.BigEndian.Uint16(ephS[0:2])
 	reply = append(reply, byte(masked>>8), byte(masked))
@@ -99,7 +99,7 @@ func TestVerifyReplyForgedFirst(t *testing.T) {
 // the maximum binds there. Genuine tagged replies outside the
 // accepted range are rejected.
 func TestVerifyReplyPadBounds(t *testing.T) {
-	setupPSK(t)
+	setupTicketCache(t)
 	sid := bytes.Repeat([]byte{7}, 16)
 	verify := func(transport byte, padLen int) error {
 		mode := byte(modeSingle)
@@ -122,7 +122,7 @@ func TestVerifyReplyPadBounds(t *testing.T) {
 		reply := []byte{wireVer}
 		reply = append(reply, ephS...)
 		reply = append(reply, make([]byte, 24)...)
-		reply = append(reply, 1)
+		reply = append(reply, 0)
 		masked := uint16(padLen) ^ binary.BigEndian.Uint16(ephS[0:2])
 		reply = append(reply, byte(masked>>8), byte(masked))
 		mac := hmac.New(sha256.New, psk)

@@ -270,7 +270,7 @@ func TestWriterEssentialRetryAfterUrgentFull(t *testing.T) {
 		if !p.urgent {
 			continue
 		}
-		if frames, ok := parseMuxCtrlFrames(p.data); ok {
+		if frames, ok := parseMuxCtrlFrames(p.data, false); ok {
 			for _, f := range frames {
 				if f[4] == muxSYN &&
 					f[3] == 3 {

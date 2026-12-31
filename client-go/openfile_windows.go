@@ -868,6 +868,13 @@ func deleteWinHandle(h windows.Handle) error {
 		(*byte)(unsafe.Pointer(&flags)), 4)
 }
 
+// aclDeclaredSize reads the size field of an ACL header
+// (revision, padding, size, count, padding).
+func aclDeclaredSize(acl *windows.ACL) int {
+	return int(*(*uint16)(unsafe.Add(
+		unsafe.Pointer(acl), 2)))
+}
+
 // aclEntriesEqual reports whether two ACLs carry the
 // same entries in the same order, byte for byte. A null
 // ACL equals only a null ACL.
@@ -901,6 +908,18 @@ func aclEntriesEqual(a, b *windows.ACL) bool {
 			return false
 		}
 		size := int(aceA.Header.AceSize)
+		// The declared ACE size is only trusted once
+		// the entry lies wholly inside its ACL; a
+		// malformed entry is unequal, never read past
+		// the ACL allocation.
+		if !aceBoundsOK(aclDeclaredSize(a),
+			int(uintptr(unsafe.Pointer(aceA))-
+				uintptr(unsafe.Pointer(a))), size) ||
+			!aceBoundsOK(aclDeclaredSize(b),
+				int(uintptr(unsafe.Pointer(aceB))-
+					uintptr(unsafe.Pointer(b))), size) {
+			return false
+		}
 		bytesA := unsafe.Slice((*byte)(unsafe.Pointer(aceA)), size)
 		bytesB := unsafe.Slice((*byte)(unsafe.Pointer(aceB)), size)
 		for j := range bytesA {
@@ -1813,12 +1832,23 @@ func handleBroadlyAccessible(h windows.Handle, kind int,
 			&ace); err != nil {
 			return false, err
 		}
-		sid, ok := aceSID(ace)
-		if !ok {
-			sid = ""
+		// Bounds first: the mask and trustee are read
+		// only from an entry wholly inside the DACL,
+		// and a malformed entry fails closed as broad
+		// whatever its mask claims.
+		size := int(ace.Header.AceSize)
+		if !aceBoundsOK(aclDeclaredSize(dacl),
+			int(uintptr(unsafe.Pointer(ace))-
+				uintptr(unsafe.Pointer(dacl))), size) {
+			return true, nil
 		}
-		if aceGrantsInsecureAccess(ace.Header.AceType,
-			ace.Header.AceFlags, uint32(ace.Mask), sid,
+		aceType, aceFlags, mask, sid, ok := parseACE(
+			unsafe.Slice((*byte)(unsafe.Pointer(ace)), size))
+		if !ok {
+			return true, nil
+		}
+		if aceGrantsInsecureAccess(aceType,
+			aceFlags, mask, sid,
 			currentSID, kind) {
 			return true, nil
 		}
@@ -1922,52 +1952,6 @@ func configBroadlyAccessible(path string) (bool, error) {
 
 func configBroadlyReadable(path string) (bool, error) {
 	return configBroadlyAccessible(path)
-}
-
-// aceSID returns the trustee SID string of an allow entry,
-// validating that the SID fits inside the entry before
-// reading it. Object entries carry object-type GUIDs
-// between the mask and the SID, selected by their flags.
-func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (string, bool) {
-	base := unsafe.Pointer(ace)
-	sidOffset := unsafe.Offsetof(ace.SidStart)
-	switch ace.Header.AceType {
-	case 0, 9:
-	case 5, 11:
-		if uintptr(ace.Header.AceSize) < sidOffset+4 {
-			return "", false
-		}
-		flags := *(*uint32)(unsafe.Add(base, sidOffset))
-		if flags&^0x3 != 0 {
-			// Flag bits beyond the two GUID-presence
-			// bits change where the SID sits in ways
-			// this parser does not model; the trustee
-			// stays unidentified rather than misparsed.
-			return "", false
-		}
-		sidOffset += 4
-		if flags&0x1 != 0 {
-			sidOffset += 16
-		}
-		if flags&0x2 != 0 {
-			sidOffset += 16
-		}
-	default:
-		return "", false
-	}
-	if uintptr(ace.Header.AceSize) < sidOffset+8 {
-		return "", false
-	}
-	header := (*[8]byte)(unsafe.Add(base, sidOffset))
-	sidLen := 8 + 4*uintptr(header[1])
-	if uintptr(ace.Header.AceSize) < sidOffset+sidLen {
-		return "", false
-	}
-	sid := (*windows.SID)(unsafe.Add(base, sidOffset))
-	if !sid.IsValid() {
-		return "", false
-	}
-	return sid.String(), true
 }
 
 // handleOwnerSID reads the owner SID of the object a

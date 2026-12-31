@@ -1272,10 +1272,15 @@ func checkDirVerdict(dir string) (os.FileInfo, aclVerdict) {
 // createConfigTemp creates the migration temp file in
 // the held parent directory dfd, unnamed where the
 // filesystem supports it. The named fallback is for
-// filesystems without unnamed creation; its inherited
-// ACLs are stripped by the caller immediately on
-// creation. The returned name is the entry name within
-// dfd, never a pathname a swapped parent could redirect.
+// filesystems without unnamed creation. A named temp
+// file is reachable by pathname from the moment it
+// exists, so an inherited ACL grant beyond the owner
+// refuses the rewrite instead of being stripped after
+// creation: a grantee who opened the empty file in that
+// window would keep the descriptor, and stripping the
+// ACL would not revoke it before content is written.
+// The returned name is the entry name within dfd, never
+// a pathname a swapped parent could redirect.
 func createConfigTemp(dfd int) (*os.File, string, bool, error) {
 	// No O_EXCL: that form of unnamed file cannot be
 	// linked into the directory afterwards.
@@ -1302,13 +1307,41 @@ func createConfigTemp(dfd int) (*os.File, string, bool, error) {
 			unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|
 				unix.O_CLOEXEC, 0o600)
 		if err == nil {
-			return os.NewFile(uintptr(fd), name), name, false, nil
+			f := os.NewFile(uintptr(fd), name)
+			if err := verifyNamedConfigTemp(f); err != nil {
+				// Still empty: remove the entry so the
+				// refused temp file does not linger.
+				_ = unix.Unlinkat(dfd, name, 0)
+				_ = f.Close()
+				return nil, "", false, err
+			}
+			return f, name, false, nil
 		}
 		if !errors.Is(err, syscall.EEXIST) {
 			return nil, "", false, err
 		}
 	}
 	return nil, "", false, errors.New("create config temp entry: name collision")
+}
+
+// verifyNamedConfigTemp checks a just-created named
+// temp file on its own descriptor, before any content
+// is written: owner-only mode and no ACL grant beyond
+// the owner, masked grants included. Anything else
+// refuses the rewrite; the caller removes the still
+// empty entry.
+func verifyNamedConfigTemp(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 {
+		return errors.New("create config temp entry: temp file is not owner-only")
+	}
+	if aclGrantsFile(f, 0o7) {
+		return errors.New("create config temp entry: inherited ACL grants access beyond the owner")
+	}
+	return nil
 }
 
 // linkConfigTemp gives an unnamed temp file its
@@ -1354,8 +1387,9 @@ func linkConfigTemp(dfd int, tmp *os.File) (string, error) {
 // would keep that access to the content written
 // afterwards, and stripping the ACL does not revoke an
 // open descriptor. Where unnamed creation is unsupported
-// the named temp file's inherited ACLs are stripped
-// immediately on creation, before the owner change.
+// a named temp file carrying an inherited ACL grant
+// beyond the owner refuses the rewrite before content
+// is written, for the same reason.
 // Either way the final owner and ACL are set before the
 // mode is widened and before any content is written, so
 // the content never sits under wider access than the
@@ -3647,8 +3681,30 @@ func isOwnAddr(ip netip.Addr) bool {
 	return false
 }
 
+// isOwnListenAddr reports whether ip:port is the address
+// this server listens on. A specific listen address
+// matches only itself: another interface address at the
+// same port is not the listen socket. A wildcard listen
+// address matches every local address of its family,
+// loopback aliases included, since a dial to any of them
+// reaches the socket. An unset listen address (empty or
+// hostname host) is treated as the dual-stack wildcard
+// the listener binds in that case.
 func isOwnListenAddr(ip netip.Addr, port int) bool {
-	return port == listenPort && isOwnAddr(ip)
+	if port != listenPort {
+		return false
+	}
+	ip = ip.Unmap()
+	if listenIP.IsValid() && !listenIP.IsUnspecified() {
+		return ip == listenIP.Unmap()
+	}
+	if listenIP.IsValid() && listenIP.Is4() && ip.Is6() {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	return isOwnAddr(ip)
 }
 
 // isOwnBlocked reports whether dialing ip:port would reach this host.
@@ -4006,6 +4062,9 @@ type dirKeys struct {
 	retired *atomic.Bool
 }
 
+// makeDirKeys copies key and iv into the direction state
+// and clears the caller's slices: they are HKDF output
+// that must not linger as a second copy of the key or IV.
 func makeDirKeys(key, iv []byte) dirKeys {
 	a, err := chacha20poly1305.New(key)
 	if err != nil {
@@ -4013,6 +4072,8 @@ func makeDirKeys(key, iv []byte) dirKeys {
 	}
 	d := dirKeys{aead: a, raw: append([]byte{}, key...), retired: &atomic.Bool{}}
 	copy(d.iv[:], iv)
+	clear(key)
+	clear(iv)
 	return d
 }
 
@@ -5061,8 +5122,16 @@ func (nt *natTable) pumpDest(key string, d *natDest) {
 			nt.removeDest(key, d)
 			return
 		}
-		d.lastUse.Store(time.Now().Unix())
 		payload := buf[:n]
+		if len(payload) == 0 {
+			// Empty payloads are dropped in both
+			// directions: an empty reply earns no
+			// destination refresh and charges no
+			// association allowance.
+			statInc("assoc_empty_drop")
+			continue
+		}
+		d.lastUse.Store(time.Now().Unix())
 		if len(payload) > nt.maxPayload {
 			statInc("assoc_oversize_drop")
 			continue
@@ -9425,20 +9494,26 @@ func (t *muxTrunk) run() {
 			t.kill()
 			return
 		}
-		if !fsProven {
-			fsProven = true
-			if t.releaseUnauth != nil {
-				t.releaseUnauth()
-			}
-			deadline = time.Now().Add(idleTimeout)
-		}
 		if typ != recData {
 			t.kill()
 			return
 		}
 		t.bufTuner.observe(t.conn, len(data), false)
-		if len(data) >= 8 &&
-			!(data[4] == muxDATA && len(data) == 8 && data[5] == 0) {
+		// Only a well-formed frame that acts on a live
+		// stream, a valid target, or the association
+		// counts as activity: it proves FS keys and
+		// refreshes the idle deadline. A malformed
+		// frame, an empty DATA frame, or a frame for an
+		// unknown stream does neither, so invalid
+		// traffic cannot keep an idle trunk alive or
+		// stand in for FS proof.
+		if t.muxFrameIsActivity(data) {
+			if !fsProven {
+				fsProven = true
+				if t.releaseUnauth != nil {
+					t.releaseUnauth()
+				}
+			}
 			deadline = time.Now().Add(idleTimeout)
 		}
 		if !t.handleFrame(data) {
@@ -9446,6 +9521,78 @@ func (t *muxTrunk) run() {
 			return
 		}
 	}
+}
+
+// muxFrameIsActivity reports whether a client mux frame
+// is well-formed and acts on something live: a SYN with
+// a valid target, DATA/FIN/RST/WIN for an existing
+// stream or pending dial, a keepalive, or an ASSOCIATE
+// datagram with a valid destination and payload. Empty
+// DATA, malformed frames, and frames naming an unknown
+// stream or an invalid target are not activity.
+func (t *muxTrunk) muxFrameIsActivity(data []byte) bool {
+	if len(data) < 8 {
+		return false
+	}
+	sid := binary.BigEndian.Uint32(data[0:4])
+	ftyp, flags := data[4], data[5]
+	if 8+int(binary.BigEndian.Uint16(data[6:8])) != len(data) {
+		return false
+	}
+	if flags&^1 != 0 || (flags != 0 && ftyp != muxDATA) {
+		return false
+	}
+	payload := data[8:]
+	switch ftyp {
+	case muxSYN:
+		if sid == 0 {
+			return false
+		}
+		_, port, consumed, ok := parseAddr(payload)
+		return ok && consumed == len(payload) &&
+			port >= 1 && port <= 65535
+	case muxDATA:
+		if sid == 0 || len(payload) > muxFrameMaxData ||
+			(len(payload) == 0 && flags&1 == 0) {
+			return false
+		}
+		s, p := t.lookup(sid)
+		if s != nil {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return !s.recvFIN
+		}
+		return p != nil
+	case muxFIN:
+		if sid == 0 || len(payload) != 0 {
+			return false
+		}
+		s, p := t.lookup(sid)
+		return s != nil || p != nil
+	case muxRST:
+		if sid == 0 {
+			return false
+		}
+		s, p := t.lookup(sid)
+		return s != nil || p != nil
+	case muxWIN:
+		if sid == 0 || len(payload) != 4 {
+			return false
+		}
+		s, p := t.lookup(sid)
+		return s != nil || p != nil
+	case muxPING, muxPONG:
+		return sid == 0 && len(payload) == 8
+	case muxUDPDG:
+		if sid != 0 || len(payload) > muxFrameMaxData ||
+			t.nat == nil {
+			return false
+		}
+		_, port, consumed, ok := parseAddr(payload)
+		return ok && port >= 1 && port <= 65535 &&
+			consumed < len(payload)
+	}
+	return false
 }
 
 // handleFrame demultiplexes one mux frame. It returns false on a
@@ -9518,7 +9665,6 @@ func (t *muxTrunk) handleFrame(data []byte) bool {
 			return true
 		}
 		if s != nil {
-			s.touch()
 			s.mu.Lock()
 			recvFIN := s.recvFIN
 			s.mu.Unlock()
@@ -9527,8 +9673,10 @@ func (t *muxTrunk) handleFrame(data []byte) bool {
 				return true
 			}
 			if len(payload) == 0 && !fin {
+				// Empty DATA is not stream activity.
 				return true
 			}
+			s.touch()
 			chunk := append([]byte{}, payload...)
 			if !s.inQ.push(chunk, fin) {
 				t.killStream(s, true)
@@ -9970,7 +10118,26 @@ func (s *singleSession) runRelay(rr *recordReader, targetData []byte, first *pen
 			s.closeAll()
 			return
 		}
-		if !(typ == recData && len(data) == 0) {
+		// Only a record that acts counts as activity:
+		// empty DATA, a FIN with payload, DATA with no
+		// target, and an ASSOCIATE datagram with an
+		// invalid destination or empty payload do not
+		// refresh the idle deadline.
+		activity := false
+		switch typ {
+		case recData:
+			activity = len(data) > 0 && s.target != nil &&
+				!s.clientFIN.Load()
+		case recFIN, recRST:
+			activity = len(data) == 0
+		case recUDPDG:
+			if len(data) <= 16384 {
+				_, port, consumed, ok := parseAddr(data)
+				activity = ok && port >= 1 &&
+					port <= 65535 && consumed < len(data)
+			}
+		}
+		if activity {
 			deadline = time.Now().Add(idleTimeout)
 			s.touch()
 		}
@@ -13290,7 +13457,6 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	if rwnd > 2<<20 {
 		rwnd = 2 << 20
 	}
-	s.peerRwnd = rwnd
 	now := time.Now()
 	ackedBytes := 0
 	ackedRetransmitted := false
@@ -13338,6 +13504,17 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	// retransmission; their holds clear here, not on tick.
 	s.refreshRetxWaiting()
 	advanced := contigAck > s.lastAckNext
+	// A duplicate ACK (no cumulative advance and nothing
+	// newly acknowledged) must not shrink the receive
+	// window: a reordered stale ACK carrying a small
+	// rwnd would otherwise pin peerRwnd there until some
+	// later ACK happened to reopen it. A duplicate may
+	// still reopen the window, and any ACK that advances
+	// cumulative state or acknowledges new bytes carries
+	// a fresh window reading.
+	if advanced || ackedBytes > 0 || rwnd > s.peerRwnd {
+		s.peerRwnd = rwnd
+	}
 	var rttSample time.Duration
 	if advanced {
 		s.lastAckNext = contigAck
@@ -16491,7 +16668,7 @@ func parsePtData(pt []byte) ([]byte, bool) {
 		return nil, false
 	}
 	dlen := int(binary.BigEndian.Uint16(pt[0:2]))
-	if 2+dlen > len(pt) {
+	if 2+dlen > len(pt) || len(pt)-2-dlen > 512 {
 		return nil, false
 	}
 	for _, b := range pt[2+dlen:] {
@@ -16559,6 +16736,11 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 	// allowance and refresh session liveness indefinitely. FS proof
 	// is deferred until ACK fields in this datagram have been
 	// processed, so the FS resend does not duplicate covered packets.
+	// Only a well-formed, fresh, mode-appropriate datagram that is
+	// accepted for processing proves FS keys: a malformed,
+	// duplicate, wrong-mode, or unknown-type datagram may be a
+	// captured packet replayed by a presenter who holds no keys,
+	// so it fails without proving anything.
 	fsDatagram := !early
 	credit := func() {
 		s.lastSeen = time.Now()
@@ -16620,15 +16802,9 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		// construction; a data hole ahead of it must not park
 		// SYN/WIN/RST in the byte-stream pending queue.
 		if s.mode != modeUDPMux || s.mux == nil {
-			if fsDatagram {
-				s.proveFS()
-			}
 			return
 		}
 		if len(data) < 24 || len(data) > 24+udpDataMax {
-			if fsDatagram {
-				s.proveFS()
-			}
 			statInc("udp_bad_datagram")
 			return
 		}
@@ -16645,9 +16821,6 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			}
 		}
 		if afterFIN {
-			if fsDatagram {
-				s.proveFS()
-			}
 			statInc("udp_mux_ctrl_after_fin_drop")
 			s.sendACK()
 			return
@@ -16665,9 +16838,6 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		// Dedup before processing the piggyback ACK, so a replayed
 		// datagram cannot move sender state or re-dispatch frames.
 		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] || s.pendingCtrl[seq] {
-			if fsDatagram {
-				s.proveFS()
-			}
 			if time.Since(s.dupAckLast) >= 10*time.Millisecond {
 				s.dupAckLast = time.Now()
 				s.sendACK()
@@ -16678,9 +16848,6 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			len(s.pending)+len(s.pendingFIN)+len(s.pendingCtrl) >= 256 {
 			// Beyond the reorder cap: do not dispatch what cannot
 			// be deduplicated or SACKed; the sender retransmits.
-			if fsDatagram {
-				s.proveFS()
-			}
 			s.sendACK()
 			return
 		}
@@ -16717,24 +16884,15 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		s.trySend()
 	case udpDATA, udpFIN:
 		if s.mode != modeUDPStream && s.mode != modeUDPMux {
-			if fsDatagram {
-				s.proveFS()
-			}
 			return
 		}
 		if len(data) < 24 || len(data) > 24+udpDataMax || (typ == udpFIN && len(data) != 24) {
-			if fsDatagram {
-				s.proveFS()
-			}
 			return
 		}
 		// Dedup before processing the piggyback ACK, so a replayed
 		// datagram cannot move sender state. Duplicate ACK replies
 		// are rate-limited.
 		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] || s.pendingCtrl[seq] {
-			if fsDatagram {
-				s.proveFS()
-			}
 			if time.Since(s.dupAckLast) >= 10*time.Millisecond {
 				s.dupAckLast = time.Now()
 				s.sendACK()
@@ -16834,13 +16992,16 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			resend(statusGeneral)
 		}
 	case udpUDPDG:
-		if fsDatagram {
-			s.proveFS()
-		}
-		if s.mode != modeUDPDgram {
+		if s.mode != modeUDPDgram || s.nat == nil {
 			return
 		}
 		if seq>>56 != uint64(udpUDPDG) {
+			return
+		}
+		if _, port, consumed, ok := parseAddr(data); !ok ||
+			port < 1 || port > 65535 ||
+			consumed >= len(data) ||
+			len(data)-consumed > s.nat.maxPayload {
 			return
 		}
 		if s.dgramSeen[seq] || (s.dgramMaxSeq > 1024 && seq <= s.dgramMaxSeq-1024) {
@@ -16857,19 +17018,29 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 				}
 			}
 		}
+		// Record the counter high-water mark on
+		// acceptance: without it, this datagram
+		// replayed from another address read as a
+		// fresh migration trigger and squatted the
+		// candidate slot. Same-peer delivery still
+		// deduplicates by the seen set, so reordered
+		// datagrams below the mark are not dropped.
+		if s.lastCtrlSeq == nil {
+			s.lastCtrlSeq = map[byte]uint64{}
+		}
+		if counter := seq & ((1 << 56) - 1); counter > s.lastCtrlSeq[udpUDPDG] {
+			s.lastCtrlSeq[udpUDPDG] = counter
+		}
 		credit()
+		if fsDatagram {
+			s.proveFS()
+		}
 		s.nat.handle(append([]byte{}, data...))
 	case udpRST:
 		s.close()
 	case udpPATHRESP:
-		if fsDatagram {
-			s.proveFS()
-		}
 		// Only meaningful from a candidate address; ignore from peer.
 	default:
-		if fsDatagram {
-			s.proveFS()
-		}
 		statInc("udp_bad_datagram")
 	}
 }
@@ -17067,10 +17238,28 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		statInc("udp_migration_replay_drop")
 		return
 	}
+	// The trigger must also be well-formed for this
+	// session's mode, on the same terms the peer path
+	// accepts it: a malformed or wrong-mode datagram
+	// creates no candidate and earns no challenge.
 	switch typ {
 	case udpDATA, udpFIN, udpMuxCtrl:
-		if typ == udpMuxCtrl && s.mode != modeUDPMux {
-			return
+		if typ == udpMuxCtrl {
+			if s.mode != modeUDPMux || s.mux == nil ||
+				len(data) < 24 || len(data) > 24+udpDataMax {
+				return
+			}
+			if _, ok := parseMuxCtrlFrames(data[24:], true); !ok {
+				return
+			}
+		} else {
+			if s.mode != modeUDPStream && s.mode != modeUDPMux {
+				return
+			}
+			if len(data) < 24 || len(data) > 24+udpDataMax ||
+				(typ == udpFIN && len(data) != 24) {
+				return
+			}
 		}
 		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] || s.pendingCtrl[seq] {
 			return
@@ -17078,6 +17267,31 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	case udpACK, udpSTATUS, udpRST, udpUDPDG:
 		if seq>>56 != uint64(typ) || !s.ctrlFresh(typ, seq&((1<<56)-1), false) {
 			return
+		}
+		switch typ {
+		case udpACK:
+			if len(data) != 24 {
+				return
+			}
+		case udpSTATUS:
+			if len(data) != 1 || data[0] != 0 {
+				return
+			}
+		case udpRST:
+			if len(data) > 1 {
+				return
+			}
+		case udpUDPDG:
+			if s.mode != modeUDPDgram || s.nat == nil ||
+				s.dgramSeen[seq] {
+				return
+			}
+			if _, port, consumed, ok := parseAddr(data); !ok ||
+				port < 1 || port > 65535 ||
+				consumed >= len(data) ||
+				len(data)-consumed > s.nat.maxPayload {
+				return
+			}
 		}
 	default:
 		return
@@ -17610,10 +17824,13 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	// authenticated: matching the plaintext nonce and
 	// ephemeral alone let a crafted datagram with a
 	// garbage tail and a spoofed source draw the cached
-	// reply as reflection. The amplification cap is
-	// lifted only for the validated peer address
-	// itself; a resend to any other source stays under
-	// the cap, with no receive credit for the repeat.
+	// reply as reflection. Amplification credit belongs
+	// to the peer address and port that earned it, and a
+	// repeated hello earns no credit: a resend is charged
+	// against the requesting peer's own allowance, so a
+	// different source, which has earned none, draws no
+	// resend on the original peer's credit. The cap is
+	// lifted only for the validated peer address itself.
 	udpMu.Lock()
 	existing := udpSessions[sidKey]
 	udpMu.Unlock()
@@ -17629,9 +17846,9 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			validated := samePeer &&
 				(existing.fsProvenAtom.Load() ||
 					existing.cookieValid)
-			ampOK := validated ||
+			ampOK := validated || (samePeer &&
 				existing.bytesSent.Load()+replyLen <=
-					3*existing.bytesRecv.Load()
+					3*existing.bytesRecv.Load())
 			if ampOK && existing.resendCnt < 10 && time.Since(existing.lastResend) >= 100*time.Millisecond &&
 				resendBuckets.allow(ipKey(clientIP)) && udpGlobalBucket.tryTake(int(replyLen)) {
 				if _, err := conn.WriteToUDP(existing.replyDgram, addr); err == nil {

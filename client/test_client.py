@@ -92,7 +92,9 @@ class HelloTest(unittest.TestCase):
         def verify(pad_len, sid=b""):
             eph_s = os.urandom(32)
             masked = pad_len ^ int.from_bytes(eph_s[0:2], "big")
-            reply = (bytes((client.WIRE_VER,)) + eph_s + bytes(24)
+            ticket = struct.pack(">I", int(time.time())) \
+                + bytes(16) + bytes(4)
+            reply = (bytes((client.WIRE_VER,)) + eph_s + ticket
                      + b"\x01" + masked.to_bytes(2, "big"))
             tag = hmac.new(PSK, b"specter-v4 server-hello" + hello_c
                            + sid + reply, hashlib.sha256).digest()[:16]
@@ -119,7 +121,9 @@ class HelloTest(unittest.TestCase):
         for byte, want in ((0, 0), (1, 1), (2, 0), (255, 0)):
             eph_s = os.urandom(32)
             masked = 200 ^ int.from_bytes(eph_s[0:2], "big")
-            reply = (bytes((client.WIRE_VER,)) + eph_s + bytes(24)
+            ticket = struct.pack(">I", int(time.time())) \
+                + bytes(16) + bytes(4)
+            reply = (bytes((client.WIRE_VER,)) + eph_s + ticket
                      + bytes((byte,)) + masked.to_bytes(2, "big"))
             tag = hmac.new(PSK, b"specter-v4 server-hello" + hello_c
                            + reply, hashlib.sha256).digest()[:16]
@@ -1777,11 +1781,12 @@ class ConfigMigrationTest(unittest.TestCase):
                     raise OSError(errno_mod.ENODATA, "none")
 
                 # An absent ACL clears only a filesystem
-                # known to map its ACLs; an unknown type
-                # fails closed on the same answer.
+                # known to map its ACLs; overlayfs and an
+                # unknown type fail closed on the same
+                # answer.
                 for fs_type, broad in (
                         (0xEF53, False),      # ext4
-                        (0x794C7630, False),  # overlayfs
+                        (0x794C7630, True),   # overlayfs
                         (0x12345678, True),   # unknown
                         (0x7366746E, True)):  # NTFS3
                     with mock.patch.object(
@@ -3397,6 +3402,133 @@ class DarwinAncestorTest(unittest.TestCase):
             seen[(base_st.st_dev, base_st.st_ino)])
 
 
+class OwnQAClientTest(unittest.TestCase):
+    def _session(self):
+        s = make_udp_session()
+        s.peer = ("127.0.0.1", 43117)
+        s.sock = _FakeSock()
+        s.keys = {"c2s_key": bytearray(b"K" * 32),
+                  "c2s_iv": bytearray(b"I" * 12),
+                  "s2c_key": bytearray(b"S" * 32),
+                  "s2c_iv": bytearray(b"J" * 12)}
+        s.last_recv_at = 1000.0
+        return s
+
+    def _dg(self, s, typ, seq, data, pad=0):
+        pt = struct.pack(">H", len(data)) + data
+        pt += b"\x00" * pad
+        if 25 + len(pt) + 16 < 64:
+            pt += b"\x00" * (64 - 25 - len(pt) - 16)
+        ad = client.make_ad(client.TR_UDP, s.mode, 1,
+                            typ, seq, s.sid)
+        ct = client.aead_seal(
+            s.keys["s2c_key"],
+            client.make_nonce(s.keys["s2c_iv"], seq),
+            pt, ad)
+        return s.sid + bytes((typ,)) \
+            + struct.pack(">Q", seq) + ct
+
+    def test_oversize_data_and_padding_rejected(self):
+        s = self._session()
+        prefix = struct.pack(">IQQI", 0, 1, 0, 1024)
+        # One byte past the chunk cap: rejected, no
+        # liveness or FS-proof credit.
+        big = prefix + b"x" * (client.MAX_UDP_STREAM + 1)
+        self.assertEqual(s._handle_datagram(
+            self._dg(s, client.DG_DATA, 1, big),
+            s.peer, 2000.0), [])
+        self.assertEqual(s.last_recv_at, 1000.0)
+        self.assertFalse(s.early_retired)
+        # Padding past the cap is rejected the same way.
+        self.assertEqual(s._handle_datagram(
+            self._dg(s, client.DG_DATA, 1, prefix + b"hi",
+                     pad=client.MAX_PAD + 1),
+            s.peer, 2000.0), [])
+        self.assertEqual(s.last_recv_at, 1000.0)
+        self.assertFalse(s.early_retired)
+        # Exactly at the chunk cap is accepted.
+        full = prefix + b"x" * client.MAX_UDP_STREAM
+        got = s._handle_datagram(
+            self._dg(s, client.DG_DATA, 1, full),
+            s.peer, 2000.0)
+        self.assertEqual(
+            got, [(client.DG_DATA,
+                   b"x" * client.MAX_UDP_STREAM)])
+        self.assertEqual(s.last_recv_at, 2000.0)
+        self.assertTrue(s.early_retired)
+
+    def test_credit_only_accepted_fresh(self):
+        s = self._session()
+        # Malformed ACK payload earns nothing.
+        seq = (client.DG_ACK << 56) | 1
+        s._handle_datagram(
+            self._dg(s, client.DG_ACK, seq, b"\x00" * 10),
+            s.peer, 2000.0)
+        self.assertEqual(s.last_recv_at, 1000.0)
+        self.assertFalse(s.early_retired)
+        # Fresh ACK credits and retires early keys.
+        ack = self._dg(s, client.DG_ACK, seq, b"\x00" * 24)
+        s._handle_datagram(ack, s.peer, 2000.0)
+        self.assertEqual(s.last_recv_at, 2000.0)
+        self.assertTrue(s.early_retired)
+        # Its replay earns nothing.
+        s.last_recv_at = 1000.0
+        s._handle_datagram(ack, s.peer, 3000.0)
+        self.assertEqual(s.last_recv_at, 1000.0)
+        # Duplicate DATA earns nothing.
+        prefix = struct.pack(">IQQI", 0, 1, 0, 1024)
+        dg = self._dg(s, client.DG_DATA, 1, prefix + b"hi")
+        s._handle_datagram(dg, s.peer, 2000.0)
+        self.assertEqual(s.last_recv_at, 2000.0)
+        s.last_recv_at = 1000.0
+        s._handle_datagram(dg, s.peer, 3000.0)
+        self.assertEqual(s.last_recv_at, 1000.0)
+
+    def test_hkdf_rfc5869_and_zeroizable(self):
+        ikm = b"\x0b" * 22
+        salt = bytes(range(13))
+        info = bytes(range(0xF0, 0xFA))
+        prk = client.hkdf_extract(salt, ikm)
+        self.assertIsInstance(prk, bytearray)
+        okm = client.hkdf_expand(prk, info, 42)
+        self.assertIsInstance(okm, bytearray)
+        self.assertEqual(bytes(okm), bytes.fromhex(
+            "3cb25f25faacd57a90434f64d0362f2a"
+            "2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+            "34007208d5b887185865"))
+        # The nonce carries the IV and is zeroized by
+        # the AEAD wrapper after use.
+        nonce = client.make_nonce(bytearray(b"I" * 12), 7)
+        client.aead_seal(bytearray(b"K" * 32), nonce,
+                         b"x", b"ad")
+        self.assertEqual(bytes(nonce), b"\x00" * 12)
+
+    def test_win_held_identity_mismatch(self):
+        # A junction swap changes the file or parent
+        # identity; verification must refuse both.
+        res = {"handle": 11, "parent": 22}
+        attrs = mock.Mock(links=1)
+        with mock.patch.object(
+                client, "_win_verify_identity"), \
+                mock.patch.object(
+                    client, "_win_file_attributes",
+                    return_value=attrs), \
+                mock.patch.object(
+                    client, "_win_handle_identity",
+                    return_value=(1, 2, 0, 0)):
+            client._win_verify_held_identity(
+                res, "lock", (9, 9, 0, 0), (1, 2))
+            with self.assertRaises(OSError):
+                client._win_verify_held_identity(
+                    res, "lock", (9, 9, 0, 0), (3, 4))
+        with mock.patch.object(
+                client, "_win_verify_identity",
+                side_effect=OSError("changed")):
+            with self.assertRaises(OSError):
+                client._win_verify_held_identity(
+                    res, "tmp", (9, 9, 0, 0), (1, 2))
+
+
 class TicketCacheTest(unittest.TestCase):
     def setUp(self):
         self.old_cfg = client.CFG
@@ -3411,6 +3543,7 @@ class TicketCacheTest(unittest.TestCase):
                                        "config.json")
         client.CFG = cfg
         client._tickets.clear()
+        client._ticket_deleted.clear()
         client._ticket_dirty = False
         self.cache = os.path.join(self.dir,
                                   ".specter-tickets.json")
@@ -3423,6 +3556,7 @@ class TicketCacheTest(unittest.TestCase):
         client._ticket_retry_scheduled = False
         client._ticket_dirty = False
         client._tickets.clear()
+        client._ticket_deleted.clear()
         client.CFG = self.old_cfg
         for name in os.listdir(self.dir):
             os.unlink(os.path.join(self.dir, name))
@@ -3553,6 +3687,72 @@ class TicketCacheTest(unittest.TestCase):
             for call in log.call_args_list))
         with open(self.cache, encoding="utf-8") as f:
             self.assertEqual(f.read(), "not json")
+
+    def test_zero_ticket_reply_evicts_cached(self):
+        old = self._ticket(8)
+        client.put_ticket(old, client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        other = self._ticket(9)
+        client.put_ticket(other, client.TR_TCP,
+                          client.MODE_SINGLE)
+        # The no-mint reply outcome evicts instead of
+        # leaving the old ticket to replay.
+        client.record_reply_ticket(
+            b"\x00" * 24, client.TR_UDP,
+            client.MODE_UDP_STREAM)
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            b"\x00" * 24)
+        with open(self.cache, encoding="utf-8") as f:
+            stored = json.load(f)
+        self.assertNotIn(client._ticket_key(
+            client.TR_UDP, client.MODE_UDP_STREAM), stored)
+        self.assertIn(client._ticket_key(
+            client.TR_TCP, client.MODE_SINGLE), stored)
+        # A later save does not resurrect the evicted
+        # entry through the merge.
+        client.put_ticket(self._ticket(10), client.TR_TCP,
+                          client.MODE_SINGLE)
+        with open(self.cache, encoding="utf-8") as f:
+            stored = json.load(f)
+        self.assertNotIn(client._ticket_key(
+            client.TR_UDP, client.MODE_UDP_STREAM), stored)
+        # A fresh ticket clears the tombstone.
+        fresh = self._ticket(11)
+        client.record_reply_ticket(
+            fresh, client.TR_UDP, client.MODE_UDP_STREAM)
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            fresh)
+
+    def test_early_accepted_without_fresh_ticket(self):
+        hello_c = b"hello"
+        sid = bytes(16)
+
+        def reply(ticket, early):
+            body = bytes((client.WIRE_VER,)) + bytes(32) \
+                + ticket + bytes((early,)) + b"\x00\x00"
+            # Masked pad length: ephS is zero, so the
+            # stored value is the length itself.
+            body = body[:58] + struct.pack(">H", 200)
+            tag = hmac.new(
+                PSK, b"specter-v4 server-hello" + hello_c
+                + sid + body, hashlib.sha256).digest()[:16]
+            return body, tag
+
+        body, tag = reply(b"\x00" * 24, 1)
+        with self.assertRaises(ValueError):
+            client.verify_reply(PSK, hello_c, sid, body, tag)
+        body, tag = reply(b"\x00" * 24, 0)
+        _eph, ticket, early, _pad = client.verify_reply(
+            PSK, hello_c, sid, body, tag)
+        self.assertEqual((ticket, early), (b"\x00" * 24, 0))
+        body, tag = reply(self._ticket(12), 1)
+        _eph, _ticket, early, _pad = client.verify_reply(
+            PSK, hello_c, sid, body, tag)
+        self.assertEqual(early, 1)
 
 
 if __name__ == "__main__":

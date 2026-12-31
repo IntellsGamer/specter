@@ -117,8 +117,7 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 			return true
 		}
 		switch st.Type {
-		case 0x794C7630, // overlayfs
-			0x00C36400, // CephFS
+		case 0x00C36400, // CephFS
 			0x0BD00BD0: // Lustre
 			return true
 		}

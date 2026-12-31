@@ -33,7 +33,6 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/hkdf"
 )
 
 const version = "4.1.0"
@@ -1244,6 +1243,14 @@ func idleTimeout() time.Duration { return time.Duration(cfg.IdleTimeoutSec) * ti
 // was writing.
 var ticketMu sync.Mutex
 var ticketMem = map[string][]byte{}
+
+// ticketDeleted holds eviction tombstones: keys whose
+// ticket an authenticated reply refused to renew. The
+// tombstone keeps the merge from resurrecting the
+// evicted ticket from the cache file and keeps
+// loadTicket from presenting it again; a fresh ticket
+// for the key clears it.
+var ticketDeleted = map[string]bool{}
 var ticketDirty bool
 var ticketRetryScheduled bool
 
@@ -1311,6 +1318,10 @@ func ticketFile() string {
 func loadTicket(transport, mode byte) []byte {
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
+	if ticketDeleted[key] {
+		ticketMu.Unlock()
+		return make([]byte, 24)
+	}
 	if t, ok := ticketMem[key]; ok {
 		if ticketFresh(t) {
 			ticketMu.Unlock()
@@ -1341,6 +1352,9 @@ func loadTicket(transport, mode byte) []byte {
 	}
 	ticketMu.Lock()
 	defer ticketMu.Unlock()
+	if ticketDeleted[key] {
+		return make([]byte, 24)
+	}
 	// A save may have landed while the file was being read;
 	// the memory entry is newer than the file snapshot and
 	// must not be overwritten with the stale ticket.
@@ -1355,8 +1369,30 @@ func saveTicket(t []byte, transport, mode byte) {
 	if !ticketFresh(t) {
 		return
 	}
+	key := ticketKey(transport, mode)
 	ticketMu.Lock()
-	ticketMem[ticketKey(transport, mode)] = append([]byte(nil), t...)
+	ticketMem[key] = append([]byte(nil), t...)
+	delete(ticketDeleted, key)
+	ticketDirty = true
+	ticketMu.Unlock()
+	persistTickets()
+}
+
+// forgetTicket evicts the cached ticket for a
+// transport/mode after an authenticated reply carried
+// no fresh ticket: the reply proves the presented
+// ticket earned no renewal, so keeping it would replay
+// a bearer token the server has already seen. The
+// eviction is persisted as a tombstone so the merge
+// cannot resurrect it from the cache file.
+func forgetTicket(transport, mode byte) {
+	key := ticketKey(transport, mode)
+	ticketMu.Lock()
+	if t, ok := ticketMem[key]; ok {
+		clear(t)
+		delete(ticketMem, key)
+	}
+	ticketDeleted[key] = true
 	ticketDirty = true
 	ticketMu.Unlock()
 	persistTickets()
@@ -1390,11 +1426,17 @@ func persistTickets() {
 					delete(ticketMem, k)
 				}
 			}
+			deleted := make(map[string]bool, len(ticketDeleted))
+			for k := range ticketDeleted {
+				if _, ok := snapshot[k]; !ok {
+					deleted[k] = true
+				}
+			}
 			ticketMu.Unlock()
-			if len(snapshot) == 0 {
+			if len(snapshot) == 0 && len(deleted) == 0 {
 				continue
 			}
-			written := writeTicketFile(snapshot)
+			written := writeTicketFile(snapshot, deleted)
 			for _, v := range snapshot {
 				clear(v)
 			}
@@ -1550,7 +1592,8 @@ func ticketTarget() (string, bool) {
 // the merge (corrupt, oversized, not a regular file) is
 // left untouched instead of being overwritten with only
 // this process's entries.
-func writeTicketFile(snapshot map[string][]byte) bool {
+func writeTicketFile(snapshot map[string][]byte,
+	deleted map[string]bool) bool {
 	for attempt := 0; attempt < 3; attempt++ {
 		// A parent chain someone else can replace
 		// entries in refuses the save outright, before
@@ -1607,7 +1650,7 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 			continue
 		}
 		written := writeTicketFileLocked(
-			snapshot, target, bound)
+			snapshot, deleted, target, bound)
 		release()
 		return written
 	}
@@ -1615,6 +1658,7 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 }
 
 func writeTicketFileLocked(snapshot map[string][]byte,
+	deleted map[string]bool,
 	target string, bound parentIdentity) bool {
 	// Rechecked under the lock: a parent that became
 	// replaceable since the pre-lock check refuses the
@@ -1652,6 +1696,13 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	}
 	for k, v := range snapshot {
 		m[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	// Evicted keys leave the merged cache even when the
+	// file still holds them: the merge must not
+	// resurrect a ticket an authenticated reply refused
+	// to renew.
+	for k := range deleted {
+		delete(m, k)
 	}
 	pruneTicketCache(m, snapshot)
 	out, err := json.Marshal(m)
@@ -1743,13 +1794,40 @@ type keySet struct {
 	fsRaw      [][]byte
 }
 
+// hkdfExtract is HKDF-Extract with SHA-256: HMAC with
+// the salt as key over the input keying material. The
+// caller owns the returned PRK and clears it.
+func hkdfExtract(secret, salt []byte) []byte {
+	mac := hmac.New(sha256.New, salt)
+	mac.Write(secret)
+	return mac.Sum(nil)
+}
+
+// hkdfExpand is HKDF-Expand with SHA-256, written out
+// so every intermediate block is cleared after use
+// instead of lingering in a reader's buffers. The
+// returned key or IV is the caller's to clear.
 func hkdfExpand(prk []byte, info string, n int) []byte {
-	r := hkdf.Expand(sha256.New, prk, []byte(info))
-	out := make([]byte, n)
-	if _, err := io.ReadFull(r, out); err != nil {
-		panic(err)
+	infoBytes := []byte(info)
+	defer clear(infoBytes)
+	out := make([]byte, 0, n)
+	var t []byte
+	for counter := byte(1); len(out) < n; counter++ {
+		mac := hmac.New(sha256.New, prk)
+		mac.Write(t)
+		mac.Write(infoBytes)
+		mac.Write([]byte{counter})
+		clear(t)
+		t = mac.Sum(nil)
+		out = append(out, t...)
 	}
-	return out
+	clear(t)
+	// Exact-size copy: a sliced IV would retain the
+	// rest of its HKDF block in the backing array,
+	// beyond what clearing the IV reaches.
+	exact := append([]byte(nil), out[:n]...)
+	clear(out)
+	return exact
 }
 
 func mustAEAD(key []byte) cipher.AEAD {
@@ -1763,8 +1841,10 @@ func mustAEAD(key []byte) cipher.AEAD {
 func earlyKeys(helloC, nonce []byte) (c2s, s2c, hello cipher.AEAD, c2sIV, s2cIV, helloIV []byte, raw [][]byte) {
 	// EHK is a 32B HKDF output used as the PRK for the label expands.
 	h := sha256.Sum256(helloC)
-	ehk := hkdfExpand(hkdf.Extract(sha256.New, psk, nonce),
+	prk := hkdfExtract(psk, nonce)
+	ehk := hkdfExpand(prk,
 		"specter-v4 early"+string(h[:]), 32)
+	clear(prk)
 	raw = append(raw, ehk)
 	mk := func(label string) (cipher.AEAD, []byte) {
 		k := hkdfExpand(ehk, label+" key", 32)
@@ -1784,7 +1864,7 @@ func deriveFSKeys(helloC, ephS, sid, shared []byte, ks *keySet) {
 	thInput = append(thInput, sid...)
 	th := sha256.Sum256(thInput)
 	ikm := append(append([]byte(nil), shared...), psk...)
-	prk := hkdf.Extract(sha256.New, ikm, th[:])
+	prk := hkdfExtract(ikm, th[:])
 	mk := func(label string) (cipher.AEAD, []byte) {
 		k := hkdfExpand(prk, label+" key", 32)
 		iv := hkdfExpand(prk, label+" iv", 12)
@@ -1848,6 +1928,8 @@ func (ks *keySet) retireFS() {
 	for _, b := range ks.fsRaw {
 		clear(b)
 	}
+	clear(ks.c2sIV)
+	clear(ks.s2cIV)
 	ks.fsRaw = nil
 }
 
@@ -2157,6 +2239,17 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 		(h.transport == transportTCP && padLen < replyPadMin) {
 		return false, 0, fmt.Errorf("reply pad length %d outside accepted range", padLen)
 	}
+	// Early acceptance requires a fresh nonce and a
+	// valid presented ticket, and a fresh nonce earns a
+	// fresh ticket in the reply. Early accepted with a
+	// zero or non-fresh ticket is therefore a reply no
+	// correct server sends; the tag verified, so it is
+	// genuine but contradictory and no later reply can
+	// complete this hello.
+	if reply[57] == 1 && !ticketFresh(reply[33:57]) {
+		h.discard()
+		return false, 0, errors.New("early accepted without a fresh ticket")
+	}
 	ephS := reply[1:33]
 	shared, err := curve25519.X25519(h.priv, ephS)
 	if err != nil {
@@ -2173,7 +2266,16 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	deriveFSKeys(h.helloC, ephS, sid, shared, h.ks)
 	clear(shared)
 	h.discard()
-	saveTicket(reply[33:57], h.transport, h.mode)
+	if ticketFresh(reply[33:57]) {
+		saveTicket(reply[33:57], h.transport, h.mode)
+	} else {
+		// A zero or non-fresh ticket with early not
+		// accepted is the no-mint outcome: the
+		// session proceeds, and the cached ticket
+		// is evicted instead of replayed on the
+		// next hello.
+		forgetTicket(h.transport, h.mode)
+	}
 	return reply[57] == 1, padLen, nil
 }
 
@@ -2185,6 +2287,24 @@ func nonceFor(iv []byte, seq uint64) []byte {
 		n[4+i] ^= b[i]
 	}
 	return n
+}
+
+// sealWithIV and openWithIV clear the nonce copy after
+// use; the nonce carries the IV, so a lingering copy is
+// key material. Snapshot IV copies are the caller's to
+// clear the same way.
+func sealWithIV(aead cipher.AEAD, dst, iv []byte,
+	seq uint64, pt, ad []byte) []byte {
+	nonce := nonceFor(iv, seq)
+	defer clear(nonce)
+	return aead.Seal(dst, nonce, pt, ad)
+}
+
+func openWithIV(aead cipher.AEAD, iv []byte,
+	seq uint64, body, ad []byte) ([]byte, error) {
+	nonce := nonceFor(iv, seq)
+	defer clear(nonce)
+	return aead.Open(nil, nonce, body, ad)
 }
 
 // Control datagram seq fields encode (type<<56)|counter so nonce/AD seq
@@ -2254,7 +2374,7 @@ func sealRecord(dst []byte, aead cipher.AEAD, iv []byte, seq uint64, mode, typ b
 	pt = append(pt, typ, byte(len(data)>>8), byte(len(data)))
 	pt = append(pt, data...)
 	pt = append(pt, make([]byte, pad)...)
-	return aead.Seal(dst, nonceFor(iv, seq), pt, adFor(transportTCP, mode, 0, 0, seq, nil))
+	return sealWithIV(aead, dst, iv, seq, pt, adFor(transportTCP, mode, 0, 0, seq, nil))
 }
 
 // sealedRecordLen estimates the wire size of a record carrying dataLen
@@ -2268,7 +2388,7 @@ func sealedRecordLen(mode byte, dataLen int) int {
 }
 
 func openRecordPt(body []byte, aead cipher.AEAD, iv []byte, seq uint64, mode byte) (byte, []byte, error) {
-	pt, err := aead.Open(nil, nonceFor(iv, seq), body, adFor(transportTCP, mode, 1, 0, seq, nil))
+	pt, err := openWithIV(aead, iv, seq, body, adFor(transportTCP, mode, 1, 0, seq, nil))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -2805,6 +2925,7 @@ func establishSingle(target []byte) (*singleConn, error) {
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
 	helloAEAD, helloIV := h.ks.helloSnapshot()
 	out = sealRecord(out, helloAEAD, helloIV, 0, modeSingle, recData, target, &s.rng)
+	clear(helloIV)
 	_ = c.SetWriteDeadline(time.Now().Add(dialTimeout))
 	if _, err := c.Write(out); err != nil {
 		_ = c.Close()
@@ -3696,6 +3817,12 @@ func (t *muxTrunk) kill() {
 	if t.udp != nil {
 		_ = t.udp.Close()
 	}
+}
+
+func (t *muxTrunk) lookupStream(sid uint32) *muxStream {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.streams[sid]
 }
 
 // removeStream unregisters a stream without touching its local state.
@@ -4730,9 +4857,17 @@ func (t *muxTrunk) readLoop() {
 
 // handleFrame dispatches one mux frame. It returns false when the
 // frame is malformed at trunk level and the carrier must be torn
-// down; stream-level problems reset only that stream.
+// down; stream-level problems reset only that stream. Only a
+// valid frame refreshes the idle deadline: a malformed length,
+// bad flags, an unknown or wrong-direction type, or a fixed-size
+// frame with the wrong payload length earns no liveness credit,
+// and empty DATA never does.
 func (t *muxTrunk) handleFrame(frame []byte) bool {
 	{
+		if len(frame) < muxFrameHdr {
+			logf(logWarn, "mux trunk malformed frame length")
+			return false
+		}
 		sid := binary.BigEndian.Uint32(frame[0:4])
 		ftyp, flags := frame[4], frame[5]
 		dlen := int(binary.BigEndian.Uint16(frame[6:8]))
@@ -4759,21 +4894,27 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 			}
 			return true
 		}
-		if !(ftyp == muxDATA && len(data) == 0 && flags == 0) {
+		meaningful := func() {
 			t.lastMeaningful.Store(time.Now().UnixNano())
 		}
 		switch ftyp {
 		case muxPING:
-			if sid != 0 || len(data) != 8 {
-				logf(logWarn, "mux trunk malformed PING")
+			if sid != 0 {
+				logf(logWarn, "mux trunk PING on nonzero sid")
 				return false
 			}
+			if len(data) != 8 {
+				// Ignored, as a malformed PONG or
+				// WIN is: no reply, no credit.
+				return true
+			}
+			meaningful()
 			t.sendControl(muxFrame(0, muxPONG, 0, data))
 		case muxPONG:
 			if sid != 0 || len(data) != 8 {
-				logf(logWarn, "mux trunk malformed PONG")
-				return false
+				return true
 			}
+			meaningful()
 			sent := int64(binary.BigEndian.Uint64(data))
 			rtt := time.Duration(time.Now().UnixNano() - sent)
 			// Only the outstanding PING's echo is a
@@ -4798,16 +4939,57 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 				logf(logWarn, "mux trunk UDPDG on nonzero sid")
 				return false
 			}
-			t.deliverDG(data)
+			if t.deliverDG(data) {
+				meaningful()
+			}
 		case muxSYNACK, muxSYNFAIL, muxWIN, muxDATA, muxFIN, muxRST:
 			if sid == 0 {
+				if ftyp == muxWIN {
+					// Ignored, as a malformed WIN
+					// is in either direction.
+					return true
+				}
 				logf(logWarn, "mux trunk stream frame on sid 0")
 				return false
 			}
-			t.mu.Lock()
-			s := t.streams[sid]
-			t.mu.Unlock()
+			// Fixed-size payloads are judged before
+			// the stream lookup, so a malformed frame
+			// for an unknown stream earns no credit
+			// either. WIN is ignored when malformed;
+			// SYNACK, SYNFAIL and FIN reset the stream.
+			// RST payload bytes are ignored.
+			switch ftyp {
+			case muxWIN:
+				if len(data) != 4 {
+					return true
+				}
+			case muxSYNACK:
+				if len(data) != 4 {
+					if s := t.lookupStream(sid); s != nil {
+						t.killStream(s, true)
+					}
+					return true
+				}
+			case muxSYNFAIL:
+				if len(data) != 1 {
+					if s := t.lookupStream(sid); s != nil {
+						t.killStream(s, true)
+					}
+					return true
+				}
+			case muxFIN:
+				if len(data) != 0 {
+					if s := t.lookupStream(sid); s != nil {
+						t.killStream(s, true)
+					}
+					return true
+				}
+			}
+			s := t.lookupStream(sid)
 			if s == nil {
+				if !(ftyp == muxDATA && len(data) == 0 && flags == 0) {
+					meaningful()
+				}
 				if (ftyp == muxDATA || ftyp == muxFIN) && t.rstAllowed() {
 					t.sendRST(sid)
 				}
@@ -4815,22 +4997,17 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 			}
 			switch ftyp {
 			case muxSYNACK:
+				meaningful()
 				if !t.handleSynack(s, data) {
 					t.killStream(s, true)
 				}
 			case muxSYNFAIL:
-				if len(data) != 1 {
-					logf(logWarn, "mux trunk malformed SYNFAIL")
-					return false
-				}
+				meaningful()
 				code := clampStatus(data[0])
 				t.removeStream(s)
 				s.killLocal(code)
 			case muxWIN:
-				if len(data) != 4 {
-					t.killStream(s, true)
-					return true
-				}
+				meaningful()
 				s.mu.Lock()
 				s.credit += int64(binary.BigEndian.Uint32(data))
 				if s.credit > muxMaxCredit {
@@ -4842,7 +5019,9 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 				if len(data) == 0 && flags == 0 {
 					return true
 				}
-				if !s.pushInbound(data, flags&1 != 0) {
+				if s.pushInbound(data, flags&1 != 0) {
+					meaningful()
+				} else {
 					s.mu.Lock()
 					dead := s.dead
 					s.mu.Unlock()
@@ -4851,10 +5030,7 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 					}
 				}
 			case muxFIN:
-				if len(data) != 0 {
-					t.killStream(s, true)
-					return true
-				}
+				meaningful()
 				if !s.pushInbound(nil, true) {
 					// Repeated FIN is ignored; DATA-after-FIN already RSTs.
 					s.mu.Lock()
@@ -4865,10 +5041,7 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 					}
 				}
 			case muxRST:
-				if len(data) != 0 {
-					t.killStream(s, true)
-					return true
-				}
+				meaningful()
 				t.killStream(s, false)
 			}
 		default:
@@ -4955,10 +5128,12 @@ func (t *muxTrunk) noteDest(sink dgSink, addr []byte) {
 	t.dgByDest[key] = dgDestEntry{sink: sink, seen: time.Now()}
 }
 
-func (t *muxTrunk) deliverDG(data []byte) {
+// deliverDG reports whether the datagram address parsed;
+// a malformed address is not a valid frame.
+func (t *muxTrunk) deliverDG(data []byte) bool {
 	_, _, _, n, err := parseAddr(data)
 	if err != nil {
-		return
+		return false
 	}
 	t.dgMu.Lock()
 	entry, ok := t.dgByDest[string(data[:n])]
@@ -4977,6 +5152,7 @@ func (t *muxTrunk) deliverDG(data []byte) {
 	if sink != nil {
 		sink.deliverDG(data)
 	}
+	return true
 }
 
 func createTrunk() (*muxTrunk, error) {
@@ -5791,7 +5967,9 @@ func (u *udpSession) sendStatusRequest() {
 }
 
 func (u *udpSession) seal(typ byte, seq uint64, data []byte, early bool) []byte {
-	if seq == 0 {
+	if seq == 0 || len(data) > udpMaxTotal-udpHdrLen-16-2 ||
+		((typ == udpData || typ == udpFIN || typ == udpMuxCtrl) &&
+			len(data) > udpDataPrefix+udpMaxChunk) {
 		return nil
 	}
 	seq = controlSeq(typ, seq)
@@ -5826,11 +6004,12 @@ func (u *udpSession) seal(typ byte, seq uint64, data []byte, early bool) []byte 
 		if aead == nil {
 			return nil
 		}
+		defer clear(iv)
 	}
 	if aead == nil {
 		return nil
 	}
-	return aead.Seal(out, nonceFor(iv, seq), pt,
+	return sealWithIV(aead, out, iv, seq, pt,
 		adFor(transportUDP, u.mode, 0, typ, seq, u.sid))
 }
 
@@ -5845,7 +6024,7 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 	seq = binary.BigEndian.Uint64(dg[17:25])
 	body := dg[udpHdrLen:]
 	try := func(aead cipher.AEAD, iv []byte) ([]byte, error) {
-		pt, err := aead.Open(nil, nonceFor(iv, seq), body,
+		pt, err := openWithIV(aead, iv, seq, body,
 			adFor(transportUDP, u.mode, 1, typ, seq, u.sid))
 		if err != nil {
 			return nil, err
@@ -5883,6 +6062,7 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 	// Early acceptance is DATA only, bounded to 16 KiB of stream
 	// bytes (excluding the 24-byte prefix) and 64 datagrams.
 	if aead, iv := u.ks.earlySnapshot(false); typ == udpData && aead != nil && time.Now().Before(u.earlyUntil) {
+		defer clear(iv)
 		if data, err = try(aead, iv); err == nil {
 			streamBytes := len(data) - udpDataPrefix
 			if streamBytes < 0 {
@@ -7161,7 +7341,22 @@ func (u *udpSession) processAckLocked(ackNext uint64, sack uint64, rwnd uint32, 
 	if rwnd > udpReadQCap {
 		rwnd = udpReadQCap
 	}
-	u.rwndRemote = rwnd
+	// A duplicate ACK (no cumulative advance, nothing newly acked
+	// via SACK) may reopen the window but must not shrink it: its
+	// rwnd reading is not tied to newly freed receiver space.
+	newlyAcked := ackNext > u.ackNextRemote
+	if !newlyAcked && sack != 0 {
+		for i := 0; i < 64 && !newlyAcked; i++ {
+			if sack&(1<<uint(i)) != 0 {
+				if p, ok := u.unacked[ackNext+1+uint64(i)]; ok && !p.sentAt.IsZero() {
+					newlyAcked = true
+				}
+			}
+		}
+	}
+	if newlyAcked || rwnd > u.rwndRemote {
+		u.rwndRemote = rwnd
+	}
 	if ackNext == u.ackNextRemote && len(u.unacked) > 0 {
 		if p, ok := u.unacked[ackNext]; ok && !p.sentAt.IsZero() {
 			u.dupAcks++
@@ -7815,9 +8010,12 @@ func (u *udpSession) deliverContiguousLocked() bool {
 }
 
 // parseMuxCtrlFrames splits a udpMuxCtrl payload (after the 24-byte
-// prefix) into whole mux frames. Only control frame types are
-// legal out of band; DATA/FIN/UDPDG stay in the byte stream.
-func parseMuxCtrlFrames(payload []byte) ([][]byte, bool) {
+// prefix) into whole mux frames. Only control frame types for
+// the direction are legal out of band: SYN is client-to-server,
+// SYNACK/SYNFAIL are server-to-client, and DATA/FIN/UDPDG stay
+// in the byte stream. The whole payload must be consumed by
+// whole frames whose inner length matches the length prefix.
+func parseMuxCtrlFrames(payload []byte, inbound bool) ([][]byte, bool) {
 	var frames [][]byte
 	for len(payload) > 0 {
 		if len(payload) < 2 {
@@ -7828,10 +8026,21 @@ func parseMuxCtrlFrames(payload []byte) ([][]byte, bool) {
 			return nil, false
 		}
 		frame := payload[2 : 2+ln]
-		switch frame[4] {
-		case muxSYN, muxRST, muxSYNACK, muxSYNFAIL, muxPING, muxPONG, muxWIN:
-		default:
+		if muxFrameHdr+int(binary.BigEndian.Uint16(frame[6:8])) != ln {
 			return nil, false
+		}
+		if inbound {
+			switch frame[4] {
+			case muxRST, muxSYNACK, muxSYNFAIL, muxPING, muxPONG, muxWIN:
+			default:
+				return nil, false
+			}
+		} else {
+			switch frame[4] {
+			case muxSYN, muxRST, muxPING, muxPONG, muxWIN:
+			default:
+				return nil, false
+			}
 		}
 		frames = append(frames, append([]byte(nil), frame...))
 		payload = payload[2+ln:]
@@ -7882,23 +8091,50 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		}
 		u.ctrlSeen[typ] = counter
 		u.mu.Unlock()
+	case udpData, udpFIN:
+		if (u.mode != modeUDPStream && u.mode != modeUDPMux) ||
+			seq == 0 || seq>>56 != 0 ||
+			len(data) < udpDataPrefix ||
+			(typ == udpFIN && len(data) != udpDataPrefix) {
+			return true
+		}
+	case udpMuxCtrl:
+		if early || u.mode != modeUDPMux ||
+			seq == 0 || seq>>56 != 0 ||
+			len(data) < udpDataPrefix {
+			return true
+		}
+	case udpUDPDG:
+		if u.mode != modeUDPDgram ||
+			byte(seq>>56) != udpUDPDG ||
+			seq&((1<<56)-1) == 0 {
+			return true
+		}
+	default:
+		// Hello, retry, path-response and unknown types
+		// are not session datagrams.
+		return true
+	}
+	// Liveness and FS proof credit only an accepted,
+	// fresh datagram: a malformed, wrong-mode, duplicate
+	// or replayed datagram must not refresh the idle
+	// deadline or retire the early keys. Each case below
+	// credits at its acceptance point.
+	creditLocked := func() {
+		u.lastRecv = time.Now()
+		if !early && u.ks.hasEarlyS2C() {
+			// First accepted FS datagram retires
+			// the early keys.
+			u.ks.retireEarly()
+		}
 	}
 	u.mu.Lock()
-	u.lastRecv = time.Now()
-	if !early && u.ks.hasEarlyS2C() {
-		// First FS datagram retires early keys.
-		u.ks.retireEarly()
-	}
 	switch typ {
 	case udpMuxCtrl:
 		// Out-of-band mux control: reliable seq space, immediate
 		// dispatch. A data hole ahead of it must not park WIN /
 		// SYNACK / RST in the byte-stream pending queue.
-		if early || u.mode != modeUDPMux || len(data) < udpDataPrefix {
-			u.mu.Unlock()
-			return true
-		}
-		frames, ok := parseMuxCtrlFrames(data[udpDataPrefix:])
+		frames, ok := parseMuxCtrlFrames(data[udpDataPrefix:], true)
 		if !ok {
 			u.mu.Unlock()
 			return true
@@ -7926,6 +8162,7 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 			u.mu.Unlock()
 			return true
 		}
+		creditLocked()
 		u.lastEchoTs = sendTs
 		u.processAckLocked(ackNext, sack, rwnd, 0)
 		if seq > u.maxSeen {
@@ -7938,20 +8175,23 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		u.mu.Unlock()
 		u.dispatchMuxCtrl(frames)
 	case udpData, udpFIN:
-		if len(data) < udpDataPrefix || (typ == udpFIN && len(data) != udpDataPrefix) {
-			u.mu.Unlock()
-			return true
-		}
 		sendTs := binary.BigEndian.Uint32(data[0:4])
 		ackNext := binary.BigEndian.Uint64(data[4:12])
 		sack := binary.BigEndian.Uint64(data[12:20])
 		rwnd := binary.BigEndian.Uint32(data[20:24])
 		payload := data[udpDataPrefix:]
-		// Dedup first: a duplicate must not reprocess its
-		// piggyback ACK.
+		// Dedup first: a duplicate, a datagram after FIN,
+		// or one dropped beyond the reorder cap must not
+		// reprocess its piggyback ACK or earn liveness
+		// or FS-proof credit; only an accepted datagram
+		// does.
 		_, inPending := u.pending[seq]
 		dup := seq < u.expect || inPending
-		if !dup {
+		accepted := !dup && !u.recvFIN &&
+			(seq == u.expect || len(u.pending) < 2048 &&
+				u.pendByt+len(payload) <= udpReadQCap)
+		if accepted {
+			creditLocked()
 			u.lastEchoTs = sendTs
 			u.processAckLocked(ackNext, sack, rwnd, 0)
 			if seq > u.maxSeen {
@@ -7966,7 +8206,7 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		case u.recvFIN:
 			// DATA after FIN is never delivered.
 			dupAck = true
-		case seq == u.expect || len(u.pending) < 2048 && u.pendByt+len(payload) <= udpReadQCap:
+		case accepted:
 			u.pending[seq] = &udpPkt{seq: seq, data: append([]byte(nil), payload...), fin: typ == udpFIN}
 			u.pendByt += len(payload)
 			if typ == udpFIN && seq > u.expect && u.finHole.IsZero() {
@@ -7997,18 +8237,14 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		u.notifyLocked()
 		u.mu.Unlock()
 	case udpAck:
-		if len(data) == 24 {
-			u.processAckLocked(binary.BigEndian.Uint64(data[0:8]),
-				binary.BigEndian.Uint64(data[8:16]),
-				binary.BigEndian.Uint32(data[16:20]),
-				binary.BigEndian.Uint32(data[20:24]))
-		}
+		creditLocked()
+		u.processAckLocked(binary.BigEndian.Uint64(data[0:8]),
+			binary.BigEndian.Uint64(data[8:16]),
+			binary.BigEndian.Uint32(data[16:20]),
+			binary.BigEndian.Uint32(data[20:24]))
 		u.mu.Unlock()
 	case udpStatus:
-		if len(data) != 1 {
-			u.mu.Unlock()
-			return true
-		}
+		creditLocked()
 		code := data[0]
 		if code != 0 {
 			code = clampStatus(code)
@@ -8021,10 +8257,7 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		// FS proof immediately on STATUS, even with no app data.
 		u.sendAck()
 	case udpRST:
-		if len(data) > 1 {
-			u.mu.Unlock()
-			return true
-		}
+		creditLocked()
 		code := byte(1)
 		if len(data) == 1 {
 			code = clampStatus(data[0])
@@ -8037,10 +8270,7 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		u.kill(&statusError{code: code})
 		return false
 	case udpChall:
-		if len(data) != 16 {
-			u.mu.Unlock()
-			return true
-		}
+		creditLocked()
 		// Answer only from the pinned peer (connected socket) and at
 		// most once per second; freshness was checked above.
 		if time.Since(u.lastChall) < time.Second {
@@ -8055,10 +8285,6 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		_, _ = u.conn.Write(dg)
 		u.ctrlWriteMu.Unlock()
 	case udpUDPDG:
-		if byte(seq>>56) != udpUDPDG {
-			u.mu.Unlock()
-			return true
-		}
 		counter := seq & ((1 << 56) - 1)
 		// Dedup window is 1024 counters behind the highest seen;
 		// anything at or below that floor is rejected as ancient.
@@ -8070,6 +8296,7 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 			u.mu.Unlock()
 			return true
 		}
+		creditLocked()
 		u.dgSeen[counter] = true
 		if counter > u.dgMaxSeen {
 			u.dgMaxSeen = counter
@@ -9240,7 +9467,7 @@ const (
 // the essential flag, or hold essential frames behind the
 // droppable lanes. Frame order is preserved across the split.
 func (u *udpSession) WriteUrgent(p []byte) (int, error) {
-	frames, ok := parseMuxCtrlFrames(p)
+	frames, ok := parseMuxCtrlFrames(p, false)
 	if !ok {
 		return 0, errors.New("bad urgent control frames")
 	}
@@ -9556,6 +9783,7 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	// neither a fresh seal nor a cached datagram may go
 	// out again.
 	helloAEAD, helloIV := h.ks.helloSnapshot()
+	defer clear(helloIV)
 	if helloAEAD == nil {
 		return nil
 	}
@@ -9607,7 +9835,7 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], seq)
 	out = append(out, b[:]...)
-	out = helloAEAD.Seal(out, nonceFor(helloIV, seq), pt,
+	out = sealWithIV(helloAEAD, out, helloIV, seq, pt,
 		adFor(transportUDP, mode, 0, udpHello, seq, sid))
 	if cookie != nil {
 		h.helloDG1 = append([]byte(nil), out...)

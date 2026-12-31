@@ -22,7 +22,7 @@ func setupPSK(t *testing.T) {
 
 // Simulate the server side of the handshake and verify the client accepts.
 func TestHandshakeAndRecords(t *testing.T) {
-	setupPSK(t)
+	setupTicketCache(t)
 	h, err := makeHello(transportTCP, modeSingle)
 	if err != nil {
 		t.Fatal(err)
@@ -52,8 +52,8 @@ func TestHandshakeAndRecords(t *testing.T) {
 	}
 	reply := []byte{wireVer}
 	reply = append(reply, ephS...)
-	reply = append(reply, make([]byte, 24)...) // ticket
-	reply = append(reply, 1)                   // earlyAccepted
+	reply = append(reply, freshTicket(0x42)...) // ticket
+	reply = append(reply, 1)                    // earlyAccepted
 	masked := uint16(123) ^ binary.BigEndian.Uint16(ephS[0:2])
 	reply = append(reply, byte(masked>>8), byte(masked))
 	mac = hmac.New(sha256.New, psk)

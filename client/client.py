@@ -2245,10 +2245,14 @@ def _posix_acl_broad(data, write_only):
 # mirroring the Go clients. A mapped filesystem describes
 # every ACL grant through the POSIX access ACL xattr. A
 # mode-only filesystem has no ACL grants beyond its mode
-# bits. Overlayfs maps through its upper filesystem: the
-# ACL xattrs pass through, a present NFSv4 ACL fails
-# closed, and an execute-only directory that cannot
-# answer either check fails closed.
+# bits. Overlayfs is unverifiable: the upper filesystem
+# decides what grants apply, and an upper whose ACLs do
+# not map onto the POSIX mask and other bits is not
+# reliably surfaced through the overlay xattrs, so a
+# clean mode and a clean POSIX record cannot prove the
+# file private. An explicit config there is broadly
+# accessible (fatal only under strict mode), and
+# auto-created files there refuse.
 # Everything else is unverifiable: its ACLs either do not
 # map onto the POSIX mask and other bits (a grant there
 # can allow access a private-looking mode denies, and the
@@ -2266,7 +2270,6 @@ _ACL_MAPPED_FS_TYPES = frozenset((
     0x9123683E,  # Btrfs
     0x01021994,  # tmpfs
     0xF2F52010,  # F2FS
-    0x794C7630,  # overlayfs, through the upper filesystem
     0x3153464A,  # JFS
     0x52654973,  # ReiserFS
     0x3434,      # NILFS2
@@ -2385,8 +2388,7 @@ def _unix_acl_unmapped(fd=None, path=None, st=None):
         fs_type = _unix_fs_type(fd=fd, path=path)
     except OSError:
         return True
-    if fs_type in _ACL_NFS4_CAPABLE_FS_TYPES \
-            or fs_type == 0x794C7630:  # overlayfs
+    if fs_type in _ACL_NFS4_CAPABLE_FS_TYPES:
         return True
     if fs_type in _ACL_MAPPED_FS_TYPES:
         if st is None or not hasattr(os, "geteuid"):
@@ -4459,13 +4461,20 @@ try:
     from cryptography.hazmat.primitives import serialization as _ser
 
     def aead_seal(key, nonce, pt, aad):
-        return _C20P(bytes(key)).encrypt(nonce, pt, aad if aad else None)
+        try:
+            return _C20P(bytes(key)).encrypt(
+                nonce, pt, aad if aad else None)
+        finally:
+            _zeroize(nonce)
 
     def aead_open(key, nonce, ct, aad):
         try:
-            return _C20P(bytes(key)).decrypt(nonce, ct, aad if aad else None)
+            return _C20P(bytes(key)).decrypt(
+                nonce, ct, aad if aad else None)
         except _InvalidTag:
             raise ValueError("bad tag")
+        finally:
+            _zeroize(nonce)
 
     def x25519_exchange(priv32, pub32):
         pub = bytearray(pub32)
@@ -4533,20 +4542,29 @@ except ImportError:
         return m + (b"\x00" * (-len(m) % 16))
 
     def aead_seal(key, nonce, pt, aad):
-        ct = _xor(key, nonce, pt, 1)
-        m = (_pad16(aad) + _pad16(ct) + struct.pack("<Q", len(aad))
-             + struct.pack("<Q", len(ct)))
-        return ct + _mac(m, _block(key, nonce, 0)[:32])
+        try:
+            ct = _xor(key, nonce, pt, 1)
+            m = (_pad16(aad) + _pad16(ct)
+                 + struct.pack("<Q", len(aad))
+                 + struct.pack("<Q", len(ct)))
+            return ct + _mac(m, _block(key, nonce, 0)[:32])
+        finally:
+            _zeroize(nonce)
 
     def aead_open(key, nonce, blob, aad):
-        if len(blob) < 16:
-            raise ValueError("short")
-        ct, tag = blob[:-16], blob[-16:]
-        m = (_pad16(aad) + _pad16(ct) + struct.pack("<Q", len(aad))
-             + struct.pack("<Q", len(ct)))
-        if not hmac.compare_digest(_mac(m, _block(key, nonce, 0)[:32]), tag):
-            raise ValueError("bad tag")
-        return _xor(key, nonce, ct, 1)
+        try:
+            if len(blob) < 16:
+                raise ValueError("short")
+            ct, tag = blob[:-16], blob[-16:]
+            m = (_pad16(aad) + _pad16(ct)
+                 + struct.pack("<Q", len(aad))
+                 + struct.pack("<Q", len(ct)))
+            if not hmac.compare_digest(
+                    _mac(m, _block(key, nonce, 0)[:32]), tag):
+                raise ValueError("bad tag")
+            return _xor(key, nonce, ct, 1)
+        finally:
+            _zeroize(nonce)
 
     _P25519 = 2 ** 255 - 19
     _A24 = 121665
@@ -4603,19 +4621,38 @@ except ImportError:
 # ---------------- key schedule / wire helpers ----------------
 
 def hkdf_extract(salt, ikm):
-    return hmac.new(salt, ikm, hashlib.sha256).digest()
+    # Bytearray so the caller can zeroize the PRK. The
+    # digest bytes it is copied from are immutable and
+    # cannot be overwritten; that copy is transient.
+    return bytearray(
+        hmac.new(salt, ikm, hashlib.sha256).digest())
 
 
 def hkdf_expand(prk, info, out_len):
-    out, t = b"", b""
+    # Intermediate blocks are bytearrays zeroized after
+    # use, and the output is exact-size so an IV does
+    # not retain the rest of its HKDF block.
+    out = bytearray()
+    t = bytearray()
     for i in range(1, (out_len + 31) // 32 + 1):
-        t = hmac.new(prk, t + info + bytes((i,)), hashlib.sha256).digest()
-        out += t
-    return out[:out_len]
+        mac = hmac.new(prk, None, hashlib.sha256)
+        mac.update(t)
+        mac.update(info)
+        mac.update(bytes((i,)))
+        block = bytearray(mac.digest())
+        _zeroize(t)
+        t = block
+        out += t[:out_len - len(out)]
+    _zeroize(t)
+    return out
 
 
 def hkdf(ikm, salt, info, out_len=32):
-    return hkdf_expand(hkdf_extract(salt, ikm), info, out_len)
+    prk = hkdf_extract(salt, ikm)
+    try:
+        return hkdf_expand(prk, info, out_len)
+    finally:
+        _zeroize(prk)
 
 
 def _draw(lo, hi):
@@ -4732,34 +4769,47 @@ def verify_reply(psk, hello_c, sid, reply, tag_s):
         raise ValueError("reply pad length outside accepted range")
     # Only 0x01 means accepted; any other value is treated
     # as not accepted, never as truthy.
-    return reply[1:33], reply[33:57], 1 if reply[57] == 1 else 0, pad_len
+    early = 1 if reply[57] == 1 else 0
+    # Early acceptance requires a fresh nonce and a
+    # valid presented ticket, and a fresh nonce earns a
+    # fresh ticket in the reply. Early accepted with a
+    # zero or non-fresh ticket is a reply no correct
+    # server sends and is rejected, not acted on.
+    if early and not _ticket_fresh(reply[33:57]):
+        raise ValueError(
+            "early accepted without a fresh ticket")
+    return reply[1:33], reply[33:57], early, pad_len
 
 
 def derive_fs(psk, hello_c, eph_s, sid, shared):
-    th = hashlib.sha256(b"specter-v4" + hello_c + eph_s + (sid or b"")).digest()
-    prk = bytearray(hkdf_extract(th, bytes(shared) + psk))
+    th = bytearray(hashlib.sha256(
+        b"specter-v4" + hello_c + eph_s + (sid or b"")).digest())
+    ikm = bytearray(shared)
+    ikm += psk
+    prk = hkdf_extract(th, ikm)
+    _zeroize(ikm)
     keys = {
         "th": th,
-        "c2s_key": bytearray(hkdf_expand(prk, b"c2s key", 32)),
-        "c2s_iv": bytearray(hkdf_expand(prk, b"c2s iv", 12)),
-        "s2c_key": bytearray(hkdf_expand(prk, b"s2c key", 32)),
-        "s2c_iv": bytearray(hkdf_expand(prk, b"s2c iv", 12)),
+        "c2s_key": hkdf_expand(prk, b"c2s key", 32),
+        "c2s_iv": hkdf_expand(prk, b"c2s iv", 12),
+        "s2c_key": hkdf_expand(prk, b"s2c key", 32),
+        "s2c_iv": hkdf_expand(prk, b"s2c iv", 12),
     }
     _zeroize(prk)
     return keys
 
 
 def derive_early(psk, hello_c, nonce):
-    ehk = bytearray(hkdf(psk, nonce,
-                         b"specter-v4 early"
-                         + hashlib.sha256(hello_c).digest(), 32))
+    ehk = hkdf(psk, nonce,
+               b"specter-v4 early"
+               + hashlib.sha256(hello_c).digest(), 32)
     keys = {
-        "early_c2s_key": bytearray(hkdf_expand(ehk, b"early c2s key", 32)),
-        "early_c2s_iv": bytearray(hkdf_expand(ehk, b"early c2s iv", 12)),
-        "early_s2c_key": bytearray(hkdf_expand(ehk, b"early s2c key", 32)),
-        "early_s2c_iv": bytearray(hkdf_expand(ehk, b"early s2c iv", 12)),
-        "hello_key": bytearray(hkdf_expand(ehk, b"hello key", 32)),
-        "hello_iv": bytearray(hkdf_expand(ehk, b"hello iv", 12)),
+        "early_c2s_key": hkdf_expand(ehk, b"early c2s key", 32),
+        "early_c2s_iv": hkdf_expand(ehk, b"early c2s iv", 12),
+        "early_s2c_key": hkdf_expand(ehk, b"early s2c key", 32),
+        "early_s2c_iv": hkdf_expand(ehk, b"early s2c iv", 12),
+        "hello_key": hkdf_expand(ehk, b"hello key", 32),
+        "hello_iv": hkdf_expand(ehk, b"hello iv", 12),
     }
     _zeroize(ehk)
     return keys
@@ -4771,11 +4821,13 @@ def make_ad(transport, mode, direction, typ, seq, sid):
 
 
 def make_nonce(iv, seq):
+    # Bytearray: the nonce carries the IV, and the AEAD
+    # wrappers zeroize it after use.
     b = bytearray(iv)
     s = struct.pack(">Q", seq)
     for i in range(8):
         b[4 + i] ^= s[i]
-    return bytes(b)
+    return b
 
 
 class SplitMix:
@@ -4816,6 +4868,12 @@ def bucket_pad_len(total, max_total, rng, full=False):
 # not be presented to another.
 _ticket_lock = threading.Lock()
 _tickets = {}
+# Eviction tombstones: keys whose ticket an
+# authenticated reply refused to renew. The tombstone
+# keeps the merge from resurrecting the evicted ticket
+# from the cache file and keeps get_ticket from
+# presenting it again; a fresh ticket clears it.
+_ticket_deleted = set()
 _ticket_dirty = False
 _ticket_persist_lock = threading.Lock()
 _ticket_retry_scheduled = False
@@ -4924,6 +4982,8 @@ def _load_ticket_from_file(key):
 def get_ticket(transport, mode):
     key = _ticket_key(transport, mode)
     with _ticket_lock:
+        if key in _ticket_deleted:
+            return b"\x00" * 24
         ticket = _tickets.get(key)
         if ticket is not None and not _ticket_fresh(ticket):
             del _tickets[key]
@@ -4936,6 +4996,8 @@ def get_ticket(transport, mode):
     if ticket is None:
         return b"\x00" * 24
     with _ticket_lock:
+        if key in _ticket_deleted:
+            return b"\x00" * 24
         held = _tickets.get(key)
         if held is not None and _ticket_fresh(held):
             return held
@@ -4947,10 +5009,39 @@ def put_ticket(ticket, transport, mode):
     global _ticket_dirty
     if not _ticket_fresh(ticket):
         return
+    key = _ticket_key(transport, mode)
     with _ticket_lock:
-        _tickets[_ticket_key(transport, mode)] = bytes(ticket)
+        _tickets[key] = bytes(ticket)
+        _ticket_deleted.discard(key)
         _ticket_dirty = True
     _persist_tickets()
+
+
+def forget_ticket(transport, mode):
+    """Evict the cached ticket after an authenticated
+    reply carried no fresh ticket: the reply proves the
+    presented ticket earned no renewal, so keeping it
+    would replay a bearer token the server has already
+    seen. Persisted as a tombstone so the merge cannot
+    resurrect it from the cache file."""
+    global _ticket_dirty
+    key = _ticket_key(transport, mode)
+    with _ticket_lock:
+        _tickets.pop(key, None)
+        _ticket_deleted.add(key)
+        _ticket_dirty = True
+    _persist_tickets()
+
+
+def record_reply_ticket(ticket, transport, mode):
+    """Apply an authenticated reply's ticket outcome: a
+    fresh ticket replaces the cached one; a zero or
+    non-fresh ticket is the no-mint outcome and evicts
+    the cached ticket instead of leaving it to replay."""
+    if _ticket_fresh(ticket):
+        put_ticket(ticket, transport, mode)
+    else:
+        forget_ticket(transport, mode)
 
 
 def _parent_chain_broad(path):
@@ -4985,6 +5076,27 @@ def _ticket_target(cache_path):
     return target
 
 
+def _win_verify_held_identity(res, path, ident,
+                              parent_ident):
+    """Verify a traversed entry still is the held file
+    in the held parent directory: same identity, one
+    link, and the traversal parent is the directory
+    captured before creation or locking. A junction
+    swap that redirects the path to another directory
+    or file fails here instead of being locked or
+    published through."""
+    _win_verify_identity(res, path, ident)
+    if _win_file_attributes(res["handle"]).links != 1:
+        raise OSError("%s changed since it was checked"
+                      % path)
+    if parent_ident is not None \
+            and _win_handle_identity(res["parent"])[:2] \
+            != tuple(parent_ident[:2]):
+        raise OSError(
+            "%s parent directory changed since it was "
+            "checked" % path)
+
+
 def _acquire_ticket_lock(target):
     """Take the cross-process lock beside the cache so
     two clients cannot merge from the same snapshot and
@@ -4998,20 +5110,71 @@ def _acquire_ticket_lock(target):
         else ".specter-tickets.lock"
     if os.name == "nt":
         import msvcrt
-        if not _path_present(lock_path):
-            _create_dummy_config(lock_path, b"")
-        elif _config_broadly_accessible(lock_path):
-            raise OSError(
-                "ticket cache lock file is accessible "
-                "beyond its owner; refusing it untouched")
-        fd = os.open(lock_path, os.O_RDWR
-                     | getattr(os, "O_BINARY", 0))
+        # The parent directory is walked and held, the
+        # lock file is created restricted under the
+        # resolved directory or opened as a reparse
+        # point so a final link is inspected rather
+        # than followed, and after the byte lock is
+        # taken the path is walked again and must still
+        # name the held file in the held parent: a
+        # junction swap cannot redirect the lock to
+        # another directory or file.
+        directory, name = _win_dummy_parent_name(
+            lock_path, os.getcwd())
+        degraded = [False]
+        dir_res = _win_traverse_dir(directory, degraded)
+        sd = None
+        fd = None
         try:
-            st = os.fstat(fd)
-            if not statmod.S_ISREG(st.st_mode) \
-                    or st.st_nlink != 1:
-                raise OSError("ticket cache lock is not a "
-                              "single regular file")
+            if degraded[0] or \
+                    _win_dir_traversal_broadly_accessible(
+                        dir_res):
+                raise OSError(
+                    "ticket cache parent directory is "
+                    "accessible or replaceable beyond "
+                    "its owner")
+            parent_ident = _win_handle_identity(
+                dir_res["handle"])[:2]
+            resolved = _win_join(dir_res["resolved"], name)
+            sd, sid = _win_user_only_sd()
+            # GENERIC_READ | GENERIC_WRITE |
+            # READ_CONTROL | FILE_READ_ATTRIBUTES,
+            # shared for read/write but not delete.
+            access = 0x80000000 | 0x40000000 \
+                | 0x20000 | 0x80
+            try:
+                handle = _win_create_file(
+                    resolved, access, share=0x1 | 0x2,
+                    disposition=1,
+                    flags=0x00200000 | 0x02000000,
+                    security=sd.value)
+            except OSError as e:
+                if e.errno not in (80, 183):
+                    raise
+                handle = _win_create_file(
+                    resolved, access, share=0x1 | 0x2,
+                    disposition=3,
+                    flags=0x00200000 | 0x02000000)
+            try:
+                _win_validate_regular(handle, resolved)
+                if _win_file_attributes(handle).links != 1:
+                    raise OSError(
+                        "ticket cache lock is not a "
+                        "single regular file")
+                if _win_handle_broadly_accessible(
+                        handle, _ACE_FILE, sid):
+                    raise OSError(
+                        "ticket cache lock file is "
+                        "accessible beyond its owner; "
+                        "refusing it untouched")
+                ident = _win_handle_identity(handle)
+                fd = msvcrt.open_osfhandle(
+                    handle, os.O_RDWR
+                    | getattr(os, "O_BINARY", 0))
+                handle = None
+            finally:
+                if handle is not None:
+                    _win_close(handle)
             for _attempt in range(50):
                 try:
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -5021,8 +5184,28 @@ def _acquire_ticket_lock(target):
             else:
                 raise OSError("ticket cache lock is held "
                               "by another process")
+            verify_res = _win_traverse(
+                lock_path, 0x80 | 0x20000,
+                follow_final=False)
+            try:
+                _win_verify_held_identity(
+                    verify_res, lock_path, ident,
+                    parent_ident)
+            finally:
+                _win_close_result(verify_res)
         except BaseException:
-            os.close(fd)
+            if fd is not None:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(
+                        fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                os.close(fd)
+            _win_close_result(dir_res)
+            if sd is not None:
+                kernel32, _advapi32, _user32 = _win_dlls()
+                kernel32.LocalFree(sd)
             raise
         released = []
 
@@ -5036,6 +5219,9 @@ def _acquire_ticket_lock(target):
             except OSError:
                 pass
             os.close(fd)
+            _win_close_result(dir_res)
+            kernel32, _advapi32, _user32 = _win_dlls()
+            kernel32.LocalFree(sd)
 
         return release_win
     import fcntl
@@ -5160,11 +5346,30 @@ def _publish_ticket_cache(target, content, before,
         tmp_path = None
         tmp_ident = None
         published = False
+        dir_res = None
         try:
+            # The parent is walked, judged and held
+            # before the temp file is created, and its
+            # identity binds temp creation and publish:
+            # a junction swap cannot redirect either
+            # into another directory.
+            degraded = [False]
+            dir_res = _win_traverse_dir(directory,
+                                        degraded)
+            if degraded[0] or \
+                    _win_dir_traversal_broadly_accessible(
+                        dir_res):
+                raise OSError(
+                    "ticket cache parent directory is "
+                    "accessible or replaceable beyond "
+                    "its owner")
+            parent_ident = _win_handle_identity(
+                dir_res["handle"])[:2]
             handle, tmp_path = \
                 _win_create_temp_with_security(
                     directory, ".specter-tickets-",
-                    sd.value, 0x80)
+                    sd.value, 0x80,
+                    expected_parent=parent_ident)
             tmp_ident = _win_handle_identity(handle)
             if _win_handle_broadly_accessible(
                     handle, _ACE_FILE, sid):
@@ -5186,40 +5391,74 @@ def _publish_ticket_cache(target, content, before,
                         "be restricted to the owner")
             finally:
                 os.close(fd)
-            _ticket_source_unchanged(target, before,
-                                     before_st)
-            degraded = [False]
-            dir_res = _win_traverse_dir(directory,
-                                        degraded)
+            # Before publish, the temp path must still
+            # name the created file in the held parent,
+            # and the target directory path must still
+            # resolve to that parent. Both traversals
+            # stay held across the rename.
+            tmp_res = _win_traverse(
+                tmp_path, 0x80 | 0x20000,
+                follow_final=False)
             try:
-                if degraded[0] or \
-                        _win_dir_traversal_broadly_accessible(
-                            dir_res):
-                    raise OSError(
-                        "ticket cache parent directory "
-                        "is accessible or replaceable "
-                        "beyond its owner")
-                full = _win_join(dir_res["resolved"], name)
-                kernel32, _advapi32, _user32 = _win_dlls()
-                # MOVEFILE_REPLACE_EXISTING |
-                # MOVEFILE_WRITE_THROUGH. The temp file's
-                # owner-only descriptor travels with it;
-                # no access is merged from the replaced
-                # cache.
-                if not kernel32.MoveFileExW(
-                        _win_long_path_form(tmp_path),
-                        _win_long_path_form(full),
-                        0x1 | 0x8):
-                    raise _win_error()
-                published = True
+                _win_verify_held_identity(
+                    tmp_res, tmp_path, tmp_ident,
+                    parent_ident)
+                degraded = [False]
+                again_res = _win_traverse_dir(
+                    directory, degraded)
+                try:
+                    if degraded[0] or \
+                            _win_handle_identity(
+                                again_res["handle"])[:2] \
+                            != parent_ident or \
+                            _win_dir_traversal_broadly_accessible(
+                                again_res):
+                        raise OSError(
+                            "ticket cache parent "
+                            "directory changed since "
+                            "it was checked")
+                    _ticket_source_unchanged(
+                        target, before, before_st)
+                    full = _win_join(
+                        dir_res["resolved"], name)
+                    kernel32, _advapi32, _user32 = \
+                        _win_dlls()
+                    # MOVEFILE_REPLACE_EXISTING |
+                    # MOVEFILE_WRITE_THROUGH. The temp
+                    # file's owner-only descriptor
+                    # travels with it; no access is
+                    # merged from the replaced cache.
+                    if not kernel32.MoveFileExW(
+                            _win_long_path_form(
+                                tmp_res["resolved"]),
+                            _win_long_path_form(full),
+                            0x1 | 0x8):
+                        raise _win_error()
+                    published = True
+                    # The published entry must be the
+                    # created temp file; a swap inside
+                    # the final window is reported
+                    # instead of silently accepted.
+                    published_res = _win_traverse(
+                        full, 0x80 | 0x20000,
+                        follow_final=False)
+                    try:
+                        _win_verify_held_identity(
+                            published_res, target,
+                            tmp_ident, parent_ident)
+                    finally:
+                        _win_close_result(published_res)
+                finally:
+                    _win_close_result(again_res)
             finally:
-                _win_close_result(dir_res)
+                _win_close_result(tmp_res)
         finally:
             if handle is not None:
                 _win_delete_handle(handle)
                 _win_close(handle)
             if not published and tmp_path is not None:
                 _win_remove_temp(tmp_path, tmp_ident)
+            _win_close_result(dir_res)
             kernel32, _advapi32, _user32 = _win_dlls()
             kernel32.LocalFree(sd)
         return
@@ -5326,7 +5565,7 @@ def _publish_ticket_cache(target, content, before,
         os.close(parent_fd)
 
 
-def _write_ticket_file(snapshot):
+def _write_ticket_file(snapshot, deleted=()):
     """Merge the snapshot into the cache file under the
     lock file. A parent chain someone else can replace
     entries in refuses the save before the cache link is
@@ -5362,6 +5601,10 @@ def _write_ticket_file(snapshot):
             for key, ticket in snapshot.items():
                 merged[key] = base64.b64encode(
                     ticket).decode("ascii")
+            # Evicted keys leave the merged cache even
+            # when the file still holds them.
+            for key in deleted:
+                merged.pop(key, None)
             _prune_ticket_entries(merged, set(snapshot))
             content = json.dumps(
                 merged, sort_keys=True).encode("utf-8")
@@ -5427,11 +5670,13 @@ def _persist_tickets():
                             snapshot[key] = bytes(ticket)
                         else:
                             del _tickets[key]
+                    deleted = {key for key in _ticket_deleted
+                               if key not in snapshot}
                     _ticket_dirty = False
-                if not snapshot:
+                if not snapshot and not deleted:
                     return
                 try:
-                    _write_ticket_file(snapshot)
+                    _write_ticket_file(snapshot, deleted)
                 except Exception as e:
                     with _ticket_lock:
                         _ticket_dirty = True
@@ -5620,7 +5865,7 @@ class TCPSession:
             # before the record stream starts.
             if pad_len:
                 self._read_exact(pad_len, deadline=deadline)
-            put_ticket(ticket, TR_TCP, MODE_SINGLE)
+            record_reply_ticket(ticket, TR_TCP, MODE_SINGLE)
             shared = bytearray(x25519_exchange(eph_priv, eph_s))
             try:
                 self.keys = derive_fs(CFG.psk, hello_c, eph_s, b"", shared)
@@ -6224,11 +6469,19 @@ class UDPSession:
         return seq
 
     def _seal(self, typ, seq, data, early=False, pad_to=None):
-        if seq is None:
+        if seq is None or len(data) > MAX_UDP_DATA:
+            return None
+        if typ in (DG_DATA, DG_FIN) and len(data) > \
+                DATA_PREFIX + MAX_UDP_STREAM:
             return None
         pt = struct.pack(">H", len(data)) + data
         if pad_to:
-            pt += b"\x00" * max(0, pad_to - UDP_HDR - 16 - len(pt))
+            # Padding never exceeds the accepted cap or
+            # the datagram cap, whatever pad_to asks for.
+            pad = min(MAX_PAD,
+                      UDP_MAX_TOTAL - UDP_HDR - 16 - len(pt),
+                      pad_to - UDP_HDR - 16 - len(pt))
+            pt += b"\x00" * max(0, pad)
         else:
             total = UDP_HDR + len(pt) + 16
             # Full-size datagrams are never padded.
@@ -6978,7 +7231,7 @@ class UDPSession:
                 # Early target was not acted on; ask the server to dial.
                 self._send_status_request_locked()
             self.cond.notify_all()
-        put_ticket(ticket, TR_UDP, self.mode)
+        record_reply_ticket(ticket, TR_UDP, self.mode)
         self.reply_event.set()
         log("debug", "udp reply early_accepted=%d" % early_acc)
         return True
@@ -7169,6 +7422,13 @@ class UDPSession:
         dlen = struct.unpack(">H", pt[:2])[0]
         if dlen > MAX_UDP_DATA or dlen > len(pt) - 2:
             return []
+        # Stream datagrams carry at most the chunk cap
+        # past the prefix; a larger dlen would make the
+        # data/padding boundary ambiguous against the
+        # datagram cap.
+        if typ in (DG_DATA, DG_FIN) and dlen > \
+                DATA_PREFIX + MAX_UDP_STREAM:
+            return []
         pad = pt[2 + dlen:]
         if len(pad) > MAX_PAD or any(pad):
             return []
@@ -7189,17 +7449,22 @@ class UDPSession:
             return []
         elif typ == DG_CHALLENGE and len(data) != 16:
             return []
-        if used_early:
-            stream_len = max(0, len(data) - DATA_PREFIX)
-            if self.early_recv_bytes + stream_len > EARLY_MAX_BYTES:
-                return []
-            self.early_recv_bytes += stream_len
-            self.early_recv_dgrams += 1
         deliveries = []
         with self.lock:
             if typ in (DG_DATA, DG_FIN):
                 fresh = (seq >= self.expect and seq not in self.pending
                          and not self.recv_fin)
+                # Accepted means delivered or parked; a
+                # duplicate, a datagram after FIN, or one
+                # dropped beyond the pending cap earns no
+                # liveness or FS-proof credit and does not
+                # burn the early budget.
+                accepted = fresh and (
+                    seq == self.expect
+                    or (len(self.pending) < PENDING_MAX_PKTS
+                        and self.pending_bytes
+                        + len(data) - DATA_PREFIX
+                        <= PENDING_MAX_BYTES))
             elif typ == DG_UDPDG:
                 # Dedup window of 1024 counters behind the highest
                 # seen; anything older is rejected as ancient, so a
@@ -7208,19 +7473,36 @@ class UDPSession:
                 fresh = (counter > 0
                          and counter not in self.seen_dgram
                          and counter + 1024 > self.max_dgram_counter)
+                accepted = fresh
             else:
                 fresh = self._ctrl_fresh_locked(typ, seq)
-            if not used_early and self.keys is not None:
-                if not self.early_retired:
-                    self.early_retired = True
-                    self._zeroize_early()
-            self.last_recv_at = now
+                accepted = fresh
+            if used_early:
+                if not accepted:
+                    return []
+                stream_len = max(0, len(data) - DATA_PREFIX)
+                if self.early_recv_bytes + stream_len \
+                        > EARLY_MAX_BYTES:
+                    return []
+                self.early_recv_bytes += stream_len
+                self.early_recv_dgrams += 1
+            # Liveness and FS proof credit only an
+            # accepted, fresh datagram: a malformed,
+            # duplicate or replayed datagram must not
+            # refresh the idle deadline or retire the
+            # early keys.
+            if accepted:
+                if not used_early and self.keys is not None:
+                    if not self.early_retired:
+                        self.early_retired = True
+                        self._zeroize_early()
+                self.last_recv_at = now
             if typ in (DG_DATA, DG_FIN):
                 send_ts, ack_next, sack, rwnd = struct.unpack(
                     ">IQQI", data[:DATA_PREFIX])
                 # Dedup before piggyback ACK: a duplicate's ack fields
                 # are stale and must not drive dupACK/fast-retransmit.
-                if fresh:
+                if accepted:
                     self.echo_ts = send_ts
                     self._process_ack_locked(ack_next, sack, rwnd, 0, now)
                     if typ == DG_FIN or len(data) > DATA_PREFIX:

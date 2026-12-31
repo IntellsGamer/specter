@@ -17,8 +17,9 @@ specter-server.json
 specter-client.json
 .env
 .env.*
+.env*
 
-# PSK material under its common names.
+# PSK and key material under its common names.
 psk
 specter-psk
 *.psk
@@ -26,12 +27,22 @@ psk.txt
 *psk.txt
 psk.json
 *psk.json
+*.key
+*.pem
+*.p12
+*.pfx
+*.der
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
 
 # Ticket cache, its lock, and their temporaries.
 .specter-tickets.json
 .specter-tickets.lock
 .specter-tickets.json.tmp-*
 .specter-tickets.*.tmp
+.specter-tickets-*.tmp
 .specter-tickets.json.bak*
 
 # Migration and editor temporaries and backups of any of the above.
@@ -41,9 +52,29 @@ psk.json
 .config.json.tmp-*
 config.json.tmp-*
 specter-server.json.tmp-*
+config.json.*
+specter-server.json.*
+specter-client.json.*
 *.tmp
+*.tmp.*
+*.temp
 *.bak
 *.bak.*
+*.bak*
 *.orig
+*.orig.*
+*.rej
 *~
 *.swp
+*.swo
+.#*
+#*#
+
+# Crash dumps, which can carry key material from process memory.
+core
+core.*
+*.core
+vgcore.*
+*.dmp
+*.mdmp
+*.hprof

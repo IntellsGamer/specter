@@ -66,11 +66,6 @@ func fsACLClass(typ int64) int {
 		0x9123683E, // Btrfs
 		0x01021994, // tmpfs
 		0xF2F52010, // F2FS
-		0x794C7630, // overlayfs: the ACL xattrs pass
-		// through to the upper filesystem, a present
-		// NFSv4 ACL fails closed, and an execute-only
-		// directory that cannot answer either check
-		// fails closed in the held-directory verdict
 		0x3153464A, // JFS
 		0x52654973, // ReiserFS
 		0x3434,     // NILFS2
@@ -93,6 +88,15 @@ func fsACLClass(typ int64) int {
 		// only the mode they were built with.
 		return fsACLModeOnly
 	case 0x6969, // NFS
+		0x794C7630, // overlayfs: the upper filesystem
+		// decides what grants apply, and an upper whose
+		// ACLs do not map onto the POSIX mask and other
+		// bits is not reliably surfaced through the
+		// overlay xattrs, so a clean mode and a clean
+		// POSIX record cannot prove the file private.
+		// An explicit config on overlayfs is therefore
+		// broadly accessible (fatal only under strict
+		// mode), and auto-created files there refuse.
 		0xFF534D42, // CIFS
 		0xFE534D42, // SMB2
 		0x517B,     // SMB
@@ -115,8 +119,7 @@ func fsACLClass(typ int64) int {
 		0x73757245, // Coda
 		0x564C,     // NCP
 		0xF15F,     // eCryptfs: the lower filesystem
-		// decides, as with overlayfs, without the
-		// xattr passthrough that bounds it there
+		// decides what grants apply
 		0x786F4256, // VirtualBox shared folders
 		0xBACBACBC: // VMware shared folders
 		return fsACLUnverifiable
@@ -345,6 +348,81 @@ func trustedSID(sid, currentSID string) bool {
 // user's ownership is not protection.
 func ownerInsecure(ownerSID, currentSID string) bool {
 	return !trustedSID(ownerSID, currentSID)
+}
+
+// aceBoundsOK reports whether an ACE lies wholly inside
+// its ACL: the ACL header is 8 bytes, an ACE header plus
+// mask is 8 bytes, and the declared ACE size must not
+// run past the declared ACL size. Sizes come from the
+// descriptor itself, so every field is checked before
+// any byte past the ACE header is read.
+func aceBoundsOK(aclSize, aceOffset, aceSize int) bool {
+	return aclSize >= 8 && aceOffset >= 8 &&
+		aceSize >= 8 && aceOffset <= aclSize-aceSize
+}
+
+// parseACE parses one ACE from exactly its declared
+// bytes. ok is false for a malformed entry: a declared
+// size that does not match the buffer, a truncated
+// object-entry header, or a trustee SID that does not
+// fit inside the entry or is not a well-formed SID.
+// Callers fail closed on !ok rather than judging a mask
+// read from a malformed entry. An object entry whose
+// flag bits this parser does not model parses with an
+// empty SID: the trustee is unidentified, which the
+// grant check treats as insecure when the mask matters.
+func parseACE(buf []byte) (aceType, aceFlags byte,
+	mask uint32, sid string, ok bool) {
+	if len(buf) < 8 ||
+		int(binary.LittleEndian.Uint16(buf[2:4])) != len(buf) {
+		return 0, 0, 0, "", false
+	}
+	aceType, aceFlags = buf[0], buf[1]
+	mask = binary.LittleEndian.Uint32(buf[4:8])
+	sidOffset := 8
+	switch aceType {
+	case 0, 9: // allow, allow callback
+	case 5, 11: // allow object, allow callback object
+		if len(buf) < sidOffset+4 {
+			return 0, 0, 0, "", false
+		}
+		flags := binary.LittleEndian.Uint32(buf[sidOffset:])
+		if flags&^0x3 != 0 {
+			return aceType, aceFlags, mask, "", true
+		}
+		sidOffset += 4
+		if flags&0x1 != 0 {
+			sidOffset += 16
+		}
+		if flags&0x2 != 0 {
+			sidOffset += 16
+		}
+	default:
+		// Other entry types carry no trustee this
+		// parser reads; the grant check decides
+		// their semantics from the type alone.
+		return aceType, aceFlags, mask, "", true
+	}
+	if len(buf) < sidOffset+8 {
+		return 0, 0, 0, "", false
+	}
+	revision := buf[sidOffset]
+	count := int(buf[sidOffset+1])
+	if revision != 1 || count > 15 ||
+		len(buf) < sidOffset+8+4*count {
+		return 0, 0, 0, "", false
+	}
+	var authority uint64
+	for _, b := range buf[sidOffset+2 : sidOffset+8] {
+		authority = authority<<8 | uint64(b)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "S-%d-%d", revision, authority)
+	for i := 0; i < count; i++ {
+		fmt.Fprintf(&sb, "-%d", binary.LittleEndian.Uint32(
+			buf[sidOffset+8+4*i:]))
+	}
+	return aceType, aceFlags, mask, sb.String(), true
 }
 
 // aceGrantsInsecureAccess reports whether one DACL entry

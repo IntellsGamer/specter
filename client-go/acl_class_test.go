@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"encoding/binary"
+	"testing"
+)
 
 // Filesystem types whose ACLs cannot be inspected fail
 // closed: the unmapped network and foreign filesystems,
@@ -11,6 +14,7 @@ import "testing"
 // grants beyond the mode.
 func TestFSACLClass(t *testing.T) {
 	unverifiable := map[string]int64{
+		"overlay":  0x794C7630,
 		"NFS":      0x6969,
 		"CIFS":     0xFF534D42,
 		"SMB2":     0xFE534D42,
@@ -45,15 +49,14 @@ func TestFSACLClass(t *testing.T) {
 		}
 	}
 	mapped := map[string]int64{
-		"ext4":    0xEF53,
-		"XFS":     0x58465342,
-		"Btrfs":   0x9123683E,
-		"tmpfs":   0x01021994,
-		"F2FS":    0xF2F52010,
-		"overlay": 0x794C7630,
-		"JFS":     0x3153464A,
-		"CephFS":  0x00C36400,
-		"Lustre":  0x0BD00BD0,
+		"ext4":   0xEF53,
+		"XFS":    0x58465342,
+		"Btrfs":  0x9123683E,
+		"tmpfs":  0x01021994,
+		"F2FS":   0xF2F52010,
+		"JFS":    0x3153464A,
+		"CephFS": 0x00C36400,
+		"Lustre": 0x0BD00BD0,
 	}
 	for name, typ := range mapped {
 		if got := fsACLClass(typ); got != fsACLMapped {
@@ -105,6 +108,90 @@ func TestACLXattrFailsClosed(t *testing.T) {
 			t.Errorf("class %d outcome %d = %v, want %v",
 				c.class, c.outcome, got, c.want)
 		}
+	}
+}
+
+// A malformed ACE fails closed: declared sizes that run
+// past the ACL, entries too short for a header and mask,
+// and trustee SIDs that do not fit inside the entry are
+// rejected without reading past the buffer. A well-formed
+// allow entry parses its trustee, and an object entry
+// with unmodelled flag bits parses unidentified.
+func TestParseACEMalformedBounds(t *testing.T) {
+	for _, c := range []struct {
+		aclSize, offset, aceSize int
+		want                     bool
+	}{
+		{8, 8, 8, false},    // no room for the entry
+		{16, 8, 8, true},    // exact fit
+		{16, 8, 12, false},  // runs past the ACL
+		{64, 4, 16, false},  // inside the ACL header
+		{64, 8, 4, false},   // shorter than header+mask
+		{64, 8, 0, false},   // zero size
+		{64, 60, 8, false},  // tail overrun
+		{0, 8, 8, false},    // empty ACL
+		{64, 8, 56, true},   // exact tail fit
+		{-1, 8, 8, false},   // negative ACL size
+		{64, -8, 16, false}, // negative offset
+	} {
+		if got := aceBoundsOK(c.aclSize, c.offset,
+			c.aceSize); got != c.want {
+			t.Errorf("aceBoundsOK(%d,%d,%d) = %v, want %v",
+				c.aclSize, c.offset, c.aceSize, got, c.want)
+		}
+	}
+	sid := []byte{1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0}
+	build := func(typ byte, mask uint32, body []byte) []byte {
+		buf := make([]byte, 8+len(body))
+		buf[0] = typ
+		binary.LittleEndian.PutUint16(buf[2:4],
+			uint16(len(buf)))
+		binary.LittleEndian.PutUint32(buf[4:8], mask)
+		copy(buf[8:], body)
+		return buf
+	}
+	typ, _, mask, gotSID, ok := parseACE(build(0, 1, sid))
+	if !ok || typ != 0 || mask != 1 || gotSID != "S-1-5-18" {
+		t.Fatalf("valid ACE: typ=%d mask=%d sid=%q ok=%v",
+			typ, mask, gotSID, ok)
+	}
+	bad := map[string][]byte{
+		"empty":         {},
+		"short":         {0, 0, 4, 0},
+		"size mismatch": build(0, 1, sid),
+		"no sid":        build(0, 1, nil),
+		"short sid":     build(0, 1, sid[:8]),
+		"sid overrun":   build(0, 1, sid[:11]),
+		"bad revision":  build(0, 1, append([]byte{2}, sid[1:]...)),
+		"count overrun": build(0, 1, append([]byte{1, 15}, sid[2:]...)),
+		"object short":  build(5, 1, []byte{1, 0}),
+		"object no sid": build(5, 1, []byte{0, 0, 0, 0}),
+		"object guid cut": build(5, 1,
+			append([]byte{1, 0, 0, 0}, make([]byte, 8)...)),
+	}
+	bad["size mismatch"][2] = 0xff
+	for name, buf := range bad {
+		if _, _, _, _, ok := parseACE(buf); ok {
+			t.Errorf("%s: malformed ACE parsed", name)
+		}
+	}
+	// Object entry with both GUIDs present.
+	body := append([]byte{3, 0, 0, 0}, make([]byte, 32)...)
+	body = append(body, sid...)
+	if _, _, _, gotSID, ok := parseACE(build(11, 2, body)); !ok ||
+		gotSID != "S-1-5-18" {
+		t.Fatalf("object ACE: sid=%q ok=%v", gotSID, ok)
+	}
+	// Unmodelled object flags: unidentified trustee.
+	body = append([]byte{4, 0, 0, 0}, sid...)
+	if _, _, _, gotSID, ok := parseACE(build(5, 1, body)); !ok ||
+		gotSID != "" {
+		t.Fatalf("unmodelled flags: sid=%q ok=%v", gotSID, ok)
+	}
+	// A deny entry needs no trustee reading.
+	if _, _, _, gotSID, ok := parseACE(build(1, 1, nil)); !ok ||
+		gotSID != "" {
+		t.Fatalf("deny ACE: sid=%q ok=%v", gotSID, ok)
 	}
 }
 

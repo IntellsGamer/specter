@@ -246,8 +246,11 @@ Early keys have no forward secrecy, so they are bounded hard:
 - Dialed/sent early only when the hello nonce is **fresh** (never seen)
   **and** the client presents a valid server-issued **ticket** (on UDP,
   a **RETRY cookie** also allows the early dial, without early-data
-  delivery). Tickets are presented in the hello, refreshed in every
-  reply, valid 120 s, and bound to the client address and mode. A
+  delivery). Tickets are presented in the hello, refreshed in the
+  reply to a fresh-nonce hello (a replayed hello's reply carries
+  the all-zero ticket instead, so a replay cannot harvest a fresh
+  one), valid 120 s, and bound to the exact client address and
+  mode. A
   ticket is a **plaintext bearer token**: it travels unencrypted in
   hello and reply, so an observer learns it — but alone it gains
   nothing without the PSK, and even with the PSK it only skips the
@@ -264,7 +267,13 @@ Early keys have no forward secrecy, so they are bounded hard:
   captured ticket has expired (120 s validity, per-boot ticket and
   cookie keys, so restarts invalidate both too), and a nonce that
   cannot be recorded because the cache is full is not fresh on any
-  path, so a full cache cannot launder a replay into a second dial. The session is
+  path, so a full cache cannot launder a replay into a second dial.
+  A captured hello carrying the all-zero absent ticket is no
+  exception: the zero ticket is simply invalid, never a wildcard,
+  so replaying that hello can never become early-accepted by
+  waiting — on TCP it establishes at most an FS session with no
+  early dial, and on UDP it draws at most a RETRY and cannot be
+  turned into the cookie-retry form without the PSK. The session is
   established under forward-secret keys and dialing waits for the
   client to re-send under FS keys. Answering a hello with RETRY
   records its nonce as issued to the presenting address, so a
@@ -330,7 +339,9 @@ socket buffers start small and grow only on proven-fast links, so a
 bulk stream cannot starve interactive ones or a new stream behind
 seconds of kernel queue, and a slow target cannot block the trunk. FIN is a real half-close in both directions; errors RST the
 stream, not the trunk. The client PINGs an idle trunk every 25 s
-(NAT survival; the server only ever replies PONG, and malformed
+(empty DATA frames do not count as activity for idle purposes and
+cannot keep a trunk or stream alive; NAT survival; the server
+only ever replies PONG, and malformed
 PING/PONG handling follows the SPEC Section 7.1 table — ignored by
 the server where the table says so, not a blanket trunk violation)
 and tracks RTT from the reply. UDP sessions without a mux layer
@@ -1023,23 +1034,37 @@ held until that proof (a hello tag alone can be a captured hello
 replayed without the ephemeral), so idle-connection floods cannot
 starve real clients. An early-accepted TCP target dial starts while
 the proof record is read; STATUS still waits for the proof.
-Caches and queues have hard caps (nonce, DNS, streams, buffered bytes and
-chunk counts, target connections). Token-bucket rate limits apply per
-client address and globally: handshakes burst 240, refill 80/s per
-client address, with a global cap of 256 concurrent unauthenticated
-handshakes; target dials burst 300, refill 60/s per address and burst
-1500, refill 300/s globally. Server mux flow-control grants are
-batched in 64 KiB quanta (client: 16 KiB). The server logs target
-hostnames at debug level only, never at warn/info.
-**IPv6 rotation warning:** per-address limits key on the exact
-address, not a prefix, so a client rotating source addresses across
-an IPv6 range (a /64 is effectively unlimited) gets a fresh
-per-address allowance for every address it uses. Per-address limits
-therefore do not bound a determined IPv6 source; only the global
-budgets (concurrent unauthenticated handshakes, global dial rate,
-session/stream/target caps) bound aggregate load. If you expose the
-server on IPv6, keep the global caps in mind as the real limit and
-consider firewall prefix rules upstream if that is not enough.
+Caches and queues have hard caps, in full in SPEC Section 13:
+nonce cache 262144 entries / 130 s, DNS cache 10000 entries / 60 s
+with 1024 concurrent lookups, 1024 concurrent TCP connections,
+4096 UDP sessions (256 per per-address key, below), 4096 streams,
+8192 target connections, 256 concurrent dials, 64 MiB queued
+globally (18 MiB per trunk, 24 MiB per key), 256 streams and 64
+pending per trunk, 128 queued control frames per trunk, and
+rate-bucket maps of at most 10000 keys each (further keys share
+one overflow bucket, so key flooding cannot reset a victim's
+allowance). Token-bucket rate limits apply per per-address key
+and globally: handshakes burst 240, refill 80/s per key, with
+caps of 256 concurrent unauthenticated handshakes globally and
+32 per key; target dials burst 300, refill 60/s per key and burst
+1500, refill 300/s globally; reply resends burst 20, refill 5/s
+per key. Server mux flow-control grants are batched in 64 KiB
+quanta (client: 16 KiB). The server logs target hostnames at
+debug level only, never at warn/info.
+**Per-address keying, exactly:** IPv4-mapped forms are unmapped,
+an IPv4 client keys on its exact address, and an IPv6 client keys
+on its whole /64 prefix (first 64 bits, host bits ignored). That
+one key drives every per-address limit above — handshake, dial,
+and resend buckets, unauthenticated and UDP-session counts, and
+queued-byte/admission accounting — so rotating source addresses
+inside one /64 earns no fresh allowance; the whole /64 shares
+one bucket. Rotating across distinct /64 prefixes does earn a
+fresh allowance per prefix, so only the global budgets bound a
+source that controls many prefixes; if you expose the server on
+IPv6 and that is not enough, add firewall prefix rules upstream.
+Tickets and cookies are the exception: they bind the exact
+address (cookies the port as well), so a ticket issued to one
+address in a /64 does not verify from another address in it.
 
 ## Run the client
 
@@ -1129,17 +1154,29 @@ held handle; a non-local, ignore-ownership, or
 non-APFS/HFS macOS volume fails closed, and both clients
 traverse execute-only ancestors search-only; a filesystem whose
 ACLs mode bits cannot bound, such as NFS/CIFS, FUSE,
-virtiofs, 9p, ZFS, NTFS or a filesystem with a synthesized
-mode, an unknown filesystem type in either client, a present
-NFSv4 ACL the POSIX record does not describe (including one
-an overlay upper filesystem surfaces; on a filesystem that can
-carry an NFSv4 ACL, an unsupported NFSv4 interface proves
-nothing and only an absent answer clears it, and an
-execute-only directory on overlayfs or such a filesystem, or
-the caller's own execute-only directory whose latent ACL
+virtiofs, 9p, ZFS, NTFS, overlayfs, or a filesystem with a
+synthesized mode, an unknown filesystem type in either client, a
+present NFSv4 ACL the POSIX record does not describe (on a
+filesystem that can carry an NFSv4 ACL, an unsupported NFSv4
+interface proves nothing and only an absent answer clears it,
+and an execute-only directory on overlayfs or such a filesystem,
+or the caller's own execute-only directory whose latent ACL
 grants cannot be read, fails closed), and an ACL that cannot
 be read or an unsupported ACL interface outside a filesystem
-with no ACL mechanism at all fail closed). A POSIX ACL grant
+with no ACL mechanism at all fail closed). Overlayfs is
+unverifiable in both clients exactly as at the server: the upper
+filesystem decides what grants apply and an upper whose ACLs do
+not map onto the POSIX mask and other bits is not reliably
+surfaced through the overlay, so a clean mode and a clean POSIX
+ACL record there cannot prove a config or ticket file private,
+and neither `chmod` nor `setfacl` through the overlay clears the
+verdict. An existing config on overlayfs therefore counts as
+accessible beyond its owner (a warning, fatal under
+`SPECTER_STRICT_CONFIG=1`), naming it explicitly does not bypass
+that verdict, and a file the client would auto-create there —
+the dummy config, a migration temp, the ticket cache — is
+refused instead; move the config onto a known local filesystem
+(a tmpfs mount qualifies) or bind-mount one there. A POSIX ACL grant
 tightened only by the ACL mask counts as a grant: the group
 mode bits are the mask, so a later `chmod` of those bits
 unmasks it, and removing the ACL entry, not `chmod` alone, is
@@ -1325,11 +1362,15 @@ Keep your real `config.json` out of version control: it contains the
 PSK. The repo `.gitignore` covers, at any level, `config.json`,
 `specter-server.json`, and `specter-client.json`; the ticket cache
 `.specter-tickets.json` with its `.specter-tickets.lock` lock file
-and their temporaries and backups; PSK files under their common
-names (`psk`, `specter-psk`, `*.psk`, `*psk.txt`, `*psk.json`);
-migration and editor temporaries and backups (`.config-*.tmp`,
-`.specter-server.json.tmp-*`, `*.tmp`, `*.bak`, `*.orig`, `*~`);
-`.env` files; and built binaries including release-style names
+and their temporaries and backups; PSK and key files under their
+common names (`psk`, `specter-psk`, `*.psk`, `*psk.txt`,
+`*psk.json`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.der`,
+`id_rsa*` and friends); migration and editor temporaries and
+backups (`.config-*.tmp`, `.specter-server.json.tmp-*`,
+`.specter-tickets-*.tmp`, `*.tmp`, `*.bak*`, `*.orig`, `*~`,
+`*.swp`); `.env*` files; crash dumps (`core`, `core.*`, `*.core`,
+`*.dmp`), which can carry key material from process memory; and
+built binaries including release-style names
 (`specter-server`, `specter-client`, `specter-server-*-*`,
 `specter-client-*-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`). The
 checked-in examples match none of those patterns.
@@ -1359,7 +1400,11 @@ the server unresolved and resolved there.)
   server keeps a per-association NAT table (64 destinations max, counted
   against the global target budget, private ranges blocked like TCP
   targets) and rate-limits each association at the UDP ceiling, so
-  datagram floods cannot bypass flow control. Datagrams too large for
+  datagram floods cannot bypass flow control; only datagrams
+  actually forwarded or queued as replies are charged to that
+  allowance, so empty, oversize, blocked, or over-cap drops burn
+  nothing. Empty-payload datagrams are dropped in both directions
+  (an empty reply is not relayed). Datagrams too large for
   their carrier are dropped, not fragmented (payload caps, address
   encoding aside: about 1.2 KB on the udp-dgram carrier, about 8 KB on
   a mux trunk of either carrier, about 16 KB single-stream) — QUIC's

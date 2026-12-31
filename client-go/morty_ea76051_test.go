@@ -67,8 +67,10 @@ func setupTicketCache(t *testing.T) {
 	oldCfg, oldCfgPath, oldPsk := cfg, cfgPath, psk
 	ticketMu.Lock()
 	oldMem, oldDirty := ticketMem, ticketDirty
+	oldDeleted := ticketDeleted
 	oldWarned := ticketPersistWarned
 	ticketMem = map[string][]byte{}
+	ticketDeleted = map[string]bool{}
 	ticketDirty = false
 	ticketPersistWarned = false
 	ticketMu.Unlock()
@@ -76,6 +78,7 @@ func setupTicketCache(t *testing.T) {
 		cfg, cfgPath, psk = oldCfg, oldCfgPath, oldPsk
 		ticketMu.Lock()
 		ticketMem, ticketDirty = oldMem, oldDirty
+		ticketDeleted = oldDeleted
 		ticketPersistWarned = oldWarned
 		ticketMu.Unlock()
 	})
