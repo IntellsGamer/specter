@@ -1030,6 +1030,179 @@ class ConfigMigrationTest(unittest.TestCase):
         relative = "\\".join(["d" * 40] * 8)
         self.assertEqual(
             client._win_long_path_form(relative), relative)
+        # A short path carrying a literal trailing-dot or
+        # trailing-space component is also opened in
+        # long-path form, never as its stripped sibling.
+        self.assertEqual(
+            client._win_long_path_form(r"C:\real\dir.\config.json"),
+            r"\\?\C:\real\dir.\config.json")
+        self.assertEqual(
+            client._win_long_path_form(
+                r"\\server\share.\config.json"),
+            r"\\?\UNC\server\share.\config.json")
+        self.assertEqual(
+            client._win_literal_safe_form(r"C:\dir\..\config.json"),
+            r"C:\dir\..\config.json")
+
+    def test_win_literal_suffix_survives_link_hop(self):
+        # A literal component from a long-path origin, a
+        # stored relative target and a stored absolute
+        # target all keep their identity when a link hop
+        # changes the root form: the candidate opened and
+        # the resolved path handed back carry the
+        # long-path prefix, never the stripped sibling.
+        def walk(path, links, cwd="C:\\"):
+            opened = []
+
+            def open_component(parent, prefix, comp, final):
+                candidate = prefix + comp
+                opened.append(candidate)
+                if candidate in links:
+                    return {"handle": candidate,
+                            "reparse": True,
+                            "directory": True,
+                            "target": links[candidate]}
+                return {"handle": candidate,
+                        "reparse": False,
+                        "directory": not final}
+
+            ops = {"open_root": lambda root: "root:" + root,
+                   "open_component": open_component,
+                   "close": lambda handle: None}
+            res = client._traverse_windows_path(
+                path, cwd, True, ops)
+            return opened, res
+
+        opened, res = walk(
+            r"\\?\C:\link\dir.\config.json",
+            {r"\\?\C:\link": r"C:\real"})
+        self.assertEqual(
+            opened[-1], r"\\?\C:\real\dir.\config.json")
+        self.assertEqual(
+            res["resolved"], r"\\?\C:\real\dir.\config.json")
+        self.assertIn("\\\\?\\C:\\real\\dir.\\",
+                      res["dir_paths"])
+        opened, res = walk(
+            r"C:\dir\link\config.json",
+            {r"C:\dir\link": r"real.\sub"})
+        self.assertEqual(
+            opened[-1], r"\\?\C:\dir\real.\sub\config.json")
+        opened, res = walk(
+            r"C:\link\config.json",
+            {r"C:\link": r"D:\real.\sub"})
+        self.assertEqual(
+            opened[-1], r"\\?\D:\real.\sub\config.json")
+        # A relative path from a trailing-dot working
+        # directory resolves inside that directory.
+        opened, res = walk(
+            "config.json", {}, cwd=r"C:\work.")
+        self.assertEqual(
+            opened[-1], r"\\?\C:\work.\config.json")
+        # Escaping above a share root into a literal
+        # share keeps the share identity.
+        opened, res = walk(
+            r"\\?\UNC\server\share\..\share.\config.json",
+            {})
+        self.assertEqual(
+            res["resolved"],
+            r"\\?\UNC\server\share.\config.json")
+
+    def test_win_dummy_parent_name_literal(self):
+        # Dummy creation splits the target without
+        # cleaning: a long-path trailing-dot directory
+        # and name stay literal, a bare name lands in the
+        # working directory as stored, and an ordinary
+        # trailing-dot name follows Win32 normalization.
+        self.assertEqual(
+            client._win_dummy_parent_name(
+                r"\\?\C:\dir.\config.json.", "C:\\"),
+            (r"\\?\C:\dir.", "config.json."))
+        self.assertEqual(
+            client._win_dummy_parent_name(
+                r"\\?\UNC\server\share.\config.json", "C:\\"),
+            (r"\\?\UNC\server\share.", "config.json"))
+        self.assertEqual(
+            client._win_dummy_parent_name(
+                "config.json", r"C:\work."),
+            (r"\\?\C:\work.", "config.json"))
+        self.assertEqual(
+            client._win_dummy_parent_name(
+                r"C:\dir\config.json.", "C:\\"),
+            (r"C:\dir", "config.json"))
+        self.assertEqual(
+            client._win_dummy_parent_name(
+                r"\\?\C:\config.json", "C:\\"),
+            ("\\\\?\\C:\\", "config.json"))
+        with self.assertRaises(OSError):
+            client._win_dummy_parent_name(
+                "\\\\?\\C:\\dir.\\", "C:\\")
+
+    def test_win_replace_requires_same_parent(self):
+        # Publish refuses when the temp file and target
+        # sit in different held directories, and verifies
+        # the published entry is the temp file afterwards.
+        def traversal(resolved, parent):
+            return {"handle": "h:" + resolved,
+                    "resolved": resolved, "dirs": [],
+                    "dir_kinds": [], "dir_paths": [],
+                    "retained": [], "parent": parent,
+                    "handle_in_dirs": False}
+
+        replaced = []
+        kernel = mock.Mock()
+        kernel.ReplaceFileW.side_effect = (
+            lambda *args: replaced.append(args) or 1)
+        tmp_res = traversal(r"C:\dir\.config-1.tmp", "p1")
+        target_res = traversal(r"C:\other\config.json", "p2")
+        published = traversal(r"C:\dir\config.json", "p1")
+        identities = {"p1": (1, 10, 0, 0),
+                      "p2": (1, 20, 0, 0)}
+        with mock.patch.object(
+                client, "_win_dlls",
+                return_value=(kernel, None, None)), \
+                mock.patch.object(
+                    client, "_win_traverse",
+                    side_effect=[tmp_res, target_res]), \
+                mock.patch.object(
+                    client, "_win_verify_identity"), \
+                mock.patch.object(
+                    client, "_win_handle_identity",
+                    side_effect=lambda h: identities[h]), \
+                mock.patch.object(client, "_win_close"), \
+                mock.patch.object(
+                    client, "_win_close_result"):
+            with self.assertRaises(OSError):
+                client._win_replace_file(
+                    r"C:\dir\.config-1.tmp",
+                    r"C:\other\config.json",
+                    (1, 1, 0, 0), (1, 2, 0, 0))
+        self.assertEqual(replaced, [])
+        target_res = traversal(r"C:\dir\config.json", "p1")
+        verified = []
+        with mock.patch.object(
+                client, "_win_dlls",
+                return_value=(kernel, None, None)), \
+                mock.patch.object(
+                    client, "_win_traverse",
+                    side_effect=[tmp_res, target_res,
+                                 published]), \
+                mock.patch.object(
+                    client, "_win_verify_identity",
+                    side_effect=lambda res, path, ident:
+                    verified.append((path, ident))), \
+                mock.patch.object(
+                    client, "_win_handle_identity",
+                    side_effect=lambda h: identities[h]), \
+                mock.patch.object(client, "_win_close"), \
+                mock.patch.object(
+                    client, "_win_close_result"):
+            client._win_replace_file(
+                r"C:\dir\.config-1.tmp",
+                r"C:\dir\config.json",
+                (1, 1, 0, 0), (1, 2, 0, 0))
+        self.assertEqual(len(replaced), 1)
+        self.assertEqual(verified[-1],
+                         (r"C:\dir\config.json", (1, 1, 0, 0)))
 
     def test_win_dir_traversal_checks_final_directory(self):
         # The directory entries will be created in is the
@@ -1357,6 +1530,221 @@ class ConfigMigrationTest(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    @unittest.skipUnless(
+        client.sys.platform.startswith("linux"),
+        "statfs types are Linux")
+    def test_unmapped_fs_types_and_eopnotsupp(self):
+        # FUSE, virtiofs, 9p, ZFS, NTFS and filesystems
+        # with synthesized modes carry ACL models the
+        # POSIX xattr does not describe, so each is broad
+        # whatever the mode shows. An unsupported POSIX
+        # ACL xattr fails closed except on a filesystem
+        # with no ACL mechanism at all, an unreadable
+        # NFSv4 ACL raises instead of clearing, and a
+        # present but empty one is broad.
+        import errno as errno_mod
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.chmod(path, 0o600)
+            for fs_type in (0x65735546, 0x76697274,
+                            0x01021997, 0x2FC12FC1,
+                            0x5346544E, 0x2011BAB0, 0x4D44,
+                            0x5346414F, 0x73757245,
+                            0x00C0FFEE, 0x482B):
+                with mock.patch.object(
+                        client, "_unix_fs_type",
+                        return_value=fs_type):
+                    self.assertTrue(
+                        client._config_broadly_accessible(
+                            path), hex(fs_type))
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                def unsupported(_fd, name):
+                    raise OSError(
+                        errno_mod.EOPNOTSUPP, "unsupported")
+
+                for fs_type, broad in (
+                        (0x01021994, True),   # tmpfs
+                        (0xEF53, True),       # ext4
+                        (0x12345678, True),   # unknown
+                        (0x858458F6, False)):  # ramfs
+                    with mock.patch.object(
+                            client, "_unix_fs_type",
+                            return_value=fs_type), \
+                            mock.patch.object(
+                                os, "getxattr",
+                                side_effect=unsupported):
+                        self.assertEqual(
+                            client._unix_acl_broad(fd, False),
+                            broad, hex(fs_type))
+
+                def nfs4_unreadable(_fd, name):
+                    if name == "system.nfs4_acl":
+                        raise OSError(
+                            errno_mod.EACCES, "denied")
+                    raise OSError(errno_mod.ENODATA, "none")
+
+                with mock.patch.object(
+                        client, "_unix_fs_type",
+                        return_value=0x01021994), \
+                        mock.patch.object(
+                            os, "getxattr",
+                            side_effect=nfs4_unreadable):
+                    with self.assertRaises(OSError):
+                        client._unix_acl_broad(fd, False)
+
+                def nfs4_empty(_fd, name):
+                    if name == "system.nfs4_acl":
+                        return b""
+                    raise OSError(errno_mod.ENODATA, "none")
+
+                with mock.patch.object(
+                        client, "_unix_fs_type",
+                        return_value=0x01021994), \
+                        mock.patch.object(
+                            os, "getxattr",
+                            side_effect=nfs4_empty):
+                    self.assertTrue(
+                        client._unix_acl_broad(fd, False))
+            finally:
+                os.close(fd)
+
+    def test_darwin_acl_allow_verdict(self):
+        # A Darwin extended-ACL allow entry is broad for
+        # data, delete and re-ACL access on a file and
+        # for entry-replacing access on a directory;
+        # read-only directory access is not replacement.
+        allow = client._darwin_acl_allow_broad
+        self.assertTrue(allow({client._DARWIN_ACL_READ},
+                              False))
+        self.assertTrue(allow(
+            {client._DARWIN_ACL_WRITE_SECURITY}, False))
+        self.assertFalse(allow(set(), False))
+        self.assertTrue(allow(
+            {client._DARWIN_ACL_DELETE_CHILD}, True))
+        self.assertTrue(allow({client._DARWIN_ACL_APPEND},
+                              True))
+        self.assertFalse(allow({client._DARWIN_ACL_READ},
+                               True))
+        self.assertFalse(allow(
+            {client._DARWIN_ACL_EXECUTE}, True))
+
+    def test_darwin_acl_entry_loop(self):
+        # The entry loop follows the library return
+        # convention (1 entry, 0 no more, -1 error), an
+        # allow grant to a trustee other than the owner
+        # is broad, and the same grant to the owner is
+        # not.
+        import ctypes
+        owner = b"\x01" * 16
+        other = b"\x02" * 16
+        qualifier = ctypes.create_string_buffer(other, 16)
+
+        class FakeLib:
+            def __init__(self):
+                self.entries = 0
+
+            def acl_get_fd_np(self, fd, acl_type):
+                return 4242
+
+            def acl_get_entry(self, acl, entry_id, entry_p):
+                self.entries += 1
+                if self.entries > 1:
+                    return 0
+                ctypes.cast(
+                    entry_p,
+                    ctypes.POINTER(ctypes.c_void_p))[0] = 12345
+                return 1
+
+            def acl_get_tag_type(self, entry, tag_p):
+                ctypes.cast(
+                    tag_p,
+                    ctypes.POINTER(ctypes.c_int))[0] = 1
+                return 0
+
+            def acl_get_flagset_np(self, entry, flagset_p):
+                ctypes.cast(
+                    flagset_p,
+                    ctypes.POINTER(ctypes.c_void_p))[0] = 999
+                return 0
+
+            def acl_get_flag_np(self, flagset, flag):
+                return 0
+
+            def acl_get_permset(self, entry, permset_p):
+                ctypes.cast(
+                    permset_p,
+                    ctypes.POINTER(ctypes.c_void_p))[0] = 888
+                return 0
+
+            def acl_get_perm_np(self, permset, perm):
+                return 1 if perm == client._DARWIN_ACL_READ \
+                    else 0
+
+            def acl_get_qualifier(self, entry):
+                return ctypes.addressof(qualifier)
+
+            def acl_free(self, ptr):
+                return 0
+
+            def mbr_uid_to_uuid(self, uid, buf):
+                ctypes.memmove(buf, owner, 16)
+                return 0
+
+        st = mock.Mock(st_uid=501)
+        saved = (client._darwin_acl_lib,
+                 client._darwin_acl_unavailable)
+        try:
+            client._darwin_acl_lib = (ctypes, FakeLib())
+            client._darwin_acl_unavailable = False
+            self.assertTrue(
+                client._darwin_acl_broad(3, False, st))
+            qualifier.value = owner
+            client._darwin_acl_lib = (ctypes, FakeLib())
+            self.assertFalse(
+                client._darwin_acl_broad(3, False, st))
+        finally:
+            client._darwin_acl_lib, \
+                client._darwin_acl_unavailable = saved
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_execute_only_darwin_acl_fails_closed(self):
+        # Darwin mode bits bound no ACL grant, so an
+        # execute-only directory whose extended ACL
+        # cannot be read is broad, and a readable grant
+        # is broad whatever the mode shows.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o711)
+            st = os.stat(base)
+            fd = os.open(base, os.O_RDONLY)
+            try:
+                with mock.patch.object(
+                        client.sys, "platform", "darwin"), \
+                        mock.patch.object(
+                            client, "_darwin_acl_broad",
+                            side_effect=OSError("unreadable")):
+                    self.assertTrue(client._unix_dir_broad(
+                        fd, st, execute_only=True))
+                with mock.patch.object(
+                        client.sys, "platform", "darwin"), \
+                        mock.patch.object(
+                            client, "_darwin_acl_broad",
+                            return_value=True):
+                    self.assertTrue(client._unix_dir_broad(
+                        fd, st, execute_only=True))
+                with mock.patch.object(
+                        client.sys, "platform", "darwin"), \
+                        mock.patch.object(
+                            client, "_darwin_acl_broad",
+                            return_value=False):
+                    self.assertFalse(client._unix_dir_broad(
+                        fd, st, execute_only=True))
+            finally:
+                os.close(fd)
+
     @unittest.skipIf(os.name == "nt", "mode bits are Unix")
     def test_execute_only_ancestor_traversal(self):
         # An execute-only ancestor is traversed without
@@ -1570,6 +1958,70 @@ class ConfigMigrationTest(unittest.TestCase):
                     client._create_dummy_config(path, b"{}\n")
             self.assertFalse(os.path.exists(path))
             self.assertEqual(os.listdir(base), [])
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_dummy_swap_after_close_refused(self):
+        # A dummy entry swapped after the fill is not
+        # reported as created, and the swapped entry is
+        # left alone rather than unlinked.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            real_close = os.close
+            swapped = []
+
+            def swapping_close(fd):
+                real_close(fd)
+                if not swapped and os.path.exists(path):
+                    swapped.append(True)
+                    os.rename(
+                        path, os.path.join(base, "moved"))
+                    with open(path, "w",
+                              encoding="utf-8") as f:
+                        f.write("swapped")
+                    os.chmod(path, 0o644)
+
+            with mock.patch.object(
+                    os, "close", side_effect=swapping_close):
+                with self.assertRaises(OSError):
+                    client._create_dummy_config(path, b"{}\n")
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "swapped")
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_migration_publish_swap_reported(self):
+        # A final entry swapped inside the publish window
+        # is reported by the post-publish identity check
+        # instead of silently accepted as the migration.
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            path = os.path.join(base, "config.json")
+            cfg = {"server": "203.0.113.10",
+                   "psk": "ab" * 32}
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            os.chmod(path, 0o600)
+            real_replace = os.replace
+
+            def swapping_replace(src, dst, src_dir_fd=None,
+                                 dst_dir_fd=None):
+                real_replace(src, dst,
+                             src_dir_fd=src_dir_fd,
+                             dst_dir_fd=dst_dir_fd)
+                os.unlink(dst, dir_fd=dst_dir_fd)
+                fd = os.open(
+                    dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o644, dir_fd=dst_dir_fd)
+                try:
+                    os.write(fd, b"swapped")
+                finally:
+                    os.close(fd)
+
+            with mock.patch.object(
+                    os, "replace",
+                    side_effect=swapping_replace):
+                with self.assertRaises(OSError):
+                    client._migrate_config(path, dict(cfg))
 
     def test_ticket_expiry(self):
         def ticket(age):

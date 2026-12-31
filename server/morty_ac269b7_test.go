@@ -57,7 +57,7 @@ func TestMaxRetxReserveBypassBoundedAndTurnStale(t *testing.T) {
 	}
 	// A served turn measured against earlier credit goes
 	// stale when new credit arrives.
-	s.markWinServed()
+	s.markWinServed(paddedWireLen(24))
 	s.shedWin[3] = shedWinEntry{credit: 131072, queue: q, gen: q.gen}
 	if s.winTurnValid() {
 		t.Fatal("served turn survived new WIN credit")

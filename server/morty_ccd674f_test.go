@@ -91,7 +91,7 @@ func TestDroppableRetxShareSpendConsumesWinTurn(t *testing.T) {
 	s, _, q := slowExemptSession(t)
 	queueEssentialRetry(t, s, 1)
 	s.shedWin = map[uint32]shedWinEntry{3: {credit: 4096, queue: q}}
-	s.markWinServed()
+	s.markWinServed(paddedWireLen(24))
 	if !s.winTurnValid() {
 		t.Fatal("WIN turn not valid after serve")
 	}

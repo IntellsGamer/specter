@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"sort"
 	"testing"
 	"time"
 )
@@ -12,12 +13,22 @@ import (
 // laneTickLanes runs one simulated scheduler tick in the
 // production tick order: essential retry flush, shed WIN
 // re-grant and writer gather, deferred ACK and STATUS
-// retries, then gated retransmission attempts. Simulated
-// time advances only through refillExemptAfter between
-// ticks, so a lane retry here stands for the tick retry
-// whose deadline the simulated refill has reached.
+// retries, served-turn sync, then gated retransmission
+// attempts in urgent-first sequence order under the
+// per-tick retransmit burst budget. Simulated time
+// advances only through refillExemptAfter between ticks,
+// so a lane retry here stands for the tick retry whose
+// deadline the simulated refill has reached; traces
+// whose step is shorter than the standalone retry
+// deadline cap use laneTickLanesRetry to space those
+// retries out instead of retrying every step.
 func laneTickLanes(s *udpSession, trunk *muxTrunk,
 	retx ...*udpPkt) bool {
+	return laneTickLanesRetry(s, trunk, true, retx...)
+}
+
+func laneTickLanesRetry(s *udpSession, trunk *muxTrunk,
+	retryStandalone bool, retx ...*udpPkt) bool {
 	winSent := false
 	s.flushEssentialRetry()
 	s.flushShedWin()
@@ -43,15 +54,32 @@ func laneTickLanes(s *udpSession, trunk *muxTrunk,
 				s.urgentPkts > before
 		}
 	}
-	if s.ackWaiting {
+	if retryStandalone && s.ackWaiting {
 		s.sendACK()
 	}
-	if s.statusWaiting {
+	if retryStandalone && s.statusWaiting {
 		s.sendStatus(s.statusPendingCode)
 	}
-	for _, pkt := range retx {
-		if s.retxWaiting[pkt.seq] {
-			s.retransmit(pkt)
+	s.syncControlTurns()
+	ordered := append([]*udpPkt{}, retx...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].urgent != ordered[j].urgent {
+			return ordered[i].urgent
+		}
+		return ordered[i].seq < ordered[j].seq
+	})
+	burstBudget := retransmitBudget(s.cwnd, s.estRate, s.srtt)
+	burstBytes := 0
+	for _, pkt := range ordered {
+		if !s.retxWaiting[pkt.seq] {
+			continue
+		}
+		if burstBytes > 0 &&
+			burstBytes+len(pkt.wire) > burstBudget {
+			break
+		}
+		if s.retransmit(pkt) {
+			burstBytes += len(pkt.wire)
 		}
 	}
 	return winSent
@@ -875,7 +903,7 @@ func TestLaneProtectedMaxRetxNotSkimmed(t *testing.T) {
 	if s.retransmit(maxData) {
 		t.Fatal("maximum packet sent at empty buckets")
 	}
-	for i := 0; i < retxAgeProtectServes; i++ {
+	for i := 0; i < retxAgeProtectUnits; i++ {
 		s.urgentTokens = s.urgentTokenCap()
 		s.urgentLast = time.Now()
 		before := s.conn.(*captureWriter).count()
@@ -917,86 +945,251 @@ func TestLaneProtectedMaxRetxNotSkimmed(t *testing.T) {
 	}
 }
 
-// Protected droppable turns serialize on share debt:
-// the first protected packet may spend the share bucket
-// one packet below zero, the next episode earns its
-// protection behind it but cannot take its turn until
-// refill has repaid the debt, and attempting the pool
-// out of order does not let a younger packet bypass
-// ahead of the protected one.
+// Protected droppable turns serialize in gated order
+// on share debt: the whole pool ages to eligibility in
+// parallel, the first protected packet may spend the
+// share bucket one packet below zero, the next
+// eligible packet cannot take its turn until refill
+// has repaid the debt, and attempting the pool out of
+// order does not let a younger packet bypass ahead of
+// the protected one.
 func TestLaneProtectedShareDebtBudget(t *testing.T) {
 	s, _, _ := slowExemptSession(t)
 	s.conn = &captureWriter{}
 	s.nextSeq = 1000
-	first := laneRetxPkt(s, 72, udpMaxDatagram, true)
-	second := laneRetxPkt(s, 73, udpMaxDatagram, true)
+	pool := []*udpPkt{
+		laneRetxPkt(s, 72, udpMaxDatagram, true),
+		laneRetxPkt(s, 73, udpMaxDatagram, true),
+		laneRetxPkt(s, 74, udpMaxDatagram, true),
+	}
 	s.urgentTokens, s.droppableTokens = 0, 0
 	s.urgentLast, s.droppableLast = time.Now(), time.Now()
+	for _, pkt := range pool {
+		if s.retransmit(pkt) {
+			t.Fatal("pool packet sent at empty buckets")
+		}
+	}
+	for i := 0; i < retxAgeProtectUnits; i++ {
+		s.urgentTokens = s.urgentTokenCap()
+		s.urgentLast = time.Now()
+		s.droppableLast = time.Now()
+		before := s.conn.(*captureWriter).count()
+		s.sendACK()
+		if s.conn.(*captureWriter).count() == before {
+			t.Fatalf("competing ACK serve %d did not send", i)
+		}
+	}
+	for _, pkt := range pool {
+		if age := s.retxWaitingAge[pkt.seq]; age !=
+			retxAgeProtectUnits {
+			t.Fatalf("pool seq %d age = %d, want parallel eligibility %d",
+				pkt.seq, age, retxAgeProtectUnits)
+		}
+	}
+	for i, pkt := range pool {
+		if seq, _, ok := s.protectedRetx(); !ok ||
+			seq != pkt.seq {
+			t.Fatalf("protected packet = %d %v, want gated-order seq %d",
+				seq, ok, pkt.seq)
+		}
+		s.urgentTokens = protectedRetxGate(pkt)
+		if i == 0 {
+			s.droppableTokens = 0
+		}
+		s.urgentLast, s.droppableLast = time.Now(), time.Now()
+		for _, younger := range pool[i+1:] {
+			if s.retransmit(younger) {
+				t.Fatalf("younger seq %d bypassed ahead of protected seq %d",
+					younger.seq, pkt.seq)
+			}
+		}
+		if i > 0 && s.retransmit(pkt) {
+			t.Fatalf("protected seq %d sent into unpaid share debt %v",
+				pkt.seq, s.droppableTokens)
+		}
+		if i > 0 {
+			refillExemptAfter(s, 2*time.Second)
+			if s.droppableTokens < -1 {
+				t.Fatalf("share debt not repaid by refill: %v",
+					s.droppableTokens)
+			}
+			s.urgentTokens = protectedRetxGate(pkt)
+			s.urgentLast, s.droppableLast =
+				time.Now(), time.Now()
+		}
+		if !s.retransmit(pkt) {
+			t.Fatalf("protected seq %d did not send: tokens=%v share=%v",
+				pkt.seq, s.urgentTokens, s.droppableTokens)
+		}
+		if s.droppableTokens < -udpMaxDatagram-1 ||
+			s.droppableTokens > -udpMaxDatagram+1 {
+			t.Fatalf("share debt after protected turn = %v, want one packet below zero",
+				s.droppableTokens)
+		}
+	}
+}
+
+// Protected turns alternate with competing lanes: with
+// WIN credit, an ACK, and essential frames waiting, the
+// second eligible packet holds its turn until competing
+// first-transmission and standalone serves take their
+// ration of the refill, and because WIN and essential
+// have not served, the ration rises to its larger bound
+// before the turn releases. Standalone serves alone do
+// not release it at the plain ration.
+func TestLaneProtectedTurnCompetingRation(t *testing.T) {
+	s, _, q := slowExemptSession(t)
+	s.conn = &captureWriter{}
+	s.nextSeq = 1000
+	queueEssentialRetry(t, s, 2)
+	s.urgentTokens, s.droppableTokens = 0, 0
+	s.urgentLast, s.droppableLast = time.Now(), time.Now()
+	s.queueMuxCtrlChunk(laneWinChunk(q, 1))
+	if len(s.shedWin) == 0 {
+		t.Fatal("WIN credit did not shed to held credit")
+	}
+	first := laneRetxPkt(s, 72, udpMaxDatagram, true)
+	second := laneRetxPkt(s, 73, udpMaxDatagram, true)
 	if s.retransmit(first) || s.retransmit(second) {
 		t.Fatal("pool packet sent at empty buckets")
 	}
-	ageWithAcks := func() {
+	serveAck := func() {
 		t.Helper()
-		for i := 0; i < retxAgeProtectServes; i++ {
-			s.urgentTokens = s.urgentTokenCap()
-			s.urgentLast = time.Now()
-			s.droppableLast = time.Now()
-			before := s.conn.(*captureWriter).count()
-			s.sendACK()
-			if s.conn.(*captureWriter).count() == before {
-				t.Fatalf("competing ACK serve %d did not send", i)
-			}
+		s.urgentTokens = s.urgentTokenCap()
+		s.urgentLast, s.droppableLast = time.Now(), time.Now()
+		before := s.conn.(*captureWriter).count()
+		s.sendACK()
+		if s.conn.(*captureWriter).count() == before {
+			t.Fatal("competing ACK serve did not send")
 		}
 	}
-	ageWithAcks()
-	if seq, _, ok := s.protectedRetx(); !ok || seq != 72 {
-		t.Fatalf("protected packet = %d %v, want seq 72", seq, ok)
+	for i := 0; i < retxAgeProtectUnits; i++ {
+		serveAck()
+	}
+	s.urgentTokens = 0
+	s.urgentLast = time.Now()
+	s.sendACK()
+	if !s.ackWaiting {
+		t.Fatal("ACK never deferred")
 	}
 	s.urgentTokens = protectedRetxGate(first)
 	s.droppableTokens = 0
 	s.urgentLast, s.droppableLast = time.Now(), time.Now()
-	if s.retransmit(second) {
-		t.Fatal("younger packet bypassed ahead of protected packet")
-	}
 	if !s.retransmit(first) {
-		t.Fatal("protected packet did not send from zero share")
-	}
-	if s.droppableTokens < -udpMaxDatagram-1 ||
-		s.droppableTokens > -udpMaxDatagram+1 {
-		t.Fatalf("share debt after protected turn = %v, want one packet below zero",
-			s.droppableTokens)
-	}
-	ageWithAcks()
-	if seq, _, ok := s.protectedRetx(); !ok || seq != 73 {
-		t.Fatalf("protected packet = %d %v, want seq 73", seq, ok)
-	}
-	s.urgentTokens = protectedRetxGate(second)
-	s.urgentLast, s.droppableLast = time.Now(), time.Now()
-	if s.retransmit(second) {
-		t.Fatalf("second protected turn sent into unpaid share debt %v",
-			s.droppableTokens)
+		t.Fatal("first protected packet did not send")
 	}
 	refillExemptAfter(s, 2*time.Second)
-	if s.droppableTokens < -1 {
-		t.Fatalf("share debt not repaid by refill: %v",
-			s.droppableTokens)
+	if s.retransmit(second) {
+		t.Fatal("second protected turn bypassed competing ration")
 	}
+	for serve := 1; serve <= 16; serve++ {
+		serveAck()
+		s.urgentTokens = 0
+		s.urgentLast = time.Now()
+		s.sendACK()
+		if !s.ackWaiting {
+			t.Fatal("ACK never re-deferred")
+		}
+		if serve == 4 {
+			// Plain ration met by ACK serves alone;
+			// WIN and essential still wait unserved.
+			s.urgentTokens = protectedRetxGate(second)
+			s.droppableTokens = 0
+			s.urgentLast, s.droppableLast =
+				time.Now(), time.Now()
+			if s.retransmit(second) {
+				t.Fatal("second protected turn released at plain ration while WIN and essential waited unserved")
+			}
+		}
+	}
+	s.urgentTokens = protectedRetxGate(second)
+	s.droppableTokens = 0
+	s.urgentLast, s.droppableLast = time.Now(), time.Now()
 	if !s.retransmit(second) {
-		t.Fatalf("second protected packet did not send after debt repaid: tokens=%v share=%v",
-			s.urgentTokens, s.droppableTokens)
+		t.Fatalf("second protected packet did not send after ration bound: tokens=%v share=%v competing=%d",
+			s.urgentTokens, s.droppableTokens,
+			s.protectedCompetingBytes)
 	}
-	if s.droppableTokens < -udpMaxDatagram-1 {
-		t.Fatalf("share debt stacked past one packet: %v",
-			s.droppableTokens)
+}
+
+// The migration ACK bypass is bounded to one packet of
+// aggregate debt: it sends from an empty balance, a
+// second migration confirming before refill repays the
+// debt defers to the tick ACK retry instead of stacking
+// debt, and against a protected gate it skims at most
+// its own wire length, which refill restores.
+func TestLaneMigrationAckDebtBound(t *testing.T) {
+	s, _, _ := slowExemptSession(t)
+	s.conn = &captureWriter{}
+	s.nextSeq = 1000
+	s.urgentTokens, s.droppableTokens = 0, 0
+	s.urgentLast, s.droppableLast = time.Now(), time.Now()
+	s.sendMigrationACK()
+	if got := s.conn.(*captureWriter).count(); got != 1 {
+		t.Fatalf("migration ACK sends = %d, want 1", got)
+	}
+	if s.urgentTokens < -retxAgeUnitBytes-1 ||
+		s.urgentTokens > -retxAgeUnitBytes+1 {
+		t.Fatalf("aggregate debt after migration ACK = %v, want one packet below zero",
+			s.urgentTokens)
+	}
+	s.sendMigrationACK()
+	if got := s.conn.(*captureWriter).count(); got != 1 {
+		t.Fatalf("second migration ACK sent into unpaid debt: sends = %d", got)
+	}
+	if !s.ackWaiting {
+		t.Fatal("second migration ACK did not defer to tick retry")
+	}
+	if s.urgentTokens < -retxAgeUnitBytes-1 {
+		t.Fatalf("aggregate debt stacked past one packet: %v",
+			s.urgentTokens)
+	}
+	refillExemptAfter(s, 5*time.Second)
+	s.sendACK()
+	if s.ackWaiting {
+		t.Fatal("deferred migration ACK did not send from refill")
+	}
+
+	s2, _, _ := slowExemptSession(t)
+	s2.conn = &captureWriter{}
+	s2.nextSeq = 1000
+	maxData := laneRetxPkt(s2, 73, udpMaxDatagram, false)
+	s2.urgentTokens, s2.droppableTokens = 0, 0
+	s2.urgentLast, s2.droppableLast = time.Now(), time.Now()
+	if s2.retransmit(maxData) {
+		t.Fatal("maximum packet sent at empty buckets")
+	}
+	for i := 0; i < retxAgeProtectUnits; i++ {
+		s2.urgentTokens = s2.urgentTokenCap()
+		s2.urgentLast, s2.droppableLast = time.Now(), time.Now()
+		s2.sendACK()
+	}
+	if seq, _, ok := s2.protectedRetx(); !ok || seq != 73 {
+		t.Fatalf("protected packet = %d %v, want seq 73", seq, ok)
+	}
+	s2.urgentTokens = protectedRetxGate(maxData)
+	s2.droppableTokens = s2.droppableBurst()
+	s2.urgentLast, s2.droppableLast = time.Now(), time.Now()
+	s2.sendMigrationACK()
+	if s2.retransmit(maxData) {
+		t.Fatal("protected packet sent below its gate after migration skim")
+	}
+	refillExemptAfter(s2, 200*time.Millisecond)
+	if !s2.retransmit(maxData) {
+		t.Fatalf("protected packet did not send after skim refill: tokens=%v",
+			s2.urgentTokens)
 	}
 }
 
 // The age unit is one exempt-bucket packet reaching the
-// wire, however many lanes it serves: a WIN-carrying
-// retransmission, a WIN first transmission, and an
-// essential first transmission each age the waiting
-// episode by one, and a retry flush batch ages by its
-// packet count.
+// wire, however many lanes it serves, weighted by its
+// wire length and applied to every gated episode in
+// parallel: a WIN-carrying retransmission, a WIN first
+// transmission, and an essential first transmission
+// each age the waiting episodes by one smallest-packet
+// unit, a retry flush batch ages by its packet count,
+// and a maximum-size packet ages by ten units, capped
+// at the threshold.
 func TestLaneAgeUnitOnePerPacket(t *testing.T) {
 	gateHead := func(s *udpSession) *udpPkt {
 		head := laneRetxPkt(s, 73, udpMaxDatagram, false)
@@ -1056,18 +1249,56 @@ func TestLaneAgeUnitOnePerPacket(t *testing.T) {
 	if age := s4.retxWaitingAge[head4.seq]; age != 2 {
 		t.Fatalf("flush batch of two aged head by %d, want 2", age)
 	}
+
+	s5, _, q5 := slowExemptSession(t)
+	s5.conn = &captureWriter{}
+	s5.nextSeq = 1000
+	head5 := gateHead(s5)
+	second5 := laneRetxPkt(s5, 74, udpMaxDatagram, false)
+	s5.urgentTokens, s5.droppableTokens = 0, 0
+	s5.urgentLast, s5.droppableLast = time.Now(), time.Now()
+	if s5.retransmit(second5) {
+		t.Fatal("second packet sent at empty buckets")
+	}
+	for serve := 1; serve <= 2; serve++ {
+		s5.urgentTokens = s5.urgentTokenCap()
+		s5.droppableTokens = s5.droppableBurst()
+		s5.urgentLast, s5.droppableLast = time.Now(), time.Now()
+		before := s5.urgentPkts
+		s5.queueMuxCtrlChunk(laneWinChunk(q5, 85))
+		if s5.urgentPkts == before {
+			t.Fatalf("maximum WIN serve %d did not send", serve)
+		}
+		want := serve * udpMaxDatagram / retxAgeUnitBytes
+		if want > retxAgeProtectUnits {
+			want = retxAgeProtectUnits
+		}
+		for _, pkt := range []*udpPkt{head5, second5} {
+			if age := s5.retxWaitingAge[pkt.seq]; age != want {
+				t.Fatalf("maximum serve %d aged seq %d to %d, want parallel byte-weighted %d",
+					serve, pkt.seq, age, want)
+			}
+		}
+	}
 }
 
 // Large-pool property trace: thirty-two maximum-size
 // droppable retransmissions gated together, attempted
-// in seed-shuffled order every tick against WIN, PING,
-// ACK, STATUS, essential, and small essential
-// retransmission supply, with peer acknowledgements
-// delayed by simulated seconds instead of draining
-// urgent volume instantly. Share debt never passes one
-// maximum packet below zero, the pool drains at the
-// share refill rate rather than bypassing it, and every
-// competing lane episode stays bounded while it does.
+// in seed-shuffled order every tick against small
+// WIN, PING, ACK, STATUS, essential, and small
+// essential retransmission supply, with peer
+// acknowledgements delayed by simulated seconds
+// instead of draining urgent volume instantly, the
+// per-tick retransmit burst budget and standalone
+// retry deadline caps modeled in the tick harness,
+// and the essential-retry and oldest-unacked
+// deadlines asserted against simulated time. Every
+// pool packet ages in parallel to protection within
+// the bound, share debt never passes one maximum
+// packet below zero, the pool drains through
+// serialized turns at a refill-bound rate rather
+// than bypassing it, and every competing lane
+// episode stays bounded while it does.
 func TestLanePropertyLargePoolBoundedDebt(t *testing.T) {
 	const (
 		seeds     = 3
@@ -1083,226 +1314,286 @@ func TestLanePropertyLargePoolBoundedDebt(t *testing.T) {
 		since time.Duration
 		max   time.Duration
 	}
-	for seed := int64(1); seed <= seeds; seed++ {
-		rng := rand.New(rand.NewSource(1000 + seed))
-		s, trunk, q := slowExemptSession(t)
-		s.conn = &captureWriter{}
-		s.nextSeq = firstSeq
-		queueEssentialRetry(t, s, 2)
-		pool := make([]*udpPkt, 0, poolSize)
-		for i := 0; i < poolSize; i++ {
-			pool = append(pool, laneRetxPkt(s,
-				uint64(100+i), udpMaxDatagram, true))
-		}
-		smallEss := laneRetxPkt(s, 200, paddedWireLen(24), false)
-		smallEss.urgent = true
-		smallEss.data = laneEssentialChunk(400).data
-		s.urgentTokens, s.droppableTokens = 0, 0
-		s.urgentLast, s.droppableLast = time.Now(), time.Now()
-		order := rng.Perm(poolSize)
-		for _, i := range order {
-			if s.retransmit(pool[i]) {
-				t.Fatalf("seed %d: pool packet sent at empty buckets", seed)
+	// Small supply and maximum-size WIN supply: byte
+	// weighting bounds eligibility by competing volume
+	// in both, where serve-count aging under maximum
+	// supply stretched one episode's eligibility to
+	// sixteen maximum-packet refill phases.
+	for _, maxSupply := range []bool{false, true} {
+		for seed := int64(1); seed <= seeds; seed++ {
+			rng := rand.New(rand.NewSource(1000 + seed))
+			s, trunk, q := slowExemptSession(t)
+			s.conn = &captureWriter{}
+			s.nextSeq = firstSeq
+			queueEssentialRetry(t, s, 2)
+			pool := make([]*udpPkt, 0, poolSize)
+			for i := 0; i < poolSize; i++ {
+				pool = append(pool, laneRetxPkt(s,
+					uint64(100+i), udpMaxDatagram, true))
 			}
-		}
-		if len(s.retxWaiting) != poolSize {
-			t.Fatalf("seed %d: gated pool = %d, want %d",
-				seed, len(s.retxWaiting), poolSize)
-		}
-		ackDue := map[uint64]int{}
-		seenUrgent := map[uint64]bool{}
-		retriesSeen := map[uint64]int{}
-		sent := 0
-		winSends, headChanges := 0, 0
-		minShare := 0.0
-		ackEp := episode{since: -1}
-		statusEp := episode{since: -1}
-		winEp := episode{since: -1}
-		headEp := episode{since: -1}
-		headSid := uint32(0)
-		note := func(ep *episode, waiting, served bool,
-			sim time.Duration) {
-			if served && ep.since >= 0 {
-				if d := sim - ep.since; d > ep.max {
-					ep.max = d
-				}
-				ep.since = -1
-			}
-			if waiting && ep.since < 0 {
-				ep.since = sim
-			}
-			if !waiting && !served {
-				ep.since = -1
-			}
-		}
-		ackPacket := func(seq uint64) {
-			pkt := s.unacked[seq]
-			if pkt == nil {
-				return
-			}
-			delete(s.unacked, seq)
-			if seq >= firstSeq && pkt.urgent {
-				if s.urgentPkts > 0 {
-					s.urgentPkts--
-				}
-				s.urgentByt -= pkt.urgentWire
-				if s.urgentByt < 0 {
-					s.urgentByt = 0
-				}
-				s.inflight -= len(pkt.data)
-				if s.inflight < 0 {
-					s.inflight = 0
+			smallEss := laneRetxPkt(s, 200, paddedWireLen(24), false)
+			smallEss.urgent = true
+			smallEss.data = laneEssentialChunk(400).data
+			s.urgentTokens, s.droppableTokens = 0, 0
+			s.urgentLast, s.droppableLast = time.Now(), time.Now()
+			order := rng.Perm(poolSize)
+			for _, i := range order {
+				if s.retransmit(pool[i]) {
+					t.Fatalf("seed %d: pool packet sent at empty buckets", seed)
 				}
 			}
-			for _, f := range pkt.essentialFrames {
-				if s.essentialInFlight[f] <= 1 {
-					delete(s.essentialInFlight, f)
+			if len(s.retxWaiting) != poolSize {
+				t.Fatalf("seed %d: gated pool = %d, want %d",
+					seed, len(s.retxWaiting), poolSize)
+			}
+			ackDue := map[uint64]int{}
+			seenUrgent := map[uint64]bool{}
+			retriesSeen := map[uint64]int{}
+			sentAt := map[uint64]time.Duration{}
+			sent := 0
+			winSends, headChanges := 0, 0
+			minShare := 0.0
+			ackEp := episode{since: -1}
+			statusEp := episode{since: -1}
+			winEp := episode{since: -1}
+			headEp := episode{since: -1}
+			headSid := uint32(0)
+			note := func(ep *episode, waiting, served bool,
+				sim time.Duration) {
+				if served && ep.since >= 0 {
+					if d := sim - ep.since; d > ep.max {
+						ep.max = d
+					}
+					ep.since = -1
+				}
+				if waiting && ep.since < 0 {
+					ep.since = sim
+				}
+				if !waiting && !served {
+					ep.since = -1
+				}
+			}
+			ackPacket := func(seq uint64) {
+				pkt := s.unacked[seq]
+				if pkt == nil {
+					return
+				}
+				delete(s.unacked, seq)
+				if seq >= firstSeq && pkt.urgent {
+					if s.urgentPkts > 0 {
+						s.urgentPkts--
+					}
+					s.urgentByt -= pkt.urgentWire
+					if s.urgentByt < 0 {
+						s.urgentByt = 0
+					}
+					s.inflight -= len(pkt.data)
+					if s.inflight < 0 {
+						s.inflight = 0
+					}
+				}
+				for _, f := range pkt.essentialFrames {
+					if s.essentialInFlight[f] <= 1 {
+						delete(s.essentialInFlight, f)
+					} else {
+						s.essentialInFlight[f]--
+					}
+				}
+			}
+			drainAt := time.Duration(-1)
+			eligibleAt := time.Duration(-1)
+			essentialSid := uint32(1000)
+			for i := 0; i < maxSteps; i++ {
+				sim := time.Duration(i+1) * step
+				refillExemptAfter(s, step)
+				for seq, due := range ackDue {
+					if due <= i {
+						ackPacket(seq)
+						delete(ackDue, seq)
+					}
+				}
+				winSent := false
+				events := []int{0, 1, 2, 3, 4, 5}
+				rng.Shuffle(len(events), func(a, b int) {
+					events[a], events[b] = events[b], events[a]
+				})
+				for _, ev := range events {
+					switch ev {
+					case 0: // WIN credit
+						if rng.Float64() < 0.45 {
+							frames := 1
+							if maxSupply {
+								frames = 85
+							}
+							before := s.urgentPkts
+							s.queueMuxCtrlChunk(
+								laneWinChunk(q, frames))
+							winSent = winSent ||
+								s.urgentPkts > before
+						}
+					case 1: // PING filler
+						if rng.Float64() < 0.3 {
+							s.queueMuxCtrlChunk(lanePingChunk())
+						}
+					case 2: // ACK supply
+						if rng.Float64() < 0.35 {
+							s.sendACK()
+						}
+					case 3: // STATUS supply
+						if rng.Float64() < 0.3 {
+							s.sendStatus(statusOK)
+						}
+					case 4: // essential first transmission
+						if i%10 == 9 {
+							essentialSid++
+							s.queueMuxCtrlChunk(
+								laneEssentialChunk(essentialSid))
+						}
+					case 5: // small essential retransmission
+						s.retransmit(smallEss)
+					}
+				}
+				var waiting []*udpPkt
+				for _, idx := range rng.Perm(poolSize) {
+					if s.retxWaiting[pool[idx].seq] {
+						waiting = append(waiting, pool[idx])
+					}
+				}
+				// Standalone tick retries are deadline
+				// capped at 250ms in production; the
+				// 50ms step retries them every fifth
+				// tick, not every step.
+				winSent = laneTickLanesRetry(s, trunk,
+					i%5 == 4, waiting...) || winSent
+				for seq, pkt := range s.unacked {
+					if seq >= firstSeq && pkt.urgent &&
+						!seenUrgent[seq] {
+						seenUrgent[seq] = true
+						ackDue[seq] = i + ackDelay
+					}
+				}
+				for _, pkt := range pool {
+					if pkt.retries > retriesSeen[pkt.seq] {
+						retriesSeen[pkt.seq] = pkt.retries
+						sent++
+						sentAt[pkt.seq] = sim
+						ackDue[pkt.seq] = i + poolDelay
+					}
+					// Oldest-unacked deadline: a pool
+					// packet that has retransmitted must
+					// be acknowledged well inside the
+					// thirty-second budget the tick
+					// enforces from first transmission.
+					if at, ok := sentAt[pkt.seq]; ok &&
+						s.unacked[pkt.seq] != nil &&
+						sim-at > 30*time.Second {
+						t.Fatalf("seed %d: pool seq %d unacked %v after retransmit, past deadline",
+							seed, pkt.seq, sim-at)
+					}
+				}
+				if s.droppableTokens < minShare {
+					minShare = s.droppableTokens
+				}
+				if s.droppableTokens < -udpMaxDatagram-1 {
+					t.Fatalf("seed %d step %d: share debt %v below one-packet floor",
+						seed, i, s.droppableTokens)
+				}
+				if s.urgentTokens < -retxAgeUnitBytes-1 {
+					t.Fatalf("seed %d step %d: aggregate debt %v below one-packet floor",
+						seed, i, s.urgentTokens)
+				}
+				if eligibleAt < 0 {
+					eligible := true
+					for _, pkt := range pool {
+						if s.retxWaiting[pkt.seq] &&
+							s.retxWaitingAge[pkt.seq] <
+								retxAgeProtectUnits {
+							eligible = false
+							break
+						}
+					}
+					if eligible {
+						eligibleAt = sim
+					}
+				}
+				laneCheckCaps(t, s)
+				if winSent {
+					winSends++
+				}
+				note(&ackEp, s.ackWaiting, !s.ackWaiting, sim)
+				note(&statusEp, s.statusWaiting,
+					!s.statusWaiting, sim)
+				note(&winEp, s.winWaiting(), winSent, sim)
+				if len(s.essentialRetryOrder) > 0 {
+					head := s.essentialRetryOrder[0].sid
+					if head != headSid {
+						note(&headEp, true, headSid != 0, sim)
+						if headSid != 0 {
+							headChanges++
+						}
+						headSid = head
+						if headEp.since < 0 {
+							headEp.since = sim
+						}
+					}
 				} else {
-					s.essentialInFlight[f]--
+					note(&headEp, false, headSid != 0, sim)
+					headSid = 0
+				}
+				if sent == poolSize {
+					drainAt = sim
+					break
 				}
 			}
+			if drainAt < 0 {
+				t.Fatalf("seed %d: pool did not drain: sent=%d tokens=%v share=%v retry=%d",
+					seed, sent, s.urgentTokens,
+					s.droppableTokens, len(s.essentialRetry))
+			}
+			// Parallel byte-weighted aging: the whole
+			// pool is protection-eligible after the
+			// threshold competing volume, well inside
+			// the thirty-second deadlines, not after
+			// one aging phase per packet.
+			if eligibleAt < 0 || eligibleAt > 15*time.Second {
+				t.Fatalf("seed %d: pool eligibility at %v, want bounded well under deadline",
+					seed, eligibleAt)
+			}
+			// The pool's share charges alone need the share
+			// refill for most of the drain: a drain far
+			// under the refill bound means protected turns
+			// bypassed the share rate, and one far over
+			// the competing-ration bound means the pool
+			// starved behind the churn.
+			if drainAt < 55*time.Second ||
+				drainAt > 135*time.Second {
+				t.Fatalf("seed %d: pool drain %v outside refill-bound window",
+					seed, drainAt)
+			}
+			for lane, ep := range map[string]*episode{
+				"ack": &ackEp, "status": &statusEp,
+				"win": &winEp, "essential-head": &headEp,
+			} {
+				if ep.since >= 0 && drainAt-ep.since > ep.max {
+					ep.max = drainAt - ep.since
+				}
+				if ep.max > epBound {
+					t.Fatalf("seed %d: %s episode starved %v (bound %v) during pool drain",
+						seed, lane, ep.max, epBound)
+				}
+			}
+			if winSends == 0 || headChanges == 0 {
+				t.Fatalf("seed %d: competing lanes made no progress: win=%d headChanges=%d",
+					seed, winSends, headChanges)
+			}
+			if headEp.max > essentialRetryDeadline {
+				t.Fatalf("seed %d: essential head episode %v past retry deadline %v",
+					seed, headEp.max, essentialRetryDeadline)
+			}
+			t.Logf("maxSupply=%v seed %d: eligible=%v drain=%v minShare=%.0f max episodes ack=%v status=%v win=%v head=%v winSends=%d",
+				maxSupply, seed, eligibleAt, drainAt, minShare,
+				ackEp.max, statusEp.max, winEp.max, headEp.max,
+				winSends)
 		}
-		drainAt := time.Duration(-1)
-		essentialSid := uint32(1000)
-		for i := 0; i < maxSteps; i++ {
-			sim := time.Duration(i+1) * step
-			refillExemptAfter(s, step)
-			for seq, due := range ackDue {
-				if due <= i {
-					ackPacket(seq)
-					delete(ackDue, seq)
-				}
-			}
-			winSent := false
-			events := []int{0, 1, 2, 3, 4, 5}
-			rng.Shuffle(len(events), func(a, b int) {
-				events[a], events[b] = events[b], events[a]
-			})
-			for _, ev := range events {
-				switch ev {
-				case 0: // WIN credit
-					if rng.Float64() < 0.45 {
-						before := s.urgentPkts
-						s.queueMuxCtrlChunk(laneWinChunk(q, 1))
-						winSent = winSent ||
-							s.urgentPkts > before
-					}
-				case 1: // PING filler
-					if rng.Float64() < 0.3 {
-						s.queueMuxCtrlChunk(lanePingChunk())
-					}
-				case 2: // ACK supply
-					if rng.Float64() < 0.35 {
-						s.sendACK()
-					}
-				case 3: // STATUS supply
-					if rng.Float64() < 0.3 {
-						s.sendStatus(statusOK)
-					}
-				case 4: // essential first transmission
-					if i%10 == 9 {
-						essentialSid++
-						s.queueMuxCtrlChunk(
-							laneEssentialChunk(essentialSid))
-					}
-				case 5: // small essential retransmission
-					s.retransmit(smallEss)
-				}
-			}
-			var waiting []*udpPkt
-			for _, idx := range rng.Perm(poolSize) {
-				if s.retxWaiting[pool[idx].seq] {
-					waiting = append(waiting, pool[idx])
-				}
-			}
-			winSent = laneTickLanes(s, trunk, waiting...) || winSent
-			for seq, pkt := range s.unacked {
-				if seq >= firstSeq && pkt.urgent &&
-					!seenUrgent[seq] {
-					seenUrgent[seq] = true
-					ackDue[seq] = i + ackDelay
-				}
-			}
-			for _, pkt := range pool {
-				if pkt.retries > retriesSeen[pkt.seq] {
-					retriesSeen[pkt.seq] = pkt.retries
-					sent++
-					ackDue[pkt.seq] = i + poolDelay
-				}
-			}
-			if s.droppableTokens < minShare {
-				minShare = s.droppableTokens
-			}
-			if s.droppableTokens < -udpMaxDatagram-1 {
-				t.Fatalf("seed %d step %d: share debt %v below one-packet floor",
-					seed, i, s.droppableTokens)
-			}
-			if s.urgentTokens < -1 {
-				t.Fatalf("seed %d step %d: aggregate debt %v",
-					seed, i, s.urgentTokens)
-			}
-			laneCheckCaps(t, s)
-			if winSent {
-				winSends++
-			}
-			note(&ackEp, s.ackWaiting, !s.ackWaiting, sim)
-			note(&statusEp, s.statusWaiting,
-				!s.statusWaiting, sim)
-			note(&winEp, s.winWaiting(), winSent, sim)
-			if len(s.essentialRetryOrder) > 0 {
-				head := s.essentialRetryOrder[0].sid
-				if head != headSid {
-					note(&headEp, true, headSid != 0, sim)
-					if headSid != 0 {
-						headChanges++
-					}
-					headSid = head
-					if headEp.since < 0 {
-						headEp.since = sim
-					}
-				}
-			} else {
-				note(&headEp, false, headSid != 0, sim)
-				headSid = 0
-			}
-			if sent == poolSize {
-				drainAt = sim
-				break
-			}
-		}
-		if drainAt < 0 {
-			t.Fatalf("seed %d: pool did not drain: sent=%d tokens=%v share=%v retry=%d",
-				seed, sent, s.urgentTokens,
-				s.droppableTokens, len(s.essentialRetry))
-		}
-		// The pool's share charges alone need the share
-		// refill for most of the drain: a drain far
-		// under the refill bound means protected turns
-		// bypassed the share rate, and one far over it
-		// means the pool starved behind the churn.
-		if drainAt < 55*time.Second ||
-			drainAt > 180*time.Second {
-			t.Fatalf("seed %d: pool drain %v outside share-bound window",
-				seed, drainAt)
-		}
-		for lane, ep := range map[string]*episode{
-			"ack": &ackEp, "status": &statusEp,
-			"win": &winEp, "essential-head": &headEp,
-		} {
-			if ep.since >= 0 && drainAt-ep.since > ep.max {
-				ep.max = drainAt - ep.since
-			}
-			if ep.max > epBound {
-				t.Fatalf("seed %d: %s episode starved %v (bound %v) during pool drain",
-					seed, lane, ep.max, epBound)
-			}
-		}
-		if winSends == 0 || headChanges == 0 {
-			t.Fatalf("seed %d: competing lanes made no progress: win=%d headChanges=%d",
-				seed, winSends, headChanges)
-		}
-		t.Logf("seed %d: drain=%v minShare=%.0f max episodes ack=%v status=%v win=%v head=%v winSends=%d",
-			seed, drainAt, minShare, ackEp.max, statusEp.max,
-			winEp.max, headEp.max, winSends)
 	}
 }

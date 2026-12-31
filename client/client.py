@@ -322,14 +322,18 @@ def _check_win_server_share(path, server, share, long=False):
     return _normalize_win_component(path, share, long)
 
 
-def _parse_windows_path(path):
+def _parse_windows_path(path, literal_components=False):
     """Classify a Windows path without opening anything.
     Device-namespace, named-pipe and drive-relative forms
     raise OSError. Components are returned in the literal
     form to open, normalized according to the form of the
     path they came from, and a long path keeps its prefix
     in the root so every candidate built from it is opened
-    literally."""
+    literally. literal_components is for a path read back
+    from the filesystem (a reparse target), whose
+    components name entries as stored: a trailing dot or
+    space there is part of the name in every form, not
+    Win32 spelling to normalize away."""
     if not path or "\x00" in path or _has_surrogate(path):
         raise OSError("not a regular file: %s" % path)
     p = path.replace("/", "\\")
@@ -368,10 +372,11 @@ def _parse_windows_path(path):
             raise OSError("not a regular file: %s" % path)
         parts["server"] = comps[0]
         parts["share"] = _check_win_server_share(
-            path, comps[0], comps[1], False)
-        parts["root"] = "\\\\%s\\%s\\" % (
-            parts["server"], parts["share"])
-        parts["comps"] = normalized(comps[2:], False)
+            path, comps[0], comps[1], literal_components)
+        parts["root"] = _win_literal_safe_form(
+            "\\\\%s\\%s\\" % (parts["server"], parts["share"]))
+        parts["comps"] = normalized(
+            comps[2:], literal_components)
         return parts
     if len(p) >= 2 and p[1] == ":" and p[0].isascii() \
             and p[0].isalpha():
@@ -379,29 +384,23 @@ def _parse_windows_path(path):
             raise OSError("not a regular file: %s" % path)
         parts["root"] = p[0].upper() + ":\\"
         parts["comps"] = normalized(
-            _split_win_comps(p[3:]), False)
+            _split_win_comps(p[3:]), literal_components)
         return parts
     if p.startswith("\\"):
         parts["rooted"] = True
         parts["comps"] = normalized(
-            _split_win_comps(p[1:]), False)
+            _split_win_comps(p[1:]), literal_components)
         return parts
     parts["relative"] = True
-    parts["comps"] = normalized(_split_win_comps(p), False)
+    parts["comps"] = normalized(
+        _split_win_comps(p), literal_components)
     return parts
 
 
-def _win_long_path_form(path):
-    """The long-path form of an absolute drive or UNC path
-    long enough to approach the legacy path length limit,
-    so opening it does not fail on length alone. Shorter
-    paths and relative forms are returned unchanged.
-    Callers pass paths whose components have already been
-    validated and normalized, so the literal component
-    semantics of the long-path form cannot reach a sibling
-    the plain form would have normalized away."""
-    if sum(2 if ord(c) > 0xFFFF else 1 for c in path) < 240:
-        return path
+def _win_to_long_form(path):
+    """The long-path form of an absolute drive or UNC
+    path, unconditionally. Already-long, device and
+    relative forms are returned unchanged."""
     lower = path.lower()
     if lower.startswith("\\\\?\\") \
             or lower.startswith("\\\\.\\"):
@@ -412,6 +411,52 @@ def _win_long_path_form(path):
         return "\\\\?\\" + path
     if path.startswith("\\\\"):
         return "\\\\?\\UNC\\" + path[2:]
+    return path
+
+
+def _win_has_literal_suffix(path):
+    """True when a component of path ends in a dot or
+    space that is part of a stored name rather than a
+    dot component: opening such a path in ordinary form
+    would strip the suffix and reach a sibling entry."""
+    for comp in path.replace("/", "\\").split("\\"):
+        if comp not in ("", ".", "..") \
+                and comp[-1] in ". ":
+            return True
+    return False
+
+
+def _win_literal_safe_form(path):
+    """path in a form that opens the entries it names:
+    an absolute path carrying a trailing-dot or
+    trailing-space component is put in long-path form,
+    where the component is literal, however the path was
+    assembled. A literal component can reach an ordinary
+    prefix when a link hop changes the root form, when a
+    stored name is joined under a resolved parent, or
+    when a filesystem-derived directory (the working
+    directory, the script directory) is spelled in
+    ordinary form."""
+    if _win_has_literal_suffix(path):
+        return _win_to_long_form(path)
+    return path
+
+
+def _win_long_path_form(path):
+    """The form to open an absolute drive or UNC path in:
+    long-path form when it approaches the legacy path
+    length limit, so opening it does not fail on length
+    alone, and whenever a component ends in a dot or
+    space, so the literal entry is opened instead of its
+    stripped sibling. Shorter paths without such a
+    component and relative forms are returned unchanged.
+    Callers pass paths whose components have already been
+    validated; an ordinary component was normalized when
+    it was parsed, so a trailing suffix here came from a
+    literal source and must be preserved."""
+    if sum(2 if ord(c) > 0xFFFF else 1 for c in path) >= 240 \
+            or _win_has_literal_suffix(path):
+        return _win_to_long_form(path)
     return path
 
 
@@ -434,7 +479,11 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
     root, server, share = parts["root"], parts["server"], \
         parts["share"]
     if parts["relative"] or parts["rooted"]:
-        cwd_parts = _parse_windows_path(cwd)
+        # The working directory is a stored name, not
+        # spelling: a trailing-dot component in it is the
+        # directory itself, never its stripped sibling.
+        cwd_parts = _parse_windows_path(
+            _win_literal_safe_form(cwd))
         if cwd_parts["relative"] or cwd_parts["rooted"]:
             raise OSError("not a regular file: %s" % path)
         root = cwd_parts["root"]
@@ -458,8 +507,12 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
     def prefix():
         if above_share:
             return "\\\\" + server + "\\"
-        return root + "".join(
-            name + "\\" for name, _h, _k in stack)
+        # A literal component under an ordinary root
+        # (a link hop changed the root form) is opened
+        # in long-path form, never as its sibling.
+        return _win_literal_safe_form(
+            root + "".join(
+                name + "\\" for name, _h, _k in stack))
 
     def parent_handle():
         return stack[-1][1] if stack else root_handle
@@ -479,14 +532,19 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
     def result(handle, resolved, in_dirs):
         dirs = [root_handle]
         dir_kinds = [root_kind]
-        dir_paths = [root]
+        # Resolved and directory paths are handed back
+        # for later opens (temp creation, publish,
+        # cleanup), so they keep a form that names the
+        # same entries when reopened.
+        dir_paths = [_win_literal_safe_form(root)]
         p = root
         for name, handle_, kind in stack:
             p += name + "\\"
             dirs.append(handle_)
             dir_kinds.append(kind)
-            dir_paths.append(p)
-        return {"handle": handle, "resolved": resolved,
+            dir_paths.append(_win_literal_safe_form(p))
+        return {"handle": handle,
+                "resolved": _win_literal_safe_form(resolved),
                 "dirs": dirs, "dir_kinds": dir_kinds,
                 "dir_paths": dir_paths,
                 "retained": retained,
@@ -523,10 +581,15 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
                     above_share = True
                 continue
             if above_share:
+                # A share component carrying a literal
+                # suffix keeps it, and the root is rebuilt
+                # in long-path form so the share opened is
+                # the share named, not its sibling.
+                literal = root.lower().startswith(
+                    "\\\\?\\") or _win_has_literal_suffix(comp)
                 share = _check_win_server_share(
-                    path, server, comp,
-                    root.lower().startswith("\\\\?\\"))
-                if root.lower().startswith("\\\\?\\"):
+                    path, server, comp, literal)
+                if literal:
                     root = "\\\\?\\UNC\\%s\\%s\\" % (
                         server, share)
                 else:
@@ -536,8 +599,11 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
                 above_share = False
                 continue
             final = not queue
+            pfx = prefix()
+            if _win_has_literal_suffix(comp):
+                pfx = _win_to_long_form(pfx)
             res = ops["open_component"](
-                parent_handle(), prefix(), comp, final)
+                parent_handle(), pfx, comp, final)
             if final and not follow_final:
                 mark_parent()
                 return result(res["handle"],
@@ -554,7 +620,8 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
                 if hops > 40:
                     raise OSError(
                         "too many symbolic links: %s" % path)
-                target = _parse_windows_path(res["target"])
+                target = _parse_windows_path(
+                    res["target"], literal_components=True)
                 if target["relative"]:
                     queue = list(target["comps"]) + queue
                 elif target["rooted"]:
@@ -911,12 +978,16 @@ def _parse_reparse_target(data, link_path):
     if target.startswith("\\\\") or (
             len(target) >= 3 and target[1] == ":"
             and target[2] == "\\"):
-        return target
+        # A stored absolute target names entries as
+        # stored, in ordinary spelling included: a
+        # trailing-dot component is preserved in
+        # long-path form instead of stripped to a sibling.
+        return _win_literal_safe_form(target)
     if len(target) >= 2 and target[1] == ":":
         raise OSError("not a regular file: %s" % link_path)
     # Rooted and relative targets are returned as written;
     # the traversal splices them onto the verified prefix
-    # and normalizes them as the ordinary form they are.
+    # and parses their components literally, as stored.
     return target
 
 
@@ -1585,10 +1656,16 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
     """Publish the migration temp file over the config file
     with ReplaceFile, which merges the original file's
     attributes and ACLs onto the replacement. Both paths
-    are walked and identity-checked first, and the
-    verified directories are held without delete sharing
-    across the publish, so an intermediate junction cannot
-    be swapped in between the check and the replace. The
+    are walked and identity-checked first, the temp file
+    and its target must sit in the same held directory,
+    and the verified directories are held without delete
+    sharing across the publish, so an intermediate
+    junction cannot be swapped in between the check and
+    the replace and a repointed parent link cannot rename
+    the temp file into a directory it was never created
+    in. The published entry is identity-checked again
+    afterwards, so a swap inside the final window is
+    reported instead of silently accepted. The
     merge-error-ignore flags are not used."""
     kernel32, _advapi32, _user32 = _win_dlls()
     tmp_res = _win_traverse(
@@ -1601,6 +1678,12 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
         try:
             _win_verify_identity(
                 target_res, target, target_ident)
+            if _win_handle_identity(tmp_res["parent"])[:2] \
+                    != _win_handle_identity(
+                        target_res["parent"])[:2]:
+                raise OSError(
+                    "temp file parent changed since it "
+                    "was written; not rewriting")
             _win_close(tmp_res["handle"])
             tmp_res["handle"] = None
             _win_close(target_res["handle"])
@@ -1610,6 +1693,14 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
                     _win_long_path_form(tmp_res["resolved"]),
                     None, 0, None, None):
                 raise _win_error()
+            published = _win_traverse(
+                target_res["resolved"],
+                0x80 | 0x20000, follow_final=False)
+            try:
+                _win_verify_identity(
+                    published, target, tmp_ident)
+            finally:
+                _win_close_result(published)
         finally:
             _win_close_result(target_res)
     finally:
@@ -1780,12 +1871,35 @@ def _posix_acl_broad(data, write_only):
 # Filesystem types whose ACLs do not map onto the POSIX
 # mask and other mode bits: a grant there can allow access
 # a private-looking mode denies, and the POSIX ACL xattr
-# does not describe it.
+# does not describe it. Network and host-shared
+# filesystems carry the server or host ACL model, a
+# userspace filesystem carries whatever model its daemon
+# implements, and a filesystem with no owner or ACL
+# storage synthesizes the mode from mount options, so a
+# private-looking mode there proves nothing either.
 _ACL_UNMAPPED_FS_TYPES = frozenset((
     0x6969,      # NFS
     0xFF534D42,  # CIFS
     0xFE534D42,  # SMB2
     0x517B,      # SMB
+    0x65735546,  # FUSE
+    0x76697274,  # virtiofs
+    0x01021997,  # 9p
+    0x2FC12FC1,  # ZFS
+    0x5346544E,  # NTFS
+    0x2011BAB0,  # exFAT
+    0x4D44,      # MSDOS/VFAT
+    0x5346414F,  # AFS
+    0x73757245,  # Coda
+    0x00C0FFEE,  # hostfs
+    0x482B,      # HFS+
+))
+# Filesystem types with no ACL mechanism at all, where
+# the mode bits are the whole access model and an
+# unsupported POSIX ACL xattr therefore clears the ACL
+# verdict instead of failing it closed.
+_ACL_MODE_ONLY_FS_TYPES = frozenset((
+    0x858458F6,  # ramfs
 ))
 _statfs_funcs = None
 _statfs_unavailable = False
@@ -1862,36 +1976,252 @@ def _unix_acl_unmapped(fd=None, path=None):
         return True
 
 
-def _unix_acl_broad(fd, write_only):
+# Extended ACL permission values on Darwin. Read and
+# write share values between files and directories
+# (list/add-file, execute/search, append/add-subdirectory).
+_DARWIN_ACL_READ = 2
+_DARWIN_ACL_WRITE = 4
+_DARWIN_ACL_EXECUTE = 8
+_DARWIN_ACL_DELETE = 16
+_DARWIN_ACL_APPEND = 32
+_DARWIN_ACL_DELETE_CHILD = 64
+_DARWIN_ACL_WRITE_ATTRS = 256
+_DARWIN_ACL_WRITE_EXTATTRS = 1024
+_DARWIN_ACL_WRITE_SECURITY = 4096
+_DARWIN_ACL_CHANGE_OWNER = 8192
+_darwin_acl_lib = None
+_darwin_acl_unavailable = False
+
+
+def _darwin_acl_allow_broad(perms, write_only):
+    """True when one Darwin extended-ACL allow entry
+    grants access that matters: any data, delete or
+    re-ACL access for a file, entry-replacing access for
+    a directory. Deny entries are not netted against
+    allow entries by the caller."""
+    if write_only:
+        relevant = (_DARWIN_ACL_WRITE, _DARWIN_ACL_DELETE,
+                    _DARWIN_ACL_APPEND,
+                    _DARWIN_ACL_DELETE_CHILD,
+                    _DARWIN_ACL_WRITE_ATTRS,
+                    _DARWIN_ACL_WRITE_EXTATTRS,
+                    _DARWIN_ACL_WRITE_SECURITY,
+                    _DARWIN_ACL_CHANGE_OWNER)
+    else:
+        relevant = (_DARWIN_ACL_READ, _DARWIN_ACL_WRITE,
+                    _DARWIN_ACL_EXECUTE, _DARWIN_ACL_DELETE,
+                    _DARWIN_ACL_APPEND,
+                    _DARWIN_ACL_DELETE_CHILD,
+                    _DARWIN_ACL_WRITE_ATTRS,
+                    _DARWIN_ACL_WRITE_EXTATTRS,
+                    _DARWIN_ACL_WRITE_SECURITY,
+                    _DARWIN_ACL_CHANGE_OWNER)
+    return any(perm in perms for perm in relevant)
+
+
+def _darwin_acl_broad(fd, write_only, st=None):
+    """ACL verdict for an open Darwin fd, from its
+    extended ACL. Mode bits do not bound these grants, so
+    an allow entry for anyone but the file owner is
+    broad; an inherit-only entry does not apply to the
+    object itself. An ACL that cannot be read or parsed
+    raises OSError so the caller can fail closed."""
+    global _darwin_acl_lib, _darwin_acl_unavailable
+    if fd is None or isinstance(fd, bool) \
+            or not isinstance(fd, int) or fd < 0:
+        raise OSError("cannot read file ACL")
+    if _darwin_acl_unavailable:
+        raise OSError("cannot read file ACL")
+    if _darwin_acl_lib is None:
+        try:
+            import ctypes
+            lib = None
+            for library in (None, "libSystem.B.dylib"):
+                try:
+                    candidate = ctypes.CDLL(
+                        library, use_errno=True)
+                    candidate.acl_get_fd_np
+                    candidate.acl_get_entry
+                    candidate.acl_get_tag_type
+                    candidate.acl_get_permset
+                    candidate.acl_get_perm_np
+                    candidate.acl_get_flagset_np
+                    candidate.acl_get_flag_np
+                    candidate.acl_get_qualifier
+                    candidate.acl_free
+                    candidate.mbr_uid_to_uuid
+                except (OSError, AttributeError):
+                    continue
+                lib = candidate
+                break
+            if lib is None:
+                raise OSError("cannot read file ACL")
+            vp = ctypes.c_void_p
+            lib.acl_get_fd_np.restype = vp
+            lib.acl_get_fd_np.argtypes = [ctypes.c_int,
+                                          ctypes.c_int]
+            lib.acl_get_entry.restype = ctypes.c_int
+            lib.acl_get_entry.argtypes = [
+                vp, ctypes.c_int, ctypes.POINTER(vp)]
+            lib.acl_get_tag_type.restype = ctypes.c_int
+            lib.acl_get_tag_type.argtypes = [
+                vp, ctypes.POINTER(ctypes.c_int)]
+            lib.acl_get_permset.restype = ctypes.c_int
+            lib.acl_get_permset.argtypes = [
+                vp, ctypes.POINTER(vp)]
+            lib.acl_get_perm_np.restype = ctypes.c_int
+            lib.acl_get_perm_np.argtypes = [vp, ctypes.c_int]
+            lib.acl_get_flagset_np.restype = ctypes.c_int
+            lib.acl_get_flagset_np.argtypes = [
+                vp, ctypes.POINTER(vp)]
+            lib.acl_get_flag_np.restype = ctypes.c_int
+            lib.acl_get_flag_np.argtypes = [vp, ctypes.c_int]
+            lib.acl_get_qualifier.restype = vp
+            lib.acl_get_qualifier.argtypes = [vp]
+            lib.acl_free.restype = ctypes.c_int
+            lib.acl_free.argtypes = [vp]
+            lib.mbr_uid_to_uuid.restype = ctypes.c_int
+            lib.mbr_uid_to_uuid.argtypes = [ctypes.c_uint32,
+                                            vp]
+            _darwin_acl_lib = (ctypes, lib)
+        except (ImportError, OSError, AttributeError):
+            _darwin_acl_unavailable = True
+            raise OSError("cannot read file ACL")
+    ctypes, lib = _darwin_acl_lib
+
+    def fail():
+        err = ctypes.get_errno()
+        raise OSError(err or errno.EIO,
+                      "cannot read file ACL")
+
+    owner_uuid = None
+    if st is not None:
+        buf = ctypes.create_string_buffer(16)
+        if lib.mbr_uid_to_uuid(st.st_uid, buf) == 0:
+            owner_uuid = buf.raw
+    ctypes.set_errno(0)
+    # ACL_TYPE_EXTENDED
+    acl = lib.acl_get_fd_np(fd, 256)
+    if not acl:
+        fail()
+    try:
+        entry_id = 0  # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY
+        for _entry in range(10000):
+            entry = ctypes.c_void_p()
+            ctypes.set_errno(0)
+            # 1: an entry, 0: no (more) entries, -1: error.
+            rc = lib.acl_get_entry(
+                acl, entry_id, ctypes.byref(entry))
+            if rc == 0:
+                return False
+            if rc < 0:
+                fail()
+            entry_id = -1
+            if not entry.value:
+                raise OSError("cannot parse file ACL")
+            tag = ctypes.c_int()
+            if lib.acl_get_tag_type(
+                    entry, ctypes.byref(tag)) != 0:
+                fail()
+            if tag.value == 2:  # ACL_EXTENDED_DENY
+                continue
+            if tag.value != 1:  # ACL_EXTENDED_ALLOW
+                raise OSError("cannot parse file ACL")
+            flagset = ctypes.c_void_p()
+            if lib.acl_get_flagset_np(
+                    entry, ctypes.byref(flagset)) != 0 \
+                    or not flagset.value:
+                fail()
+            # ACL_ENTRY_ONLY_INHERIT: the entry applies to
+            # children, not to this object. A child created
+            # under it is judged by its own ACL.
+            only_inherit = lib.acl_get_flag_np(flagset, 256)
+            if only_inherit < 0:
+                fail()
+            if only_inherit:
+                continue
+            permset = ctypes.c_void_p()
+            if lib.acl_get_permset(
+                    entry, ctypes.byref(permset)) != 0 \
+                    or not permset.value:
+                fail()
+            perms = set()
+            for perm in (_DARWIN_ACL_READ, _DARWIN_ACL_WRITE,
+                         _DARWIN_ACL_EXECUTE,
+                         _DARWIN_ACL_DELETE,
+                         _DARWIN_ACL_APPEND,
+                         _DARWIN_ACL_DELETE_CHILD,
+                         _DARWIN_ACL_WRITE_ATTRS,
+                         _DARWIN_ACL_WRITE_EXTATTRS,
+                         _DARWIN_ACL_WRITE_SECURITY,
+                         _DARWIN_ACL_CHANGE_OWNER):
+                granted = lib.acl_get_perm_np(permset, perm)
+                if granted < 0:
+                    fail()
+                if granted:
+                    perms.add(perm)
+            if not _darwin_acl_allow_broad(perms, write_only):
+                continue
+            qualifier = lib.acl_get_qualifier(entry)
+            if not qualifier:
+                return True  # unidentified trustee
+            try:
+                trustee = ctypes.string_at(qualifier, 16)
+            finally:
+                lib.acl_free(qualifier)
+            if owner_uuid is not None \
+                    and trustee == owner_uuid:
+                continue
+            return True
+        raise OSError("cannot parse file ACL")
+    finally:
+        lib.acl_free(acl)
+
+
+def _unix_acl_broad(fd, write_only, st=None):
     """ACL verdict for an open Unix fd. A filesystem whose
     ACLs mode bits cannot bound is broad whatever the
     mode and POSIX ACL xattr show, and an NFSv4 ACL that
     is present but not parsed here is broad rather than
     cleared by a synthesized or absent POSIX ACL. A
-    filesystem with no POSIX ACL xattr reports no ACL; a
-    present but unreadable or unparsable one raises
-    OSError."""
-    if _unix_acl_unmapped(fd=fd):
+    filesystem with no POSIX ACL xattr reports no ACL; an
+    unsupported xattr clears the verdict only on a
+    filesystem with no ACL mechanism at all, and a
+    present but unreadable or unparsable ACL raises
+    OSError. On Darwin the extended ACL is read directly;
+    on a Unix with neither interface the verdict cannot
+    be established and is broad."""
+    if sys.platform == "darwin":
+        return _darwin_acl_broad(fd, write_only, st)
+    if not sys.platform.startswith("linux"):
+        return True
+    try:
+        fs_type = _unix_fs_type(fd=fd)
+    except OSError:
+        return True
+    if fs_type in _ACL_UNMAPPED_FS_TYPES:
         return True
     getxattr = getattr(os, "getxattr", None)
     if getxattr is None:
-        return False
+        return True
     try:
-        if getxattr(fd, "system.nfs4_acl"):
-            return True
-    except OSError:
-        # The filesystem type check above is the verdict
-        # for filesystems carrying NFSv4 ACLs; an xattr
-        # that cannot be read here does not clear or
-        # condemn a filesystem of another type.
-        pass
+        # A present NFSv4 ACL, even an empty one, is not
+        # parsed here and is broad rather than cleared.
+        getxattr(fd, "system.nfs4_acl")
+        return True
+    except OSError as e:
+        if e.errno not in (errno.ENODATA,
+                           getattr(errno, "EOPNOTSUPP", -1),
+                           getattr(errno, "ENOTSUP", -2)):
+            raise
     try:
         data = getxattr(fd, "system.posix_acl_access")
     except OSError as e:
-        if e.errno in (errno.ENODATA,
-                       getattr(errno, "EOPNOTSUPP", -1),
-                       getattr(errno, "ENOTSUP", -2)):
+        if e.errno == errno.ENODATA:
             return False
+        if e.errno in (getattr(errno, "EOPNOTSUPP", -1),
+                       getattr(errno, "ENOTSUP", -2)):
+            return fs_type not in _ACL_MODE_ONLY_FS_TYPES
         raise
     return _posix_acl_broad(data, write_only)
 
@@ -1906,19 +2236,30 @@ def _unix_dir_broad(fd, st, execute_only=False, path=None):
     a directory owned by another user is broad whatever
     the sticky bit says, since its owner can delete any
     entry in it. An execute-only directory cannot be
-    opened for reading, so its ACL cannot be read from
-    the held fd; it is judged by its mode bits, which
-    bound POSIX ACL grants through the mask and other
-    bits, unless it sits on a filesystem whose ACLs mode
-    bits cannot bound."""
+    opened for reading. On Linux its ACL cannot be read
+    from the search-only fd either, so it is judged by
+    its mode bits, which bound POSIX ACL grants through
+    the mask and other bits, unless it sits on a
+    filesystem whose ACLs mode bits cannot bound. Darwin
+    mode bits bound no ACL grant, so the extended ACL is
+    read from the search fd and an unreadable one is
+    broad; the same fail-closed verdict applies on a
+    Unix whose ACLs cannot be inspected at all."""
     if _owner_insecure_unix(st):
         return True
     if st.st_mode & 0o022 \
             and not st.st_mode & statmod.S_ISVTX:
         return True
     if execute_only:
+        if sys.platform == "darwin":
+            try:
+                return _darwin_acl_broad(fd, True, st)
+            except OSError:
+                return True
+        if not sys.platform.startswith("linux"):
+            return True
         return _unix_acl_unmapped(fd=fd, path=path)
-    return _unix_acl_broad(fd, True)
+    return _unix_acl_broad(fd, True, st)
 
 
 def _unix_open_dir(name, dir_fd=None, follow=False):
@@ -1940,18 +2281,32 @@ def _unix_open_dir(name, dir_fd=None, follow=False):
         return os.open(name, os.O_RDONLY | base, **kwargs), \
             False
     except PermissionError:
-        for attr in ("O_PATH", "O_SEARCH", "O_EXEC"):
-            flag = getattr(os, attr, 0)
+        flags = [getattr(os, attr, 0)
+                 for attr in ("O_PATH", "O_SEARCH", "O_EXEC")]
+        if sys.platform == "darwin" and not any(flags):
+            # O_SEARCH (O_EXEC | O_DIRECTORY) where the
+            # Python build does not expose it. A kernel
+            # without it refuses the open, and the original
+            # permission error stands.
+            flags.append(0x40000000 | 0x100000)
+        for flag in flags:
             if flag:
-                return os.open(name, flag | base,
-                               **kwargs), True
+                try:
+                    return os.open(name, flag | base,
+                                   **kwargs), True
+                except OSError as e:
+                    if e.errno in (errno.EINVAL,
+                                   getattr(errno, "ENOTSUP",
+                                           -1)):
+                        continue
+                    raise
         raise
 
 
 def _unix_file_broad(fd, st):
     if st.st_mode & 0o077 or _owner_insecure_unix(st):
         return True
-    return _unix_acl_broad(fd, False)
+    return _unix_acl_broad(fd, False, st)
 
 
 def _unix_traverse(path, mode):
@@ -2535,6 +2890,16 @@ def _migrate_config(path, cfg):
                               "not rewriting")
             os.replace(tmp, final_name, src_dir_fd=parent_fd,
                        dst_dir_fd=parent_fd)
+            # The published entry must be the file that
+            # was written; a swap inside the final window
+            # is reported instead of silently accepted.
+            st = os.stat(final_name, dir_fd=parent_fd,
+                         follow_symlinks=False)
+            if not statmod.S_ISREG(st.st_mode) \
+                    or (st.st_dev, st.st_ino) != tmp_ident[:2]:
+                raise OSError(
+                    "published config identity could not "
+                    "be verified")
         tmp = None
         if os.name != "nt":
             try:
@@ -2655,6 +3020,31 @@ def _write_all(fd, content):
         view = view[written:]
 
 
+def _win_dummy_parent_name(target, cwd):
+    """Split a Windows dummy-config target into the
+    parent directory to walk and the final name to
+    create, without cleaning: a trailing-dot directory
+    in a long-path target stays literal, a name with a
+    trailing dot or space stays literal only in that
+    form, and a bare name is created in the working
+    directory as stored, trailing-dot component
+    included, never in its stripped sibling."""
+    p = target.replace("/", "\\")
+    if "\\" in p:
+        directory, _sep, name = p.rpartition("\\")
+        if directory.endswith(":"):
+            directory += "\\"
+        if not directory:
+            directory = "\\"
+    else:
+        directory, name = _win_literal_safe_form(cwd), p
+    long = p.lower().startswith("\\\\?\\")
+    name = _normalize_win_component(target, name, long)
+    if name in ("", ".", ".."):
+        raise OSError("not a regular file: %s" % target)
+    return directory, name
+
+
 def _create_dummy_config(target, content):
     """Create the first-run dummy config restricted to the
     owner at creation, verified before the content lands,
@@ -2668,19 +3058,8 @@ def _create_dummy_config(target, content):
     if os.name == "nt":
         import msvcrt
         kernel32, _advapi32, _user32 = _win_dlls()
-        p = target.replace("/", "\\")
-        if "\\" in p:
-            directory, _sep, name = p.rpartition("\\")
-            if directory.endswith(":"):
-                directory += "\\"
-            if not directory:
-                directory = "\\"
-        else:
-            directory, name = os.getcwd(), p
-        long = p.lower().startswith("\\\\?\\")
-        name = _normalize_win_component(target, name, long)
-        if name in ("", ".", ".."):
-            raise OSError("not a regular file: %s" % target)
+        directory, name = _win_dummy_parent_name(
+            target, os.getcwd())
         sd, sid = _win_user_only_sd()
         try:
             degraded = [False]
@@ -2693,7 +3072,12 @@ def _create_dummy_config(target, content):
                         "dummy config parent directory is "
                         "accessible or replaceable beyond "
                         "its owner")
-                full = _win_join(dir_res["resolved"], name)
+                # A literal final name under a parent that
+                # resolved to ordinary form (a link hop
+                # changed the root form) is created in
+                # long-path form, never as its sibling.
+                full = _win_literal_safe_form(
+                    _win_join(dir_res["resolved"], name))
                 # GENERIC_READ | GENERIC_WRITE | DELETE,
                 # so a dummy that cannot be restricted or
                 # written is removed by its own handle.
@@ -2706,7 +3090,13 @@ def _create_dummy_config(target, content):
                     security=sd.value)
                 ident = None
                 try:
+                    _win_validate_regular(handle, target)
                     ident = _win_handle_identity(handle)
+                    if _win_stat_handle(handle)[:2] \
+                            != ident[:2]:
+                        raise OSError(
+                            "dummy config identity could "
+                            "not be verified")
                     if _win_handle_broadly_accessible(
                             handle, _ACE_FILE, sid):
                         raise OSError(
@@ -2720,8 +3110,35 @@ def _create_dummy_config(target, content):
                     try:
                         _write_all(fd, content)
                         os.fsync(fd)
+                        st = os.fstat(fd)
+                        if not statmod.S_ISREG(st.st_mode) \
+                                or (st.st_dev, st.st_ino) \
+                                != ident[:2] \
+                                or st.st_size != len(content):
+                            raise OSError(
+                                "dummy config identity "
+                                "could not be verified")
+                        if _win_handle_broadly_accessible(
+                                msvcrt.get_osfhandle(fd),
+                                _ACE_FILE, sid):
+                            raise OSError(
+                                "dummy config cannot be "
+                                "restricted to the owner")
                     finally:
                         os.close(fd)
+                    # The path must still name the file
+                    # that was created and verified, reached
+                    # by walking every component without
+                    # following a final link; a swapped
+                    # entry is refused and left alone.
+                    check = _win_traverse(
+                        full, 0x80 | 0x20000,
+                        follow_final=False)
+                    try:
+                        _win_verify_identity(
+                            check, target, ident)
+                    finally:
+                        _win_close_result(check)
                 except BaseException:
                     if handle is not None:
                         _win_delete_handle(handle)
@@ -2749,19 +3166,53 @@ def _create_dummy_config(target, content):
                      | getattr(os, "O_CLOEXEC", 0),
                      0o600, dir_fd=parent_fd)
         ident = None
+        closed = False
         try:
             st = os.fstat(fd)
             ident = (st.st_dev, st.st_ino)
+            if not statmod.S_ISREG(st.st_mode):
+                raise OSError(
+                    "dummy config identity could not be "
+                    "verified")
             os.fchmod(fd, 0o600)
             st = os.fstat(fd)
-            if _unix_file_broad(fd, st):
+            geteuid = getattr(os, "geteuid", None)
+            if (st.st_dev, st.st_ino) != ident \
+                    or statmod.S_IMODE(st.st_mode) != 0o600 \
+                    or (geteuid is not None
+                        and st.st_uid != geteuid()) \
+                    or _unix_file_broad(fd, st):
                 raise OSError(
                     "dummy config cannot be restricted "
                     "to the owner")
             _write_all(fd, content)
             os.fsync(fd)
-        except BaseException:
+            st = os.fstat(fd)
+            if not statmod.S_ISREG(st.st_mode) \
+                    or (st.st_dev, st.st_ino) != ident \
+                    or st.st_size != len(content) \
+                    or statmod.S_IMODE(st.st_mode) != 0o600 \
+                    or _unix_file_broad(fd, st):
+                raise OSError(
+                    "dummy config cannot be restricted "
+                    "to the owner")
             os.close(fd)
+            closed = True
+            # The entry must still name the file that was
+            # created and verified; a swapped entry is
+            # refused and left alone, never unlinked or
+            # reported as the dummy.
+            st = os.stat(walked["name"], dir_fd=parent_fd,
+                         follow_symlinks=False)
+            if not statmod.S_ISREG(st.st_mode) \
+                    or (st.st_dev, st.st_ino) != ident \
+                    or statmod.S_IMODE(st.st_mode) != 0o600:
+                raise OSError(
+                    "dummy config identity could not be "
+                    "verified")
+        except BaseException:
+            if not closed:
+                os.close(fd)
             if ident is not None:
                 try:
                     st = os.stat(
@@ -2773,7 +3224,6 @@ def _create_dummy_config(target, content):
                 except OSError:
                     pass
             raise
-        os.close(fd)
         try:
             os.fsync(parent_fd)
         except OSError:
@@ -2834,6 +3284,12 @@ def load_config(argv):
         arg_path = a
     default_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "config.json")
+    if os.name == "nt":
+        # The script directory is a stored name: a
+        # trailing-dot component in it is that directory,
+        # never its stripped sibling, for the read and
+        # for a dummy created beside the script alike.
+        default_path = _win_literal_safe_form(default_path)
     path = arg_path or default_path
     cfg = {}
     raw_cfg = {}

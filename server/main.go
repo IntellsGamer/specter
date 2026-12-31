@@ -9466,25 +9466,56 @@ type udpSession struct {
 	// protection between themselves while an episode
 	// that gated earlier never aged at all.
 	retxWaitingOrder []uint64
-	// retxWaitingAge counts competing lane serves for
-	// the one gated retransmission episode currently
-	// aging. A maximum packet needs its wire length
+	// retxWaitingAge counts byte-weighted competing
+	// serves for every gated retransmission episode in
+	// parallel. A maximum packet needs its wire length
 	// above reserves that younger small lanes keep
 	// re-arming at their lower gates, so under churn it
 	// can wait while every smaller lane alternates
-	// ahead of it. After enough competing serves that
-	// packet alone is age-protected: its next attempt
-	// needs only its wire length and a smallest packet
-	// above zero in the aggregate bucket, and a
-	// droppable packet also needs the share bucket out
-	// of debt, charged in full to both buckets, so the
-	// oldest waiter gets one bounded turn instead of
-	// starving. Episodes behind it do not age in
-	// parallel: a pool of gated packets aging together
-	// would all reach protection at once and take
-	// bypass turns back to back, driving the share
-	// bucket into debt no single turn accounts for.
+	// ahead of it. After enough competing bytes have
+	// been served against its episode the packet is
+	// age-protected: its next attempt needs only its
+	// wire length and a smallest packet above zero in
+	// the aggregate bucket, and a droppable packet also
+	// needs the share bucket out of debt, charged in
+	// full to both buckets, so a waiter gets one
+	// bounded turn instead of starving. Aging in
+	// parallel makes a whole gated pool eligible after
+	// the same bounded competing volume instead of one
+	// aging phase per packet; the turns themselves
+	// still serialize in gated order (see
+	// protectedRetx), so parallel eligibility cannot
+	// stack share debt past one packet.
 	retxWaitingAge map[uint64]int
+	// protectedCompetingBytes counts competing
+	// first-transmission and standalone-control bytes
+	// served since the last protected turn, capped at
+	// protectedTurnCompetingMaxBytes, and
+	// protectedRationArmed marks that a protected
+	// turn has been taken. The next protected turn
+	// waits for the ration while a competing lane
+	// waits: a whole pool becoming eligible in
+	// parallel must not let protected turns repeat at
+	// the refill rate while the lanes they bypassed
+	// wait out the entire drain, since their gates
+	// sit above the level a protected turn leaves
+	// behind. Holding the turn lets refill accumulate
+	// past the protected gate to those lanes' gates,
+	// and their serves release the next turn, so the
+	// drain and the bypassed lanes share the refill
+	// instead of the drain taking all of it.
+	protectedCompetingBytes int
+	protectedRationArmed    bool
+	// protectedWinServed and protectedEssentialServed
+	// mark a WIN or essential packet attempted since
+	// the last protected turn. While either lane
+	// waits unserved through a turn, the ration rises
+	// to the larger bound in protectedTurnHeld: the
+	// plain ration can be met by standalone serves
+	// alone while WIN credit and the essential flush
+	// stay behind the standalone lanes' reserves.
+	protectedWinServed       bool
+	protectedEssentialServed bool
 	// Droppable urgent transmissions, first and
 	// retransmitted alike, have their own share of the
 	// effective rate on top of the aggregate exempt
@@ -9984,11 +10015,11 @@ func (s *udpSession) armEssentialFlushDebt() {
 // retransmission does not stale it, and another lane's
 // send does not consume it, or alternating supply could
 // destroy the flush turn before the tick flush runs.
-// One serve also ages the gated retransmission episode
-// currently aging by one unit.
-func (s *udpSession) noteEssentialFlushServe() {
+// One serve also ages every gated retransmission
+// episode, weighted by the packet's wire length.
+func (s *udpSession) noteEssentialFlushServe(wireLen int) {
 	s.noteEssentialFlushLatch()
-	s.noteRetxWaitingAge()
+	s.noteRetxWaitingAge(wireLen)
 }
 
 // noteEssentialFlushLatch is noteEssentialFlushServe
@@ -10002,13 +10033,28 @@ func (s *udpSession) noteEssentialFlushLatch() {
 	}
 }
 
-// retxAgeProtectServes is the number of competing lane
-// serves after which a gated retransmission is
-// age-protected. Serves are refill-bounded, so the
-// threshold bounds the protected rate as well: one
-// protected packet per threshold of competing serves
-// cannot outrun the aggregate refill the serves drew on.
-const retxAgeProtectServes = 16
+// retxAgeProtectUnits is the byte-weighted competing
+// volume after which a gated retransmission is
+// age-protected, in units of one smallest packet
+// (retxAgeUnitBytes). One competing packet attempted
+// on the wire contributes its wire length in units,
+// rounded up, so the threshold is a bound on competing
+// bytes served rather than on serve count: sixteen
+// smallest packets, or two maximum packets, age every
+// gated episode to protection. Competing serves are
+// charged to the aggregate bucket, so that volume is
+// refill-bounded however the supply is packed, and a
+// gated pool becomes eligible within the refill time
+// of the threshold volume instead of one such phase
+// per packet. Eligibility alone spends nothing: the
+// protected turn still charges both buckets in full
+// and serializes (see protectedRetx), which is what
+// bounds the protected rate and the share debt.
+const retxAgeProtectUnits = 16
+
+// retxAgeUnitBytes is the wire length one age unit
+// stands for: a smallest packet.
+const retxAgeUnitBytes = 128
 
 // syncRetxWaitingOrder prunes gated episodes whose
 // packet was acknowledged and appends any waiting seq
@@ -10076,14 +10122,14 @@ func (s *udpSession) removeRetxWaiting(seq uint64) {
 // protectedRetx returns the one age-protected gated
 // retransmission, if any: the earliest gated episode
 // at or past the threshold. Only that packet may take
-// a protected turn; any other gated packet waits for
-// its own turn behind it, so protected turns
-// serialize instead of a whole pool bypassing the
-// reserves and the share gate at once.
+// a protected turn; any other eligible packet waits
+// for its own turn behind it in gated order, so
+// protected turns serialize instead of a whole pool
+// bypassing the reserves and the share gate at once.
 func (s *udpSession) protectedRetx() (uint64, *udpPkt, bool) {
 	s.syncRetxWaitingOrder()
 	for _, seq := range s.retxWaitingOrder {
-		if s.retxWaitingAge[seq] >= retxAgeProtectServes {
+		if s.retxWaitingAge[seq] >= retxAgeProtectUnits {
 			return seq, s.unacked[seq], true
 		}
 	}
@@ -10111,29 +10157,142 @@ func (s *udpSession) protectedRetxReserve() float64 {
 	return 0
 }
 
-// noteRetxWaitingAge ages the earliest gated
-// retransmission episode by one competing serve.
-// While a protected packet waits, no episode ages:
-// episodes behind it must earn protection from serves
-// after its turn, not in parallel with it, or the
-// whole pool reaches the threshold together and
-// protected turns renew themselves back to back.
-func (s *udpSession) noteRetxWaitingAge() {
+// protectedTurnCompetingBytes is the competing
+// first-transmission and standalone-control volume
+// that must serve between protected turns while a
+// competing lane waits: four smallest packets, so a
+// maximum-size protected turn leaves at least a
+// quarter of the refill it cycles on to the lanes it
+// bypasses, however their supply is packed.
+const protectedTurnCompetingBytes = 4 * retxAgeUnitBytes
+
+// protectedTurnCompetingMaxBytes is the ration bound
+// while WIN credit or essential retry waits unserved
+// through a protected turn: the same competing
+// volume that ages a gated episode to protection.
+// The bound is an escape as well as a ration: under
+// supply that keeps those lanes behind the
+// standalone reserves however far refill accumulates,
+// the drain still progresses once the competing
+// lanes have taken this volume of refill.
+const protectedTurnCompetingMaxBytes = retxAgeProtectUnits *
+	retxAgeUnitBytes
+
+// noteProtectedTurn arms the competing-serve ration
+// for the next protected turn.
+func (s *udpSession) noteProtectedTurn() {
+	s.protectedRationArmed = true
+	s.protectedCompetingBytes = 0
+	s.protectedWinServed = false
+	s.protectedEssentialServed = false
+}
+
+// noteProtectedCompetingServe counts one competing
+// first-transmission or standalone-control packet
+// attempted on the wire toward the ration between
+// protected turns. Retransmissions do not count: the
+// ration is the bypassed lanes' share of the refill,
+// and a retransmission supply serving against the
+// protected head must not release the next turn
+// while those lanes still wait.
+func (s *udpSession) noteProtectedCompetingServe(wireLen int) {
+	if s.protectedCompetingBytes <
+		protectedTurnCompetingMaxBytes {
+		s.protectedCompetingBytes += wireLen
+		if s.protectedCompetingBytes >
+			protectedTurnCompetingMaxBytes {
+			s.protectedCompetingBytes =
+				protectedTurnCompetingMaxBytes
+		}
+	}
+}
+
+// protectedTurnHeld reports whether the next
+// protected turn must wait for competing lanes to
+// serve their ration of the refill. The protected
+// gate stays reserved meanwhile, so refill
+// accumulates past it to the waiting lanes' gates
+// and they serve from that refill. With no competing
+// lane waiting the ration does not hold the drain,
+// and neither does a lane that cannot serve however
+// far refill accumulates: essential retry and WIN
+// credit behind the urgent-volume half bound or a
+// sent FIN wait on volume draining or the close,
+// not on tokens, and protected retransmissions are
+// part of what elicits the acknowledgements that
+// drain it. A WIN frame the protected packet itself
+// carries serves the WIN lane, so waiting WIN credit
+// alone does not hold that packet.
+func (s *udpSession) protectedTurnHeld(hasWin bool) bool {
+	if !s.protectedRationArmed ||
+		s.protectedCompetingBytes >=
+			protectedTurnCompetingMaxBytes {
+		return false
+	}
+	halfBound := s.urgentPkts >= urgentMaxPkts/2 ||
+		s.urgentByt >= urgentMaxByt/2
+	winHeld := s.winWaiting() && !hasWin && !s.finSent &&
+		!(halfBound && !s.winFirstTurnOwed())
+	essentialHeld := s.essentialWaiting && !s.finSent &&
+		!(halfBound && !s.shedWinFirstTurn())
+	if !s.ackWaiting && !s.statusWaiting &&
+		!winHeld && !essentialHeld {
+		return false
+	}
+	if s.protectedCompetingBytes <
+		protectedTurnCompetingBytes {
+		return true
+	}
+	// The plain ration is met, but WIN credit or
+	// essential retry has waited through the turn
+	// without serving: standalone serves alone must
+	// not release the next turn while those lanes
+	// stay behind the standalone reserves.
+	return (winHeld && !s.protectedWinServed) ||
+		(essentialHeld && !s.protectedEssentialServed)
+}
+
+// noteRetxWaitingAge ages every gated retransmission
+// episode in parallel by one competing packet
+// attempted on the wire, weighted by its wire length
+// in smallest-packet units. The age unit stays one
+// packet attempted, however many lanes it serves; the
+// weight is what keeps a maximum-size supply from
+// stretching eligibility to one refill phase per
+// gated packet. Age caps at the threshold, so a long
+// wait banks no credit past eligibility, and a packet
+// retransmitted and gated again starts a fresh
+// episode at the tail with no age carried over. A
+// protected serve ages the episodes behind it like
+// any competing packet, so eligibility renews across
+// a draining pool; the serialized turn, the share
+// debt bound, and the competing ration between turns
+// are what keep that renewal refill-bound.
+func (s *udpSession) noteRetxWaitingAge(wireLen int) {
 	if len(s.retxWaiting) == 0 {
 		return
 	}
-	if _, _, ok := s.protectedRetx(); ok {
-		return
-	}
+	s.syncRetxWaitingOrder()
 	if len(s.retxWaitingOrder) == 0 {
 		return
 	}
 	if s.retxWaitingAge == nil {
 		s.retxWaitingAge = map[uint64]int{}
 	}
-	head := s.retxWaitingOrder[0]
-	if s.retxWaitingAge[head] < retxAgeProtectServes {
-		s.retxWaitingAge[head]++
+	units := (wireLen + retxAgeUnitBytes - 1) /
+		retxAgeUnitBytes
+	if units < 1 {
+		units = 1
+	}
+	for _, seq := range s.retxWaitingOrder {
+		if age := s.retxWaitingAge[seq]; age <
+			retxAgeProtectUnits {
+			age += units
+			if age > retxAgeProtectUnits {
+				age = retxAgeProtectUnits
+			}
+			s.retxWaitingAge[seq] = age
+		}
 	}
 }
 
@@ -10284,8 +10443,9 @@ func (s *udpSession) droppableRetxShareGate() float64 {
 // markAckServed records a served ACK turn only when a
 // gated lane was waiting behind it: an ACK flood with no
 // competing lane earns no bypass for lanes arriving later.
-func (s *udpSession) markAckServed() {
-	s.noteEssentialFlushServe()
+func (s *udpSession) markAckServed(wireLen int) {
+	s.noteProtectedCompetingServe(wireLen)
+	s.noteEssentialFlushServe(wireLen)
 	if s.statusWaiting {
 		s.statusWaitAckServed = true
 	}
@@ -10296,8 +10456,9 @@ func (s *udpSession) markAckServed() {
 }
 
 // markStatusServed is markAckServed for STATUS/RST.
-func (s *udpSession) markStatusServed() {
-	s.noteEssentialFlushServe()
+func (s *udpSession) markStatusServed(wireLen int) {
+	s.noteProtectedCompetingServe(wireLen)
+	s.noteEssentialFlushServe(wireLen)
 	if s.ackWaiting {
 		s.ackWaitStatusServed = true
 	}
@@ -10345,18 +10506,20 @@ func (s *udpSession) winWaitingCredit() int64 {
 // markWinServed records that a WIN-carrying packet reached
 // the wire, earning one bounded reserve bypass measured
 // against the credit still waiting at that moment.
-func (s *udpSession) markWinServed() {
-	s.markWinServedCounted(true)
+func (s *udpSession) markWinServed(wireLen int) {
+	s.markWinServedCounted(true, wireLen)
 }
 
 // markWinServedCounted is markWinServed for a packet whose
-// serve is already counted as one age unit by another
-// mark, so a WIN-carrying retransmission or control
-// packet ages the waiting episode once, not once per
-// lane it serves.
-func (s *udpSession) markWinServedCounted(countAge bool) {
+// serve is already counted by another mark, so a
+// WIN-carrying retransmission or control packet ages
+// the waiting episodes once, not once per lane it
+// serves.
+func (s *udpSession) markWinServedCounted(countAge bool,
+	wireLen int) {
+	s.protectedWinServed = true
 	if countAge {
-		s.noteEssentialFlushServe()
+		s.noteEssentialFlushServe(wireLen)
 	} else {
 		s.noteEssentialFlushLatch()
 	}
@@ -10370,8 +10533,8 @@ func (s *udpSession) markWinServedCounted(countAge bool) {
 // markRetxServed records that a retransmission reached the
 // wire, earning one bounded reserve bypass measured
 // against the gated retransmissions still waiting.
-func (s *udpSession) markRetxServed() {
-	s.noteEssentialFlushServe()
+func (s *udpSession) markRetxServed(wireLen int) {
+	s.noteEssentialFlushServe(wireLen)
 	s.essentialFairServedRetx = true
 	s.servedRetxCount = len(s.retxWaiting)
 }
@@ -10643,7 +10806,22 @@ func (s *udpSession) sendACK() {
 // bucket to the ACK need instead minted the deficit on
 // every migration, and migrations repeat at the
 // challenge rate, so the exempt lanes could spend above
-// their refill indefinitely by migrating.
+// their refill indefinitely by migrating. The bypass
+// is bounded to one ACK packet of debt: it charges
+// only from a non-negative balance, so the aggregate
+// bucket never goes below one smallest packet under
+// zero, and a migration confirming while that debt is
+// still unpaid defers to the tick ACK retry like any
+// gated ACK. One packet is also the most it can skim
+// below a waiting lane's reserve, the protected gate
+// included, and migrations repeat at most at the
+// challenge rate, whose charge rate stays below the
+// refill floor, so refill accumulation toward every
+// waiting gate stays net positive. The send itself is
+// the ACK lane's serve: it ages gated episodes, counts
+// toward the protected-turn ration, and marks the
+// served and cross-served turns, and it clears no
+// other lane's waiting state.
 func (s *udpSession) sendMigrationACK() {
 	s.sendACKMode(true)
 }
@@ -10664,14 +10842,31 @@ func (s *udpSession) sendACKMode(migration bool) {
 	// deadline is the refill time for the actual deficit,
 	// so the ACK sends from the refill it waited for
 	// instead of escaping the aggregate bound.
+	charged := false
+	deficit := 0.0
 	if migration {
 		// Charge the existing balance once, without
-		// waiting for the gate. Running the gate check
-		// as well charged a second time whenever the
-		// balance covered the gate.
+		// waiting for the gate, but only from a
+		// non-negative balance: the bypass debt is
+		// one ACK packet, and a second migration
+		// confirming before refill repays it defers
+		// to the tick retry below instead of
+		// stacking debt past the bound. Running the
+		// gate check as well charged a second time
+		// whenever the balance covered the gate.
 		s.urgentRefill(time.Now())
-		s.urgentTokens -= float64(len(wire))
-	} else if ok, deficit := s.chargeExemptGate(len(wire)); !ok {
+		if s.urgentTokens >= 0 {
+			s.urgentTokens -= float64(len(wire))
+			charged = true
+		} else {
+			deficit = s.ackGate() - s.urgentTokens
+		}
+	} else if ok, d := s.chargeExemptGate(len(wire)); ok {
+		charged = true
+	} else {
+		deficit = d
+	}
+	if !charged {
 		s.ackWaiting = true
 		// A newly waiting ACK has not served a turn; a
 		// stale served flag from an earlier episode must
@@ -10700,7 +10895,7 @@ func (s *udpSession) sendACKMode(migration bool) {
 		// rate on a collapsed estimate.
 		s.pacerTakeUrgent(len(wire))
 		s.ackWaiting = false
-		s.markAckServed()
+		s.markAckServed(len(wire))
 		s.ackWaitStatusServed = false
 		s.ackCount = 0
 		s.ackDeadline = time.Time{}
@@ -10757,7 +10952,7 @@ func (s *udpSession) sendStatus(code byte) {
 		s.pacerTakeUrgent(len(wire))
 		s.statusWaiting = false
 		s.statusDeadline = time.Time{}
-		s.markStatusServed()
+		s.markStatusServed(len(wire))
 		s.statusWaitAckServed = false
 	} else {
 		if !attempted {
@@ -10804,7 +10999,7 @@ func (s *udpSession) sendRST(code byte) {
 	}
 	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
 		s.pacerTakeUrgent(len(wire))
-		s.markStatusServed()
+		s.markStatusServed(len(wire))
 	} else {
 		if !attempted {
 			s.refundExemptGate(len(wire))
@@ -12314,22 +12509,31 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 		dropCharge = droppableShareCharge(pkt.data, len(pkt.wire))
 		hasWin = payloadHasWin(pkt.data)
 	}
-	// Age protection: after enough competing serves
-	// against this gated episode, the one protected
-	// packet takes one bounded turn past the reserves
-	// younger lanes keep re-arming, the sequence order,
-	// and the share gate. Both buckets still charge in
-	// full, so the turn is repaid from refill like any
-	// other send. A droppable protected packet may
-	// spend the share bucket below zero only from a
-	// non-negative balance, so total share debt stays
-	// within one packet and refill repays it before
-	// the next protected turn: bypassing the share
-	// gate from any balance let a pool of protected
-	// packets stack debt packet after packet, and the
+	// Age protection: after enough competing bytes
+	// served against this gated episode, the one
+	// protected packet (the earliest eligible in
+	// gated order) takes one bounded turn past the
+	// reserves younger lanes keep re-arming, the
+	// sequence order, and the share gate. Both
+	// buckets still charge in full, so the turn is
+	// repaid from refill like any other send. A
+	// droppable protected packet may spend the share
+	// bucket below zero only from a non-negative
+	// balance, so total share debt stays within one
+	// packet and refill repays it before the next
+	// protected turn: bypassing the share gate from
+	// any balance let a pool of protected packets
+	// stack debt packet after packet, and the
 	// droppable lane then waited out the whole stack.
+	// Competing lanes waiting since the last
+	// protected turn hold this turn until they have
+	// served their ration of the refill; the eligible
+	// packet may still send through the ordinary
+	// gates meanwhile, which leave every waiting
+	// lane's reserve affordable.
 	protectedSeq, _, hasProtected := s.protectedRetx()
-	protected := hasProtected && protectedSeq == pkt.seq
+	protected := hasProtected && protectedSeq == pkt.seq &&
+		!s.protectedTurnHeld(hasWin)
 	// Droppable retransmissions spend the share bucket in
 	// sequence order: while an older droppable packet is
 	// gated, a smaller later one must not skim the share
@@ -12409,6 +12613,8 @@ func (s *udpSession) olderDroppableRetxWaiting(seq uint64) bool {
 // for droppable-carrying packets, the droppable share
 // bucket.
 func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
+	seq, _, hasProtected := s.protectedRetx()
+	protectedTurn := hasProtected && seq == pkt.seq
 	s.urgentTokens -= float64(len(pkt.wire))
 	if s.essentialFlushDebt &&
 		s.urgentTokens < essentialFlushGate() {
@@ -12440,12 +12646,13 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 	// the WIN turn as well. A data retransmission serves
 	// no WIN turn, and one that spent below the WIN gate
 	// consumes the WIN bypass it used.
-	s.markRetxServed()
+	s.markRetxServed(len(pkt.wire))
 	s.consumeControlTurns()
 	if pkt.urgent && payloadHasWin(pkt.data) {
-		// One packet, one age unit: the retransmission
-		// mark above already counted this serve.
-		s.markWinServedCounted(false)
+		// One packet, one age contribution: the
+		// retransmission mark above already counted
+		// this serve.
+		s.markWinServedCounted(false, len(pkt.wire))
 	} else {
 		s.consumeWinTurn()
 	}
@@ -12461,6 +12668,16 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 		// on every tick at full buckets.
 		s.droppableRetxWinServed = false
 		s.essentialFairServedWin = false
+	}
+	if protectedTurn {
+		// The eligible head reached the wire, by
+		// its protected turn or through the
+		// ordinary gates: arm the competing-serve
+		// ration for the next protected turn. The
+		// reset stands after this packet's own
+		// serve marks, so its bytes cannot count
+		// toward the ration it arms.
+		s.noteProtectedTurn()
 	}
 }
 
@@ -13877,8 +14094,9 @@ func (s *udpSession) flushEssentialRetry() {
 	}
 	if admitted {
 		// Each admitted flush packet counted its own
-		// age unit in queueMuxCtrlChunkFrom, so a batch
-		// ages by its packet count, not once per batch.
+		// age contribution in queueMuxCtrlChunkFrom,
+		// so a batch ages by its packets, not once
+		// per batch.
 		// The flush consumes the fair-served turns only
 		// once a packet was attempted on the wire; a
 		// flush whose frames all shed again or dropped
@@ -14606,9 +14824,16 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// competing serve against gated
 		// retransmissions, whatever lanes it carries:
 		// essential, WIN, keepalive, mixed, and retry
-		// flush packets all age the waiting episode by
-		// the same unit, once per packet.
-		s.noteRetxWaitingAge()
+		// flush packets all age every waiting episode
+		// once per packet, weighted by wire length.
+		s.noteRetxWaitingAge(len(wire))
+		s.noteProtectedCompetingServe(len(wire))
+		if payloadHasWin(pkt.data) {
+			s.protectedWinServed = true
+		}
+		if hasEssentialCtrl(pkt.data) {
+			s.protectedEssentialServed = true
+		}
 		if !fromRetry && dropCharge > 0 {
 			// Only a gated droppable/WIN packet spends
 			// the ACK/STATUS served turn; an
@@ -14629,8 +14854,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// write fails. Admission shed at a gate, a
 			// keepalive packet, and a packet dropped
 			// before the wire serve nothing. The age
-			// unit for this packet was counted above.
-			s.markWinServedCounted(false)
+			// contribution for this packet was
+			// counted above.
+			s.markWinServedCounted(false, len(wire))
 		} else if !fromRetry {
 			// The retry flush consumes the turn once
 			// for its whole share-bounded batch, in
@@ -15385,9 +15611,10 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			// The exempt balance carries over: seeding
 			// it to the ACK need minted the deficit on
 			// every migration. The migration ACK below
-			// charges the existing balance instead of
-			// waiting out the gate refill at the floor
-			// rate before credit progress resumes. The
+			// charges the existing balance, bounded to
+			// one packet of debt, instead of waiting
+			// out the gate refill at the floor rate
+			// before credit progress resumes. The
 			// droppable share balance carries over on
 			// the same terms, clamped to the burst at
 			// the rate that survives the reset:

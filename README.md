@@ -398,24 +398,35 @@ second turn — its floor rises to the waiting lane's full
 cross-floored need until that lane sends — so STATUS supply
 cannot keep skimming at its lower cross need while flush
 debt pins the ACK need above it. A gated retransmission
-likewise ages: gated episodes queue in order and only the
-earliest ages, so a pool cannot reach the threshold in
-parallel or renew protection back to back. After 16
-competing lane serves against its episode (one per packet
-attempted on the wire — WIN, ACK, STATUS, other
-retransmissions, flush admissions, essential first sends,
-all refill-bounded, so supply attempts alone cannot
-inflate the count) it takes one protected turn with its
-aggregate gate lowered to its wire length plus the
-smallest packet, sequence-order and share gates waived,
-but both buckets still charged in full. A droppable
-protected turn needs a non-negative share balance, so
-total share debt never exceeds one maximum packet and
-refill repays it before the next protected turn; every
-other spender meanwhile leaves the protected gate
-affordable, so a maximum-size packet cannot be passed
-forever by small lanes fitting their lower gates while
-sustained rates stay refill-bound. Only a
+likewise ages: every gated episode ages in parallel,
+byte-weighted by competing packets attempted on the wire
+— WIN, ACK, STATUS, other retransmissions, flush
+admissions, essential first sends, one contribution per
+packet, all refill-bounded, so supply attempts alone
+cannot inflate the count and maximum-size supply cannot
+stretch eligibility past the threshold volume. After
+2048 competing bytes served against its episode (sixteen
+smallest packets, or two maximum packets) a packet is
+protection-eligible, so a whole gated pool becomes
+eligible within that one bounded volume instead of one
+aging phase per packet. Eligibility spends nothing:
+protected turns serialize in gated order, one packet at
+a time, each with its aggregate gate lowered to its wire
+length plus the smallest packet, sequence-order and
+share gates waived, but both buckets still charged in
+full. A droppable protected turn needs a non-negative
+share balance, so total share debt never exceeds one
+maximum packet and refill repays it before the next
+protected turn; every other spender meanwhile leaves
+the protected gate affordable. Between protected turns,
+competing first-transmission and standalone lanes waiting
+for the refill serve a ration of it first — 512 bytes,
+rising to 2048 while WIN credit or essential retry waits
+unserved — so the pool drain and the lanes it bypasses
+share the refill instead of the drain taking all of it,
+and a maximum-size packet cannot be passed forever by
+small lanes fitting their lower gates while sustained
+rates stay refill-bound. Only a
 WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
 retransmission turn; a PING/PONG or data send, and a packet
@@ -877,10 +888,18 @@ warning — an environment-only PSK does not exempt a
 world-writable config (`SPECTER_STRICT_CONFIG=1` makes it
 fatal; the variable accepts only `0` or `1`). The check runs
 on every platform and covers more than readability: on Unix,
-group/other access bits and POSIX ACL grants (Linux; a
-filesystem whose ACLs mode bits cannot bound, such as
-NFS/CIFS, fails closed), an owner other than you or root,
-and every traversed directory — the parent, ancestors, the
+group/other access bits and ACL grants (POSIX ACLs on Linux
+and extended ACLs on macOS in the Python client — a macOS
+ACL grant beyond the mode bits is a residual the Go
+client's verdict does not cover, though it traverses
+execute-only ancestors search-only; a filesystem whose
+ACLs mode bits cannot bound, such as NFS/CIFS, FUSE,
+virtiofs, 9p, ZFS, NTFS or a filesystem with a synthesized
+mode, an unknown filesystem type in the Go client, and an
+ACL that cannot be read or an unsupported ACL interface
+outside a filesystem with no ACL mechanism at all fail
+closed), an owner other than you or root, and every
+traversed directory — the parent, ancestors, the
 parents of every symlink traversed, and link-target
 ancestors — that is group/other-writable, a sticky writable
 directory passing only when both its owner and the child
@@ -964,11 +983,16 @@ symlink at any depth — not only the final component — is
 expanded from its reparse data and rechecked before the next
 component is opened, so an intermediate junction resolving to
 a UNC named-pipe share is refused without ever connecting to
-it. A component ending in a dot or space is never silently
-mapped to its stripped sibling: the Go client refuses such
-components in every path form, long-path included, and the
-Python client opens long-path/NT forms literally, so
-`\\?\C:\dir.\config.json` is that directory, not `C:\dir`. Device-namespace paths, UNC named-pipe shares
+it. A stored component ending in a dot or space is never
+silently mapped to its stripped sibling: the Go client
+refuses such components in every path form, long-path
+included, and the Python client opens long-path/NT forms,
+link targets and filesystem-derived directories (the
+working directory and the script directory) literally, so
+`\\?\C:\dir.\config.json` is that directory, not `C:\dir`,
+including for a dummy config created there; an ordinary
+path typed with such a component follows Win32
+normalization in the Python client. Device-namespace paths, UNC named-pipe shares
 (`\\host\pipe\…` and `\\host\IPC$\…` for every host, including
 `localhost`, in plain and long-path form, and reached by
 escaping above a share root), reserved device names (`CON`,
@@ -980,7 +1004,14 @@ config) is written the same restricted way — and the
 restriction is verified before ticket bytes land, so a volume
 that cannot carry it refuses the save — merged under a
 `.specter-tickets.lock` lock file so two client processes
-cannot lose each other's tickets. Expired tickets are never
+cannot lose each other's tickets; a broad lock file owned
+by anyone but you is refused untouched on Windows rather
+than having its DACL reset. The parent directory identity
+is captured before the merge and held from temp creation
+through publish and cleanup, so a parent flipped to a link
+or junction naming another directory refuses the save
+instead of publishing or cleaning up into that directory.
+Expired tickets are never
 presented, persisted or merged forward in either client; a
 cache readable beyond its owner is not presented from, and
 the next save replaces it with a restricted file holding only

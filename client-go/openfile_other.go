@@ -541,22 +541,127 @@ func resolveLinkTarget(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
 }
 
+// captureParentIdentity identifies the directory inode
+// the parent of path currently resolves to, reached
+// through the held-directory walk.
+func captureParentIdentity(path string) (parentIdentity, error) {
+	w, err := walkUnix(lexicalParentDir(path), walkDir)
+	if err != nil {
+		return parentIdentity{}, err
+	}
+	defer w.close()
+	fi, err := w.file.Stat()
+	if err != nil {
+		return parentIdentity{}, err
+	}
+	id, ok := fileIdentity(fi)
+	if !ok {
+		return parentIdentity{}, errors.New(
+			"parent directory identity unavailable")
+	}
+	return parentIdentity{a: id[0], b: id[1], ok: true}, nil
+}
+
+// heldTemp is a temp file together with the held parent
+// directory handle it was created under. The parent
+// handle and its identity stay held from creation
+// through publish or cleanup: publish renames relative
+// to that handle only while the target path still
+// resolves to the same parent inode, and cleanup
+// unlinks relative to it only while the entry still
+// names the created file. A parent path flipped to a
+// link naming another directory after creation is
+// therefore refused at publish and cannot redirect
+// cleanup onto a file planted in that directory, even
+// a hard link to the temp file itself.
+type heldTemp struct {
+	file      *os.File
+	name      string
+	base      string
+	parent    *os.File
+	parentID  parentIdentity
+	createdID [2]uint64
+	walk      *unixWalk
+	published bool
+	cleaned   bool
+	released  bool
+}
+
+// removeUnpublished unlinks the temp entry under the
+// held parent, only while that entry still names the
+// created file. A published temp is left alone: its
+// name is the target now, or a file planted since.
+func (t *heldTemp) removeUnpublished() {
+	if t.published || t.cleaned {
+		return
+	}
+	t.cleaned = true
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(t.parent.Fd()), t.base,
+		&st, unix.AT_SYMLINK_NOFOLLOW); err == nil &&
+		uint32(st.Mode)&unix.S_IFMT == unix.S_IFREG &&
+		statIdentity(&st) == t.createdID {
+		_ = unix.Unlinkat(int(t.parent.Fd()), t.base, 0)
+	}
+}
+
+// deleteCreated removes the temp file while it is still
+// held open, under the held parent. The caller closes
+// the file afterwards.
+func (t *heldTemp) deleteCreated() {
+	t.removeUnpublished()
+}
+
+// cleanup removes an unpublished temp file and releases
+// the held parent directory. It is idempotent and does
+// not close the temp file itself.
+func (t *heldTemp) cleanup() {
+	t.removeUnpublished()
+	if !t.released {
+		t.released = true
+		t.walk.close()
+	}
+}
+
 // createRestrictedTemp creates a temp file under the held
 // directory handle for dir, restricted to mode and
 // verified on the created handle before any bytes are
-// written into it. A failure removes the created file
+// written into it. When bound carries an identity, the
+// directory dir resolves to must be that directory, so
+// a parent flipped after the identity was captured
+// refuses creation instead of planting the temp file in
+// the new directory. A failure removes the created file
 // under the held parent, and only while that entry still
 // names it.
 func createRestrictedTemp(dir, prefix string,
-	mode os.FileMode, exactMode bool) (*os.File, error) {
+	mode os.FileMode, exactMode bool,
+	bound parentIdentity) (*heldTemp, error) {
 	w, err := walkUnix(dir, walkDir)
 	if err != nil {
 		return nil, err
 	}
-	defer w.close()
+	parentInfo, err := w.file.Stat()
+	if err != nil {
+		w.close()
+		return nil, err
+	}
+	parentKey, ok := fileIdentity(parentInfo)
+	if !ok {
+		w.close()
+		return nil, errors.New(
+			"parent directory identity unavailable")
+	}
+	parentID := parentIdentity{
+		a: parentKey[0], b: parentKey[1], ok: true}
+	if bound.ok && !bound.equal(parentID) {
+		w.close()
+		return nil, errors.New(
+			"parent directory changed since it was checked")
+	}
 	for attempt := 0; attempt < 100; attempt++ {
 		var random [8]byte
 		if _, err := rand.Read(random[:]); err != nil {
+			w.close()
 			return nil, err
 		}
 		name := prefix + hex.EncodeToString(random[:]) +
@@ -569,13 +674,16 @@ func createRestrictedTemp(dir, prefix string,
 			continue
 		}
 		if err != nil {
+			w.close()
 			return nil, err
 		}
 		tmp := os.NewFile(uintptr(fd),
 			lexicalJoin(dir, name))
+		var created unix.Stat_t
+		createdErr := unix.Fstat(fd, &created)
 		removeCreated := func() {
-			var created, st unix.Stat_t
-			if err := unix.Fstat(fd, &created); err == nil {
+			if createdErr == nil {
+				var st unix.Stat_t
 				if err := unix.Fstatat(int(w.file.Fd()),
 					name, &st,
 					unix.AT_SYMLINK_NOFOLLOW); err == nil &&
@@ -586,6 +694,11 @@ func createRestrictedTemp(dir, prefix string,
 				}
 			}
 			_ = tmp.Close()
+			w.close()
+		}
+		if createdErr != nil {
+			removeCreated()
+			return nil, createdErr
 		}
 		if err := tmp.Chmod(mode); err != nil {
 			removeCreated()
@@ -603,41 +716,28 @@ func createRestrictedTemp(dir, prefix string,
 			return nil, errors.New(
 				"temp file cannot be restricted to the owner")
 		}
-		return tmp, nil
+		return &heldTemp{
+			file: tmp, name: tmp.Name(), base: name,
+			parent: w.file, parentID: parentID,
+			createdID: statIdentity(&created), walk: w,
+		}, nil
 	}
+	w.close()
 	return nil, errors.New("cannot create temp file")
-}
-
-// deleteCreatedFile removes a temp file this process
-// created and still holds open, under its held parent
-// directory and only while that entry still names the
-// created inode, so cleanup cannot be redirected onto a
-// different file planted at its path. The caller closes
-// the file afterwards.
-func deleteCreatedFile(f *os.File) {
-	var created unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &created); err != nil {
-		return
-	}
-	w, err := walkUnix(f.Name(), walkParent)
-	if err != nil {
-		return
-	}
-	defer w.close()
-	if !w.missing && w.entry != nil &&
-		statIdentity(w.entry) == statIdentity(&created) {
-		_ = unix.Unlinkat(int(w.parent.Fd()), w.name, 0)
-	}
 }
 
 // createMigratedTemp creates the config migration temp
 // file restricted to the owner-only mode before any config
 // bytes are written into it, and verifies the restriction
-// on the created handle.
+// on the created handle. The temp parent must be the
+// directory bound identifies, captured before the config
+// was read for the rewrite.
 func createMigratedTemp(target string, before os.FileInfo,
-	mode os.FileMode) (*os.File, func(*os.File) error, error) {
+	mode os.FileMode, bound parentIdentity) (
+	*heldTemp, func(*os.File) error, error) {
 	tmp, err := createRestrictedTemp(
-		lexicalParentDir(target), ".config-", mode, false)
+		lexicalParentDir(target), ".config-", mode, false,
+		bound)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -646,10 +746,13 @@ func createMigratedTemp(target string, before os.FileInfo,
 
 // createTicketTemp creates a ticket cache temp file
 // restricted to the owner before ticket bytes are written
-// into it, verified on the created handle.
-func createTicketTemp(dir string) (*os.File, error) {
+// into it, verified on the created handle. The temp
+// parent must be the directory bound identifies, captured
+// before the cache was read for the merge.
+func createTicketTemp(dir string,
+	bound parentIdentity) (*heldTemp, error) {
 	return createRestrictedTemp(dir, ".specter-tickets-",
-		0600, true)
+		0600, true, bound)
 }
 
 // createDummyConfig creates the first-run dummy config
@@ -743,6 +846,12 @@ func createDummyConfig(path string,
 	// the created file; a swapped entry is refused and
 	// the created file removed rather than reporting a
 	// dummy the user would fill through a swapped path.
+	// Removal is by entry identity under the held
+	// parent, so a created file moved to another name
+	// before this check cannot be unlinked by name; it
+	// holds only the dummy content, and the refusal
+	// keeps the user from putting a PSK into either
+	// file through this path.
 	var st unix.Stat_t
 	if err := unix.Fstatat(int(w.parent.Fd()), w.name, &st,
 		unix.AT_SYMLINK_NOFOLLOW); err != nil ||
@@ -756,96 +865,84 @@ func createDummyConfig(path string,
 }
 
 // publishHeld renames the temp file over the target
-// relative to the held parent directory both entries
-// were verified under. The temp entry and the target
-// entry (or its absence) are identity-checked under
-// their held parents, and the parents must be the same
-// directory inode, so a parent link repointed between
-// temp creation and publish cannot redirect the rename
-// onto a file in another directory.
-func publishHeld(tmpName, target string,
+// relative to the parent directory handle held since
+// temp creation. The target path must still resolve to
+// that same parent inode: a parent flipped to a link
+// naming another directory after creation is refused,
+// even when that directory holds hard links to the temp
+// file and the target that identity checks alone would
+// accept. The temp entry and the target entry (or its
+// absence) are identity-checked under the held parent,
+// and the rename itself is relative to the held handle,
+// so no path resolution at publish time can redirect it
+// onto a file in another directory. A target in the
+// root directory publishes relative to the held root
+// handle the same way.
+func publishHeld(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	tmpWalk, err := walkUnix(tmpName, walkParent)
+	if t.published || t.released {
+		return errors.New("temp file already published")
+	}
+	_, targetName := splitParentName(target)
+	if targetName == "" || targetName == "." ||
+		targetName == ".." {
+		return fmt.Errorf("%s is not a regular file", target)
+	}
+	current, err := captureParentIdentity(target)
 	if err != nil {
 		return err
 	}
-	defer tmpWalk.close()
-	if tmpWalk.missing || tmpWalk.entry == nil ||
-		uint32(tmpWalk.entry.Mode)&unix.S_IFMT !=
-			unix.S_IFREG ||
-		!entryMatchesFile(tmpWalk.entry, tmpInfo) {
-		return errors.New(
-			"temp file changed since it was written")
-	}
-	targetWalk, err := walkUnix(target, walkParent)
-	if err != nil {
-		return err
-	}
-	defer targetWalk.close()
-	tmpParent, err := tmpWalk.parent.Stat()
-	if err != nil {
-		return err
-	}
-	targetParent, err := targetWalk.parent.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(tmpParent, targetParent) {
+	if !current.equal(t.parentID) {
 		return errors.New(
 			"target parent changed since it was read")
 	}
+	var tmpEntry unix.Stat_t
+	if err := unix.Fstatat(int(t.parent.Fd()), t.base,
+		&tmpEntry, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+		uint32(tmpEntry.Mode)&unix.S_IFMT != unix.S_IFREG ||
+		statIdentity(&tmpEntry) != t.createdID ||
+		!entryMatchesFile(&tmpEntry, tmpInfo) {
+		return errors.New(
+			"temp file changed since it was written")
+	}
+	var targetEntry unix.Stat_t
+	err = unix.Fstatat(int(t.parent.Fd()), targetName,
+		&targetEntry, unix.AT_SYMLINK_NOFOLLOW)
 	if targetInfo == nil {
-		if !targetWalk.missing {
+		if err == nil {
 			return errors.New(
 				"target appeared since it was read")
 		}
-	} else if targetWalk.missing ||
-		targetWalk.entry == nil ||
-		uint32(targetWalk.entry.Mode)&unix.S_IFMT !=
+		if !errors.Is(err, syscall.ENOENT) {
+			return err
+		}
+	} else if err != nil ||
+		uint32(targetEntry.Mode)&unix.S_IFMT !=
 			unix.S_IFREG ||
-		!entryMatchesFile(targetWalk.entry, targetInfo) {
+		!entryMatchesFile(&targetEntry, targetInfo) {
 		return errors.New(
 			"target changed since it was checked")
 	}
-	return unix.Renameat(int(targetWalk.parent.Fd()),
-		tmpWalk.name, int(targetWalk.parent.Fd()),
-		targetWalk.name)
+	if err := unix.Renameat(int(t.parent.Fd()), t.base,
+		int(t.parent.Fd()), targetName); err != nil {
+		return err
+	}
+	t.published = true
+	return nil
 }
 
 // replaceMigratedFile publishes the migration temp file
 // over the config file under the held parent directory.
-func replaceMigratedFile(tmpName, target string,
+func replaceMigratedFile(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	return publishHeld(tmpName, target, tmpInfo, targetInfo)
+	return publishHeld(t, target, tmpInfo, targetInfo)
 }
 
 // publishTicketTemp renames the ticket temp file over the
 // cache file under the held parent directory.
-func publishTicketTemp(tmpName, target string,
+func publishTicketTemp(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	return publishHeld(tmpName, target, tmpInfo, targetInfo)
-}
-
-// removeTempFile removes a temp file that was not
-// published, but only when the entry under its held
-// parent directory still names the exact file that was
-// created: a path swapped or replanted after publishing
-// is left alone.
-func removeTempFile(path string, expected os.FileInfo) {
-	if path == "" || expected == nil {
-		return
-	}
-	w, err := walkUnix(path, walkParent)
-	if err != nil {
-		return
-	}
-	defer w.close()
-	if w.missing || w.entry == nil ||
-		uint32(w.entry.Mode)&unix.S_IFMT != unix.S_IFREG ||
-		!entryMatchesFile(w.entry, expected) {
-		return
-	}
-	_ = unix.Unlinkat(int(w.parent.Fd()), w.name, 0)
+	return publishHeld(t, target, tmpInfo, targetInfo)
 }
 
 // configBroadlyAccessible reports whether the config file

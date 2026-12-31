@@ -10,47 +10,62 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Filesystem types whose ACLs do not map onto the POSIX
-// mask and other mode bits: a grant there can allow access
-// a private-looking mode denies, and the POSIX ACL xattr
-// does not describe it.
-func aclUnmappedFSType(typ int64) bool {
-	switch typ {
-	case 0x6969, // NFS
-		0xFF534D42, // CIFS
-		0xFE534D42, // SMB2
-		0x517B:     // SMB
-		return true
+// aclXattrOutcome classifies an ACL xattr read error.
+// ENODATA is an absent ACL. EOPNOTSUPP is a filesystem
+// that does not support the xattr at all, which on a
+// filesystem expected to map ACLs leaves the verdict
+// unverifiable rather than proving there is no grant.
+func aclXattrOutcome(err error) int {
+	switch {
+	case err == nil:
+		return aclXattrRead
+	case errors.Is(err, syscall.ENODATA):
+		return aclXattrAbsent
+	case errors.Is(err, syscall.EOPNOTSUPP):
+		return aclXattrUnsupported
+	default:
+		return aclXattrFailed
 	}
-	return false
 }
 
 // aclAccessBeyondOwner reports whether the POSIX access
 // ACL on the open file or directory grants perm (4 read,
-// 2 write, 1 execute) beyond the owner. A filesystem whose
-// ACLs mode bits cannot bound, or an ACL that cannot be
-// read, fails closed.
+// 2 write, 1 execute) beyond the owner. A filesystem
+// whose ACLs mode bits cannot bound, an unknown
+// filesystem type, or an ACL that cannot be read fails
+// closed: the caller treats the object as accessible
+// beyond its owner, which refuses a temp, lock or dummy
+// creation, drops a ticket cache, and makes a config
+// broadly accessible (fatal under strict mode).
 func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 	var st syscall.Statfs_t
-	if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||
-		aclUnmappedFSType(st.Type) {
+	if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil {
+		return true
+	}
+	class := fsACLClass(st.Type)
+	if class == fsACLUnverifiable {
 		return true
 	}
 	n, err := unix.Fgetxattr(int(f.Fd()),
 		"system.posix_acl_access", nil)
 	if err != nil {
-		return !errors.Is(err, syscall.ENODATA) &&
-			!errors.Is(err, syscall.EOPNOTSUPP)
+		return aclXattrFailsClosed(class,
+			aclXattrOutcome(err))
 	}
 	if n <= 0 {
-		return false
+		// A zero-length ACL xattr is not an absent
+		// ACL; it cannot be parsed into a verdict.
+		return true
 	}
 	buf := make([]byte, n)
 	m, err := unix.Fgetxattr(int(f.Fd()),
 		"system.posix_acl_access", buf)
 	if err != nil {
-		return !errors.Is(err, syscall.ENODATA) &&
-			!errors.Is(err, syscall.EOPNOTSUPP)
+		return aclXattrFailsClosed(class,
+			aclXattrOutcome(err))
+	}
+	if m <= 0 {
+		return true
 	}
 	return posixACLGrants(buf[:m], perm)
 }
@@ -62,13 +77,13 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 // have its ACL read; it is judged by its mode bits,
 // which bound POSIX ACL grants through the mask, unless
 // it sits on a filesystem whose ACLs mode bits cannot
-// bound.
+// bound or whose type is unknown.
 func dirACLAccessBeyondOwnerHeld(f *os.File,
 	pathOnly bool, perm uint16) bool {
 	if pathOnly {
 		var st syscall.Statfs_t
 		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||
-			aclUnmappedFSType(st.Type) {
+			fsACLClass(st.Type) == fsACLUnverifiable {
 			return true
 		}
 		return false

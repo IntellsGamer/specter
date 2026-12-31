@@ -26,6 +26,134 @@ type regularFileRead struct {
 	checkErr error
 }
 
+// parentIdentity identifies one directory inode: device
+// and inode on Unix, volume and file index on Windows.
+// It binds a publish to the directory the temp file was
+// created in, so a parent path flipped to a link naming
+// another directory is refused instead of followed. The
+// zero value is no identity captured yet.
+type parentIdentity struct {
+	a, b uint64
+	ok   bool
+}
+
+func (p parentIdentity) equal(q parentIdentity) bool {
+	return p.ok && q.ok && p.a == q.a && p.b == q.b
+}
+
+// Filesystem ACL classes for the Linux statfs type. A
+// mapped filesystem describes every ACL grant through
+// the POSIX access ACL xattr bounded by the mask and
+// other mode bits. A mode-only filesystem has no ACL
+// grants beyond its mode bits. Everything else is
+// unverifiable: its ACLs either do not map onto the
+// POSIX mask and other bits (a grant there can allow
+// access a private-looking mode denies, and the POSIX
+// ACL xattr does not describe it), or the type is not
+// known to map, so a clean mode cannot prove the file
+// is private and the verdict fails closed.
+const (
+	fsACLUnverifiable = iota
+	fsACLMapped
+	fsACLModeOnly
+)
+
+func fsACLClass(typ int64) int {
+	switch typ {
+	case 0xEF53, // ext2/ext3/ext4
+		0x58465342, // XFS
+		0x9123683E, // Btrfs
+		0x01021994, // tmpfs
+		0xF2F52010, // F2FS
+		0x794C7630, // overlayfs: ACL xattr passes through
+		// to the upper filesystem, and an upper that
+		// cannot answer it fails closed below; an
+		// upper whose unmapped ACL the overlay does
+		// not surface is a residual this cannot see
+		0x3153464A, // JFS
+		0x52654973, // ReiserFS
+		0x3434,     // NILFS2
+		0x24051905, // UBIFS
+		0x72B6,     // JFFS2
+		0x7461636F, // OCFS2
+		0x01161970, // GFS2
+		0x00C36400, // CephFS
+		0x0BD00BD0, // Lustre
+		0xCA451A4E: // bcachefs
+		return fsACLMapped
+	case 0x858458F6, // ramfs
+		0x73717368, // SquashFS
+		0xE0F5E1E2, // EROFS
+		0x28CD3D45, // cramfs
+		0x7275,     // romfs
+		0x9660:     // ISO9660
+		// No ACL grants beyond the mode bits: ramfs
+		// has no ACLs, and the read-only images carry
+		// only the mode they were built with.
+		return fsACLModeOnly
+	case 0x6969, // NFS
+		0xFF534D42, // CIFS
+		0xFE534D42, // SMB2
+		0x517B,     // SMB
+		0x65735546, // FUSE, and virtiofs, which shares
+		// the FUSE statfs type: the server decides
+		// what the mode bits and xattrs mean
+		0x01021997, // 9p (v9fs)
+		0x2FC12FC1, // ZFS: NFSv4-style ACLs unless the
+		// dataset is in POSIX ACL mode, which statfs
+		// cannot distinguish
+		0x5346544E, // NTFS
+		0x7366746E, // NTFS3
+		0x4D44,     // VFAT
+		0x2011BAB0, // exFAT
+		0x15013346, // UDF
+		0x4244,     // HFS
+		0x482B,     // HFS+
+		0x5346414F, // AFS
+		0x6B414653, // AFS (alternate)
+		0x73757245, // Coda
+		0x564C,     // NCP
+		0xF15F,     // eCryptfs: the lower filesystem
+		// decides, as with overlayfs, without the
+		// xattr passthrough that bounds it there
+		0x786F4256, // VirtualBox shared folders
+		0xBACBACBC: // VMware shared folders
+		return fsACLUnverifiable
+	}
+	// An unlisted type is not known to map its ACLs
+	// onto the POSIX mask and other bits.
+	return fsACLUnverifiable
+}
+
+// ACL xattr read outcomes, abstracted from the errno so
+// the policy is testable on any platform.
+const (
+	aclXattrRead = iota
+	aclXattrAbsent
+	aclXattrUnsupported
+	aclXattrFailed
+)
+
+// aclXattrFailsClosed reports whether an ACL xattr read
+// outcome leaves the access verdict unverifiable for a
+// filesystem of the given class. An absent ACL on a
+// mapped filesystem, and an absent or unsupported ACL
+// on a mode-only filesystem, prove there is no grant
+// beyond the mode. Unsupported on a mapped filesystem
+// proves nothing: the filesystem was expected to answer
+// and did not, so the verdict fails closed.
+func aclXattrFailsClosed(class, outcome int) bool {
+	switch class {
+	case fsACLMapped:
+		return outcome != aclXattrRead &&
+			outcome != aclXattrAbsent
+	case fsACLModeOnly:
+		return outcome == aclXattrFailed
+	default:
+		return true
+	}
+}
+
 // reservedDeviceStem reports whether a single path component
 // names a Windows device once the extension and trailing
 // dots or spaces that Win32 normalization strips are removed.
@@ -254,6 +382,16 @@ func aceGrantsInsecureAccess(aceType, aceFlags byte,
 			0x10000000 | // GENERIC_ALL
 			0x40000000 // GENERIC_WRITE
 	case aceAccessAncestor:
+		// DELETE and FILE_DELETE_CHILD on an ancestor
+		// let its holder delete or rename the child
+		// directory on the path, so both count here
+		// as they do for the parent and the file.
+		// GENERIC_WRITE does not: it expands to
+		// add-file, add-subdirectory, write-EA and
+		// write-attributes, none of which replaces
+		// an existing child, and ordinary create
+		// rights on a volume root must not fail
+		// every config under it.
 		bits = 0x00000040 | // FILE_DELETE_CHILD
 			0x00010000 | // DELETE
 			0x00040000 | // WRITE_DAC
@@ -293,18 +431,6 @@ func aceGrantsInsecureAccess(aceType, aceFlags byte,
 		return false
 	}
 	return sid == "" || !trustedSID(sid, currentSID)
-}
-
-// aceGrantsBroadRead reports whether one DACL entry grants
-// file-data read access to a broad group.
-func aceGrantsBroadRead(aceType byte, mask uint32, sid string) bool {
-	switch aceType {
-	case 0, 5, 9, 11:
-	default:
-		return false
-	}
-	const readBits = 0x00000001 | 0x80000000 | 0x10000000
-	return mask&readBits != 0 && isBroadSID(sid)
 }
 
 // Windows file attribute bits used by the migration plan.

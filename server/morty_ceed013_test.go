@@ -108,7 +108,7 @@ func TestShareGateWinTurnBreaksRetxDeadlock(t *testing.T) {
 	if _, ok := s.retransmitGate(pkt); ok {
 		t.Fatal("max retransmission reachable before WIN turn")
 	}
-	s.markWinServed()
+	s.markWinServed(paddedWireLen(24))
 	if _, ok := s.retransmitGate(pkt); !ok {
 		t.Fatalf("max retransmission gated after WIN turn: tokens=%v",
 			s.urgentTokens)
@@ -125,7 +125,7 @@ func TestShedWinDistinctCreditGetsFirstTurn(t *testing.T) {
 	s.droppableRetxWaiting = true
 	s.shareRetxServed = true
 	s.shareFirstServed = false
-	s.markWinServed()
+	s.markWinServed(paddedWireLen(24))
 	s.urgentTokens = s.urgentTokenCap()
 	s.urgentLast = time.Now()
 	s.droppableTokens = 128

@@ -1,4 +1,4 @@
-//go:build !windows && !linux
+//go:build !windows && !linux && !darwin
 
 package main
 
@@ -9,13 +9,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// On non-Linux Unix platforms the mode and owner checks
-// are the access verdict. Platform ACLs are not
-// inspected: on macOS, for example, an ACL can grant a
+// On Unix platforms other than Linux and macOS the
+// mode and owner checks are the access verdict.
+// Platform ACLs are not inspected: an ACL can grant a
 // named user or group access that the mode bits do not
 // show, and there is no portable interface here to read
 // it, so such a grant is a residual the verdict does
-// not cover.
+// not cover. An execute-only directory on these
+// platforms cannot be held for traversal, so a path
+// through one fails to open rather than passing
+// unchecked.
 func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 	return false
 }

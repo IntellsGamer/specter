@@ -447,16 +447,17 @@ func TestMigrateConfigOutputTooLargeRefused(t *testing.T) {
 // nor published: identity checks refuse both.
 func TestTempSwapRefused(t *testing.T) {
 	dir := t.TempDir()
-	tmp, err := createTicketTemp(dir)
+	tmp, err := createTicketTemp(dir, parentIdentity{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpName := tmp.Name()
-	tmpInfo, _ := tmp.Stat()
-	if _, err := tmp.Write([]byte("{}")); err != nil {
+	defer tmp.cleanup()
+	tmpName := tmp.name
+	tmpInfo, _ := tmp.file.Stat()
+	if _, err := tmp.file.Write([]byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if err := tmp.Close(); err != nil {
+	if err := tmp.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// Swap the temp path for a different file.
@@ -466,13 +467,13 @@ func TestTempSwapRefused(t *testing.T) {
 	if err := os.WriteFile(tmpName, []byte("planted"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	removeTempFile(tmpName, tmpInfo)
+	tmp.removeUnpublished()
 	data, err := os.ReadFile(tmpName)
 	if err != nil || string(data) != "planted" {
 		t.Fatalf("swapped temp removed: %q %v", data, err)
 	}
 	target := filepath.Join(dir, ".specter-tickets.json")
-	if err := publishTicketTemp(tmpName, target,
+	if err := publishTicketTemp(tmp, target,
 		tmpInfo, nil); err == nil {
 		t.Fatal("swapped temp published")
 	}

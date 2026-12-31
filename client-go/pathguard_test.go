@@ -75,32 +75,83 @@ func TestRejectDevicePath(t *testing.T) {
 	}
 }
 
-// A DACL entry granting read to a broad group makes the
-// config broadly readable; specific users, deny entries
-// and non-read grants do not.
-func TestAceGrantsBroadRead(t *testing.T) {
-	cases := []struct {
-		aceType byte
-		mask    uint32
-		sid     string
-		want    bool
-	}{
-		{0, 0x1, "S-1-1-0", true},
-		{0, 0x80000000, "S-1-5-32-545", true},
-		{0, 0x10000000, "S-1-5-11", true},
-		{5, 0x1, "S-1-5-21-1-2-3-513", true},
-		{9, 0x1, "S-1-5-7", true},
-		{0, 0x1, "S-1-5-21-1-2-3-1001", false},
-		{0, 0x1, "S-1-5-32-544", false},
-		{1, 0x1, "S-1-1-0", false},
-		{0, 0x2, "S-1-1-0", false}, // write data only
-		{0, 0x20000, "S-1-1-0", false},
+// DELETE counts for every kind: on the file it removes
+// the config, on the parent or an ancestor it deletes
+// or renames the directory on the path, and on a link
+// it replaces the link. GENERIC_WRITE counts for the
+// file, parent and link, where it writes or retargets,
+// but not for an ancestor, where it only creates
+// entries beside the child directory. Deny entries,
+// inherit-only entries and grants to the owner or a
+// privileged principal never count.
+func TestAceGrantsInsecureAccessKinds(t *testing.T) {
+	const me = "S-1-5-21-1-2-3-1001"
+	const other = "S-1-5-21-1-2-3-1002"
+	kinds := []int{
+		aceAccessFile, aceAccessParent,
+		aceAccessAncestor, aceAccessLink,
 	}
-	for _, c := range cases {
-		if got := aceGrantsBroadRead(c.aceType, c.mask,
-			c.sid); got != c.want {
-			t.Errorf("aceGrantsBroadRead(%d, %#x, %q) = %v, want %v",
-				c.aceType, c.mask, c.sid, got, c.want)
+	for _, kind := range kinds {
+		if !aceGrantsInsecureAccess(0, 0, 0x00010000,
+			other, me, kind) {
+			t.Errorf("kind %d: DELETE grant not flagged",
+				kind)
+		}
+		if aceGrantsInsecureAccess(1, 0, 0x00010000,
+			other, me, kind) {
+			t.Errorf("kind %d: deny DELETE flagged", kind)
+		}
+		if aceGrantsInsecureAccess(0, 0x08, 0x10000000,
+			other, me, kind) {
+			t.Errorf("kind %d: inherit-only grant flagged",
+				kind)
+		}
+		if aceGrantsInsecureAccess(0, 0, 0x10000000,
+			me, me, kind) {
+			t.Errorf("kind %d: owner grant flagged", kind)
+		}
+		if aceGrantsInsecureAccess(0, 0, 0x10000000,
+			"S-1-5-18", me, kind) {
+			t.Errorf("kind %d: system grant flagged", kind)
+		}
+		if !aceGrantsInsecureAccess(0, 0, 0x10000000,
+			"", me, kind) {
+			t.Errorf("kind %d: unidentified trustee passed",
+				kind)
+		}
+	}
+	for _, kind := range []int{
+		aceAccessFile, aceAccessParent, aceAccessLink,
+	} {
+		if !aceGrantsInsecureAccess(0, 0, 0x40000000,
+			other, me, kind) {
+			t.Errorf("kind %d: GENERIC_WRITE not flagged",
+				kind)
+		}
+	}
+	if aceGrantsInsecureAccess(0, 0, 0x40000000,
+		other, me, aceAccessAncestor) {
+		t.Fatal("ancestor GENERIC_WRITE flagged")
+	}
+	if !aceGrantsInsecureAccess(0, 0, 0x00000040,
+		other, me, aceAccessAncestor) {
+		t.Fatal("ancestor FILE_DELETE_CHILD not flagged")
+	}
+	if aceGrantsInsecureAccess(0, 0, 0x00000002,
+		other, me, aceAccessAncestor) {
+		t.Fatal("ancestor add-file grant flagged")
+	}
+	// Read counts only for the file itself.
+	if !aceGrantsInsecureAccess(0, 0, 0x80000000,
+		"S-1-1-0", me, aceAccessFile) {
+		t.Fatal("broad GENERIC_READ on file not flagged")
+	}
+	for _, kind := range []int{
+		aceAccessParent, aceAccessAncestor, aceAccessLink,
+	} {
+		if aceGrantsInsecureAccess(0, 0, 0x80000000,
+			"S-1-1-0", me, kind) {
+			t.Errorf("kind %d: GENERIC_READ flagged", kind)
 		}
 	}
 }

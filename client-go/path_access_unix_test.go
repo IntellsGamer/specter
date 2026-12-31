@@ -56,6 +56,35 @@ func TestUnixDirBroadlyAccessibleSticky(t *testing.T) {
 	}
 }
 
+// A file in the root directory keeps the root as its
+// parent, and the root parent identity captures the root
+// inode itself, so a root publish binds to the held root
+// handle like any other parent.
+func TestSplitParentNameRoot(t *testing.T) {
+	cases := []struct{ path, dir, name string }{
+		{"/config.json", "/", "config.json"},
+		{"/dir/config.json", "/dir", "config.json"},
+		{"config.json", ".", "config.json"},
+		{"/link/../config.json", "/link/..", "config.json"},
+	}
+	for _, c := range cases {
+		dir, name := splitParentName(c.path)
+		if dir != c.dir || name != c.name {
+			t.Errorf("splitParentName(%q) = %q %q, want %q %q",
+				c.path, dir, name, c.dir, c.name)
+		}
+	}
+	id, err := captureParentIdentity("/config.json")
+	if err != nil || !id.ok {
+		t.Fatalf("root parent identity: %v %v", id, err)
+	}
+	again, err := captureParentIdentity("/other.json")
+	if err != nil || !id.equal(again) {
+		t.Fatalf("root parent identities differ: %v %v %v",
+			id, again, err)
+	}
+}
+
 // A config under an execute-only directory is read and
 // judged from the held directory handle: the verdict is
 // established for the traversed inode even though the

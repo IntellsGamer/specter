@@ -107,7 +107,13 @@ func TestTicketDirtyRestoredOnWriteFailure(t *testing.T) {
 // publish does not redirect the rename onto a file in
 // the new directory: the publish is refused and the
 // other directory's file is untouched, whether the
-// target already existed or was absent.
+// target already existed or was absent, and even when
+// the new directory holds hard links to the temp file
+// and the target that identity checks alone would
+// accept. Cleanup after the flip removes the temp file
+// in the original directory and leaves a same-named
+// file in the new directory alone, and temp creation
+// bound to the original parent refuses after the flip.
 func TestTicketPublishParentLinkFlipRefused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix link semantics")
@@ -125,69 +131,141 @@ func TestTicketPublishParentLinkFlipRefused(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 	target := filepath.Join(link, ".specter-tickets.json")
-	if err := os.WriteFile(
-		filepath.Join(real, ".specter-tickets.json"),
+	realCache := filepath.Join(real, ".specter-tickets.json")
+	victimCache := filepath.Join(victim,
+		".specter-tickets.json")
+	if err := os.WriteFile(realCache,
 		[]byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(
-		filepath.Join(victim, ".specter-tickets.json"),
-		[]byte("victim"), 0o600); err != nil {
-		t.Fatal(err)
+	flip := func(to string) {
+		t.Helper()
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(to, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeTemp := func() (*heldTemp, os.FileInfo) {
+		t.Helper()
+		bound, err := captureParentIdentity(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp, err := createTicketTemp(link, bound)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpInfo, err := tmp.file.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tmp.file.Write(
+			[]byte(`{"new":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tmp.file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return tmp, tmpInfo
 	}
 	before, err := os.Stat(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmp, err := createTicketTemp(link)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpName := tmp.Name()
-	tmpInfo, _ := tmp.Stat()
-	if _, err := tmp.Write([]byte("{}")); err != nil {
-		t.Fatal(err)
-	}
-	if err := tmp.Close(); err != nil {
-		t.Fatal(err)
-	}
+	tmp, tmpInfo := makeTemp()
 	// Repoint the parent link at the other directory,
-	// planting a same-named temp entry there.
-	if err := os.Remove(link); err != nil {
+	// planting hard links to the temp file and the
+	// cache there, so entry identity checks under the
+	// flipped parent would accept both.
+	flip(victim)
+	if err := os.Link(
+		filepath.Join(real, filepath.Base(tmp.name)),
+		filepath.Join(victim,
+			filepath.Base(tmp.name))); err != nil {
+		t.Skipf("hardlinks unavailable: %v", err)
+	}
+	if err := os.Link(realCache, victimCache); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victim, link); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(victim, filepath.Base(tmpName)),
-		[]byte("planted"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := publishTicketTemp(tmpName, target,
+	if err := publishTicketTemp(tmp, target,
 		tmpInfo, before); err == nil {
 		t.Fatal("publish through flipped parent succeeded")
 	}
-	data, err := os.ReadFile(
-		filepath.Join(victim, ".specter-tickets.json"))
-	if err != nil || string(data) != "victim" {
-		t.Fatalf("victim cache overwritten: %q %v", data, err)
+	for _, path := range []string{realCache, victimCache} {
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != "{}" {
+			t.Fatalf("cache %s overwritten: %q %v",
+				path, data, err)
+		}
+	}
+	// Cleanup removes the temp file in the original
+	// directory under the held parent, leaving the
+	// hard link planted in the flipped directory.
+	tmp.cleanup()
+	if _, err := os.Lstat(filepath.Join(real,
+		filepath.Base(tmp.name))); !os.IsNotExist(err) {
+		t.Fatalf("temp file left in original parent: %v",
+			err)
+	}
+	if _, err := os.Lstat(filepath.Join(victim,
+		filepath.Base(tmp.name))); err != nil {
+		t.Fatalf("planted hard link removed: %v", err)
 	}
 	// With no prior cache the flipped publish is refused
 	// the same way and creates nothing in the new
 	// directory.
-	if err := os.Remove(filepath.Join(victim,
-		".specter-tickets.json")); err != nil {
+	flip(real)
+	for _, path := range []string{
+		realCache, victimCache,
+		filepath.Join(victim, filepath.Base(tmp.name)),
+	} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tmp, tmpInfo = makeTemp()
+	flip(victim)
+	if err := os.Link(
+		filepath.Join(real, filepath.Base(tmp.name)),
+		filepath.Join(victim,
+			filepath.Base(tmp.name))); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishTicketTemp(tmpName, target,
+	if err := publishTicketTemp(tmp, target,
 		tmpInfo, nil); err == nil {
 		t.Fatal("absent-target publish through flipped " +
 			"parent succeeded")
 	}
-	if _, err := os.Lstat(filepath.Join(victim,
-		".specter-tickets.json")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(victimCache); !os.IsNotExist(err) {
 		t.Fatalf("cache created in flipped parent: %v", err)
+	}
+	tmp.cleanup()
+	// Temp creation bound to the original parent refuses
+	// after the flip and plants nothing in the new
+	// directory.
+	flip(real)
+	bound, err := captureParentIdentity(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flip(victim)
+	entriesBefore, err := os.ReadDir(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createTicketTemp(link, bound); err == nil {
+		t.Fatal("temp creation through flipped parent " +
+			"succeeded")
+	}
+	entriesAfter, err := os.ReadDir(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entriesAfter) != len(entriesBefore) {
+		t.Fatalf("temp planted in flipped parent: %v",
+			entriesAfter)
 	}
 }
 

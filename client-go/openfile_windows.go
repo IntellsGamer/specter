@@ -514,6 +514,100 @@ func traverseWinDir(dir string) (*winTraversalResult, error) {
 	return res, nil
 }
 
+// parentIdentityOfHandle identifies the file or
+// directory a handle names, by volume and file index.
+func parentIdentityOfHandle(h windows.Handle) (
+	parentIdentity, error) {
+	info, err := winHandleInfo(h)
+	if err != nil {
+		return parentIdentity{}, err
+	}
+	return parentIdentity{
+		a: uint64(info.VolumeSerialNumber),
+		b: uint64(info.FileIndexHigh)<<32 |
+			uint64(info.FileIndexLow),
+		ok: true,
+	}, nil
+}
+
+// captureParentIdentity identifies the directory the
+// parent of path currently resolves to, reached by
+// walking every component. A parent that is a drive or
+// share root identifies that root.
+func captureParentIdentity(path string) (parentIdentity, error) {
+	dir, _ := winParentDir(path)
+	res, err := traverseWinDir(dir)
+	if err != nil {
+		return parentIdentity{}, err
+	}
+	defer closeWinResult(res, false)
+	return parentIdentityOfHandle(
+		res.handle.(windows.Handle))
+}
+
+// heldTemp is a temp file together with the held parent
+// directory traversal it was created under. The parent
+// handles and the parent identity stay held from
+// creation through publish or cleanup: publish renames
+// relative to a handle verified to be that same parent
+// only while the target path still resolves to it, and
+// cleanup deletes by handle only while the temp path
+// still names the created file under that parent. A
+// parent path flipped to a junction naming another
+// directory after creation is therefore refused at
+// publish and cannot redirect cleanup onto a file
+// planted in that directory, even a hard link to the
+// temp file itself. The directory handles are held
+// without delete sharing, so a verified directory
+// cannot be renamed or replaced by a junction while
+// held.
+type heldTemp struct {
+	file      *os.File
+	name      string
+	info      os.FileInfo
+	dirRes    *winTraversalResult
+	parentID  parentIdentity
+	published bool
+	cleaned   bool
+	released  bool
+}
+
+// removeUnpublished deletes the temp file by handle,
+// only while its path still names the created file
+// under the held parent. A published temp is left
+// alone: its name is the target now, or a file planted
+// since.
+func (t *heldTemp) removeUnpublished() {
+	if t.published || t.cleaned {
+		return
+	}
+	t.cleaned = true
+	removeTempFileBound(t.name, t.info, t.parentID)
+}
+
+// deleteCreated unlinks the temp file by its open
+// handle, which carries delete access, so removal
+// cannot be redirected by swapping the path. The caller
+// closes the file afterwards.
+func (t *heldTemp) deleteCreated() {
+	if t.published || t.cleaned {
+		return
+	}
+	t.cleaned = true
+	deleteCreatedFile(t.file)
+}
+
+// cleanup removes an unpublished temp file and releases
+// the held parent directory. It is idempotent and does
+// not close the temp file itself.
+func (t *heldTemp) cleanup() {
+	t.removeUnpublished()
+	if !t.released {
+		t.released = true
+		closeWinResult(t.dirRes, false)
+	}
+}
+
 // createTempWithSecurity creates a temp file in dir with
 // the given security descriptor applied at creation, so
 // the file never exists under the directory ACL. The
@@ -521,17 +615,35 @@ func traverseWinDir(dir string) (*winTraversalResult, error) {
 // while the temp file is created under it, so an
 // intermediate junction to a pipe share is refused and a
 // verified directory cannot be swapped mid-creation.
+// When bound carries an identity, the directory dir
+// resolves to must be that directory, so a parent
+// flipped after the identity was captured refuses
+// creation instead of planting the temp file in the new
+// directory. The held parent traversal is returned with
+// the temp file and released by its cleanup.
 func createTempWithSecurity(dir, prefix string,
 	sd *windows.SECURITY_DESCRIPTOR,
-	createFlags uint32) (*os.File, error) {
+	createFlags uint32,
+	bound parentIdentity) (*heldTemp, error) {
 	dirRes, err := traverseWinDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	defer closeWinResult(dirRes, false)
+	parentID, err := parentIdentityOfHandle(
+		dirRes.handle.(windows.Handle))
+	if err != nil {
+		closeWinResult(dirRes, false)
+		return nil, err
+	}
+	if bound.ok && !bound.equal(parentID) {
+		closeWinResult(dirRes, false)
+		return nil, errors.New(
+			"parent directory changed since it was checked")
+	}
 	for attempt := 0; attempt < 100; attempt++ {
 		var random [8]byte
 		if _, err := rand.Read(random[:]); err != nil {
+			closeWinResult(dirRes, false)
 			return nil, err
 		}
 		name := winJoin(dirRes.resolved,
@@ -546,10 +658,26 @@ func createTempWithSecurity(dir, prefix string,
 			continue
 		}
 		if err != nil {
+			closeWinResult(dirRes, false)
 			return nil, err
 		}
-		return os.NewFile(uintptr(h), name), nil
+		f := os.NewFile(uintptr(h), name)
+		info, err := f.Stat()
+		if err != nil {
+			// Without the created identity, cleanup
+			// by path cannot be verified, so the
+			// file is deleted by handle now.
+			deleteCreatedFile(f)
+			_ = f.Close()
+			closeWinResult(dirRes, false)
+			return nil, err
+		}
+		return &heldTemp{
+			file: f, name: name, info: info,
+			dirRes: dirRes, parentID: parentID,
+		}, nil
 	}
+	closeWinResult(dirRes, false)
 	return nil, errors.New("cannot create temp file")
 }
 
@@ -626,8 +754,13 @@ func deleteWinHandle(h windows.Handle) error {
 // and mandatory label from the moment it is created. The
 // security is read from a handle verified to be the file
 // that was checked, reached by walking every component.
+// The target parent must be the directory bound
+// identifies, captured before the config was read for
+// the rewrite, and the temp parent must be that same
+// directory.
 func createMigratedTemp(target string, before os.FileInfo,
-	mode os.FileMode) (*os.File, func(*os.File) error, error) {
+	mode os.FileMode, bound parentIdentity) (
+	*heldTemp, func(*os.File) error, error) {
 	res, err := traverseWin(target, winOpenOptions{
 		access: windows.FILE_GENERIC_READ |
 			windows.READ_CONTROL,
@@ -655,6 +788,15 @@ func createMigratedTemp(target string, before os.FileInfo,
 	if !os.SameFile(before, st) {
 		return nil, nil, errors.New(
 			"config changed since it was read; not rewriting")
+	}
+	if bound.ok {
+		parentID, err := parentIdentityOfHandle(
+			res.parent.(windows.Handle))
+		if err != nil || !bound.equal(parentID) {
+			return nil, nil, errors.New(
+				"config parent changed since it was read; " +
+					"not rewriting")
+		}
 	}
 	info, err := winHandleInfo(h)
 	if err != nil {
@@ -688,7 +830,7 @@ func createMigratedTemp(target string, before os.FileInfo,
 		h, aceAccessFile, sid)
 	parent := res.dirPaths[len(res.dirPaths)-1]
 	tmp, err := createTempWithSecurity(parent, ".config-",
-		sd, createFlags)
+		sd, createFlags, bound)
 	if err != nil {
 		// A replacement carrying another principal's
 		// ownership, such as the system account or the
@@ -705,15 +847,16 @@ func createMigratedTemp(target string, before os.FileInfo,
 		}
 		return nil, nil, err
 	}
-	cleanup := func(err error) (*os.File, func(*os.File) error, error) {
-		deleteCreatedFile(tmp)
-		_ = tmp.Close()
+	cleanup := func(err error) (*heldTemp, func(*os.File) error, error) {
+		tmp.deleteCreated()
+		_ = tmp.file.Close()
+		tmp.cleanup()
 		return nil, nil, err
 	}
 	if sparse {
 		var returned uint32
 		if err := windows.DeviceIoControl(
-			windows.Handle(tmp.Fd()),
+			windows.Handle(tmp.file.Fd()),
 			windows.FSCTL_SET_SPARSE, nil, 0, nil, 0,
 			&returned, nil); err != nil {
 			return cleanup(err)
@@ -721,7 +864,7 @@ func createMigratedTemp(target string, before os.FileInfo,
 	}
 	var tmpWinInfo windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(
-		windows.Handle(tmp.Fd()), &tmpWinInfo); err != nil {
+		windows.Handle(tmp.file.Fd()), &tmpWinInfo); err != nil {
 		return cleanup(err)
 	}
 	const atRest = windows.FILE_ATTRIBUTE_ENCRYPTED |
@@ -737,7 +880,7 @@ func createMigratedTemp(target string, before os.FileInfo,
 	// volume, for example) must not leave the temp file
 	// wider than the original while it holds the PSK.
 	tmpBroad, tmpCheckErr := handleBroadlyAccessible(
-		windows.Handle(tmp.Fd()), aceAccessFile, sid)
+		windows.Handle(tmp.file.Fd()), aceAccessFile, sid)
 	if tmpCheckErr != nil || (tmpBroad && !srcBroad) ||
 		(srcCheckErr != nil && tmpBroad) {
 		return cleanup(errors.New(
@@ -755,23 +898,28 @@ func createMigratedTemp(target string, before os.FileInfo,
 // created, and verifies the restriction took effect
 // before any ticket bytes are written: on a volume with
 // no ACLs the temp file would be readable by everyone,
-// and the save is refused instead.
-func createTicketTemp(dir string) (*os.File, error) {
+// and the save is refused instead. The temp parent must
+// be the directory bound identifies, captured before
+// the cache was read for the merge.
+func createTicketTemp(dir string,
+	bound parentIdentity) (*heldTemp, error) {
 	sd, sid, err := userOnlySD()
 	if err != nil {
 		return nil, err
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
 	tmp, err := createTempWithSecurity(dir,
-		".specter-tickets-", sd, windows.FILE_ATTRIBUTE_NORMAL)
+		".specter-tickets-", sd, windows.FILE_ATTRIBUTE_NORMAL,
+		bound)
 	if err != nil {
 		return nil, err
 	}
 	broad, err := handleBroadlyAccessible(
-		windows.Handle(tmp.Fd()), aceAccessFile, sid)
+		windows.Handle(tmp.file.Fd()), aceAccessFile, sid)
 	if err != nil || broad {
-		deleteCreatedFile(tmp)
-		_ = tmp.Close()
+		tmp.deleteCreated()
+		_ = tmp.file.Close()
+		tmp.cleanup()
 		if err != nil {
 			return nil, err
 		}
@@ -834,7 +982,7 @@ func createDummyConfig(path string,
 		return false, err
 	}
 	f := os.NewFile(uintptr(h), full)
-	info, _ := f.Stat()
+	info, statErr := f.Stat()
 	// Every failure after creation removes the created
 	// file by handle while it is still held, so no
 	// unverified or unrestricted dummy is left behind
@@ -845,7 +993,14 @@ func createDummyConfig(path string,
 		_ = f.Close()
 		return false, err
 	}
-	if info == nil {
+	if statErr != nil || info == nil {
+		// Without the created identity the path
+		// cannot be verified after closing, so the
+		// dummy is removed by handle instead of
+		// being left for the user to fill in.
+		if statErr != nil {
+			return fail(statErr)
+		}
 		return fail(errors.New(
 			"dummy config identity could not be verified"))
 	}
@@ -989,19 +1144,59 @@ func verifyWinIdentity(res *winTraversalResult, path string,
 	return nil
 }
 
+// verifyHeldParent checks the publish is still bound
+// to the parent directory held since temp creation:
+// the target path must still resolve to that parent,
+// and the temp file walk must have found the temp file
+// under it. A parent flipped to a junction naming
+// another directory after creation is refused, even
+// when that directory holds hard links to the temp file
+// and the target that identity checks alone would
+// accept.
+func verifyHeldParent(t *heldTemp, target string,
+	tmpRes *winTraversalResult) error {
+	current, err := captureParentIdentity(target)
+	if err != nil {
+		return err
+	}
+	if !current.equal(t.parentID) {
+		return errors.New(
+			"target parent changed since it was read")
+	}
+	tmpParentID, err := parentIdentityOfHandle(
+		tmpRes.parent.(windows.Handle))
+	if err != nil || !tmpParentID.equal(t.parentID) {
+		return errors.New(
+			"temp file parent changed since it was written")
+	}
+	return nil
+}
+
 // replaceMigratedFile publishes the migration temp file
 // over the config file with ReplaceFile, which merges
 // the original file's attributes and ACLs onto the
 // replacement. Both paths are walked and identity-checked
-// first, and the verified directories are held without
-// delete sharing across the publish, so an intermediate
-// junction cannot be swapped in between the check and
-// the replace.
-func replaceMigratedFile(tmpName, target string,
+// first, the target parent must still be the parent
+// held since temp creation, and the verified directories
+// are held without delete sharing across the publish, so
+// an intermediate junction cannot be swapped in between
+// the check and the replace. ReplaceFile itself takes
+// paths, so the held directory handles are what bind
+// those paths to the checked directories for its
+// duration.
+func replaceMigratedFile(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
+	if t.published || t.released {
+		return errors.New("temp file already published")
+	}
 	tmpRes, targetRes, err := verifyWinPublishPair(
-		tmpName, target, tmpInfo, targetInfo)
+		t.name, target, tmpInfo, targetInfo)
 	if err != nil {
+		return err
+	}
+	if err := verifyHeldParent(t, target, tmpRes); err != nil {
+		closeWinResult(tmpRes, false)
+		closeWinResult(targetRes, false)
 		return err
 	}
 	defer closeWinResult(tmpRes, false)
@@ -1036,23 +1231,37 @@ func replaceMigratedFile(tmpName, target string,
 		}
 		return errors.New("ReplaceFile failed")
 	}
+	t.published = true
 	return nil
 }
 
 // publishTicketTemp renames the ticket temp file over the
-// cache file by handle, relative to the verified parent
-// directory, after identity-checking the temp file (and
-// the existing cache, when there is one). A temp path
-// swapped for a link or another file is refused instead
-// of being renamed into place.
-func publishTicketTemp(tmpName, target string,
+// cache file by handle, relative to the parent directory
+// held since temp creation, after identity-checking the
+// temp file (and the existing cache, when there is one)
+// and verifying the target path still resolves to the
+// held parent. A temp path swapped for a link or another
+// file, or a parent flipped to a junction naming another
+// directory, is refused instead of being renamed into
+// place. A cache in a drive or share root publishes
+// relative to the held root handle the same way.
+func publishTicketTemp(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
+	if t.published || t.released {
+		return errors.New("temp file already published")
+	}
 	tmpRes, targetRes, err := verifyWinPublishPair(
-		tmpName, target, tmpInfo, targetInfo)
+		t.name, target, tmpInfo, targetInfo)
 	if err != nil {
 		return err
 	}
 	defer closeWinResult(tmpRes, false)
+	if err := verifyHeldParent(t, target, tmpRes); err != nil {
+		if targetRes != nil {
+			closeWinResult(targetRes, false)
+		}
+		return err
+	}
 	var parentRes *winTraversalResult
 	var targetName string
 	var destParent any
@@ -1094,7 +1303,10 @@ func publishTicketTemp(tmpName, target string,
 		// this same held directory; a parent link
 		// repointed since creation must not redirect
 		// the publish into another directory.
-		if !sameWinHandle(tmpRes.parent, destParent) {
+		destID, err := parentIdentityOfHandle(
+			destParent.(windows.Handle))
+		if err != nil || !destID.equal(t.parentID) ||
+			!sameWinHandle(tmpRes.parent, destParent) {
 			return errors.New(
 				"ticket cache parent changed since it was read")
 		}
@@ -1144,12 +1356,16 @@ func publishTicketTemp(tmpName, target string,
 		return err
 	}
 	defer closeWinResult(addRes, false)
-	// The reopened directory must be the verified
-	// parent itself, not a directory a repointed link
-	// now names: the rename below is relative to this
-	// handle, so its identity is what binds the
-	// publish to the checked directory.
-	if !sameWinHandle(addRes.handle, destParent) {
+	// The reopened directory must be the parent held
+	// since temp creation itself, not a directory a
+	// repointed link now names: the rename below is
+	// relative to this handle, so its identity is
+	// what binds the publish to the checked
+	// directory.
+	addID, err := parentIdentityOfHandle(
+		addRes.handle.(windows.Handle))
+	if err != nil || !addID.equal(t.parentID) ||
+		!sameWinHandle(addRes.handle, destParent) {
 		return errors.New(
 			"ticket cache parent changed since it was read")
 	}
@@ -1171,16 +1387,34 @@ func publishTicketTemp(tmpName, target string,
 		binary.LittleEndian.PutUint16(buf[20+2*i:], u)
 	}
 	tmpHandle := tmpRes.handle.(windows.Handle)
-	return windows.SetFileInformationByHandle(tmpHandle,
-		windows.FileRenameInfoEx, &buf[0], uint32(len(buf)))
+	if err := windows.SetFileInformationByHandle(tmpHandle,
+		windows.FileRenameInfoEx, &buf[0],
+		uint32(len(buf))); err != nil {
+		return err
+	}
+	t.published = true
+	return nil
 }
 
-// removeTempFile removes a temp file that was not
-// published, but only when the path still names the exact
-// file that was created: a path swapped or replanted
-// after publishing is left alone. Removal is by handle,
-// clearing a read-only attribute first.
+// removeTempFile removes a file that was not published,
+// but only when the path still names the exact file that
+// was created: a path swapped or replanted is left
+// alone. Removal is by handle, clearing a read-only
+// attribute first. This form carries no held parent and
+// is for the dummy config, whose parent traversal is
+// released before the path is verified.
 func removeTempFile(path string, expected os.FileInfo) {
+	removeTempFileBound(path, expected, parentIdentity{})
+}
+
+// removeTempFileBound is removeTempFile with the parent
+// bound to the directory held since creation: when bound
+// carries an identity, the path must still resolve
+// through that parent, so cleanup after a parent flip
+// cannot delete a hard link planted in the new
+// directory.
+func removeTempFileBound(path string, expected os.FileInfo,
+	bound parentIdentity) {
 	if path == "" || expected == nil {
 		return
 	}
@@ -1197,6 +1431,13 @@ func removeTempFile(path string, expected os.FileInfo) {
 		return
 	}
 	defer closeWinResult(res, false)
+	if bound.ok {
+		parentID, err := parentIdentityOfHandle(
+			res.parent.(windows.Handle))
+		if err != nil || !parentID.equal(bound) {
+			return
+		}
+	}
 	if err := verifyWinIdentity(res, path, expected); err != nil {
 		return
 	}
@@ -1369,16 +1610,37 @@ func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (string, bool) {
 	return sid.String(), true
 }
 
+// handleOwnerSID reads the owner SID of the object a
+// handle names, so a caller can tell a broad DACL it may
+// reset from another owner's file it must not touch.
+func handleOwnerSID(h windows.Handle) (string, error) {
+	sd, err := windows.GetSecurityInfo(h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return "", err
+	}
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil || !owner.IsValid() {
+		return "", errors.New("cannot read file owner")
+	}
+	return owner.String(), nil
+}
+
 // acquireFileLock takes an exclusive lock on the lock file
 // at path, creating it restricted to the current user if
 // needed. The parent directory is walked and held for the
 // life of the lock, the lock file itself must be a plain
-// disk file owned by the current user (a broad DACL under
-// the current user's ownership is reset to owner-only),
-// and neither the lock file nor its directories are
-// shared for deletion while held, so the locked file
-// cannot be swapped for a fresh one another process would
-// lock instead. The wait is bounded.
+// disk file owned by the current user or a privileged
+// principal (a broad DACL is reset to owner-only only
+// under the current user's exact ownership; a broad lock
+// file owned by anyone else, privileged principals
+// included, is refused untouched), and neither the lock
+// file nor its directories are shared for deletion while
+// held, so the locked file cannot be swapped for a fresh
+// one another process would lock instead. The wait is
+// bounded.
 func acquireFileLock(path string) (func(), bool) {
 	sd, sid, err := userOnlySD()
 	if err != nil {
@@ -1458,10 +1720,21 @@ func acquireFileLock(path string) (func(), bool) {
 		return nil, false
 	}
 	if broad {
-		// Reset a broad DACL only when the file is
-		// the current user's to reset; another
-		// owner's lock file is refused, because the
-		// owner check still fails after the reset.
+		// Reset a broad DACL only when the handle's
+		// owner is the current user exactly. The
+		// broad verdict alone does not say whether
+		// it came from the DACL or the owner, and
+		// resetting another owner's DACL would
+		// modify that file before the owner check
+		// refused it; a privileged owner's broad
+		// lock file is refused untouched the same
+		// way.
+		ownerSID, oerr := handleOwnerSID(h)
+		if oerr != nil || ownerSID != sid {
+			_ = windows.CloseHandle(h)
+			releaseDirs()
+			return nil, false
+		}
 		dacl, _, derr := sd.DACL()
 		if derr != nil || dacl == nil {
 			_ = windows.CloseHandle(h)

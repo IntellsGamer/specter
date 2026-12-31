@@ -1223,18 +1223,28 @@ Sender rules:
   against a waiting ACK, or ACK against a waiting STATUS,
   the supplier's floor rises to the waiting lane's full
   cross-floored need until that lane sends, so neither
-  standalone lane can be skimmed past repeatedly; and a
-  gated retransmission episodes queue in order and only
-  the earliest ages; after 16 competing lane serves (one
-  per packet attempted on the wire) it takes one protected
-  turn with its aggregate gate lowered to its wire length
+  standalone lane can be skimmed past repeatedly; and
+  every gated retransmission episode ages in parallel,
+  byte-weighted by competing packets attempted on the
+  wire, one contribution per packet. After 2048 competing
+  bytes served against its episode (sixteen smallest
+  packets, or two maximum packets) a packet is
+  protection-eligible, so a whole gated pool becomes
+  eligible within that one bounded volume. Protected
+  turns serialize in gated order, one packet at a time,
+  each with its aggregate gate lowered to its wire length
   plus the smallest packet, sequence-order and share gates
   waived, both buckets still charged in full. A droppable
   protected turn requires a non-negative share balance, so
   share debt never exceeds one maximum packet and refill
   repays it before the next protected turn; every other
-  spender leaves the protected gate affordable, so
-  sustained rates remain refill-bound. The ACK/STATUS
+  spender leaves the protected gate affordable. Between
+  protected turns, competing first-transmission and
+  standalone lanes waiting for the refill serve a ration
+  of it first, 512 bytes, rising to 2048 while WIN credit
+  or essential retry waits unserved, so sustained rates
+  remain refill-bound and the bypassed lanes share the
+  refill with the drain. The ACK/STATUS
   served turn is owned by the gated lanes it releases
   (WIN credit and retransmissions): every other lane
   leaves the full need affordable and never spends that
@@ -1838,8 +1848,12 @@ under FS keys from the candidate address; only a fresh PATHRESP
 with a matching nonce before expiry moves the session peer address,
 and congestion window and RTT estimates reset. The exempt-bucket
 balance carries over and the confirming ACK charges it exactly
-once instead of waiting for the gate, so repeated migrations
-cannot mint exempt tokens; the droppable share balance
+once instead of waiting for the gate, bounded to one smallest
+packet of debt: it charges only from a non-negative balance, and
+a migration confirming while that debt is unpaid defers its ACK
+to the tick retry, so repeated migrations cannot mint exempt
+tokens or skim a waiting lane's reserve by more than one packet
+per migration at the challenge rate; the droppable share balance
 carries over on the same terms, clamped to the share burst
 at the rate that survives the reset, so a maximum-size
 share gate stays reachable at a slow refill rate and

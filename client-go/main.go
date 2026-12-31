@@ -467,6 +467,16 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	if err != nil {
 		return false, errors.New("config is not a regular file; not rewriting")
 	}
+	// The parent identity is captured before the rewrite
+	// read and bound through temp creation and publish,
+	// so a parent flipped to a link naming another
+	// directory at any point after this capture refuses
+	// the rewrite instead of publishing into that
+	// directory.
+	bound, err := captureParentIdentity(target)
+	if err != nil {
+		return false, errors.New("config is not a regular file; not rewriting")
+	}
 	// The identity comes from the handle the contents were
 	// read from, not a pathname stat a swap could answer
 	// for a different file.
@@ -477,33 +487,33 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	}
 	before := read.info
 	mode := before.Mode().Perm()&0600 | 0400
-	tmp, finalize, err := createMigratedTemp(target, before, mode)
+	tmp, finalize, err := createMigratedTemp(
+		target, before, mode, bound)
 	if err != nil {
 		return false, err
 	}
-	tmpName := tmp.Name()
-	tmpInfo, err := tmp.Stat()
+	defer tmp.cleanup()
+	tmpInfo, err := tmp.file.Stat()
 	if err != nil {
-		deleteCreatedFile(tmp)
-		_ = tmp.Close()
+		tmp.deleteCreated()
+		_ = tmp.file.Close()
 		return false, err
 	}
-	defer removeTempFile(tmpName, tmpInfo)
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
+	if _, err := tmp.file.Write(out); err != nil {
+		_ = tmp.file.Close()
 		return false, err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+	if err := tmp.file.Sync(); err != nil {
+		_ = tmp.file.Close()
 		return false, err
 	}
 	if finalize != nil {
-		if err := finalize(tmp); err != nil {
-			_ = tmp.Close()
+		if err := finalize(tmp.file); err != nil {
+			_ = tmp.file.Close()
 			return false, err
 		}
 	}
-	if err := tmp.Close(); err != nil {
+	if err := tmp.file.Close(); err != nil {
 		return false, err
 	}
 	cur, err := readRegularFileFull(target, 1<<20, false)
@@ -517,7 +527,7 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		resolved != target {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
-	if err := replaceMigratedFile(tmpName, target,
+	if err := replaceMigratedFile(tmp, target,
 		tmpInfo, before); err != nil {
 		return false, err
 	}
@@ -1101,6 +1111,16 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 		if !ok {
 			return false
 		}
+		// The parent identity is captured before the
+		// lock and bound through the merge read, temp
+		// creation and publish, so a parent flipped
+		// to a link naming another directory at any
+		// point after this capture refuses the save
+		// instead of publishing into that directory.
+		bound, err := captureParentIdentity(target)
+		if err != nil {
+			return false
+		}
 		release, ok := acquireFileLock(lexicalJoin(
 			lexicalParentDir(target),
 			".specter-tickets.lock"))
@@ -1109,16 +1129,21 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 		}
 		// The link may have been repointed while the lock
 		// was taken; only proceed under the lock that
-		// belongs to the current target.
+		// belongs to the current target, in the parent
+		// directory the identity was captured from.
 		current, ok := ticketTarget()
-		if !ok || current != target {
+		currentBound, boundErr :=
+			captureParentIdentity(target)
+		if !ok || current != target || boundErr != nil ||
+			!bound.equal(currentBound) {
 			release()
-			if !ok {
+			if !ok || boundErr != nil {
 				return false
 			}
 			continue
 		}
-		written := writeTicketFileLocked(snapshot, target)
+		written := writeTicketFileLocked(
+			snapshot, target, bound)
 		release()
 		return written
 	}
@@ -1126,7 +1151,7 @@ func writeTicketFile(snapshot map[string][]byte) bool {
 }
 
 func writeTicketFileLocked(snapshot map[string][]byte,
-	target string) bool {
+	target string, bound parentIdentity) bool {
 	m := map[string]string{}
 	var before os.FileInfo
 	var beforeData []byte
@@ -1162,27 +1187,27 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	// ACL and restricted afterwards could already have
 	// been opened by a directory grantee, and that handle
 	// would keep its access to the ticket bytes.
-	tmp, err := createTicketTemp(lexicalParentDir(target))
+	tmp, err := createTicketTemp(
+		lexicalParentDir(target), bound)
 	if err != nil {
 		return false
 	}
-	tmpName := tmp.Name()
-	tmpInfo, err := tmp.Stat()
+	defer tmp.cleanup()
+	tmpInfo, err := tmp.file.Stat()
 	if err != nil {
-		deleteCreatedFile(tmp)
-		_ = tmp.Close()
+		tmp.deleteCreated()
+		_ = tmp.file.Close()
 		return false
 	}
-	defer removeTempFile(tmpName, tmpInfo)
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
+	if _, err := tmp.file.Write(out); err != nil {
+		_ = tmp.file.Close()
 		return false
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+	if err := tmp.file.Sync(); err != nil {
+		_ = tmp.file.Close()
 		return false
 	}
-	if err := tmp.Close(); err != nil {
+	if err := tmp.file.Close(); err != nil {
 		return false
 	}
 	// Recheck the merge source immediately before the
@@ -1202,8 +1227,10 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 		}
 	}
 	// With no prior cache, publishTicketTemp verifies the
-	// target is still absent under the held parent.
-	if err := publishTicketTemp(tmpName, target,
+	// target is still absent under the held parent, and
+	// that the target path still resolves to the parent
+	// held since temp creation.
+	if err := publishTicketTemp(tmp, target,
 		tmpInfo, before); err != nil {
 		return false
 	}
