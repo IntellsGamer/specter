@@ -9,12 +9,11 @@ import (
 
 // At the cap floor with essential frames waiting, an ACK
 // supply must alternate with the essential retry flush:
-// tokens at the ACK gate leave a smallest-packet flush
-// budget above the charge floor, and a served ACK turn
-// releases the reserve for one flush below it. Reserving
-// the full gate made the budget zero every cycle until
-// the retry deadline closed the session. STATUS is the
-// same lane.
+// the flush leaves the full ACK gate affordable so the
+// tick-only ACK retry can send, and the served ACK turn
+// then releases the reserve for the flush. Spending the
+// increment above the charge floor on every tick kept
+// tokens below the gate forever. STATUS is the same lane.
 func TestAckStatusServedTurnFlushAlternation(t *testing.T) {
 	for _, status := range []bool{false, true} {
 		s, _, _ := slowExemptSession(t)
@@ -27,21 +26,24 @@ func TestAckStatusServedTurnFlushAlternation(t *testing.T) {
 		s.urgentTokens = s.ackGate()
 		s.urgentLast = time.Now()
 		s.flushEssentialRetry()
-		if len(s.unacked) != 1 || len(s.essentialRetry) != 1 {
-			t.Fatalf("status=%v flush at ACK gate: unacked=%d retry=%d",
+		if len(s.unacked) != 0 || len(s.essentialRetry) != 2 {
+			t.Fatalf("status=%v flush stole ACK gate: unacked=%d retry=%d",
 				status, len(s.unacked), len(s.essentialRetry))
 		}
-		// The ACK/STATUS sends from the refill, a new one
-		// waits immediately, and the served turn still
-		// lets the next flush spend below the floor.
-		s.urgentTokens = s.ackGate()
+		// The ACK/STATUS sends from the gate the flush
+		// left affordable, a new one waits immediately,
+		// and the served turn lets the next flush spend.
 		s.urgentLast = time.Now()
 		if status {
 			s.sendStatus(statusOK)
 			s.statusWaiting = true
+			// The sandbox write may fail; a served turn
+			// is what a successful send records.
+			s.statusServedTurn = true
 		} else {
 			s.sendACK()
 			s.ackWaiting = true
+			s.ackServedTurn = true
 		}
 		s.flushEssentialRetry()
 		if len(s.essentialRetry) != 0 {

@@ -334,16 +334,18 @@ raised to 3968 bytes while essential frames wait, and charge
 in full, so their sustained rate is bounded by the aggregate
 refill together with every other exempt lane: below the gate
 an ACK is deferred and coalesced for the refill time of the
-actual deficit, and STATUS/RST are dropped (the peer
-re-requests STATUS). While an ACK waits, retransmissions,
-essential and droppable control, and the essential retry
-flush leave the ACK charge floor (2560 bytes, or 3968 while
-essential frames wait) affordable instead of skimming below
-it, and an ACK attempted on the wire while a gated lane
-waits serves a turn that releases the reserve for one
-bounded bypass, so the lanes alternate instead of the ACK
-supply pinning the flush budget at zero. Waiting WIN
-credit and a deferred STATUS/RST get the same deadline
+actual deficit; a deferred STATUS retries from the tick at
+its refill deadline, and a deferred RST drops with no
+waiting state latched. A write error keeps the charge but
+serves no turn. While an ACK waits, gated lanes leave the
+ACK charge floor (2560 bytes, or 3968 while essential
+frames wait) affordable, while the essential flush and
+essential-only first transmissions leave the full
+4096-byte ACK/STATUS gate affordable and never spend the
+served turn a gated lane is waiting for: that turn is
+owned by the WIN/retransmission lanes it releases, and
+only their sends consume it. Waiting WIN
+credit and a deferred STATUS get the same deadline
 protection on the server: until WIN has served a turn, every
 other lane — essential, droppable, and mixed first transmissions
 and retransmissions of any size, ACK charges included — leaves
@@ -366,7 +368,8 @@ retry queue, whose per-tick flush takes at most a third of
 the bucket cap and leaves each waiting lane's gate affordable
 until that lane is served — 3968 bytes for waiting WIN
 credit, 3840 for a waiting retransmission (gated fast and
-persist attempts included), 3968 for a waiting ACK — so the
+persist attempts included), the full 4096-byte gate for a
+waiting ACK or STATUS — so the
 lanes alternate instead of the flush skimming every refill
 increment. Only a WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
@@ -383,7 +386,11 @@ essential frames wait), and a keepalive-only packet sheds
 behind waiting WIN credit. Droppable retransmissions spend the
 share bucket in sequence order: while an older droppable packet
 is gated, a smaller later one does not skim the share refill it
-is accumulating toward. While essential frames or held WIN
+is accumulating toward. The share bucket also alternates
+between droppable first transmissions and droppable
+retransmissions: after one send on either side against the
+other lane waiting, further sends on that side leave the
+waiting lane's share gate affordable. While essential frames or held WIN
 credit wait, packed droppable frames are split to the budget
 currently available instead of filling a maximum-size packet
 that then sheds whole for want of the full share charge, and

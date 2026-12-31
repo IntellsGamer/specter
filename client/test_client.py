@@ -182,6 +182,34 @@ class UDPHelloTest(unittest.TestCase):
             self.assertIsNone(s.cookie,
                               "total %d seq %d accepted" % (total, seq))
 
+    def test_overlong_target_rejected(self):
+        # A target past the longest hello form must not
+        # stretch the hello length distribution.
+        target = bytes([3]) + bytes(client.MAX_HELLO_TARGET)
+        s = self._session(os.urandom(32), target)
+        with self.assertRaises(ValueError):
+            s._hello_datagram()
+
+    def test_retry_expiry_skew_boundary(self):
+        # Expiry compares in whole seconds: exactly 120
+        # seconds out in either direction is accepted.
+        total = client.UDP_HELLO_MAX
+        for delta in (-120, 120):
+            s = client.UDPSession(client.MODE_UDP_STREAM, b"")
+            s.peer = ("127.0.0.1", 43117)
+            s.hello_total = total
+            s.last_hello_at = time.monotonic()
+            dg = bytearray(b"\xAB" * total)
+            dg[0:16] = s.sid
+            dg[16] = client.DG_RETRY
+            dg[17:25] = bytes(8)
+            struct.pack_into(">I", dg, 25,
+                             int(time.time()) + delta)
+            s._handle_retry(bytes(dg), s.peer, 0,
+                            time.monotonic())
+            self.assertIsNotNone(s.cookie,
+                                 "delta %d rejected" % delta)
+
 
 class HelloConcurrencyTest(unittest.TestCase):
     def _counting_seal(self):

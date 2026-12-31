@@ -9,10 +9,12 @@ import (
 	"syscall"
 )
 
-// readRegularFile reads path without blocking on a FIFO or
-// device swapped in after a stat check: the open is
-// non-blocking and the opened file itself must be regular.
-func readRegularFile(path string) ([]byte, error) {
+// readRegularFile reads at most limit bytes from path
+// without blocking on a FIFO or device swapped in after a
+// stat check: the open is non-blocking and the opened file
+// itself must be regular. A file longer than the limit is
+// an error, never a silent truncation.
+func readRegularFile(path string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -25,5 +27,12 @@ func readRegularFile(path string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	return io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, limit)
+	}
+	return data, nil
 }

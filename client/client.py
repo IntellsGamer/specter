@@ -1520,8 +1520,11 @@ class UDPSession:
                     # difference. The widest hello padding draw
                     # keeps that part non-empty even for a
                     # longest-form target.
+                    if len(self.target) > MAX_HELLO_TARGET:
+                        raise ValueError("target exceeds the longest "
+                                         "hello target form")
                     need = (len(header) + 16 + 36 + 2
-                            + max(MAX_HELLO_TARGET, len(self.target)))
+                            + MAX_HELLO_TARGET)
                     lo = max(UDP_HELLO_MIN, need)
                     if lo > UDP_HELLO_MAX:
                         raise ValueError("hello does not fit the "
@@ -2250,7 +2253,7 @@ class UDPSession:
         if not lo <= len(dg) <= hi:
             return
         expiry = struct.unpack(">I", dg[25:29])[0]
-        wall = time.time()
+        wall = int(time.time())
         if not wall - 120 <= expiry <= wall + 120:
             return
         cookie = dg[29:61]

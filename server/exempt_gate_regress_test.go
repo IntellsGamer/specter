@@ -182,14 +182,15 @@ func TestAckWaitingReserveAlternation(t *testing.T) {
 	}
 
 	// Essential retry flush: the tokens above the waiting
-	// charge floor, two smallest packets from a full
-	// bucket, leaving the floor affordable.
+	// ACK gate, one smallest packet from a full bucket,
+	// leaving the full gate affordable for the tick-only
+	// ACK retry.
 	s4, _, _ := slowExemptSession(t)
 	queueEssentialRetry(t, s4, 2)
 	s4.ackWaiting = true
 	s4.flushEssentialRetry()
-	if len(s4.unacked) != 2 || len(s4.essentialRetry) != 0 ||
-		s4.urgentTokens < ackExemptFloorWaiting()-1 {
+	if len(s4.unacked) != 1 || len(s4.essentialRetry) != 1 ||
+		s4.urgentTokens < s4.ackGate()-1 {
 		t.Fatalf("flush behind waiting ACK: unacked=%d retry=%d tokens=%v floor=%v",
 			len(s4.unacked), len(s4.essentialRetry),
 			s4.urgentTokens, ackExemptFloorWaiting())

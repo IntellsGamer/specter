@@ -34,7 +34,10 @@ ExecStart=/usr/local/bin/specter-server
 # either keep it non-PSK and world-readable in a traversable
 # directory (migration then warns and defaults stay in
 # memory), load it as a credential (-config %d/specter.json
-# with a second LoadCredential), or replace DynamicUser with
+# with a second LoadCredential; a relative psk_file then
+# resolves beside the credentials directory, not
+# /etc/specter, and the migration rewrite always fails
+# there, warn-only), or replace DynamicUser with
 # a static User= that owns /etc/specter. See server/env.example
 # for the keys.
 DynamicUser=yes

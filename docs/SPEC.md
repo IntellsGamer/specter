@@ -287,7 +287,8 @@ helloC/tagC prefix, so the type byte is at offset 16, not
 `111 + padLen`. The client accepts a RETRY only when the sid
 matches its hello, the type is 2, the sequence is 0, the total
 length lies in that same truncated range for its hello, the
-expiry is at most 120 seconds out, and it arrives from the
+expiry is within 120 seconds of the client clock in either
+direction, and it arrives from the
 pinned server address; anything else is ignored, so a forged RETRY
 can at most cause one wasted cookie round trip, never a dial. The
 cookie is
@@ -1178,8 +1179,14 @@ Sender rules:
   until that lane is served: 3968 bytes for waiting WIN
   credit, 3840 bytes for a waiting retransmission (a gated
   fast, persist, or tail-probe attempt counts, RTO-due or
-  not), and 3968 bytes for a waiting ACK, so those lanes
-  progress in turn. Only a WIN packet attempted on the wire
+  not), and the full 4096-byte gate for a waiting ACK or
+  STATUS, so those lanes progress in turn. The ACK/STATUS
+  served turn is owned by the gated lanes it releases
+  (WIN credit and retransmissions): the essential flush
+  and essential-only first transmissions leave the full
+  gate affordable and never spend that turn while a gated
+  lane waits for it, and only a gated lane's send consumes
+  it. Only a WIN packet attempted on the wire
   serves the WIN turn and only a retransmission serves the
   retransmission turn; a PING/PONG or data send, and a
   packet shed or dropped before the wire, serve nothing,
@@ -1216,7 +1223,16 @@ Sender rules:
   a smaller later one must not skim the share refill increments
   the older packet is accumulating toward its charge, so a
   maximum-size packet reaches its share charge however large
-  the supply of small later packets is. A keepalive-only packet
+  the supply of small later packets is. The share bucket
+  itself alternates between droppable first transmissions
+  and droppable retransmissions: after one first send
+  against a waiting droppable retransmission, further
+  droppable first transmissions leave that retransmission's
+  share gate affordable, and after one droppable
+  retransmission against waiting WIN credit, further
+  droppable retransmissions leave a smallest WIN packet's
+  share charge affordable, so neither supply skims every
+  share refill increment ahead of the other lane. A keepalive-only packet
   likewise sheds behind waiting WIN credit instead of skimming
   the share bucket ahead of it. While essential frames or held
   WIN credit wait, packed droppable frames are split to the
@@ -1240,8 +1256,12 @@ Sender rules:
   the aggregate refill and their volume cannot pin the
   bucket below the gated lanes. Below the gate an ACK is
   deferred and coalesced for the refill time of the actual
-  deficit, and STATUS/RST are dropped, the peer
-  re-requesting STATUS. While an ACK waits,
+  deficit; a deferred STATUS is retried from the tick at
+  its refill deadline, and a deferred RST is dropped with
+  no waiting state latched, the session teardown standing
+  and the peer recovering by timeout or a fresh hello. A
+  write error on any of the three keeps the charge but
+  serves no turn, since nothing reached the wire. While an ACK waits,
   retransmissions, essential and droppable control, and
   the essential retry flush leave the ACK charge floor
   affordable (2560 bytes, or 3968 bytes while essential

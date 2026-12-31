@@ -458,7 +458,7 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	if err != nil || !before.Mode().IsRegular() {
 		return false, errors.New("config is not a regular file; not rewriting")
 	}
-	if cur, err := readRegularFile(target); err != nil ||
+	if cur, err := readRegularFile(target, 1<<20); err != nil ||
 		!bytes.Equal(cur, data) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
@@ -494,7 +494,7 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		!after.ModTime().Equal(before.ModTime()) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
-	if cur, err := readRegularFile(target); err != nil ||
+	if cur, err := readRegularFile(target, 1<<20); err != nil ||
 		!bytes.Equal(cur, data) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
@@ -525,7 +525,7 @@ func loadConfig() {
 		if !st.Mode().IsRegular() {
 			log.Fatalf("config %s is not a regular file", cfgPath)
 		}
-		data, err = readRegularFile(cfgPath)
+		data, err = readRegularFile(cfgPath, 1<<20)
 	} else {
 		err = serr
 	}
@@ -748,7 +748,7 @@ func loadTicket(transport, mode byte) []byte {
 	if t, ok := ticketMem[ticketKey(transport, mode)]; ok {
 		return append([]byte(nil), t...)
 	}
-	data, err := os.ReadFile(ticketFile())
+	data, err := readRegularFile(ticketFile(), 64<<10)
 	if err != nil {
 		return make([]byte, 24)
 	}
@@ -772,7 +772,7 @@ func saveTicket(t []byte, transport, mode byte) {
 	defer ticketMu.Unlock()
 	ticketMem[ticketKey(transport, mode)] = append([]byte(nil), t...)
 	m := map[string]string{}
-	if data, err := os.ReadFile(ticketFile()); err == nil {
+	if data, err := readRegularFile(ticketFile(), 64<<10); err == nil {
 		_ = json.Unmarshal(data, &m)
 	}
 	m[ticketKey(transport, mode)] = base64.StdEncoding.EncodeToString(t)
@@ -780,11 +780,27 @@ func saveTicket(t []byte, transport, mode byte) {
 	if err != nil {
 		return
 	}
-	tmp := ticketFile() + ".tmp"
-	if os.WriteFile(tmp, out, 0600) == nil {
-		_ = os.Rename(tmp, ticketFile())
-		_ = os.Chmod(ticketFile(), 0600)
+	// Random exclusive temp name: a predictable one can be
+	// planted as a symlink and the write would follow it.
+	tmp, err := os.CreateTemp(filepath.Dir(ticketFile()),
+		".specter-tickets-*.tmp")
+	if err != nil {
+		return
 	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Rename(tmpName, ticketFile())
 }
 
 type keySet struct {
