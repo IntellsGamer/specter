@@ -164,8 +164,23 @@ func TestTrunkBufTuner(t *testing.T) {
 	tn3.start = time.Now().Add(-600 * time.Millisecond)
 	tn3.bytes = 100
 	tn3.observe(nil, 0)
+	tn3.start = time.Now().Add(-600 * time.Millisecond)
+	tn3.bytes = 100
+	tn3.observe(nil, 0)
+	// Shrink moves one level per four low windows, so a
+	// rate dip cannot collapse a proven buffer to the
+	// floor and restart the ramp.
+	if tn3.level != trunkBufMax/2 {
+		t.Fatalf("shrink after sustained low: %d, want one level down",
+			tn3.level)
+	}
+	for i := 0; i < 24 && tn3.level > trunkBufMin; i++ {
+		tn3.start = time.Now().Add(-600 * time.Millisecond)
+		tn3.bytes = 100
+		tn3.observe(nil, 0)
+	}
 	if tn3.level != trunkBufMin {
-		t.Fatalf("did not shrink after sustained low: %d", tn3.level)
+		t.Fatalf("sustained low never reached floor: %d", tn3.level)
 	}
 }
 

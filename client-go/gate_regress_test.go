@@ -105,24 +105,24 @@ func TestTrunkBufTunerSlowKernelFillTrace(t *testing.T) {
 	}
 }
 
-// Idle semantics: a gap over one second restarts the
-// window and the warmup, keeps the level, and does not
-// count as a low window or clear the low count.
+// Idle semantics: a gap over two seconds restarts the
+// window and the warmup, keeps the level, and clears
+// the low count counted before the gap.
 func TestTrunkBufTunerIdleSemantics(t *testing.T) {
 	tn := trunkBufTuner{write: true, level: 256 << 10,
 		lowWindows: 3, warm: true}
 	now := time.Now()
 	tn.start = now.Add(-time.Second)
-	tn.last = now.Add(-2 * time.Second)
+	tn.last = now.Add(-3 * time.Second)
 	tn.bytes = 1 << 20
 	tn.observeAt(nil, 100, now,
 		trunkInfoSample{minRTT: 185 * time.Millisecond})
-	if tn.level != 256<<10 || tn.lowWindows != 3 || tn.warm {
+	if tn.level != 256<<10 || tn.lowWindows != 0 || tn.warm {
 		t.Fatalf("idle gap moved tuner: level %d low %d warm %v",
 			tn.level, tn.lowWindows, tn.warm)
 	}
 	// The resumed window is warmup: a fill burst cannot
-	// grow, and a low window still counts toward shrink.
+	// grow or shrink the level.
 	tunerWindow(&tn, &now, 2_000_000, 185*time.Millisecond)
 	if tn.level != 256<<10 {
 		t.Fatalf("resumed warmup grew to %d", tn.level)

@@ -9,14 +9,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// trunkTCPInfo reads the connection's smoothed RTT and
-// an acknowledged byte estimate from
-// TCP_CONNECTION_INFO: bytes transmitted, less
-// retransmitted bytes and bytes still in the send
-// buffer. The smoothed RTT is not a minimum; the tuner
-// keeps the smallest sample it has seen as its
-// propagation baseline. Either field is zero when the
-// query fails or reports nothing usable.
+// trunkTCPInfo reads the connection's RTT samples and
+// byte counters from TCP_CONNECTION_INFO. There is no
+// lifetime minimum: Rttcur is the latest sample, from
+// which the tuner keeps its own baseline, and Srtt is
+// the smoothed recent estimate that confirms or expires
+// it. The acknowledged count is an estimate (bytes
+// transmitted, less retransmitted bytes and bytes still
+// in the send buffer) and can dip when a burst queues;
+// the tuner never rebases its wire anchor to such a dip.
 func trunkTCPInfo(c net.Conn) trunkInfoSample {
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
@@ -34,22 +35,51 @@ func trunkTCPInfo(c net.Conn) trunkInfoSample {
 		if err != nil {
 			return
 		}
-		rttMs := info.Srtt
-		if info.Rttcur > 0 &&
-			(rttMs == 0 || info.Rttcur < rttMs) {
-			rttMs = info.Rttcur
+		ms := func(v uint32) time.Duration {
+			if v == 0 ||
+				v >= uint32(time.Hour/time.Millisecond) {
+				return 0
+			}
+			return time.Duration(v) * time.Millisecond
 		}
-		if rttMs > 0 &&
-			rttMs < uint32(time.Hour/time.Millisecond) {
-			sample.minRTT = time.Duration(rttMs) *
-				time.Millisecond
-		}
+		sample.minRTT = ms(info.Rttcur)
+		sample.recentRTT = ms(info.Srtt)
 		queued := uint64(info.Snd_sbbytes)
 		if info.Txbytes >= info.Txretransmitbytes+queued {
 			sample.acked = info.Txbytes -
 				info.Txretransmitbytes - queued
 			sample.ackedOK = true
 		}
+		sample.received = info.Rxbytes
+		sample.receivedOK = true
 	})
 	return sample
+}
+
+// trunkBufActual reads back the effective socket buffer
+// size. The request is honored as the effective size
+// (no doubling), so the factor is one.
+func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0, 0, false
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return 0, 0, false
+	}
+	opt := unix.SO_RCVBUF
+	if write {
+		opt = unix.SO_SNDBUF
+	}
+	size := 0
+	var getErr error
+	_ = raw.Control(func(fd uintptr) {
+		size, getErr = unix.GetsockoptInt(int(fd),
+			unix.SOL_SOCKET, opt)
+	})
+	if getErr != nil || size <= 0 {
+		return 0, 0, false
+	}
+	return size, 1, true
 }

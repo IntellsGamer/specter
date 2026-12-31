@@ -3,7 +3,27 @@
 # differently-cased spelling is the same file, and it must stay
 # ignored under that spelling too.
 
-# Binaries, including release-style names with a platform suffix.
+# Binaries, including release-style names with a platform suffix,
+# the plain names a bare build leaves behind (specter, server,
+# client-go, main, a.out), test binaries, and build artifacts.
+/[sS][pP][eE][cC][tT][eE][rR]
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR]
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO]
+/[mM][aA][iI][nN]
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN]
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN]
+[aA].[oO][uU][tT]
+*.[tT][eE][sS][tT]
+*.[oO]
+*.[aA]
+*.[oO][bB][jJ]
+*.[lL][iI][bB]
+*.[pP][dD][bB]
+*.[dD][sS][yY][mM]/
+*.[oO][uU][tT]
+[cC][oO][vV][eE][rR][aA][gG][eE]*
+*.[pP][rR][oO][fF]
+*.[pP][pP][rR][oO][fF]
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]-*
@@ -25,6 +45,16 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # file; a same-named file anywhere else stays ignored, since a
 # filled-in copy of an example carries a real PSK.
 *.[jJ][sS][oO][nN]*
+# The same config copied or converted under another
+# configuration format carries the same PSK.
+*.[yY][aA][mM][lL]
+*.[yY][mM][lL]
+*.[tT][oO][mM][lL]
+*.[iI][nN][iI]
+*.[cC][fF][gG]
+*.[cC][oO][nN][fF]
+*.[cC][oO][nN][fF][iI][gG]
+*.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS]
 [cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN]
 *[cC][oO][nN][fF][iI][gG]*.[jJ][sS][oO][nN]*
 [sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN]
@@ -49,6 +79,22 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[pP]12
 *.[pP][fF][xX]
 *.[dD][eE][rR]
+*.[pP]8
+*.[aA][sS][cC]
+*.[gG][pP][gG]
+*.[pP][gG][pP]
+*.[kK][eE][yY][sS][tT][oO][rR][eE]
+*.[jJ][kK][sS]
+*.[kK][dD][bB][xX]
+*.[oO][vV][pP][nN]
+[kK][eE][yY]
+[kK][eE][yY].*
+[kK][eE][yY]-*
+[kK][eE][yY]_*
+*[sS][eE][cC][rR][eE][tT]*
+*[tT][oO][kK][eE][nN]*
+*[pP][aA][sS][sS][wW][oO][rR][dD]*
+*[pP][aA][sS][sS][wW][dD]*
 [iI][dD]_[rR][sS][aA]*
 [iI][dD]_[eE][dD]25519*
 [iI][dD]_[eE][cC][dD][sS][aA]*
@@ -110,6 +156,9 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[sS][wW][xX]
 .#*
 #*#
+.[dD][sS]_[sS][tT][oO][rR][eE]
+[tT][hH][uU][mM][bB][sS].[dD][bB]
+[dD][eE][sS][kK][tT][oO][pP].[iI][nN][iI]
 
 # Archives of any of the above: a tarball or zip of a
 # config directory carries the PSK and tickets inside
@@ -133,6 +182,24 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[wW][aA][rR]
 *.[iI][sS][oO]
 *.[dD][mM][gG]
+*.[bB][rR]
+*.[zZ]
+*.[tT][bB][zZ]
+*.[tT][lL][zZ]
+*.[aA][rR][jJ]
+*.[aA][cC][eE]
+*.[lL][zZ][hH]
+*.[sS][iI][tT]
+# Installable packages of the same directory contents.
+*.[dD][eE][bB]
+*.[rR][pP][mM]
+*.[mM][sS][iI]
+*.[pP][kK][gG]
+*.[aA][pP][kK]
+*.[aA][aA][bB]
+*.[aA][pP][pP][iI][mM][aA][gG][eE]
+*.[sS][nN][aA][pP]
+*.[fF][lL][aA][tT][pP][aA][kK]
 # Renamed and split archive parts: a .zipx rename and
 # numbered parts of a split archive (.7z.001 and
 # friends) carry the same contents as the archive.
@@ -140,6 +207,7 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[7][zZ].[0-9][0-9][0-9]
 *.[zZ][iI][pP].[0-9][0-9][0-9]
 *.[rR][aA][rR].[0-9][0-9][0-9]
+*.[tT][aA][rR].[0-9][0-9][0-9]
 
 # Crash dumps, which can carry key material from process memory.
 [cC][oO][rR][eE]

@@ -168,8 +168,12 @@ const (
 	logDebug
 )
 
+// parseLogLevel reads a log level in its exact spelling,
+// case aside: padding is invalid rather than trimmed,
+// the same exact-spelling rule as the other server
+// enum values.
 func parseLogLevel(s string) (int, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
+	switch strings.ToLower(s) {
 	case "", "warn":
 		return logWarn, true
 	case "error":
@@ -242,9 +246,29 @@ func statReport() {
 	}
 }
 
+// envLower lower-cases an environment enum value in its
+// exact spelling: padding is left in place so the
+// caller's switch refuses it instead of trimming it
+// into a value the operator did not write.
 func envLower(getenv func(string) (string, bool), name string) string {
 	v, _ := getenv(name)
-	return strings.ToLower(strings.TrimSpace(v))
+	return strings.ToLower(v)
+}
+
+// cleanPathString reports whether a path value can be
+// opened as written: no control characters, which would
+// truncate at a C boundary or forge log lines instead
+// of failing as a configuration error. Padding is not
+// a control character and is never trimmed away: a
+// path with surrounding spaces names a different file
+// than the trimmed spelling.
+func cleanPathString(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func envVal(getenv func(string) (string, bool), name string) string {
@@ -285,14 +309,24 @@ func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir string, autoConfig bool) ([][]byte, error) {
 	fileRaw, fileSet := getenv("SPECTER_PSK_FILE")
 	envRaw, envSet := getenv("SPECTER_PSK")
-	file := strings.TrimSpace(fileRaw)
+	// A PSK file path is used exactly as written, padding
+	// included: trimming it would open a different file
+	// than the one named. A whitespace-only value names
+	// no file and is the empty-value error below, and a
+	// control character is refused rather than carried
+	// into an open or a log line. The PSK value itself
+	// keeps its whitespace tolerance, as a hex list does.
+	file := fileRaw
 	env := strings.TrimSpace(envRaw)
 	// An environment variable set to an empty value is an
 	// operator error, not an unset variable: silently falling
 	// through to the config file could resurrect a PSK (or a
 	// block_private=false) the environment meant to replace.
-	if fileSet && file == "" {
+	if fileSet && strings.TrimSpace(file) == "" {
 		return nil, errors.New("SPECTER_PSK_FILE is set but empty")
+	}
+	if fileSet && !cleanPathString(file) {
+		return nil, errors.New("SPECTER_PSK_FILE contains control characters")
 	}
 	if envSet && env == "" {
 		return nil, errors.New("SPECTER_PSK is set but empty")
@@ -304,9 +338,12 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 	// the config file, and combining it with an environment
 	// PSK source is an error rather than a silent choice.
 	if dirRaw, ok := getenv("CREDENTIALS_DIRECTORY"); ok {
-		dir := strings.TrimSpace(dirRaw)
-		if dir == "" {
+		dir := dirRaw
+		if strings.TrimSpace(dir) == "" {
 			return nil, errors.New("CREDENTIALS_DIRECTORY is set but empty")
+		}
+		if !cleanPathString(dir) {
+			return nil, errors.New("CREDENTIALS_DIRECTORY contains control characters")
 		}
 		if file != "" || env != "" {
 			return nil, errors.New("CREDENTIALS_DIRECTORY credential and SPECTER_PSK/SPECTER_PSK_FILE are both set; set only one PSK source")
@@ -324,7 +361,12 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			filePSK = strings.TrimSpace(*fc.PSK)
 		}
 		if fc.PSKFile != nil {
-			filePath = strings.TrimSpace(*fc.PSKFile)
+			filePath = *fc.PSKFile
+		}
+		if filePath != "" &&
+			(strings.TrimSpace(filePath) == "" ||
+				!cleanPathString(filePath)) {
+			return nil, errors.New("config psk_file must be a clean path string")
 		}
 		if filePSK != "" && filePath != "" {
 			return nil, errors.New("config psk and psk_file are both set; set only one")
@@ -745,9 +787,13 @@ func aclGrantsIdentity(path string, id fileIdentity, perm uint16) bool {
 // without owner context. A malformed record fails
 // closed: a wrong version or length, permission bits
 // outside rwx, an entry type this parser does not
-// model, or a repeated singleton entry (owner, owning
+// model, a repeated singleton entry (owner, owning
 // group, mask, other) whose second reading could
-// contradict the first.
+// contradict the first, or an incomplete record
+// missing an entry every POSIX ACL carries (owner,
+// owning group and other, plus a mask beside any
+// named entry), whose absent reading could hide a
+// grant.
 func aclGrantsBytes(buf []byte, perm uint16) bool {
 	return aclGrantsBytesFor(buf, perm, ^uint32(0), ^uint32(0))
 }
@@ -813,6 +859,15 @@ func aclGrantsBytesSticky(buf []byte, perm uint16,
 		}
 		entries = append(entries, entry{tag, p,
 			binary.LittleEndian.Uint32(buf[off+4:])})
+	}
+	if !seen[0x01] || !seen[0x04] || !seen[0x20] {
+		return true
+	}
+	for _, e := range entries {
+		if (e.tag == 0x02 || e.tag == 0x08) &&
+			!seen[0x10] {
+			return true
+		}
 	}
 	// A repeated named entry for one user or group is
 	// a second reading that could contradict the first.
@@ -1264,8 +1319,9 @@ func openDirForCheck(dir string) (*os.File, os.FileInfo,
 // files owned by someone else from replacement under mode
 // bits, so group/other mode write does not count there; a
 // POSIX ACL write grant is judged even under the sticky
-// bit, as in both clients: the grant names accounts beyond
-// the owner who can plant entries beside the file, and a
+// bit, in a parent directory and an ancestor alike: the
+// grant names accounts beyond the owner who can plant
+// entries beside the file, and a
 // masked grant is latent until a group-bits chmod unmasks
 // it. An NFSv4 ACL is judged first, since its
 // delete-child grant is not bounded by the sticky bit or
@@ -1833,10 +1889,36 @@ func fileValueValid(key string, fc *fileConfig) bool {
 			if err != nil || len(b) != 32 {
 				return false
 			}
+			// An all-zero PSK is an invalid present
+			// value here as well as a load failure:
+			// classifying it as well-formed would
+			// let migration carry it as a valid key
+			// and an override mask it without the
+			// invalid-value warning.
+			zero := true
+			for _, v := range b {
+				if v != 0 {
+					zero = false
+					break
+				}
+			}
+			if zero {
+				return false
+			}
 		}
 		return true
 	case "psk_file":
-		return fc.PSKFile != nil
+		if fc.PSKFile == nil {
+			return false
+		}
+		// Empty means unset. A set value must be a
+		// clean path string as written: no control
+		// characters, not whitespace-only, and
+		// padding is part of the path, never trimmed
+		// into a different file.
+		s := *fc.PSKFile
+		return s == "" || (cleanPathString(s) &&
+			strings.TrimSpace(s) != "")
 	case "listen":
 		if fc.Listen == nil {
 			return false
@@ -1850,7 +1932,7 @@ func fileValueValid(key string, fc *fileConfig) bool {
 		if fc.Transport == nil {
 			return false
 		}
-		switch strings.ToLower(strings.TrimSpace(*fc.Transport)) {
+		switch strings.ToLower(*fc.Transport) {
 		case "both", "tcp", "udp":
 			return true
 		}
@@ -1864,14 +1946,14 @@ func fileValueValid(key string, fc *fileConfig) bool {
 			return false
 		}
 		_, ok := parseLogLevel(*fc.Log)
-		return ok && strings.TrimSpace(*fc.Log) != ""
+		return ok && *fc.Log != ""
 	case "stats_sec":
 		return fc.StatsSec != nil && *fc.StatsSec >= 5 && *fc.StatsSec <= 86400
 	case "udp_cc":
 		if fc.UDPCC == nil {
 			return false
 		}
-		switch strings.ToLower(strings.TrimSpace(*fc.UDPCC)) {
+		switch strings.ToLower(*fc.UDPCC) {
 		case "delay", "aimd":
 			return true
 		}
@@ -2392,10 +2474,22 @@ func findDefaultConfig(searchDirs []string) string {
 // executable: a symlinked binary discovers its config
 // beside the target, not beside whichever link launched
 // it, so a link in a writable directory cannot redirect
-// auto-discovery into that directory.
+// auto-discovery into that directory. When resolution
+// fails and the executable path itself is a symlink,
+// there is no directory to discover in: falling back
+// to the link's directory would redirect discovery
+// into exactly the directory the resolution exists to
+// avoid, so the empty result is an error for the
+// caller. A non-link executable whose path cannot be
+// resolved (a deleted binary, an unsearchable
+// ancestor) keeps its own directory, which names the
+// same place through the path as written.
 func resolvedExeDir(exe string) string {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
+	} else if fi, lerr := os.Lstat(exe); lerr == nil &&
+		fi.Mode()&os.ModeSymlink != 0 {
+		return ""
 	}
 	return filepath.Dir(exe)
 }
@@ -2424,7 +2518,12 @@ func defaultConfigSearchDirsFrom(exe string,
 		return nil, errors.New(
 			"cannot locate the executable for the default config")
 	}
-	return []string{resolvedExeDir(exe)}, nil
+	dir := resolvedExeDir(exe)
+	if dir == "" {
+		return nil, errors.New(
+			"cannot resolve the executable symlink for the default config")
+	}
+	return []string{dir}, nil
 }
 
 // parseMbps parses a Mbit/s rate, rejecting NaN and infinities so
@@ -2928,12 +3027,20 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	// pickString returns the environment value when set, else the
 	// config value, else the default, with a label naming the
 	// source for error messages.
+	// Enum values are taken exactly as written, padding
+	// included, from either source: trimming here would
+	// apply a spelling the operator did not write, and
+	// a padded value must fail the caller's switch
+	// instead. Presence, not non-emptiness after
+	// trimming, decides the source; an empty or
+	// whitespace-only environment value already failed
+	// above, and an empty file value is invalid there.
 	pickString := func(envName, key string, fileVal *string, def string) (string, string) {
-		if v := strings.TrimSpace(envVal(getenv, envName)); v != "" {
+		if v, ok := getenv(envName); ok {
 			return v, envName
 		}
-		if fc != nil && fileVal != nil && strings.TrimSpace(*fileVal) != "" {
-			return strings.TrimSpace(*fileVal), "config " + key
+		if fc != nil && fileVal != nil {
+			return *fileVal, "config " + key
 		}
 		return def, "config " + key
 	}
@@ -3731,6 +3838,27 @@ type nonceCacheT struct {
 	consumedBloom nonceBloom
 	issuedBloom   nonceBloom
 	issuedIPBloom nonceBloom
+	// staged holds issuance tombstones whose RETRY has
+	// not reached the wire yet. Checks consult them like
+	// committed tombstones, so a racing presentation
+	// cannot read the nonce as unseen; the sender commits
+	// them into the filters once the write succeeds and
+	// drops them when it does not, unless a racing
+	// presentation already observed one, in which case
+	// rollback commits it instead of making the nonce
+	// fresh again. Entries live only for the synchronous
+	// send, so their count is bounded by concurrent
+	// hello handling.
+	staged map[*nonceStagedIssuance]struct{}
+}
+
+// nonceStagedIssuance is one uncommitted issuance
+// tombstone pair: the nonce key and its address binding.
+type nonceStagedIssuance struct {
+	key     [32]byte
+	ipKey   [32]byte
+	touched bool
+	done    bool
 }
 
 // nonceBloom is a rotating Bloom filter: three
@@ -3742,9 +3870,16 @@ type nonceCacheT struct {
 // positive reads a fresh nonce as seen, so an overflow
 // flood could refuse every later hello. At the cap about
 // a third of the bits are set and the false-positive
-// rate stays near a tenth of a percent per generation;
-// presentations past the cap leave no tombstone and read
-// as unknown, the same verdict a full cache gave before
+// rate stays near a tenth of a percent per generation.
+// A lookup consults all three generations, so a filter
+// with every generation at the cap reads a fresh key as
+// present near three tenths of a percent of the time,
+// and a verdict consulting two such filters (consumed
+// or issued) near six tenths; a verdict requiring both
+// an issued hit and its binding hit multiplies the two
+// rates instead. Presentations past the cap leave no
+// tombstone and read as unknown, the same verdict a
+// full cache gave before
 // tombstones existed.
 type nonceBloom struct {
 	gens  [3][]uint64
@@ -3899,6 +4034,64 @@ func (nc *nonceCacheT) pruneLocked(now time.Time) {
 	}
 }
 
+// stagedIssuedLocked reports a staged issuance for k,
+// marking it touched: a presentation that observed the
+// staged record prevents a later rollback from making
+// the nonce fresh again. Caller holds nc.mu.
+func (nc *nonceCacheT) stagedIssuedLocked(
+	k [32]byte) *nonceStagedIssuance {
+	for st := range nc.staged {
+		if st.key == k {
+			st.touched = true
+			return st
+		}
+	}
+	return nil
+}
+
+// commitStagedIssuance moves a staged issuance into the
+// Bloom filters once its RETRY has reached the wire.
+func (nc *nonceCacheT) commitStagedIssuance(
+	st *nonceStagedIssuance) {
+	if st == nil {
+		return
+	}
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	if st.done {
+		return
+	}
+	st.done = true
+	delete(nc.staged, st)
+	now := time.Now()
+	nc.issuedBloom.addLocked(st.key, now)
+	nc.issuedIPBloom.addLocked(st.ipKey, now)
+}
+
+// rollbackStagedIssuance drops a staged issuance whose
+// RETRY did not reach the wire, unless a racing
+// presentation already observed it; then it commits,
+// on the same terms as a touched exact record.
+func (nc *nonceCacheT) rollbackStagedIssuance(
+	st *nonceStagedIssuance) {
+	if st == nil {
+		return
+	}
+	nc.mu.Lock()
+	if st.done {
+		nc.mu.Unlock()
+		return
+	}
+	if !st.touched {
+		st.done = true
+		delete(nc.staged, st)
+		nc.mu.Unlock()
+		return
+	}
+	nc.mu.Unlock()
+	nc.commitStagedIssuance(st)
+}
+
 // checkAndRecord records nonce under nonce+identity (the
 // matched PSK fingerprint) and reports whether it was
 // fresh: never seen, from any address. Keying by address
@@ -3932,13 +4125,41 @@ func (nc *nonceCacheT) checkAndRecordOwned(nonce, identity []byte) (bool, uint64
 }
 
 func (nc *nonceCacheT) checkAndRecordState(nonce, identity []byte) (nonceFreshness, uint64) {
+	return nc.checkAndRecordStateMode(nonce, identity, false)
+}
+
+// checkAndRecordPreservingIssued is the ticket path for
+// a cookie-form hello whose cookie does not validate:
+// the invalid cookie is ignored, so an unconsumed RETRY
+// issuance for the nonce stands for the address it was
+// issued to instead of being consumed by a presentation
+// that proved no cookie. The presentation itself reads
+// seen while an issuance stands, exactly as the plain
+// ticket path reads it; only the consumption differs.
+func (nc *nonceCacheT) checkAndRecordPreservingIssued(
+	nonce, identity []byte) nonceFreshness {
+	state, _ := nc.checkAndRecordStateMode(nonce, identity, true)
+	return state
+}
+
+func (nc *nonceCacheT) checkAndRecordStateMode(
+	nonce, identity []byte,
+	preserveIssued bool) (nonceFreshness, uint64) {
 	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 	nc.pruneLocked(now)
 	if rec, seen := nc.m[k]; seen {
+		if preserveIssued && rec.issued {
+			rec.touched = true
+			nc.m[k] = rec
+			return nonceSeen, 0
+		}
 		nc.consumeLocked(k, rec)
+		return nonceSeen, 0
+	}
+	if nc.stagedIssuedLocked(k) != nil {
 		return nonceSeen, 0
 	}
 	if nc.consumedBloom.hasLocked(k, now) ||
@@ -3970,12 +4191,31 @@ func (nc *nonceCacheT) checkAndRecordState(nonce, identity []byte) (nonceFreshne
 // The first binding stands: a replay from another
 // address earns its own cookie for that address, but
 // presenting it does not make the nonce fresh there.
-// When the cache is full the issuance goes unrecorded
-// and the cookie presentation reports unknown freshness
-// by the same cap, so a full cache cannot be used to
-// launder a replay into a fresh nonce or early dial.
+// When the cache is full the issuance overflows to a
+// tombstone and the cookie presentation reports unknown
+// freshness by the same cap, so a full cache cannot be
+// used to launder a replay into a fresh nonce or early
+// dial. The tombstone is staged, not committed: Bloom
+// bits cannot be unset on rollback, so committing
+// before the send would burn the nonce for a RETRY that
+// never reached the wire, exactly what the exact-record
+// rollback exists to prevent.
 func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 	clientIP netip.Addr) bool {
+	reserved, staged := nc.recordRetryIssuedStaged(
+		nonce, identity, clientIP)
+	nc.commitStagedIssuance(staged)
+	return reserved
+}
+
+// recordRetryIssuedStaged is recordRetryIssued with the
+// overflow tombstone left staged for the caller to
+// commit once the RETRY write succeeds, or roll back
+// when it does not. reserved reports an exact record
+// the caller rolls back with unrecordRetryIssued.
+func (nc *nonceCacheT) recordRetryIssuedStaged(
+	nonce, identity []byte,
+	clientIP netip.Addr) (bool, *nonceStagedIssuance) {
 	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
@@ -3984,22 +4224,30 @@ func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 	if rec, seen := nc.m[k]; seen {
 		rec.touched = true
 		nc.m[k] = rec
-		return false
+		return false, nil
+	}
+	if nc.stagedIssuedLocked(k) != nil {
+		return false, nil
 	}
 	if nc.consumedBloom.hasLocked(k, now) ||
 		nc.issuedBloom.hasLocked(k, now) {
 		// A tombstoned issuance keeps its first binding:
 		// a replay from another address must not add its
 		// own address binding beside it.
-		return false
+		return false, nil
 	}
 	if len(nc.m) >= nonceCacheCap ||
 		nc.issued >= nonceCacheCap*3/4 {
-		nc.issuedBloom.addLocked(k, now)
-		nc.issuedIPBloom.addLocked(
-			nonceIPKey(nonce, identity, clientIP), now)
+		st := &nonceStagedIssuance{
+			key:   k,
+			ipKey: nonceIPKey(nonce, identity, clientIP),
+		}
+		if nc.staged == nil {
+			nc.staged = map[*nonceStagedIssuance]struct{}{}
+		}
+		nc.staged[st] = struct{}{}
 		statInc("nonce_cache_full")
-		return false
+		return false, st
 	}
 	exp := now.Add(nonceCacheWindow)
 	nc.m[k] = nonceRecord{
@@ -4007,7 +4255,7 @@ func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 	}
 	nc.issued++
 	nc.order = append(nc.order, nonceEntry{k, exp})
-	return true
+	return true, nil
 }
 
 // unrecordRetryIssued rolls back a reservation created
@@ -4064,9 +4312,20 @@ func (nc *nonceCacheT) checkAndRecordCookieState(nonce, identity []byte,
 	if nc.consumedBloom.hasLocked(k, now) {
 		return nonceSeen
 	}
-	issuedTombstone := nc.issuedBloom.hasLocked(k, now)
-	if issuedTombstone && !nc.issuedIPBloom.hasLocked(
-		nonceIPKey(nonce, identity, clientIP), now) {
+	// A staged issuance is an issuance tombstone whose
+	// RETRY write has not settled yet; it reads the
+	// same way, and observing it here keeps a failed
+	// write from rolling it back to fresh.
+	staged := nc.stagedIssuedLocked(k)
+	issuedTombstone := staged != nil ||
+		nc.issuedBloom.hasLocked(k, now)
+	binding := nc.issuedIPBloom.hasLocked(
+		nonceIPKey(nonce, identity, clientIP), now)
+	if staged != nil && staged.ipKey ==
+		nonceIPKey(nonce, identity, clientIP) {
+		binding = true
+	}
+	if issuedTombstone && !binding {
 		// Issued to another address: presenting its
 		// cookie here consumes it, as the map record
 		// would, so the first address cannot use it
@@ -4794,6 +5053,77 @@ func x25519Shared(priv, pub []byte) ([]byte, bool) {
 	return shared, true
 }
 
+// validatedEphCache remembers client ephemerals that
+// already passed low-order validation. Validation is a
+// property of the ephemeral alone, so a captured hello
+// replayed for a RETRY answer does not pay two scalar
+// multiplications and a randomness draw per replay;
+// the session path still generates a fresh server
+// ephemeral and shared secret for every admission.
+// Bounded FIFO: distinct-ephemeral floods evict the
+// oldest entries and pay validation again, never grow
+// the cache past the cap.
+var validatedEphCache = struct {
+	mu    sync.Mutex
+	seen  map[[32]byte]struct{}
+	order [][32]byte
+}{seen: map[[32]byte]struct{}{}}
+
+const validatedEphCap = 8192
+
+func ephValidated(pub []byte) bool {
+	if len(pub) != 32 {
+		return false
+	}
+	var key [32]byte
+	copy(key[:], pub)
+	validatedEphCache.mu.Lock()
+	defer validatedEphCache.mu.Unlock()
+	_, ok := validatedEphCache.seen[key]
+	return ok
+}
+
+func markEphValidated(pub []byte) {
+	if len(pub) != 32 {
+		return
+	}
+	var key [32]byte
+	copy(key[:], pub)
+	validatedEphCache.mu.Lock()
+	defer validatedEphCache.mu.Unlock()
+	if _, ok := validatedEphCache.seen[key]; ok {
+		return
+	}
+	validatedEphCache.seen[key] = struct{}{}
+	validatedEphCache.order = append(validatedEphCache.order, key)
+	if len(validatedEphCache.order) > validatedEphCap {
+		delete(validatedEphCache.seen,
+			validatedEphCache.order[0])
+		validatedEphCache.order = validatedEphCache.order[1:]
+	}
+}
+
+// validateClientEph reports whether pub is a usable
+// client ephemeral, without keeping any key material:
+// the throwaway pair exists only to run the low-order
+// check a RETRY answer requires before issuance.
+func validateClientEph(pub []byte) bool {
+	if ephValidated(pub) {
+		return true
+	}
+	priv, _, err := genEphemeralErr()
+	if err != nil {
+		return false
+	}
+	shared, ok := x25519Shared(priv, pub)
+	clear(priv)
+	clear(shared)
+	if ok {
+		markEphValidated(pub)
+	}
+	return ok
+}
+
 // matchPSK trial-verifies the hello tag against every configured PSK
 // without early exit. Returns the matched PSK or nil.
 func matchPSK(helloC, tag []byte) []byte {
@@ -5456,20 +5786,18 @@ func trunkBufWant(rate float64) int {
 }
 
 // trunkBufWantRTT adds the propagation delay to the
-// sizing. Rate alone self-caps on a long path: the
-// measured rate is itself capped by the effective
-// buffer over the RTT, at well under the buffer size
-// once batching and ACK clocking leave part of it
-// unused, so a quarter-second of that rate can sit at
-// or below the current level forever. At 185ms RTT and
-// ~110KB/s measured, only ~20KiB is in flight per RTT
-// against a 32KiB effective buffer. Sizing the request
-// to the full measured BDP (rate times min-RTT) makes
-// the effective buffer two BDPs at the measured rate,
-// so a buffer-capped rate proves the next level; a
-// demand-limited rate on a genuinely slow path, whose
-// min-RTT excludes its own queueing, stays near the
-// floor because its BDP is small.
+// sizing, capped so the effective buffer holds the BDP
+// plus about 50ms of queue, not two whole BDPs: the
+// request is half of rate*(minRTT+50ms) because Linux
+// doubles the request into the effective buffer. Rate
+// alone self-caps on a long path, and a full-BDP request
+// overshoots into a queue the next low window then
+// shrinks away, so the level oscillates; the queue cap
+// plus the jump and saturation probe below still prove
+// growth at any RTT, while a demand-limited rate on a
+// genuinely slow path, whose min-RTT excludes its own
+// queueing, stays near the floor because its BDP is
+// small: 50KB/s at 185ms is a 9KiB BDP, under the floor.
 const (
 	trunkBufMin = 16 << 10
 	trunkBufMax = 1 << 20
@@ -5477,8 +5805,8 @@ const (
 
 func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
 	want := int(rate * 0.25)
-	if rttWant := int(rate * minRTT.Seconds()); rttWant > want {
-		want = rttWant
+	if minRTT > 0 {
+		want = int(rate * (minRTT + 50*time.Millisecond).Seconds() / 2)
 	}
 	for _, level := range []int{16 << 10, 32 << 10, 64 << 10,
 		128 << 10, 256 << 10, 512 << 10, 1 << 20} {
@@ -5489,35 +5817,96 @@ func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
 	return trunkBufMax
 }
 
-// trunkTCPInfo reads the connection's minimum RTT, the
-// propagation baseline without queueing, and the kernel
-// delivery-rate estimate, the ACK-clocked rate at which
-// bytes are actually reaching the peer. Either is zero
-// when the platform does not report it.
-func trunkTCPInfo(c net.Conn) (time.Duration, float64) {
+// trunkInfoSample is one TCP_INFO reading: the lifetime
+// minimum RTT, the smoothed recent RTT, and cumulative
+// acknowledged and received byte counters. Min_rtt can
+// never rise when a route lengthens, so the recent sample
+// is what lets a stale baseline expire. The byte counters
+// are exact wire counters; the kernel delivery-rate
+// estimate is not used, because it dips falsely between
+// ACK bursts and a dip read as a low window shrinks a
+// proven buffer back toward the floor.
+type trunkInfoSample struct {
+	minRTT     time.Duration
+	recentRTT  time.Duration
+	acked      uint64
+	ackedOK    bool
+	received   uint64
+	receivedOK bool
+}
+
+func trunkTCPInfo(c net.Conn) trunkInfoSample {
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
-		return 0, 0
+		return trunkInfoSample{}
 	}
 	raw, err := tc.SyscallConn()
 	if err != nil {
-		return 0, 0
+		return trunkInfoSample{}
 	}
-	var minRTT time.Duration
-	var delivery float64
+	var sample trunkInfoSample
 	_ = raw.Control(func(fd uintptr) {
 		info, err := unix.GetsockoptTCPInfo(int(fd),
 			unix.IPPROTO_TCP, unix.TCP_INFO)
 		if err != nil {
 			return
 		}
-		if info.Min_rtt > 0 &&
-			info.Min_rtt < uint32(time.Hour/time.Microsecond) {
-			minRTT = time.Duration(info.Min_rtt) * time.Microsecond
+		us := func(v uint32) time.Duration {
+			if v == 0 ||
+				v >= uint32(time.Hour/time.Microsecond) {
+				return 0
+			}
+			return time.Duration(v) * time.Microsecond
 		}
-		delivery = float64(info.Delivery_rate)
+		sample.minRTT = us(info.Min_rtt)
+		sample.recentRTT = us(info.Rtt)
+		sample.acked = info.Bytes_acked
+		sample.ackedOK = true
+		sample.received = info.Bytes_received
+		sample.receivedOK = true
 	})
-	return minRTT, delivery
+	return sample
+}
+
+// trunkBufActual reads back the effective socket buffer
+// size and the effective-to-requested factor. Linux
+// doubles the request for per-buffer overhead.
+func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0, 0, false
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return 0, 0, false
+	}
+	opt := unix.SO_RCVBUF
+	if write {
+		opt = unix.SO_SNDBUF
+	}
+	size := 0
+	var getErr error
+	_ = raw.Control(func(fd uintptr) {
+		size, getErr = unix.GetsockoptInt(int(fd),
+			unix.SOL_SOCKET, opt)
+	})
+	if getErr != nil || size <= 0 {
+		return 0, 0, false
+	}
+	return size, 2, true
+}
+
+// trunkBufLevelDown quantizes a request size down to a
+// tuner level, the floor when it is below every level.
+func trunkBufLevelDown(size int) int {
+	level := trunkBufMin
+	for _, l := range []int{32 << 10, 64 << 10, 128 << 10,
+		256 << 10, 512 << 10, 1 << 20} {
+		if size >= l {
+			level = l
+		}
+	}
+	return level
 }
 
 // trunkBufTuner adapts trunk socket buffers to measured rate,
@@ -5548,6 +5937,22 @@ type trunkBufDir struct {
 	level      int
 	lowWindows int
 	warmup     bool
+	// minRTT is the propagation baseline and minRTTAt
+	// when a recent sample last confirmed it; recentMin
+	// is the smallest recent sample since confirmation
+	// stopped, and becomes the baseline on expiry.
+	minRTT    time.Duration
+	minRTTAt  time.Time
+	recentMin time.Duration
+	// wireBase and wireAt anchor the wire-byte rate:
+	// acknowledged bytes for write, received for read.
+	wireBase uint64
+	wireAt   time.Time
+	wireSeen bool
+	// maxLevel is a readback-proven kernel ceiling.
+	maxLevel int
+	// rate is the last proven window rate.
+	rate float64
 }
 
 type trunkBufTuner struct {
@@ -5567,6 +5972,67 @@ func (b *trunkBufTuner) levelFor(write bool) int {
 	return b.read.level
 }
 
+// minRTTFor reports the propagation baseline either
+// direction has proven, for grant sizing.
+func (b *trunkBufTuner) minRTTFor() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.read.minRTT > 0 &&
+		(b.write.minRTT == 0 || b.read.minRTT < b.write.minRTT) {
+		return b.read.minRTT
+	}
+	return b.write.minRTT
+}
+
+// applyLocked sets the socket buffer to level and
+// returns the level the socket actually took, verified
+// by readback: kernels clamp the request to a system
+// ceiling silently, and a tuner believing the requested
+// level sizes batches and growth ratios from a buffer
+// that does not exist. A clamped growth records the
+// ceiling so later windows stop asking past it, and a
+// failed apply keeps the old level. Caller holds b.mu;
+// setsockopt and the readback are both immediate.
+func (b *trunkBufTuner) applyLocked(c net.Conn,
+	dir *trunkBufDir, write bool, level int) int {
+	if c == nil {
+		return level
+	}
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		statInc("mux_trunk_buf_apply_fail")
+		return dir.level
+	}
+	var err error
+	if write {
+		err = tc.SetWriteBuffer(level)
+	} else {
+		err = tc.SetReadBuffer(level)
+	}
+	if err != nil {
+		statInc("mux_trunk_buf_apply_fail")
+		return dir.level
+	}
+	actual, factor, ok := trunkBufActual(c, write)
+	if !ok || actual <= 0 || factor < 1 {
+		return level
+	}
+	honored := actual / factor
+	if honored >= level {
+		return level
+	}
+	got := trunkBufLevelDown(honored)
+	if level > dir.level && got <= dir.level {
+		dir.maxLevel = dir.level
+		statInc("mux_trunk_buf_apply_fail")
+		return dir.level
+	}
+	if got < level {
+		dir.maxLevel = got
+	}
+	return got
+}
+
 func (b *trunkBufTuner) observe(c net.Conn, n int, write bool) {
 	// Min-RTT is read only when a window closes, in
 	// observeAt, not on every record.
@@ -5578,13 +6044,14 @@ func (b *trunkBufTuner) observe(c net.Conn, n int, write bool) {
 // without a live socket.
 func (b *trunkBufTuner) observeAt(c net.Conn, n int, write bool,
 	now time.Time, minRTT time.Duration) {
-	b.observeAtRate(c, n, write, now, minRTT, 0)
+	b.observeAtSample(c, n, write, now,
+		trunkInfoSample{minRTT: minRTT})
 }
 
-// observeAtRate is observeAt with the ACK-clocked
-// delivery rate supplied as well.
-func (b *trunkBufTuner) observeAtRate(c net.Conn, n int, write bool,
-	now time.Time, minRTT time.Duration, delivery float64) {
+// observeAtSample is observeAt with a full TCP-info
+// sample supplied.
+func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
+	write bool, now time.Time, sample trunkInfoSample) {
 	b.mu.Lock()
 	dir := &b.read
 	if write {
@@ -5602,6 +6069,7 @@ func (b *trunkBufTuner) observeAtRate(c net.Conn, n int, write bool,
 		dir.bytes = 0
 		dir.lowWindows = 0
 		dir.warmup = true
+		dir.wireSeen = false
 	}
 	if dir.level == 0 {
 		// The socket starts at the floor request; the
@@ -5612,47 +6080,110 @@ func (b *trunkBufTuner) observeAtRate(c net.Conn, n int, write bool,
 	dir.last = now
 	dir.bytes += int64(n)
 	elapsed := now.Sub(dir.start)
-	// The window is 200ms, just over one long-path RTT,
-	// so a buffer-limited direction proves its rate
-	// within about one RTT instead of holding the
-	// starting window for several.
-	if elapsed < 200*time.Millisecond {
+	// The window is 200ms, just over one long-path RTT.
+	// A warmup window scales to the known RTT (capped
+	// at a second): on a 700ms path a 200ms warmup
+	// closes before the first ACK clocking can prove
+	// anything, and the window after it still measures
+	// the fill draining rather than the path.
+	window := 200 * time.Millisecond
+	if dir.warmup && dir.minRTT > window {
+		window = dir.minRTT
+		if window > time.Second {
+			window = time.Second
+		}
+	}
+	if elapsed < window {
 		b.mu.Unlock()
 		return
 	}
 	rate := float64(dir.bytes) / elapsed.Seconds()
 	dir.start = now
 	dir.bytes = 0
+	if c != nil && sample.minRTT == 0 && !sample.ackedOK &&
+		!sample.receivedOK {
+		// The query is one getsockopt at most a few
+		// times a second per direction.
+		sample = trunkTCPInfo(c)
+	}
+	if sample.minRTT > 0 &&
+		(dir.minRTT == 0 || sample.minRTT < dir.minRTT) {
+		dir.minRTT, dir.minRTTAt, dir.recentMin =
+			sample.minRTT, now, 0
+	} else if sample.minRTT > dir.minRTT+dir.minRTT/4 &&
+		dir.minRTT > 0 &&
+		now.Sub(dir.minRTTAt) > 30*time.Second {
+		dir.minRTT, dir.minRTTAt, dir.recentMin =
+			sample.minRTT, now, 0
+	} else if sample.recentRTT > 0 && dir.minRTT > 0 {
+		// Only a recent sample confirms the baseline:
+		// Min_rtt is a lifetime minimum and keeps
+		// reporting the old propagation delay after a
+		// route change to a longer path, so confirming
+		// from it would pin the BDP sizing to a path
+		// that no longer exists. A baseline no recent
+		// sample has confirmed for 30 seconds expires
+		// to the smallest recent sample seen since
+		// confirmation stopped.
+		if sample.recentRTT <= dir.minRTT+dir.minRTT/4 {
+			dir.minRTTAt, dir.recentMin = now, 0
+		} else {
+			if dir.recentMin == 0 ||
+				sample.recentRTT < dir.recentMin {
+				dir.recentMin = sample.recentRTT
+			}
+			if now.Sub(dir.minRTTAt) > 30*time.Second {
+				dir.minRTT, dir.minRTTAt = dir.recentMin, now
+				dir.recentMin = 0
+			}
+		}
+	} else if sample.minRTT > 0 && sample.recentRTT == 0 &&
+		sample.minRTT <= dir.minRTT+dir.minRTT/4 {
+		dir.minRTTAt = now
+	}
+	minRTT := dir.minRTT
+	// Bound the measured rate by wire movement: bytes
+	// acknowledged (write) or received (read) between
+	// anchors, spanning at least one RTT when the
+	// baseline is known so a window closing between
+	// ACK bursts does not read a zero wire rate. A
+	// counter that moved backwards neither bounds this
+	// window nor rebases the anchor.
+	wire, wireOK := sample.received, sample.receivedOK
+	if write {
+		wire, wireOK = sample.acked, sample.ackedOK
+	}
+	wireAnchored := false
+	if wireOK {
+		switch {
+		case !dir.wireSeen:
+			dir.wireBase, dir.wireAt, dir.wireSeen =
+				wire, now, true
+			wireAnchored = true
+		case wire < dir.wireBase:
+		case now.Sub(dir.wireAt) >= dir.minRTT &&
+			now.After(dir.wireAt):
+			wireRate := float64(wire-dir.wireBase) /
+				now.Sub(dir.wireAt).Seconds()
+			if wireRate < rate {
+				rate = wireRate
+			}
+			dir.wireBase, dir.wireAt = wire, now
+		}
+	}
+	dir.rate = rate
 	if dir.warmup {
 		// Warmup window: the kernel queue was empty
 		// when it opened, so completions in it include
 		// the fill and overstate the link rate. It
 		// proves nothing in either direction; the
-		// next window is ACK- or arrival-clocked.
+		// baseline and wire anchors above still
+		// update, and the next window is ACK- or
+		// arrival-clocked.
 		dir.warmup = false
 		dir.lowWindows = 0
 		b.mu.Unlock()
 		return
-	}
-	if c != nil && (minRTT == 0 || (write && delivery == 0)) {
-		// The query is one getsockopt at most a few
-		// times a second per direction.
-		infoRTT, infoDelivery := trunkTCPInfo(c)
-		if minRTT == 0 {
-			minRTT = infoRTT
-		}
-		if delivery == 0 {
-			delivery = infoDelivery
-		}
-	}
-	if write && delivery > 0 && delivery < rate {
-		// Write completions also overstate the link
-		// whenever the queue had drained before a
-		// burst: the burst fills it at memory speed
-		// while ACKs clock at the link rate. Growth
-		// follows the ACK-clocked delivery rate when
-		// the kernel reports one.
-		rate = delivery
 	}
 	want := trunkBufWantRTT(rate, minRTT)
 	// When the measured rate clocks the current level
@@ -5703,35 +6234,40 @@ func (b *trunkBufTuner) observeAtRate(c net.Conn, n int, write bool,
 	if want > trunkBufMax {
 		want = trunkBufMax
 	}
-	if want > dir.level {
+	if dir.maxLevel > 0 && want > dir.maxLevel &&
+		dir.maxLevel >= dir.level {
+		want = dir.maxLevel
+	}
+	if want > dir.level && !wireAnchored {
 		dir.lowWindows = 0
+		if got := b.applyLocked(c, dir, write, want); got > dir.level {
+			dir.level = got
+			statInc("mux_trunk_buf_grow")
+		}
 	} else if want < dir.level {
 		dir.lowWindows++
-		if dir.lowWindows < 4 {
-			b.mu.Unlock()
-			return
+		if dir.lowWindows >= 4 {
+			// Shrink one level at a time: a rate
+			// dip (credit pause, ACK burst gap)
+			// must not collapse a proven buffer
+			// straight to the floor and restart
+			// the ramp, which is the grow/shrink
+			// oscillation a long path otherwise
+			// settles into.
+			target := want
+			if half := dir.level / 2; target < half {
+				target = half
+			}
+			if got := b.applyLocked(c, dir, write, target); got < dir.level {
+				dir.level = got
+				statInc("mux_trunk_buf_shrink")
+			}
+			dir.lowWindows = 0
 		}
-		dir.lowWindows = 0
 	} else {
 		dir.lowWindows = 0
-		b.mu.Unlock()
-		return
 	}
-	grew := want > dir.level
-	dir.level = want
 	b.mu.Unlock()
-	if grew {
-		statInc("mux_trunk_buf_grow")
-	} else {
-		statInc("mux_trunk_buf_shrink")
-	}
-	if tc, ok := c.(*net.TCPConn); ok {
-		if write {
-			_ = tc.SetWriteBuffer(want)
-		} else {
-			_ = tc.SetReadBuffer(want)
-		}
-	}
 }
 
 func closeWrite(c net.Conn) {
@@ -5760,6 +6296,45 @@ func readBurst(br *bufio.Reader, buf []byte) (int, error) {
 
 // ---- UDP ASSOCIATE NAT table ----
 
+// natCharge is custody of one association bucket
+// charge. The charge travels with its datagram through
+// every queue between acceptance and the wire, and
+// settles exactly once: commit when the datagram is
+// sent or queued as a reply, refund when any stage
+// drops it (write failure, destination eviction or
+// table close with writes still queued, control-queue
+// eviction, or the session actor refusing a reply).
+// Settling is a single CAS, so racing drop paths and a
+// racing successful send cannot refund twice or refund
+// a datagram that went out.
+type natCharge struct {
+	bucket  *tokenBucket
+	amount  int
+	settled atomic.Bool
+}
+
+func (c *natCharge) commit() {
+	if c != nil {
+		c.settled.CompareAndSwap(false, true)
+	}
+}
+
+func (c *natCharge) refund() {
+	if c != nil && c.settled.CompareAndSwap(false, true) {
+		c.bucket.refund(c.amount)
+	}
+}
+
+// natReply is one ASSOCIATE reply queued for the UDP
+// session actor, with its bucket charge in custody:
+// the actor commits it when the datagram reaches the
+// wire and refunds it when amplification, the global
+// bucket, or the write drops it.
+type natReply struct {
+	data   []byte
+	charge *natCharge
+}
+
 type natDest struct {
 	conn    *net.UDPConn
 	ip      netip.Addr
@@ -5770,13 +6345,23 @@ type natDest struct {
 	// pending datagram, parallel to pending: a
 	// destination that never becomes ready refunds
 	// them, since none of the datagrams was sent.
+	// pendingCustody carries the same charges as
+	// custody tokens once they move to the write queue.
 	pendingCharges []int
+	pendingCustody []*natCharge
 	pendingBytes   int
 	wq             chan []byte
-	done           chan struct{}
-	doneOnce       sync.Once
-	ready          bool
-	dead           bool
+	// wqCustody is the charge of each queued write,
+	// parallel to wq in FIFO order, guarded by the
+	// table mutex. Enqueue appends under that mutex
+	// together with the channel send, and eviction
+	// drains both under it, so a charge cannot be
+	// stranded in the queue or settled by two holders.
+	wqCustody []*natCharge
+	done      chan struct{}
+	doneOnce  sync.Once
+	ready     bool
+	dead      bool
 }
 
 func (d *natDest) stop() {
@@ -5784,10 +6369,17 @@ func (d *natDest) stop() {
 }
 
 type natTable struct {
-	mu       sync.Mutex
-	dests    map[string]*natDest
-	closed   bool
-	send     func(addrEncoded, payload []byte) bool
+	mu     sync.Mutex
+	dests  map[string]*natDest
+	closed bool
+	send   func(addrEncoded, payload []byte) bool
+	// sendCharged, when set, takes custody of the reply
+	// charge: returning true means the receiver settles
+	// it (commit on send or queueing, refund on drop);
+	// returning false leaves it with the caller, which
+	// refunds. Without it, a successful send commits.
+	sendCharged func(addrEncoded, payload []byte,
+		charge *natCharge) bool
 	clientIP netip.Addr
 	// maxData is the carrier data cap: address encoding
 	// plus payload together. A shorter address encoding
@@ -5861,9 +6453,11 @@ func (nt *natTable) handle(data []byte) {
 		d = &natDest{
 			pending:        [][]byte{append([]byte{}, payload...)},
 			pendingCharges: []int{charge},
-			pendingBytes:   len(payload),
-			wq:             make(chan []byte, 32),
-			done:           make(chan struct{}),
+			pendingCustody: []*natCharge{
+				{bucket: nt.bucket, amount: charge}},
+			pendingBytes: len(payload),
+			wq:           make(chan []byte, 32),
+			done:         make(chan struct{}),
 		}
 		d.lastUse.Store(time.Now().Unix())
 		nt.dests[key] = d
@@ -5883,6 +6477,8 @@ func (nt *natTable) handle(data []byte) {
 			} else {
 				d.pending = append(d.pending, append([]byte{}, payload...))
 				d.pendingCharges = append(d.pendingCharges, charge)
+				d.pendingCustody = append(d.pendingCustody,
+					&natCharge{bucket: nt.bucket, amount: charge})
 				d.pendingBytes += len(payload)
 			}
 		} else {
@@ -5896,11 +6492,17 @@ func (nt *natTable) handle(data []byte) {
 		statInc("assoc_pacing_drop")
 		return
 	}
-	wq := d.wq
-	nt.mu.Unlock()
+	// Enqueue payload and custody together under the
+	// table mutex: eviction drains both under the same
+	// mutex, so a write queued after eviction drained
+	// the queue cannot strand its charge there.
 	select {
-	case wq <- append([]byte{}, payload...):
+	case d.wq <- append([]byte{}, payload...):
+		d.wqCustody = append(d.wqCustody,
+			&natCharge{bucket: nt.bucket, amount: charge})
+		nt.mu.Unlock()
 	default:
+		nt.mu.Unlock()
 		nt.bucket.refund(charge)
 		statInc("assoc_write_queue_drop")
 	}
@@ -5912,9 +6514,24 @@ func (nt *natTable) writeDest(d *natDest) {
 	for {
 		select {
 		case payload := <-d.wq:
+			// The head custody entry is this
+			// payload's charge: one writer, FIFO
+			// queue, and eviction refunds only the
+			// tail entries matching payloads it
+			// drained itself.
+			nt.mu.Lock()
+			var charge *natCharge
+			if len(d.wqCustody) > 0 {
+				charge = d.wqCustody[0]
+				d.wqCustody = d.wqCustody[1:]
+			}
+			nt.mu.Unlock()
 			d.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if _, err := d.conn.Write(payload); err != nil {
+				charge.refund()
 				statInc("assoc_write_error")
+			} else {
+				charge.commit()
 			}
 		case <-d.done:
 			return
@@ -5966,22 +6583,35 @@ func (nt *natTable) createDest(key string, d *natDest, host string, port int) {
 	d.port = port
 	d.ready = true
 	pending := d.pending
-	pendingCharges := d.pendingCharges
+	pendingCustody := d.pendingCustody
 	d.pending = nil
 	d.pendingCharges = nil
+	d.pendingCustody = nil
 	d.pendingBytes = 0
-	nt.mu.Unlock()
-	go nt.writeDest(d)
+	// Transfer pending writes and their custody to the
+	// write queue under the table mutex, on the same
+	// terms as handle: eviction after this point drains
+	// payload and charge together, and no pending write
+	// can land in the queue after that drain.
+	var dropped []*natCharge
 	for i, p := range pending {
+		var charge *natCharge
+		if i < len(pendingCustody) {
+			charge = pendingCustody[i]
+		}
 		select {
 		case d.wq <- p:
+			d.wqCustody = append(d.wqCustody, charge)
 		default:
-			if i < len(pendingCharges) {
-				nt.bucket.refund(pendingCharges[i])
-			}
-			statInc("assoc_write_queue_drop")
+			dropped = append(dropped, charge)
 		}
 	}
+	nt.mu.Unlock()
+	for _, charge := range dropped {
+		charge.refund()
+		statInc("assoc_write_queue_drop")
+	}
+	go nt.writeDest(d)
 	go nt.pumpDest(key, d)
 }
 
@@ -6028,8 +6658,16 @@ func (nt *natTable) pumpDest(key string, d *natDest) {
 			statInc("assoc_pacing_drop")
 			continue
 		}
-		if !nt.send(addrEncoded, payload) {
-			nt.bucket.refund(charge)
+		custody := &natCharge{bucket: nt.bucket, amount: charge}
+		sent := false
+		if nt.sendCharged != nil {
+			sent = nt.sendCharged(addrEncoded, payload, custody)
+		} else if nt.send != nil && nt.send(addrEncoded, payload) {
+			custody.commit()
+			sent = true
+		}
+		if !sent {
+			custody.refund()
 			statInc("assoc_reply_queue_drop")
 		}
 	}
@@ -6037,15 +6675,47 @@ func (nt *natTable) pumpDest(key string, d *natDest) {
 
 // refundPendingLocked returns the bucket charges of
 // datagrams still pending on a destination that will
-// never send them. Caller holds nt.mu; the charges are
-// cleared so a second removal refunds nothing.
+// never send them, and of writes still queued for it.
+// Caller holds nt.mu; the charges are cleared so a
+// second removal refunds nothing. Queued writes drain
+// here: payloads the writer already took keep their
+// head custody entries and settle on the write result,
+// so only the tail entries matching drained payloads
+// refund here.
 func (nt *natTable) refundPendingLocked(d *natDest) {
-	for _, charge := range d.pendingCharges {
-		nt.bucket.refund(charge)
+	if len(d.pendingCustody) > 0 {
+		for _, charge := range d.pendingCustody {
+			charge.refund()
+		}
+	} else {
+		for _, charge := range d.pendingCharges {
+			nt.bucket.refund(charge)
+		}
 	}
 	d.pending = nil
 	d.pendingCharges = nil
+	d.pendingCustody = nil
 	d.pendingBytes = 0
+	if d.wq != nil {
+		drained := 0
+	drain:
+		for {
+			select {
+			case <-d.wq:
+				drained++
+			default:
+				break drain
+			}
+		}
+		if drained > len(d.wqCustody) {
+			drained = len(d.wqCustody)
+		}
+		tail := d.wqCustody[len(d.wqCustody)-drained:]
+		for _, charge := range tail {
+			charge.refund()
+		}
+		d.wqCustody = d.wqCustody[:len(d.wqCustody)-drained]
+	}
 }
 
 func (nt *natTable) removeDest(key string, d *natDest) {
@@ -6418,6 +7088,16 @@ type controlFrame struct {
 	stream  *muxStream
 	pending *muxPending
 	gen     uint64
+	// custodyDrop and custodyGather settle a charge
+	// carried by a droppable frame (an ASSOCIATE reply):
+	// drop refunds it when the frame is evicted, shed
+	// as stale, or still queued at writer close; gather
+	// commits it once the frame leaves the control
+	// queue into a writer batch, where it is queued as
+	// a reply on the carrier. Exactly one fires, by
+	// the charge token's own guard.
+	custodyDrop   func()
+	custodyGather func()
 }
 
 type writerEssentialRetry struct {
@@ -6460,6 +7140,11 @@ type muxWriter struct {
 	// through sids instead of serving whichever subset
 	// map iteration happens to visit first each gather.
 	winCursor uint32
+	// batchRatePeak and batchRateAt peak-hold the UDP
+	// rate hint for batch sizing, so an estimate dip
+	// between ACK bursts does not collapse the batch.
+	batchRatePeak atomic.Uint64
+	batchRateAt   atomic.Int64
 	// waited holds queues whose head DATA frame went unserved
 	// through a whole gather, identity-guarded against sid
 	// reuse. A waited queue is bulk for guarantee purposes
@@ -6581,7 +7266,25 @@ func (w *muxWriter) enqueueControl(frame []byte, droppable bool) bool {
 	return w.enqueueControlFor(frame, droppable, nil, nil)
 }
 
+// enqueueControlCustody queues a droppable frame
+// carrying a charge: onDrop fires if the frame leaves
+// the control queue without gathering, onGather once
+// it gathers into a writer batch.
+func (w *muxWriter) enqueueControlCustody(
+	frame []byte, onDrop, onGather func()) bool {
+	return w.enqueueControlMode(frame, true, nil, nil,
+		onDrop, onGather)
+}
+
 func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxStream, pending *muxPending) bool {
+	return w.enqueueControlMode(frame, droppable, stream,
+		pending, nil, nil)
+}
+
+func (w *muxWriter) enqueueControlMode(
+	frame []byte, droppable bool,
+	stream *muxStream, pending *muxPending,
+	custodyDrop, custodyGather func()) bool {
 	essential := !droppable && len(frame) >= 8 &&
 		(frame[4] == muxRST || frame[4] == muxSYNFAIL)
 	w.mu.Lock()
@@ -6698,7 +7401,11 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 			if idx < 0 {
 				break
 			}
+			evicted := w.control[idx]
 			w.control = append(w.control[:idx], w.control[idx+1:]...)
+			if evicted.custodyDrop != nil {
+				evicted.custodyDrop()
+			}
 			statInc("mux_control_droppable_evict")
 		}
 		if len(w.control) >= controlQueueCap {
@@ -6713,6 +7420,7 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 	}
 	w.control = append(w.control, controlFrame{
 		frame: frame, droppable: droppable, stream: stream, pending: pending, gen: gen,
+		custodyDrop: custodyDrop, custodyGather: custodyGather,
 	})
 	w.mu.Unlock()
 	w.signal()
@@ -7461,6 +8169,7 @@ func (w *muxWriter) unregister(sid uint32, q *outQueue) {
 func (w *muxWriter) close() {
 	w.mu.Lock()
 	w.closed = true
+	queued := w.control
 	w.control = nil
 	w.winPending = map[uint32]uint32{}
 	w.winQueue = nil
@@ -7478,6 +8187,11 @@ func (w *muxWriter) close() {
 	w.parkedGen = nil
 	w.parkedMu.Unlock()
 	w.mu.Unlock()
+	for _, cf := range queued {
+		if cf.custodyDrop != nil {
+			cf.custodyDrop()
+		}
+	}
 	w.signal()
 }
 
@@ -7505,8 +8219,38 @@ func (w *muxWriter) batchCap() int {
 		// interactive frames on a path that has proved
 		// nothing yet. The floor batch still makes
 		// progress and the hint rises with the estimate.
-		r := w.trunk.rateHint.Load()
-		cap := int(float64(r) * 0.05)
+		r := float64(w.trunk.rateHint.Load())
+		if r == 0 {
+			// A reset hint is explicit: probe at the
+			// floor instead of holding the old peak.
+			w.batchRatePeak.Store(0)
+			w.batchRateAt.Store(0)
+			return 2 << 10
+		}
+		// Peak-hold the hint with a one-second decay:
+		// the delivery estimate dips between ACK
+		// bursts on a jittery path, and sizing each
+		// batch to the instant dip collapses the
+		// batch to the floor, which starves the
+		// session of backlog and makes the next
+		// estimate dip further. A reset hint (zero)
+		// still probes at the floor once the held
+		// peak decays.
+		now := time.Now()
+		if at := w.batchRateAt.Load(); at > 0 {
+			held := math.Float64frombits(
+				w.batchRatePeak.Load()) *
+				math.Exp(-now.Sub(
+					time.Unix(0, at)).Seconds())
+			if held > r {
+				r = held
+			}
+		}
+		if r > 0 {
+			w.batchRatePeak.Store(math.Float64bits(r))
+			w.batchRateAt.Store(now.UnixNano())
+		}
+		cap := int(r * 0.05)
 		if cap < 2<<10 {
 			cap = 2 << 10
 		}
@@ -7515,19 +8259,19 @@ func (w *muxWriter) batchCap() int {
 		}
 		return cap
 	}
-	// TCP: the batch follows the proven write buffer.
-	// A fixed 16KiB batch on a long path leaves the
-	// sender application-limited at about one batch
-	// per RTT however large the socket buffer grows;
-	// a batch sized to the tuner level keeps several
-	// batches in flight, while a slow path, whose
+	// TCP: one batch handed to the kernel is at most
+	// a quarter of the proven write buffer, so control
+	// gathered on the next pass enters the kernel queue
+	// behind at most that much bulk, while a proven
+	// fast path still hands over large batches and
+	// keeps several in flight. A slow path, whose
 	// level stays at the floor, keeps the small batch
 	// that bounds interactive delay behind bulk.
-	if level := w.trunk.bufTuner.levelFor(true); level > writerBatchCapTCP {
-		if level > 64<<10 {
-			return 64 << 10
+	if level := w.trunk.bufTuner.levelFor(true); level > 64<<10 {
+		if cap := level / 4; cap < 64<<10 {
+			return cap
 		}
-		return level
+		return 64 << 10
 	}
 	return writerBatchCapTCP
 }
@@ -7707,6 +8451,9 @@ func (w *muxWriter) gather() []outItem {
 			item := outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen}
 			w.protectFrameLocked(item)
 			frames = append(frames, item)
+			if cf.custodyGather != nil {
+				cf.custodyGather()
+			}
 			total += wl
 			used += wl
 		}
@@ -8365,6 +9112,9 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 			item := outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen}
 			w.protectFrameLocked(item)
 			frames = append(frames, item)
+			if cf.custodyGather != nil {
+				cf.custodyGather()
+			}
 			total += wl
 			if isPong {
 				pongBytes += wl
@@ -8808,7 +9558,14 @@ type muxStream struct {
 	// zero means no decay in progress. It persists across
 	// grants so every trickle consumption frees reservation,
 	// not only the first chunk of each assessment second.
-	decayTarget  int64
+	decayTarget int64
+	// recvRate is the received rate measured over the
+	// last decay assessment interval, bytes per second.
+	// It distinguishes a bulk sender on a long path,
+	// whose window looks oversized against its rate
+	// only because the socket buffer caps that rate,
+	// from a trickle sender holding the same window.
+	recvRate     float64
 	lastAutotune time.Time
 	lastOutGrow  time.Time
 	grantTimer   *time.Timer
@@ -9286,6 +10043,8 @@ func (t *muxTrunk) killStream(s *muxStream, sendRST bool) {
 			s.grantTimer = nil
 		}
 		s.grantPending = 0
+		s.decayTarget = 0
+		s.recvRate = 0
 		win := s.targetWin
 		out := s.outReserved
 		counted := s.winCounted
@@ -9414,6 +10173,13 @@ func (s *muxStream) maybeGrant(force bool) {
 		s.mu.Unlock()
 		return
 	}
+	if s.recvFIN {
+		// The sender is done: decay exists to bound a
+		// live sender's reservation, and withholding
+		// credit from a closing stream only delays
+		// its teardown accounting.
+		s.decayTarget = 0
+	}
 	// Trickle decay: a large autotuned window whose sender
 	// uses only a small slice per second must not keep its
 	// whole reservation forever merely by staying active.
@@ -9441,8 +10207,20 @@ func (s *muxStream) maybeGrant(force bool) {
 		// and idle reclaim bounds the reservation
 		// while the stream sits quiet.
 		s.receivedSince = 0
+		s.recvRate = 0
 		s.lastAutotune = time.Now()
 	} else if elapsed >= time.Second {
+		// The assessment rate is received bytes over
+		// the actual interval, not the byte count
+		// read as a per-second rate: a grant that
+		// arrives five seconds after the last
+		// assessment otherwise floors the decay
+		// target at ten seconds of real rate, and a
+		// bulk stream on a long path, whose rate the
+		// socket buffer caps near the floor level per
+		// RTT, is misread as a trickle against its
+		// autotuned window.
+		s.recvRate = float64(s.receivedSince) / elapsed.Seconds()
 		// Decay, once started, persists until the window
 		// reaches its target regardless of activity: a sender
 		// using a quarter of an oversized window per second
@@ -9458,19 +10236,26 @@ func (s *muxStream) maybeGrant(force bool) {
 		fairCap := s.trunk.fairWindowCap(0)
 		switch {
 		case s.targetWin > minInitialWin &&
-			s.receivedSince < s.targetWin/2 &&
-			!(s.inQ.empty() && s.receivedSince >= s.targetWin/2):
+			s.recvRate < float64(s.targetWin)/2:
 			desired = s.targetWin / 2
 			// The decay floor follows the measured
-			// rate: two seconds of received bytes is
-			// many BDPs on any path under a second
-			// of RTT, so an active stream keeps a
-			// window far above its BDP instead of
-			// halving toward the minimum while it is
-			// still filling the path. A trickle's
-			// floor is negligible and decay proceeds
-			// as before.
-			if floor := 2 * s.receivedSince; desired < floor {
+			// rate: two seconds of received rate,
+			// and at least four BDPs at the trunk's
+			// proven propagation delay, so an
+			// active stream keeps a window far
+			// above its BDP instead of halving
+			// toward the minimum while it is still
+			// filling the path. A trickle's floor
+			// is negligible and decay proceeds as
+			// before.
+			floor := int64(2 * s.recvRate)
+			if rtt := s.trunk.bufTuner.minRTTFor(); rtt > 0 {
+				if bdp := int64(4 * s.recvRate *
+					rtt.Seconds()); bdp > floor {
+					floor = bdp
+				}
+			}
+			if desired < floor {
 				desired = floor
 			}
 			if desired > fairCap {
@@ -9480,7 +10265,7 @@ func (s *muxStream) maybeGrant(force bool) {
 			desired = fairCap
 		}
 		if s.decayTarget == 0 &&
-			2*s.receivedSince >= s.targetWin &&
+			int64(2*s.recvRate) >= s.targetWin &&
 			s.targetWin <= fairCap {
 			// Activity at or above the rate floor
 			// for the whole window starts no decay:
@@ -9524,18 +10309,30 @@ func (s *muxStream) maybeGrant(force bool) {
 	}
 	if s.decayTarget > 0 && s.targetWin > s.decayTarget && s.grantPending > 0 {
 		withhold := s.targetWin - s.decayTarget
-		// Withhold the whole earned grant toward the
-		// target: re-granting part of it frees the
-		// reservation at only part of the consumption
-		// rate, and admission past the headroom waits
-		// on exactly that freeing. The rate floor on
-		// a newly set target bounds the pause: an
-		// active stream's target stays at two seconds
-		// of its received rate, far above its BDP, so
-		// the withheld total is the excess over that
-		// floor, not the window itself.
+		// A trickle sender's whole earned grant is
+		// withheld toward the target: re-granting
+		// part of it frees the reservation at only
+		// part of the consumption rate, and admission
+		// past the headroom waits on exactly that
+		// freeing. A bulk sender is different: on a
+		// long path its rate is capped by the socket
+		// buffer near the floor level per RTT, so it
+		// reads as a trickle against an autotuned
+		// window, and withholding every earned byte
+		// drains its credit to zero and stalls it at
+		// that capped rate, which keeps the tuner at
+		// the floor and the decay assessing forever.
+		// Withholding half the earned grant still
+		// shrinks the reservation monotonically while
+		// credit keeps flowing at half the consumption
+		// rate, so the sender never stalls and the
+		// rate can prove the buffer growth that ends
+		// the misread.
 		if withhold > s.grantPending {
 			withhold = s.grantPending
+		}
+		if s.recvRate >= 32<<10 && withhold > s.grantPending/2 {
+			withhold = s.grantPending / 2
 		}
 		s.inQ.mu.Lock()
 		inBytes := int64(s.inQ.bytes)
@@ -9594,6 +10391,10 @@ func (s *muxStream) maybeGrant(force bool) {
 		s.receivedSince = 0
 		s.lastAutotune = time.Now()
 	}
+	if elapsed := time.Since(s.lastAutotune); elapsed >= 100*time.Millisecond &&
+		s.receivedSince > 0 {
+		s.recvRate = float64(s.receivedSince) / elapsed.Seconds()
+	}
 	// Growth does not require a perfectly empty queue:
 	// on a long path the sender refills the queue as
 	// fast as the pump drains it, so the empty instant
@@ -9613,8 +10414,23 @@ func (s *muxStream) maybeGrant(force bool) {
 		// or live on this trunk, address, or globally, one
 		// stream may not autotune into the whole budget and
 		// starve sequential admissions. Alone it may still
-		// grow to the full window.
+		// grow to the full window. A rate ceiling applies
+		// beside it: a window far above a few BDPs of the
+		// measured received rate only promises credit the
+		// sender cannot clock, and decay then withholds
+		// grants to take it back. A window-limited sender
+		// receives at targetWin/RTT, so four BDPs of its
+		// rate sits above the doubling step and never
+		// binds real growth.
 		capWin := s.trunk.fairWindowCap(0)
+		if rtt := s.trunk.bufTuner.minRTTFor(); rtt > 0 &&
+			s.recvRate > 0 {
+			if rateCap := int64(4 * s.recvRate *
+				rtt.Seconds()); rateCap >= minInitialWin &&
+				rateCap < capWin {
+				capWin = rateCap
+			}
+		}
 		growth := s.targetWin
 		if s.targetWin+growth > capWin {
 			growth = capWin - s.targetWin
@@ -11036,10 +11852,17 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 		wrec: wrec,
 		done: make(chan struct{}),
 	}
-	s.nat = newNATTable(clientIP, 16384, func(addrEncoded, payload []byte) bool {
+	s.nat = newNATTable(clientIP, 16384, nil)
+	s.nat.sendCharged = func(addrEncoded, payload []byte,
+		charge *natCharge) bool {
 		data := append(append([]byte{}, addrEncoded...), payload...)
-		return s.sendRecord(recUDPDG, data)
-	})
+		if s.sendRecord(recUDPDG, data) {
+			charge.commit()
+			return true
+		}
+		charge.refund()
+		return false
+	}
 	s.touch()
 	defer s.closeAll()
 
@@ -11550,10 +12373,14 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 			deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
 			rec: rec,
 		}
-		trunk.nat = newNATTable(clientIP, muxFrameMaxData, func(addrEncoded, payload []byte) bool {
+		trunk.nat = newNATTable(clientIP, muxFrameMaxData, nil)
+		trunk.nat.sendCharged = func(addrEncoded, payload []byte,
+			charge *natCharge) bool {
 			data := append(append([]byte{}, addrEncoded...), payload...)
-			return trunk.writer.enqueueControl(muxEncode(0, muxUDPDG, 0, data), true)
-		})
+			return trunk.writer.enqueueControlCustody(
+				muxEncode(0, muxUDPDG, 0, data),
+				charge.refund, charge.commit)
+		}
 		// Early keys are not used on mux trunks.
 		sk.earlyC2S.zeroize()
 		sk.earlyS2C.zeroize()
@@ -11691,6 +12518,27 @@ type migTriggerKey struct {
 	seq uint64
 }
 
+// migCtrlTrigger is the exact control datagram last
+// consumed as a migration trigger for one type: its
+// counter and the candidate address that presented it.
+// The per-type counter high-water mark alone cannot
+// distinguish that datagram from a counter consumed on
+// the peer path or suppressed from another address,
+// and treating either as the standing candidate's
+// trigger let a replay earn a re-challenge and burn
+// the candidate's tries.
+type migCtrlTrigger struct {
+	counter uint64
+	addr    string
+}
+
+// migAddrKey is the exact candidate address identity
+// trigger records bind to.
+func migAddrKey(addr *net.UDPAddr) string {
+	return remoteIP(addr).String() + "/" +
+		strconv.Itoa(addr.Port)
+}
+
 type udpSession struct {
 	sid      []byte
 	sidKey   string
@@ -11734,15 +12582,21 @@ type udpSession struct {
 	inbox        chan udpEvent
 	targetChunks chan []byte
 	targetDone   chan error
-	natReplies   chan []byte
-	dialResults  chan dialResult
-	rstCh        chan byte
-	muxOut       chan muxCtrlChunk
-	muxCtrlOut   chan muxCtrlChunk
-	done         chan struct{}
-	runDone      chan struct{}
-	closedFlag   atomic.Bool
-	onClose      func(*udpSession)
+	natReplies   chan natReply
+	// natReplyMu serializes reply enqueue against the
+	// actor's exit drain, so a reply charge cannot land
+	// in the queue after the drain that refunds queued
+	// replies and strand unsettled.
+	natReplyMu     sync.Mutex
+	natReplyClosed bool
+	dialResults    chan dialResult
+	rstCh          chan byte
+	muxOut         chan muxCtrlChunk
+	muxCtrlOut     chan muxCtrlChunk
+	done           chan struct{}
+	runDone        chan struct{}
+	closedFlag     atomic.Bool
+	onClose        func(*udpSession)
 
 	// UDP mux only: stream demultiplexer and the partial-frame buffer
 	// for the u16 length-prefixed frame stream. Actor-owned.
@@ -12148,9 +13002,17 @@ type udpSession struct {
 	// issue another, even after the candidate expires. A set,
 	// not just the last one: alternating two captured datagrams
 	// otherwise re-squats the candidate slot and re-earns
-	// amplification credit on every cycle.
-	migTriggers     map[migTriggerKey]bool
+	// amplification credit on every cycle. Each record
+	// binds the exact candidate address that presented
+	// the trigger: a re-challenge is that address
+	// re-presenting its own trigger while its window
+	// stands, never a later candidate replaying an
+	// earlier candidate's datagram. Control triggers
+	// keep one exact record per type beside the counter
+	// high-water marks, for the same distinction.
+	migTriggers     map[migTriggerKey]string
 	migTriggerOrder []migTriggerKey
+	migCtrlTriggers map[byte]migCtrlTrigger
 }
 
 // reserveAmp atomically charges n bytes against the
@@ -13599,23 +14461,23 @@ func (s *udpSession) sendMigrationACK() {
 
 func (s *udpSession) sendACKMode(migration bool) {
 	if !migration && !s.fsProven &&
-		!(s.earlyAccept && !s.earlyExpired(time.Now())) {
+		!(s.mode == modeUDPStream && s.earlyAccept &&
+			s.earlyDgramsIn > 0 &&
+			!s.earlyExpired(time.Now())) {
 		// Before FS proof a standalone ACK is sealed
 		// under FS keys to a peer that has proved
 		// nothing yet. It is owed only for accepted
-		// early DATA inside the early window; other
+		// early DATA inside the early window, which
+		// exists in udp-stream mode only; the
+		// earlyAccepted flag alone, with no early
+		// DATA accepted, owes nothing. Other
 		// pre-proof triggers (a replayed or duplicate
-		// FS datagram, a deferred retry) wait for
-		// proof instead of drawing FS-sealed traffic.
-		if !s.ackWaiting {
-			s.ackWaitStatusServed = false
-		}
-		s.ackWaiting = true
-		if s.ackDeadline.IsZero() ||
-			!time.Now().Before(s.ackDeadline) {
-			s.ackDeadline = time.Now().
-				Add(25 * time.Millisecond)
-		}
+		// FS datagram, a deferred retry) draw no
+		// FS-sealed traffic and latch no waiting
+		// state: a latched ackWaiting from a replay
+		// held the exempt lanes' reserves for a
+		// datagram nobody was owed, until proof or
+		// the proof deadline.
 		return
 	}
 	ackNext, sack, rwnd := s.ackFields()
@@ -19058,9 +19920,25 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		ev.addr.IP.Equal(s.candidateAddr.IP) &&
 		ev.addr.Port == s.candidateAddr.Port &&
 		time.Now().Before(s.candidateExpiry)
-	rechallenge := s.migTriggers[migTriggerKey{typ, seq}] &&
-		sameCandidateEarly
-	if s.migTriggers[migTriggerKey{typ, seq}] && !rechallenge {
+	// Reliable types share one sequence space, so a
+	// trigger record under any of them consumes the
+	// sequence: a DATA trigger replayed as FIN or
+	// MUXCTRL at the same sequence is the same consumed
+	// sequence, not a fresh trigger.
+	triggerAddr, triggerSeen := s.migTriggers[migTriggerKey{typ, seq}]
+	if !triggerSeen && (typ == udpDATA || typ == udpFIN ||
+		typ == udpMuxCtrl) {
+		for _, other := range []byte{udpDATA, udpFIN, udpMuxCtrl} {
+			if addr, ok := s.migTriggers[migTriggerKey{other, seq}]; ok {
+				triggerAddr, triggerSeen = addr, true
+				break
+			}
+		}
+	}
+	rechallenge := triggerSeen && sameCandidateEarly &&
+		triggerAddr == migAddrKey(ev.addr) &&
+		s.migTriggers[migTriggerKey{typ, seq}] == triggerAddr
+	if triggerSeen && !rechallenge {
 		statInc("udp_migration_replay_drop")
 		return
 	}
@@ -19125,8 +20003,15 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		// candidate is a re-challenge on the same terms
 		// as a reliable-sequence trigger: its counter
 		// was consumed when the first challenge issued.
-		if sameCandidateEarly && counter != 0 &&
-			counter == s.lastCtrlSeq[typ] {
+		// The exact record must match: a counter consumed
+		// on the peer path, or suppressed from another
+		// address, is not this candidate's trigger, and
+		// its replay buys no re-challenge.
+		if rec, ok := s.migCtrlTriggers[typ]; ok &&
+			sameCandidateEarly && counter != 0 &&
+			counter == s.lastCtrlSeq[typ] &&
+			rec.counter == counter &&
+			rec.addr == migAddrKey(ev.addr) {
 			rechallenge = true
 		}
 		if seq>>56 != uint64(typ) ||
@@ -19181,6 +20066,22 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		if typ == udpACK || typ == udpSTATUS ||
 			typ == udpRST || typ == udpUDPDG {
 			s.lastCtrlSeq[typ] = seq & ((1 << 56) - 1)
+			if sameCandidate {
+				// The standing candidate's own
+				// suppressed trigger stays eligible
+				// for re-challenge once spacing
+				// lifts; a trigger suppressed from
+				// another address is consumed with
+				// no record, so becoming the
+				// candidate later cannot revive it.
+				if s.migCtrlTriggers == nil {
+					s.migCtrlTriggers = map[byte]migCtrlTrigger{}
+				}
+				s.migCtrlTriggers[typ] = migCtrlTrigger{
+					counter: seq & ((1 << 56) - 1),
+					addr:    migAddrKey(ev.addr),
+				}
+			}
 		}
 		// A suppressed RST from the standing candidate
 		// is consumed like any other, so it is stashed
@@ -19252,20 +20153,37 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	// store.
 	if typ == udpDATA || typ == udpFIN || typ == udpMuxCtrl {
 		if s.migTriggers == nil {
-			s.migTriggers = map[migTriggerKey]bool{}
+			s.migTriggers = map[migTriggerKey]string{}
 		}
 		key := migTriggerKey{typ, seq}
-		s.migTriggers[key] = true
-		s.migTriggerOrder = append(s.migTriggerOrder, key)
-		if len(s.migTriggerOrder) > 128 {
-			delete(s.migTriggers, s.migTriggerOrder[0])
-			s.migTriggerOrder = s.migTriggerOrder[1:]
+		if _, exists := s.migTriggers[key]; !exists {
+			// One order entry per record: a
+			// re-challenge appending a duplicate
+			// let eviction delete the record while
+			// its duplicate still stood in the
+			// order, and the replay then read as a
+			// fresh trigger.
+			s.migTriggers[key] = migAddrKey(ev.addr)
+			s.migTriggerOrder = append(s.migTriggerOrder, key)
+			if len(s.migTriggerOrder) > 128 {
+				delete(s.migTriggers, s.migTriggerOrder[0])
+				s.migTriggerOrder = s.migTriggerOrder[1:]
+			}
 		}
 	}
 	// Control triggers are consumed as migration signals; recording
-	// their counter keeps a replay from passing freshness later.
+	// their counter keeps a replay from passing freshness later,
+	// and the exact record keeps this candidate's trigger
+	// distinguishable from any other consumed counter.
 	if typ == udpACK || typ == udpSTATUS || typ == udpRST || typ == udpUDPDG {
 		s.lastCtrlSeq[typ] = seq & ((1 << 56) - 1)
+		if s.migCtrlTriggers == nil {
+			s.migCtrlTriggers = map[byte]migCtrlTrigger{}
+		}
+		s.migCtrlTriggers[typ] = migCtrlTrigger{
+			counter: seq & ((1 << 56) - 1),
+			addr:    migAddrKey(ev.addr),
+		}
 	}
 	if s.sendChallenge(wire, ev.addr, len(ev.pkt)) {
 		statInc("udp_challenge_sent")
@@ -19499,6 +20417,25 @@ func (s *udpSession) run() {
 		defer close(s.runDone)
 	}
 	defer s.close()
+	defer func() {
+		// Refund replies still queued at actor exit;
+		// later enqueues refuse under the same mutex
+		// and refund at the caller.
+		s.natReplyMu.Lock()
+		s.natReplyClosed = true
+		if s.natReplies != nil {
+		drain:
+			for {
+				select {
+				case reply := <-s.natReplies:
+					reply.charge.refund()
+				default:
+					break drain
+				}
+			}
+		}
+		s.natReplyMu.Unlock()
+	}()
 	// Early dial only for a fresh nonce with a valid ticket or cookie.
 	// A replayed hello establishes the FS session with no dial and no
 	// early send; the dial then happens on the FS STATUS request.
@@ -19613,12 +20550,20 @@ func (s *udpSession) run() {
 				}
 			}
 			s.trySend()
-		case data := <-s.natReplies:
-			wire := s.sealDatagram(&s.sk.s2c, udpUDPDG, s.nextCtrlSeq(udpUDPDG), data)
+		case reply := <-s.natReplies:
+			wire := s.sealDatagram(&s.sk.s2c, udpUDPDG, s.nextCtrlSeq(udpUDPDG), reply.data)
+			sent := false
 			if len(wire) <= udpMaxDatagram && s.ampOK(len(wire)) && udpGlobalBucket.tryTake(len(wire)) {
-				if !s.sendRaw(wire, s.peer) {
+				if s.sendRaw(wire, s.peer) {
+					sent = true
+				} else {
 					udpGlobalBucket.refund(len(wire))
 				}
+			}
+			if sent {
+				reply.charge.commit()
+			} else {
+				reply.charge.refund()
 			}
 		case r := <-s.dialResults:
 			s.onDialResult(r)
@@ -19844,24 +20789,13 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 		return
 	}
 
-	// Validate the client ephemeral before any RETRY
-	// cookie is issued against it: a low-order ephemeral
-	// can never complete the handshake, and issuing a
-	// cookie first burned the nonce issuance binding on
-	// a hello that was bound to fail at session setup.
-	priv, ephS, ephErr := genEphemeralErr()
-	if ephErr != nil {
-		statInc("udp_hello_reject")
-		return
-	}
-	shared, sharedOK := x25519Shared(priv, hi.ephC)
-	clear(priv)
-	if !sharedOK {
-		statInc("udp_hello_reject")
-		return
-	}
-	defer clear(shared)
-
+	// Ticket and cookie validation come before any
+	// ephemeral work: a captured hello replayed for a
+	// RETRY answer, or dropped for a stale cookie, must
+	// not pay server ephemeral generation and a shared
+	// secret computation it will never use. The client
+	// ephemeral is still validated before a cookie is
+	// issued against it, below.
 	ticketValid := validTicket(hi.ticket, hi.psk, clientIP, mode)
 	// An invalid cookie beside a valid ticket is ignored:
 	// the ticket path proceeds, the peer stays
@@ -19893,6 +20827,16 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 		// is drawn from the common range and capped at
 		// the hello length; shaped padding fills past
 		// the cookie.
+		// Validate the client ephemeral before any
+		// RETRY cookie is issued against it: a
+		// low-order ephemeral can never complete the
+		// handshake, and issuing a cookie first burned
+		// the nonce issuance binding on a hello that
+		// was bound to fail at session setup.
+		if !validateClientEph(hi.ephC) {
+			statInc("udp_hello_reject")
+			return
+		}
 		identity := pskFingerprint(hi.psk)
 		// Draw the padding before reserving the issuance
 		// binding, so a failed draw burns nothing.
@@ -19910,8 +20854,8 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 			statInc("udp_hello_reject")
 			return
 		}
-		reserved := nonceCache.recordRetryIssued(hi.nonce,
-			identity, clientIP)
+		reserved, staged := nonceCache.recordRetryIssuedStaged(
+			hi.nonce, identity, clientIP)
 		expiry, cookie := makeCookie(hi.psk, clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
 		retry := make([]byte, retryLen)
 		copy(retry[0:16], sid)
@@ -19928,9 +20872,16 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 				udpGlobalBucket.refund(len(retry))
 			}
 		}
-		if !sent && reserved {
-			nonceCache.unrecordRetryIssued(hi.nonce,
-				identity, clientIP)
+		if sent {
+			// The overflow tombstone commits only
+			// now that the RETRY reached the wire.
+			nonceCache.commitStagedIssuance(staged)
+		} else {
+			if reserved {
+				nonceCache.unrecordRetryIssued(hi.nonce,
+					identity, clientIP)
+			}
+			nonceCache.rollbackStagedIssuance(staged)
 		}
 		return
 	}
@@ -19950,6 +20901,20 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 		statInc("udp_hello_reject")
 		return
 	}
+
+	priv, ephS, ephErr := genEphemeralErr()
+	if ephErr != nil {
+		statInc("udp_hello_reject")
+		return
+	}
+	shared, sharedOK := x25519Shared(priv, hi.ephC)
+	clear(priv)
+	if !sharedOK {
+		statInc("udp_hello_reject")
+		return
+	}
+	defer clear(shared)
+	markEphValidated(hi.ephC)
 
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, append([]byte{}, sid...), shared)
 
@@ -19985,6 +20950,14 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 	if cookieValid {
 		nonceState = nonceCache.checkAndRecordCookieState(
 			hi.nonce, identity, clientIP)
+	} else if cookieForm && ticketValid {
+		// Invalid cookie beside a valid ticket: the
+		// cookie is ignored, so its issuance record
+		// is preserved for the address it was issued
+		// to rather than consumed by this ticket
+		// presentation.
+		nonceState = nonceCache.checkAndRecordPreservingIssued(
+			hi.nonce, identity)
 	} else {
 		nonceState, _ = nonceCache.checkAndRecordState(
 			hi.nonce, identity)
@@ -20011,7 +20984,15 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 		return
 	}
 	earlyAccepted := ticketValid && freshNonce
-	canDialEarly := freshNonce && (ticketValid || cookieValid)
+	// Early dial and early server-to-client data exist
+	// in udp-stream mode only: in udp-mux a ticket
+	// authorizes acting on pre-proof SYN frames through
+	// earlyAccepted, not sealing mux data under the
+	// early keys, and udp-dgram has no early data at
+	// all. A cookie's early effect is stream-only on
+	// the same terms.
+	canDialEarly := mode == modeUDPStream && freshNonce &&
+		(ticketValid || cookieValid)
 
 	reply := buildReplyWithPad(hi.psk, hi.helloC, sid, ephS,
 		clientIP, earlyAccepted, freshNonce, replyPad)
@@ -20032,7 +21013,7 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 		inbox:        make(chan udpEvent, 256),
 		targetChunks: make(chan []byte, 8),
 		targetDone:   make(chan error, 1),
-		natReplies:   make(chan []byte, 16),
+		natReplies:   make(chan natReply, 16),
 		dialResults:  make(chan dialResult, 1),
 		rstCh:        make(chan byte, 1),
 		// Unbuffered: buffered batches are standing queue ahead
@@ -20069,15 +21050,22 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 	}
 	s.bytesRecv.Store(int64(len(pkt)))
 	s.lastActivity.Store(time.Now().UnixNano())
-	s.nat = newNATTable(clientIP, udpMaxDatagram-25-16-2, func(addrEncoded, payload []byte) bool {
+	s.nat = newNATTable(clientIP, udpMaxDatagram-25-16-2, nil)
+	s.nat.sendCharged = func(addrEncoded, payload []byte,
+		charge *natCharge) bool {
 		data := append(append([]byte{}, addrEncoded...), payload...)
+		s.natReplyMu.Lock()
+		defer s.natReplyMu.Unlock()
+		if s.natReplyClosed {
+			return false
+		}
 		select {
-		case s.natReplies <- data:
+		case s.natReplies <- natReply{data: data, charge: charge}:
 			return true
 		default:
 			return false
 		}
-	})
+	}
 	if mode == modeUDPMux {
 		// The hello target is unused in mux mode; streams dial via
 		// SYN frames under the same caps and policies as TCP mux.
@@ -20100,10 +21088,14 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
 			deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
 		}
-		trunk.nat = newNATTable(clientIP, muxFrameMaxData, func(addrEncoded, payload []byte) bool {
+		trunk.nat = newNATTable(clientIP, muxFrameMaxData, nil)
+		trunk.nat.sendCharged = func(addrEncoded, payload []byte,
+			charge *natCharge) bool {
 			data := append(append([]byte{}, addrEncoded...), payload...)
-			return trunk.writer.enqueueControl(muxEncode(0, muxUDPDG, 0, data), true)
-		})
+			return trunk.writer.enqueueControlCustody(
+				muxEncode(0, muxUDPDG, 0, data),
+				charge.refund, charge.commit)
+		}
 		s.mux = trunk
 		go trunk.writer.run()
 	}

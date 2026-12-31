@@ -793,7 +793,9 @@ func TestUDPHelloSeqFieldSelectsForm(t *testing.T) {
 	if s.cookieValid || s.validated {
 		t.Fatal("invalid cookie validated the peer")
 	}
-	if !s.earlyAccept || !s.canDialEarly {
+	// udp-mux: the ticket early-accepts, but the early
+	// dial effect is udp-stream only.
+	if !s.earlyAccept || s.canDialEarly {
 		t.Fatal("valid ticket did not early-accept")
 	}
 	s.close()

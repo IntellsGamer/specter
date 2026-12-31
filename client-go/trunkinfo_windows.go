@@ -5,7 +5,6 @@ package main
 import (
 	"encoding/binary"
 	"net"
-	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -13,11 +12,10 @@ import (
 // sioTCPInfo is SIO_TCP_INFO, _WSAIORW(IOC_VENDOR, 39).
 const sioTCPInfo = 0xD8000027
 
-// trunkTCPInfo reads the connection's minimum RTT and
-// an acknowledged byte estimate from SIO_TCP_INFO
-// version 1: bytes out, less retransmitted bytes and
-// bytes still in flight. Either field is zero when the
-// query fails or reports nothing usable.
+// trunkTCPInfo reads the connection's RTT samples and
+// byte counters from SIO_TCP_INFO version 1. MinRttUs is
+// a lifetime minimum; RttUs is the recent estimate the
+// tuner confirms or expires the baseline against.
 func trunkTCPInfo(c net.Conn) trunkInfoSample {
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
@@ -40,26 +38,38 @@ func trunkTCPInfo(c net.Conn) trunkInfoSample {
 			&returned, nil, 0); err != nil {
 			return
 		}
-		// TCP_INFO_v1 field offsets: MinRttUs,
-		// BytesInFlight, BytesOut, BytesRetrans.
-		if returned < 80 {
-			return
+		if int(returned) > len(buf) {
+			returned = uint32(len(buf))
 		}
-		minRttUs := binary.LittleEndian.Uint32(buf[28:32])
-		if minRttUs > 0 &&
-			minRttUs < uint32(time.Hour/time.Microsecond) {
-			sample.minRTT = time.Duration(minRttUs) *
-				time.Microsecond
-		}
-		bytesOut := binary.LittleEndian.Uint64(buf[56:64])
-		inFlight := uint64(
-			binary.LittleEndian.Uint32(buf[32:36]))
-		retrans := uint64(
-			binary.LittleEndian.Uint32(buf[76:80]))
-		if bytesOut >= inFlight+retrans {
-			sample.acked = bytesOut - inFlight - retrans
-			sample.ackedOK = true
-		}
+		sample = parseWindowsTCPInfo(buf[:returned])
 	})
 	return sample
+}
+
+// trunkBufActual reads back the effective socket buffer
+// size. Windows honors the request as the effective size
+// (no doubling), so the factor is one.
+func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0, 0, false
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return 0, 0, false
+	}
+	opt := windows.SO_RCVBUF
+	if write {
+		opt = windows.SO_SNDBUF
+	}
+	size := 0
+	var getErr error
+	_ = raw.Control(func(fd uintptr) {
+		size, getErr = windows.GetsockoptInt(
+			windows.Handle(fd), windows.SOL_SOCKET, opt)
+	})
+	if getErr != nil || size <= 0 {
+		return 0, 0, false
+	}
+	return size, 1, true
 }

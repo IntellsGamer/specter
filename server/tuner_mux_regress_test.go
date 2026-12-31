@@ -18,8 +18,8 @@ import (
 // A 50KB/s path whose kernel queue accepts a full
 // buffer at once: write completions fill the queue
 // instantly, then clock at the link rate. The tuner
-// stays at the floor with and without a delivery-rate
-// report.
+// stays at the floor with and without an acknowledged-
+// byte counter bounding the write rate.
 func TestTunerSlowLinkKernelFillTrace(t *testing.T) {
 	for _, delivery := range []float64{0, 50_000} {
 		var tuner trunkBufTuner
@@ -37,8 +37,15 @@ func TestTunerSlowLinkKernelFillTrace(t *testing.T) {
 			1920 * time.Millisecond,
 		}
 		for _, off := range offsets {
-			tuner.observeAtRate(nil, 16<<10, true,
-				now.Add(off), 20*time.Millisecond, delivery)
+			sample := trunkInfoSample{
+				minRTT: 20 * time.Millisecond}
+			if delivery > 0 {
+				sample.acked = uint64(delivery *
+					off.Seconds())
+				sample.ackedOK = true
+			}
+			tuner.observeAtSample(nil, 16<<10, true,
+				now.Add(off), sample)
 			if tuner.write.level != trunkBufMin {
 				t.Fatalf("delivery %v offset %v: level %d, want floor",
 					delivery, off, tuner.write.level)

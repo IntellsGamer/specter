@@ -275,8 +275,10 @@ so equivalent spellings of one endpoint share an entry: DNS
 names compare case-insensitively with one trailing root dot
 stripped, IP literals take their canonical text form, and an
 IPv4-mapped IPv6 address is equivalent to the IPv4 address. A
-zone suffix, where the field accepts one, remains part of the
-endpoint identity as written and is not stripped.
+zone suffix on the configured server address remains part of
+the endpoint identity as written and is not stripped; the
+pinned address (`server_ip`) accepts no zone suffix in
+either reference client.
 Canonicalization is cache-key equivalence only; it does not make
 the ticket MAC bind a hostname, and the ticket still binds the
 exact client address and mode (Section 3.4).
@@ -398,7 +400,25 @@ still be fresh (issued at most 5 seconds in the future, fresh
 for 120 seconds), so a persist that keeps failing does not
 retry forever and a fresh ticket another process saved for
 the same key is not blocked or merged away indefinitely, and
-a fresh ticket for the key clears the tombstone at once. Every
+a fresh ticket for the key clears the tombstone at once. In
+the Go reference client the merge is issued-at aware: a
+stored entry issued after the saving process's ticket for
+the same key is kept rather than overwritten by the older
+one, and a tombstone deletes only a stored entry issued at
+or before its bound (the evicted ticket's issued-at, or the
+latest issued-at a ticket fresh at the eviction could
+carry), so a fresher ticket another process saved after the
+eviction survives the merge and presentation; its failed
+persists also retry against the dirty work's deadline,
+timed to land while the tickets are still fresh, with one
+persist call bounded so a steady stream of saves cannot
+keep its goroutine writing without limit. The Python
+reference client's merge is not issued-at aware — its
+snapshot overwrites the stored entry and its tombstone
+deletes the key whatever the stored entry's issued-at,
+until the tombstone expires — and it retries a failed
+persist on a fixed interval until its tickets and
+tombstones expire. Every
 save prunes before it bounds: expired and malformed entries read
 from the file, expired entries and expired tombstones held in
 memory, and evicted keys are dropped rather than merged
@@ -415,7 +435,7 @@ saving process holds are evicted last. Both clients measure
 the exact encoded JSON size, escapes included — a key whose
 characters expand several-fold under `\uXXXX` escaping is
 charged its encoded length, not its decoded one — and differ
-only in eviction order, sorted key order in the Python client
+in eviction order, sorted key order in the Python client
 and map order in the Go client, so the surviving set past the
 bound can differ between clients even though both stay
 inside it. On
@@ -824,7 +844,14 @@ positive never grants freshness, early acceptance, or an
 early dial; it can only withhold early acceptance or, for a
 cookie-only presentation reading consumed, drop establishment,
 at a bounded rate — about a tenth of a percent per generation
-at the add cap in the reference sizing. A tombstone is
+at the add cap in the reference sizing. A lookup consults
+all three generations of a filter, so a filter with every
+generation at the cap reads a fresh key as present about
+three tenths of a percent of the time, and a verdict
+consulting two such filters (consumed or issued) about six
+tenths; a verdict requiring both an issued hit and its
+address-binding hit multiplies the two filters' rates
+instead of adding them. A tombstone is
 committed only for a presentation whose response actually
 reaches the wire or is otherwise admitted: a RETRY or reply
 that fails before any byte is sent does not burn the nonce
@@ -1297,16 +1324,25 @@ cannot make a later stream's 64 KiB minimum fail. Inbound and
 outbound admission are independent dimensions: filling one never
 vetoes the other's minimum. A large autotuned
 window whose sender uses only a small slice of it decays by
-withholding earned-but-ungranted credit at the rate credit is
-earned, so even a trickle sender's window shrinks and frees its
-reservation, and idle windows decay without waiting for admission
-pressure. Decay is assessed against a persistent target — the
-lower of half the window and the fair/headroom cap for a trickle,
-the fair/headroom cap for an active stream over it — with a newly
-assessed target floored at about two seconds of the measured
-received rate (and at the minimum initial window), so an active
-stream keeps a window far above its BDP; the rate floor shapes a
-newly set target only and never raises a target already standing.
+withholding earned-but-ungranted credit, so even a trickle
+sender's window shrinks and frees its reservation, and idle
+windows decay without waiting for admission pressure. A trickle
+sender's earned credit is withheld in full; a bulk sender, whose
+rate a long path caps near the starting socket buffer per RTT so
+it reads as a trickle against its autotuned window, has at most
+half of each earned grant withheld, so credit keeps flowing and
+the sender is not stalled at the capped rate while the
+reservation shrinks. Decay is assessed against a persistent
+target — the lower of half the window and the fair/headroom cap
+for a trickle, the fair/headroom cap for an active stream over
+it — with a newly assessed target floored at about two seconds
+of the measured received rate and at least four BDPs at the
+trunk's proven propagation delay (and at the minimum initial
+window), so an active stream keeps a window far above its BDP;
+the rate floor shapes a newly set target only and never raises a
+target already standing. Autotune growth is likewise capped at
+the fair share and at about four BDPs of the measured rate, and
+decay does not withhold from a stream whose sender has finished.
 Decay persists until the window reaches its target regardless of
 sender activity, the target only moves down while decay runs, and
 the reservation only shrinks while it runs; renewed activity does
@@ -1392,23 +1428,24 @@ none of these batch numbers apply to it.
 TCP trunk socket buffers start at 16 KiB requested in each
 direction and adapt per direction over 200 ms windows. The first
 window after a start or after an idle gap over two seconds in
-that direction is a warmup window and changes nothing: write
-completions in it measure the kernel queue filling from empty,
-not the link, so a slow path whose queue accepts a full buffer at
-once would otherwise read several times its real rate. Only the
-next window, clocked by ACKs or by arrivals, proves a rate growth
-may follow; on the write side, where the kernel reports an
-ACK-clocked delivery rate, growth follows that rate whenever it
-is lower than the write-completion rate. The proven rate sizes
-the level toward the larger of about 250 ms of rate and the
-measured bandwidth-delay product, rate × minimum RTT, clamped to
-[16 KiB, 1 MiB]; both reference endpoints apply the BDP term
-where a minimum RTT is available — platform TCP info at either
-end, and at the client its trunk PING/PONG minimum where the
-platform reports none, with the client's write rate also
-bounded by the acknowledged-byte rate between window closes —
-and fall back to the
-rate term alone where it does not, so a long-RTT path is not
+that direction is a warmup window, scaled to the known RTT and
+capped at one second, and changes nothing: write completions in
+it measure the kernel queue filling from empty, not the link, so
+a slow path whose queue accepts a full buffer at once would
+otherwise read several times its real rate. Only the next
+window, clocked by ACKs or by arrivals, proves a rate growth may
+follow. Where the platform reports cumulative wire counters, the
+measured rate is bounded by acknowledged bytes (write) or
+received bytes (read) between anchors spanning at least one RTT;
+a counter estimate that dips when a burst queues neither bounds
+the window nor rebases the anchor. The proven rate sizes the
+level so the effective buffer holds about the bandwidth-delay
+product plus 50 ms of queue, rate × (minimum RTT + 50 ms),
+clamped to [16 KiB, 1 MiB] requested; both reference endpoints
+apply the BDP term where a minimum RTT is available — platform
+TCP info at either end, and at the client its trunk PING/PONG
+samples where the platform reports none — and fall back to a
+250 ms-of-rate term where it does not, so a long-RTT path is not
 self-capped by rate-only sizing at either end. When the measured
 rate clocks the current level more than four times per second the
 level may jump fourfold (the path is buffer-limited, not
@@ -1418,12 +1455,24 @@ may double the want past the BDP sizing; jump and probe combined
 grow the level at most fourfold in any one window, however the
 rules stack, and the next window re-proves the rate at the new
 level before it grows again. An idle gap resets that direction's
-measurement rather than diluting it and does not itself shrink
-the level — the reference server also discards low windows
-counted before the gap, while the reference client keeps its
-level and low-window count across it — and shrink
+measurement rather than diluting it, does not itself shrink the
+level, and discards low windows counted before it; shrink
 requires four consecutive proven low windows after traffic
-resumes. A long-RTT path is therefore not capped at the starting
+resumes and moves one level at a time. A resize is verified by
+reading the effective buffer back (SO_SNDBUF/SO_RCVBUF): a kernel
+clamp below the request is recorded as a ceiling and the tuner
+believes the honored level, not the requested one. Platform
+semantics differ and are not interchangeable: Linux doubles the
+request into the effective buffer and TCP_INFO reports a
+lifetime-minimum RTT, a smoothed RTT, and exact
+acknowledged/received counters; Windows honors the request as
+the effective size and SIO_TCP_INFO version 1 reports a lifetime
+minimum, a recent RTT, and byte counters from which the
+acknowledged count is estimated; macOS honors the request and
+TCP_CONNECTION_INFO reports current and smoothed RTT with an
+estimated acknowledged count. A lifetime-minimum baseline is
+confirmed only by recent samples and expires to the smallest
+recent sample after 30 seconds unconfirmed. A long-RTT path is therefore not capped at the starting
 buffer divided by the RTT for more than the first few windows,
 while a slow link, whose rate never clocks the starting level,
 keeps the small buffer so kernel queues cannot hold seconds of
@@ -2608,11 +2657,21 @@ second challenge, but the same candidate re-presenting its
 trigger while its window stands is the re-challenge above —
 a lost CHALLENGE is recovered by the client's ordinary
 retransmission of that datagram, with the same nonce, under
-the same spacing and count bounds. Reliable-sequence triggers
+the same spacing and count bounds. Trigger records bind the
+exact candidate address that presented the trigger: a
+re-challenge is that address re-presenting its own trigger,
+never a later candidate replaying an earlier candidate's
+datagram, and reliable types share one sequence space, so a
+sequence consumed as a DATA trigger is consumed as FIN and
+MUXCTRL too. Reliable-sequence triggers
 (DATA, FIN, MUXCTRL) are remembered in a bounded FIFO of at
 most 128 entries per session, one slot per trigger, oldest
 evicted first; control triggers are consumed through per-type
-counter high-water marks and occupy no FIFO slot. Eviction
+counter high-water marks and occupy no FIFO slot, with the
+exact consumed datagram (counter and candidate address)
+remembered per type so a counter consumed on the peer path
+or suppressed from another address cannot be replayed as
+the standing candidate's trigger. Eviction
 does not by itself make an old sequence fresh: receiver
 sequence state, delivered/pending/FIN bounds, and control
 counters still apply to any replay. Bulk traffic continues
@@ -3135,7 +3194,15 @@ carrier.
   beyond the owner, while group grants count whoever the group
   is, the root group included, owning-group and named-group
   entries alike, at their stored permission bits even when the
-  ACL mask currently suppresses them. On Windows both clients'
+  ACL mask currently suppresses them; an incomplete POSIX ACL
+  record, missing the owner, owning-group, or other entry or
+  a mask beside a named entry, is malformed and fails closed
+  at the server and in the Go client, while the Python
+  client's parser does not require those entries. On a Unix
+  that is neither Linux nor macOS, neither client can read
+  platform ACLs here and the broad-access verdict fails
+  closed unconditionally, refusing auto-created files
+  instead of creating them unchecked. On Windows both clients'
   broad-access verdict includes the mandatory integrity label: a
   label below medium integrity or without the no-write-up policy
   is accessible beyond its owner, a malformed label, an unknown

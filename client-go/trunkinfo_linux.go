@@ -9,9 +9,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// trunkTCPInfo reads the connection's minimum RTT and
-// acknowledged byte count from TCP_INFO. Either field
-// is zero when the kernel does not report it.
+// trunkTCPInfo reads the connection's RTT samples and
+// byte counters from TCP_INFO. Min_rtt is a lifetime
+// minimum; Rtt is the smoothed recent estimate the tuner
+// confirms or expires the baseline against. Bytes_acked
+// and Bytes_received are exact cumulative wire counters.
 func trunkTCPInfo(c net.Conn) trunkInfoSample {
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
@@ -28,13 +30,48 @@ func trunkTCPInfo(c net.Conn) trunkInfoSample {
 		if err != nil {
 			return
 		}
-		if info.Min_rtt > 0 &&
-			info.Min_rtt < uint32(time.Hour/time.Microsecond) {
-			sample.minRTT = time.Duration(info.Min_rtt) *
-				time.Microsecond
+		us := func(v uint32) time.Duration {
+			if v == 0 ||
+				v >= uint32(time.Hour/time.Microsecond) {
+				return 0
+			}
+			return time.Duration(v) * time.Microsecond
 		}
+		sample.minRTT = us(info.Min_rtt)
+		sample.recentRTT = us(info.Rtt)
 		sample.acked = info.Bytes_acked
 		sample.ackedOK = true
+		sample.received = info.Bytes_received
+		sample.receivedOK = true
 	})
 	return sample
+}
+
+// trunkBufActual reads back the effective socket buffer
+// size. Linux doubles the request for per-buffer
+// overhead, so the effective size is twice the request
+// the kernel honored and the factor is two.
+func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0, 0, false
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return 0, 0, false
+	}
+	opt := unix.SO_RCVBUF
+	if write {
+		opt = unix.SO_SNDBUF
+	}
+	size := 0
+	var getErr error
+	_ = raw.Control(func(fd uintptr) {
+		size, getErr = unix.GetsockoptInt(int(fd),
+			unix.SOL_SOCKET, opt)
+	})
+	if getErr != nil || size <= 0 {
+		return 0, 0, false
+	}
+	return size, 2, true
 }

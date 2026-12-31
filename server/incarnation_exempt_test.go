@@ -173,8 +173,9 @@ func TestSendBufStaleDataFinSpliced(t *testing.T) {
 }
 
 // Decay persists while the sender is active at or above a
-// quarter of the window per second, withholding earned credit
-// every grant and shrinking the reservation monotonically.
+// quarter of the window per second, withholding part of the
+// earned credit every grant (a bulk sender keeps credit
+// flowing) and shrinking the reservation monotonically.
 func TestTrickleDecayPersistsWhenActive(t *testing.T) {
 	trunk, w := regateWriter(t, 0)
 	trunk.streams = map[uint32]*muxStream{}
@@ -216,8 +217,8 @@ func TestTrickleDecayPersistsWhenActive(t *testing.T) {
 	w.mu.Lock()
 	pendingWin := w.winPending[1]
 	w.mu.Unlock()
-	if pendingWin != 0 {
-		t.Fatalf("decaying window re-granted credit: %d", pendingWin)
+	if pendingWin == 0 {
+		t.Fatal("bulk decay withheld every earned byte")
 	}
 }
 

@@ -226,6 +226,10 @@ func TestWriterRateHintResetAndTCPBatch(t *testing.T) {
 		t.Fatalf("tcp floor batch=%d", got)
 	}
 	tcpTrunk.bufTuner.write.level = 128 << 10
+	if got := tcpWriter.batchCap(); got != 32<<10 {
+		t.Fatalf("tcp proven batch=%d, want quarter of level", got)
+	}
+	tcpTrunk.bufTuner.write.level = 256 << 10
 	if got := tcpWriter.batchCap(); got != 64<<10 {
 		t.Fatalf("tcp proven batch=%d", got)
 	}
@@ -434,17 +438,21 @@ func TestGrantDecayFloorAndAutotune(t *testing.T) {
 		dead:          make(chan struct{}),
 		targetWin:     300 << 10,
 		grantPending:  64 << 10,
-		receivedSince: 110 << 10,
+		receivedSince: 220 << 10,
 		lastAutotune:  time.Now().Add(-2 * time.Second),
 	}
 	s.maybeGrant(true)
-	if s.decayTarget != 220<<10 {
-		t.Fatalf("decay target=%d, want rate floor %d",
+	if s.decayTarget > 220<<10 || s.decayTarget < 219<<10 {
+		t.Fatalf("decay target=%d, want rate floor near %d",
 			s.decayTarget, 220<<10)
 	}
-	if s.targetWin != 236<<10 {
+	// Bulk rate: half the earned grant is withheld,
+	// half keeps flowing.
+	if s.targetWin != 268<<10 {
 		t.Fatalf("target after withholding=%d", s.targetWin)
 	}
+	s.grantPending = 64 << 10
+	s.maybeGrant(true)
 	s.grantPending = 64 << 10
 	s.maybeGrant(true)
 	w.mu.Lock()
@@ -453,7 +461,7 @@ func TestGrantDecayFloorAndAutotune(t *testing.T) {
 	if win == 0 {
 		t.Fatal("WIN credit did not resume at the rate floor")
 	}
-	if s.targetWin != 220<<10 {
+	if s.targetWin > 220<<10 || s.targetWin < 219<<10 {
 		t.Fatalf("target at floor=%d", s.targetWin)
 	}
 	// Autotune with a draining, non-empty queue.

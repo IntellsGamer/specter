@@ -45,7 +45,9 @@ in the server log as well.
 Run the client once and it writes a dummy `config.json` at its
 default location — beside the resolved Go client binary, beside
 the real `client.py` for the Python client (a symlinked client
-reads and writes beside its target, never beside the link), and
+reads and writes beside its target, never beside the link; if
+the Go client's executable symlink cannot be resolved, startup
+fails rather than falling back to the link's directory), and
 never in the working directory — created
 restricted to your account (with a popup when a display is
 present) — fill in your server details. The dummy's server address
@@ -429,31 +431,42 @@ An aged oversize UDP-associate frame that waited beside backlogged
 bulk may take one turn past the control share per gather while the
 batch is at most half full; that turn does not consume the WIN
 reserve, and the first pending WIN still rides the same batch.
-TCP trunk socket buffers start at 16 KiB requested per direction.
-The first 200 ms window after a start or an idle gap over two
-seconds is a warmup window that changes nothing: completions in it
-measure the kernel queue filling, not the link. Later windows grow
-the level only on proven rate — on the write side the ACK-clocked
-delivery rate where the kernel reports one, never faster than the
-write completions alone would claim — sized toward the larger of
-about 250 ms of rate and the measured bandwidth-delay product
-(rate × minimum RTT, from platform TCP info where it reports
-one — the Go client also falls back to its trunk PING/PONG
-minimum, and bounds its write rate by the acknowledged-byte
-rate between window closes; the
-Go client applies the same BDP sizing, so a long-RTT path is not
-self-capped by rate-only sizing). A buffer-limited direction may
-jump, and a long path may probe past the BDP want, but jump and
-probe combined grow the level at most fourfold per window, to at
-most 1 MiB requested. An idle gap neither dilutes the next burst
-nor counts as a low window and does not itself shrink the
-level (the server also discards low windows counted before the
-gap; the client keeps its level and low-window count); shrink
-requires four consecutive proven low
-windows after traffic resumes. A long-RTT path is therefore not
-capped near the starting buffer per RTT, while a bulk stream
-cannot starve interactive ones or a new stream behind seconds of
-kernel queue, and a slow target cannot block the trunk. FIN is a real half-close in both directions; errors RST the
+TCP trunk socket buffers start at 16 KiB requested per direction
+and adapt per direction over 200 ms windows; the first window
+after a start or an idle gap over two seconds is a warmup window
+(scaled to the known RTT, capped at one second) that changes
+nothing, because completions in it measure the kernel queue
+filling, not the link. Later windows grow the level only on
+proven rate, bounded by wire movement where the platform reports
+it — acknowledged bytes for writes, received bytes for reads —
+never by kernel-buffer movement alone. The level is sized so the
+effective buffer holds about the bandwidth-delay product plus
+50 ms of queue (rate × minimum RTT from platform TCP info; the
+Go client also falls back to its trunk PING/PONG samples), to at
+most 1 MiB requested. A buffer-limited direction may jump, and a
+long path may probe past the BDP want, but jump and probe
+combined grow the level at most fourfold per window. An idle gap
+neither dilutes the next burst nor counts as a low window, does
+not itself shrink the level, and discards low windows counted
+before it; shrink requires four consecutive proven low windows
+and moves one level at a time. Resizes are verified by reading
+the effective buffer back, so a kernel clamp is recorded as a
+ceiling instead of being believed as the requested level.
+Platform semantics differ: Linux doubles the request into the
+effective buffer and reports a lifetime-minimum RTT with exact
+acknowledged/received counters; Windows honors the request as
+the effective size, reports a lifetime minimum and a recent RTT
+through SIO_TCP_INFO, and its acknowledged count is an estimate
+that can dip when a burst queues; macOS honors the request,
+reports only current and smoothed RTT, and its acknowledged
+count is likewise an estimate. A lifetime-minimum baseline is
+confirmed only by recent samples and expires to the smallest
+recent sample after 30 seconds unconfirmed, so a route change
+to a longer path does not pin sizing to the old delay. A
+long-RTT path is therefore not capped near the starting buffer
+per RTT, while a bulk stream cannot starve interactive ones or
+a new stream behind seconds of kernel queue, and a slow target
+cannot block the trunk. FIN is a real half-close in both directions; errors RST the
 stream, not the trunk. The client PINGs an idle trunk every 25 s
 (empty DATA frames do not count as activity for idle purposes and
 cannot keep a trunk or stream alive; NAT survival; the server
@@ -933,7 +946,9 @@ must exist (a relative path resolves against the working
 directory, and a missing explicit file is a startup error, never a
 fallback); without it, `specter-server.json` beside the resolved
 binary is used when present (a symlinked binary discovers beside
-its target, not beside the link) and its use is logged. The
+its target, not beside the link, and an executable symlink
+that cannot be resolved is a startup error rather than a
+fall back to the link's directory) and its use is logged. The
 working directory is
 never searched for a default config, so a stray config there cannot
 silently shadow the operator's configuration. The server never
@@ -984,8 +999,8 @@ server user, which still protects another owner's file from
 replacement, does not count for its group/other mode write or
 for the owning-group and other ACL entries that merely mirror
 those mode bits, but a named-user or named-group POSIX ACL
-write grant on it still counts, as in both
-clients, and so does an NFSv4 ACL,
+write grant on it still counts at the server, in a parent
+directory and an ancestor alike, and so does an NFSv4 ACL,
 whose delete-child grant the sticky bit does not bound and the
 POSIX ACL record does not describe — and on a filesystem that
 can carry such an ACL, an ancestor that cannot be opened for
@@ -1357,9 +1372,15 @@ single-stream (with a warning) in the Python client, `"off"`
 selects single-stream in both, so one file serves either client.
 Mux writer batches, trunk-buffer tuning, WIN rotation, grant
 decay, and delay-based congestion control are Go-implementation
-behavior and do not apply to it — it always runs legacy AIMD —
-while config, ticket, path-safety, and wire-format rules are
-shared unless a difference is stated. Packaged frozen (for
+behavior and do not apply to it — it always runs legacy AIMD.
+Config, ticket, path-safety, and wire-format rules are
+shared in intent, with the differences stated where they
+apply below: the macOS ACL entry and rights modeling, the
+sticky-ancestor POSIX ACL grant, POSIX ACL record
+completeness, ticket merge and retry timing, and cache
+eviction order are not identical between the two clients,
+and neither client should be read as a byte-for-byte
+reference for the other in those corners. Packaged frozen (for
 example as a one-file executable), the default config and
 ticket cache anchor beside the resolved executable, never
 inside a temporary extraction directory; pass an explicit
@@ -1417,7 +1438,17 @@ group/other access bits and ACL grants (POSIX ACLs on Linux
 and extended ACLs on macOS in both clients, read from the
 held handle; a non-local, ignore-ownership, or
 non-APFS/HFS macOS volume fails closed, and both clients
-traverse execute-only ancestors search-only. Two macOS ACL
+traverse execute-only ancestors search-only. On a Unix that
+is neither Linux nor macOS, neither client has an interface
+here to read platform ACLs, so the verdict fails closed
+unconditionally: a present config counts as accessible
+beyond its owner (a warning, fatal under
+`SPECTER_STRICT_CONFIG=1`) whatever its mode bits show, and
+a file the client would auto-create — the dummy config, a
+migration temp, the ticket cache and its lock — is refused
+instead of created unchecked; an execute-only ancestor
+there may also fail traversal outright rather than pass
+search-only. Two macOS ACL
 details differ: audit and alarm entries are skipped by the
 Go client and fail closed as unmodeled in the Python
 client, as does any entry type the Python client does not
@@ -1451,7 +1482,13 @@ refused instead; move the config onto a known local filesystem
 tightened only by the ACL mask counts as a grant: the group
 mode bits are the mask, so a later `chmod` of those bits
 unmasks it, and removing the ACL entry, not `chmod` alone, is
-the remediation. A hardlinked config or ticket file counts as
+the remediation. Record completeness is judged strictly by
+the Go client and the server: a POSIX ACL record missing an
+entry every such ACL carries — owner, owning group, or
+other, or a mask beside a named entry — is malformed and
+fails closed there, while the Python client's parser does
+not require those entries and can clear an incomplete
+record that carries no grant entry. A hardlinked config or ticket file counts as
 accessible beyond its owner, since the other name sits in a
 directory the walk never judged and a rewrite by rename would
 leave the old bytes behind at that name; temp and dummy files
@@ -1466,13 +1503,18 @@ sticky writable directory passing only when both its owner
 and the child entry's owner are trusted — the sticky bit
 bounds mode-bit deletion and replacement, and with it the
 owning-group and other ACL entries that merely mirror those
-mode bits in an ancestor holding a trusted child; it does not
-neutralize a named-user or named-group ACL write grant, an
-ACL write grant on the parent directory (which can plant
-entries beside the final component), an NFSv4 ACL
-delete-child grant, an unverifiable filesystem, or a foreign
-directory or child owner, all of which still count under a
-sticky directory in both clients as at the server (on macOS an
+mode bits in an ancestor holding a trusted child. What a
+named-user or named-group POSIX ACL write grant does under
+the sticky bit differs by component: at the server it counts
+in a parent directory and an ancestor alike; in the Python
+client it counts in both places as well; in the Go client on
+Linux it counts on the parent directory, which can plant
+entries beside the final component, but not in a sticky
+ancestor holding a trusted child, whose entry that grant
+cannot replace. An NFSv4 ACL delete-child grant, an
+unverifiable filesystem, and a foreign directory or child
+owner still count under a sticky directory in every
+component (on macOS an
 ancestor's extended ACL is judged on the rights that can
 replace the child entry — delete, delete-child, re-ACL,
 ownership, generic-all — so an add-file or generic-write
@@ -1551,11 +1593,17 @@ restriction could be applied, since that handle would keep its
 access. On Unix both clients leave the rewritten file
 owner-only, capped from the original mode as
 `(original & 0600) | 0400`: group and world access and
-execute and special bits are dropped, owner read is always
-present, owner write is preserved only when the original had
-it, and the original inode's ACLs are not carried over (the
-Python client also refuses when replacement would change the
-owner); if applying that capped mode to the
+execute and the special bits (setuid, setgid, sticky) are
+dropped — the server's migration preserves the full mode,
+special bits included, and the clients deliberately do not —
+owner read is always present, owner write is preserved only
+when the original had it, and the original inode's ACLs are
+not carried over. Both clients also refuse the rewrite when
+replacement would change the owner, which covers a
+root-owned config run as an ordinary user and a user-owned
+config run under sudo or as root alike: the file is left
+unmigrated with a warning rather than handed to a different
+owner. If applying that capped mode to the
 temporary fails, the migration is refused with the original
 untouched rather than publishing a wider mode than the
 original had. On Windows both clients create the temporary
@@ -1610,16 +1658,18 @@ long-path, UNC, or drive-absolute); a relative or
 drive-relative substitute without the relative flag is
 refused, not reinterpreted beside the link. A junction or
 mount point has no relative form, so a relative target there
-is refused as well. A stored component ending in a dot or space is never
-silently mapped to its stripped sibling: the Go client
-refuses such components in every path form, long-path
-included, and the Python client opens long-path/NT forms,
-link targets and filesystem-derived directories (the
-working directory and the script directory) literally, so
-`\\?\C:\dir.\config.json` is that directory, not `C:\dir`,
-including for a dummy config created there; an ordinary
-path typed with such a component follows Win32
-normalization in the Python client. Device-namespace paths, UNC named-pipe shares
+is refused as well. A component ending in a dot or space is
+judged by the form it arrived in, in both clients: an
+ordinary path typed with such a component follows Win32
+normalization, so it names the stripped sibling exactly as
+the spelling denotes, while a stored component — in a
+long-path or NT form, a link target, or a
+filesystem-derived directory such as the working directory,
+the script directory, or the executable directory — is
+opened literally and never silently mapped to its stripped
+sibling, so `\\?\C:\dir.\config.json` is that directory, not
+`C:\dir`, including for a dummy config created there.
+Device-namespace paths, UNC named-pipe shares
 (`\\host\pipe\…` and `\\host\IPC$\…` for every host, including
 `localhost`, in plain and long-path form, and reached by
 escaping above a share root), reserved device names (`CON`,
@@ -1638,8 +1688,9 @@ spellings share one entry: DNS names compare case-insensitively
 with one trailing root dot stripped (`Example.COM.` is
 `example.com`), and IP literals take their canonical text form,
 with an IPv4-mapped IPv6 address equivalent to the IPv4 address.
-A zone suffix, where the field accepts one, stays part of the
-endpoint identity and is not stripped. Canonicalization is
+A zone suffix on `server` (the field that accepts one;
+`server_ip` refuses one) stays part of the endpoint
+identity and is not stripped. Canonicalization is
 cache-key equivalence only; the ticket itself still binds the
 exact client address and mode, never a hostname. The cache
 is written the same restricted way — and the
@@ -1678,7 +1729,26 @@ past the point where the evicted ticket could still be fresh
 — so a persist that keeps failing does not retry forever and
 a fresh ticket another process saved for the same key is not
 blocked indefinitely, and a fresh ticket for the key clears
-the tombstone at once. Every save prunes before it bounds:
+the tombstone at once. The merge itself is issued-at aware
+in the Go client: a stored entry issued after the saving
+process's ticket for the same key is kept rather than
+overwritten by the older one, and a tombstone deletes only
+a stored entry issued at or before its bound (the evicted
+ticket's issued-at, or the latest issued-at a ticket fresh
+at the eviction could carry), so a fresher ticket another
+process saved after the eviction survives both the merge
+and presentation. The Python client's merge is not
+issued-at aware: its snapshot overwrites the stored entry
+and its tombstone deletes the key whatever the stored
+entry's issued-at, until the tombstone expires. A failed
+persist retries in the background against the dirty work's
+deadline in the Go client — the retry is timed to land
+while the tickets are still fresh, one persist call is
+bounded so a steady stream of saves cannot keep its
+goroutine writing without limit, and past the deadline only
+the final prune remains — while the Python client retries
+on a fixed interval until its tickets and tombstones
+expire. Every save prunes before it bounds:
 expired and malformed entries read from the file, expired
 entries and tombstones held in memory, and evicted keys are
 dropped rather than merged forward, and a persist whose whole
@@ -1688,7 +1758,7 @@ stored cache is then bounded to
 128 entries and a 48 KiB encoded-size bound under the 64 KiB
 read cap, evicting entries the saving process does not hold
 first; both clients measure the exact encoded JSON size,
-escapes included, and differ only in eviction order — sorted
+escapes included, and differ in eviction order — sorted
 key order in the Python client, map order in the Go client.
 
 | Field | Default | Meaning |
@@ -1757,13 +1827,19 @@ PSK. The repo `.gitignore` covers, at any level and in any
 letter-case spelling, every JSON file under any name — a
 config passed by explicit path may be named arbitrarily, so
 `config.json`, any other `*config*.json` copy, and a
-`prod.json` alike stay out, suffix copies included; any file whose
+`prod.json` alike stay out, suffix copies included, as does
+the same config copied or converted under another
+configuration format (`*.yaml`, `*.yml`, `*.toml`, `*.ini`,
+`*.cfg`, `*.conf`, `*.config`, `*.properties`); any file whose
 name contains `specter-tickets`, which covers the ticket cache
 `.specter-tickets.json`, its `.specter-tickets.lock` lock file,
 their temporaries, and every backup or copy of them under any
 suffix or prefix; any file whose name contains
-`psk` in any letter case, and key files (`*.key`, `*.pem`, `*.p12`,
-`*.pfx`, `*.der`, `id_rsa*` and friends); the plain-text names
+`psk`, `secret`, `token`, `password`, or `passwd` in any
+letter case, and key files (`*.key`, `*.pem`, `*.p12`,
+`*.pfx`, `*.der`, `*.p8`, `*.asc`, `*.gpg`, `*.pgp`,
+`*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, a plain `key`
+file, `id_rsa*` and friends); the plain-text names
 `secret.txt`, `credentials` (with `.`/`-`/`_` suffixes),
 `private-key.txt`, `private_key.txt`, `config.txt`, and
 `tickets.txt`, suffix copies included — deliberately not every
@@ -1780,12 +1856,20 @@ underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
 `specter-client-*`, `specter-server_*`, `specter-client_*`
 — so `specter-client_linux_amd64` stays out — `*.exe`,
-`*.dll`, `*.so`, `*.dylib`); and
-archives (`*.zip`, `*.tar`, `*.tgz`, `*.gz`, `*.bz2`, `*.xz`,
-`*.zst`, `*.lz4`, `*.lzma`, `*.7z`, `*.rar`, `*.cab`,
-`*.jar`, `*.war`, `*.iso`, `*.dmg`, compound forms ending in
-a listed suffix included, plus the renamed `*.zipx` and
-numbered split-archive parts such as `config.7z.001`), since
+`*.dll`, `*.so`, `*.dylib`), the plain names a bare build
+leaves behind (`specter` at the root, `server/server`,
+`client-go/client-go`, `main`, `a.out`), test binaries and
+build artifacts (`*.test`, `*.o`, `*.a`, `*.obj`, `*.lib`,
+`*.pdb`, `*.dSYM/`, `*.out`, coverage and profile output);
+and archives and installable packages (`*.zip`, `*.tar`,
+`*.tgz`, `*.gz`, `*.bz2`, `*.xz`, `*.zst`, `*.lz4`,
+`*.lzma`, `*.7z`, `*.rar`, `*.cab`, `*.jar`, `*.war`,
+`*.iso`, `*.dmg`, `*.br`, `*.Z`, `*.tbz`, `*.tlz`,
+`*.arj`, `*.ace`, `*.lzh`, `*.sit`, `*.deb`, `*.rpm`,
+`*.msi`, `*.pkg`, `*.apk`, `*.aab`, `*.appimage`, `*.snap`,
+`*.flatpak`, compound forms ending in a listed suffix
+included, plus the renamed `*.zipx` and numbered
+split-archive parts such as `config.7z.001`), since
 an archive of a config
 directory carries the PSK and tickets inside it. The
 checked-in examples (`client/config.example.json` and
@@ -1795,12 +1879,15 @@ filled-in copy carries a real PSK.
 Still check before committing a config or PSK file placed under a
 name none of them cover.
 
-`server` (and `server_ip`) is a bare host in one canonical
-spelling: an IP literal — an IPv6 literal may carry a zone
-suffix naming an interface in plain characters, and a zone is
-valid only there — or a DNS name of letter-digit-hyphen labels
-with at most one trailing root dot, punycode-encoded when
-non-ASCII. Bracketed, `host:port`, URL, userinfo, and path
+`server` is a bare host in one canonical spelling: an IP
+literal — an IPv6 literal may carry a zone suffix naming an
+interface in plain characters, and a zone is valid only
+there — or a DNS name of letter-digit-hyphen labels with at
+most one trailing root dot, punycode-encoded when non-ASCII.
+`server_ip` is narrower: a bare IP literal with no zone
+suffix and no DNS name, in both clients; a zone belongs in
+`server`, where it stays part of the endpoint identity.
+Bracketed, `host:port`, URL, userinfo, and path
 spellings are invalid, as are the ambiguous numeric forms some
 resolvers read as an IPv4 address (a single number, fewer than
 four parts, hex or leading-zero parts, a name of numeric labels

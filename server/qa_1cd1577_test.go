@@ -264,11 +264,12 @@ func TestEarlyAckGate(t *testing.T) {
 	s.urgentLast = time.Now()
 	s.urgentTokens = 1 << 20
 	s.sendACK()
-	if capture.count() != 0 || !s.ackWaiting {
+	if capture.count() != 0 || s.ackWaiting {
 		t.Fatalf("pre-proof ACK sent=%d waiting=%v",
 			capture.count(), s.ackWaiting)
 	}
 	s.earlyAccept = true
+	s.earlyDgramsIn = 1
 	s.ackWaiting = false
 	s.ackDeadline = time.Time{}
 	s.sendACK()

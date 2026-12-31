@@ -134,7 +134,7 @@ func TestACLNamedUserTrustedGrants(t *testing.T) {
 	build := func(tag uint16, perm uint16, ident uint32) []byte {
 		buf := make([]byte, 4)
 		binary.LittleEndian.PutUint32(buf, 2)
-		for _, e := range []struct {
+		entries := []struct {
 			tag, perm uint16
 			ident     uint32
 		}{
@@ -142,7 +142,16 @@ func TestACLNamedUserTrustedGrants(t *testing.T) {
 			{tag, perm, ident},
 			{0x10, 0o6, 0},
 			{0x20, 0, 0},
-		} {
+		}
+		if tag != 0x04 {
+			// A complete record carries the owning
+			// group entry as well.
+			entries = append(entries, struct {
+				tag, perm uint16
+				ident     uint32
+			}{0x04, 0, 0})
+		}
+		for _, e := range entries {
 			var raw [8]byte
 			binary.LittleEndian.PutUint16(raw[0:], e.tag)
 			binary.LittleEndian.PutUint16(raw[2:], e.perm)

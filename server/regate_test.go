@@ -221,8 +221,17 @@ func TestTrunkBufTunerShrink(t *testing.T) {
 	}
 	tuner.write.start = time.Now().Add(-time.Second)
 	tuner.observe(nil, 50_000, true)
+	if tuner.write.level != 128<<10 {
+		t.Fatalf("shrink after sustained low: level=%d, want one level down",
+			tuner.write.level)
+	}
+	for i := 0; i < 16 && tuner.write.level > 16<<10; i++ {
+		tuner.write.start = time.Now().Add(-time.Second)
+		tuner.observe(nil, 50_000, true)
+	}
 	if tuner.write.level != 16<<10 {
-		t.Fatalf("no shrink after sustained low: level=%d", tuner.write.level)
+		t.Fatalf("sustained low never reached floor: level=%d",
+			tuner.write.level)
 	}
 }
 

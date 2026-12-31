@@ -194,7 +194,10 @@ func TestCrossIPReplayCookieNotFresh(t *testing.T) {
 		modeUDPMux, 1, target, commonHelloMin+10, tail)
 	handleUDPHello(server, victim, pkt1)
 	s := closeSession(sid2)
-	if !s.canDialEarly {
+	// Fresh in udp-mux mode: the cookie validates and
+	// the session stands, but the early dial effect is
+	// udp-stream only.
+	if !s.cookieValid || s.canDialEarly {
 		t.Fatal("first-presenter cookie retry not fresh")
 	}
 	s.close()
