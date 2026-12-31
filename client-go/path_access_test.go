@@ -301,11 +301,13 @@ func TestPosixACLGrants(t *testing.T) {
 		[3]uint16{0x10, 0o4, 0}), 0o4) {
 		t.Fatal("named user read grant missed")
 	}
-	// Named user read, mask empty: grant is masked out.
-	if posixACLGrants(build(
+	// Named user read, mask empty: the grant is latent,
+	// not removed, because a later chmod of the group
+	// bits unmasks it.
+	if !posixACLGrants(build(
 		[3]uint16{0x02, 0o4, 1002},
 		[3]uint16{0x10, 0, 0}), 0o4) {
-		t.Fatal("masked-out grant flagged")
+		t.Fatal("latent masked grant missed")
 	}
 	// Other write is not bounded by the mask.
 	if !posixACLGrants(build(

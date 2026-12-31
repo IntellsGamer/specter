@@ -479,12 +479,20 @@ func parentChainBroadlyAccessible(path string) (bool, error) {
 // fileBroadlyAccessibleUnix establishes the verdict for an
 // opened regular file from its own handle: any group or
 // other access bit, an owner other than the effective
-// user or root, or an ACL grant beyond the owner on a
-// filesystem whose ACLs mode bits cannot bound.
+// user or root, a hard link count other than one (another
+// name for the same inode sits in a directory this walk
+// never judged, and a rewrite by rename would leave the
+// old bytes behind at that name), or an ACL grant beyond
+// the owner on a filesystem whose ACLs mode bits cannot
+// bound.
 func fileBroadlyAccessibleUnix(fi os.FileInfo,
 	f *os.File) bool {
 	if fi.Mode().Perm()&0o077 != 0 ||
 		ownerInsecureUnix(fi) {
+		return true
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok ||
+		st.Nlink != 1 {
 		return true
 	}
 	return f != nil && aclAccessBeyondOwner(f, 0o7)
@@ -775,7 +783,13 @@ func createRestrictedTemp(dir, prefix string,
 			return nil, err
 		}
 		fi, err := tmp.Stat()
-		if err != nil || ownerInsecureUnix(fi) ||
+		var st *syscall.Stat_t
+		stOK := false
+		if fi != nil {
+			st, stOK = fi.Sys().(*syscall.Stat_t)
+		}
+		if err != nil || !stOK || st.Nlink != 1 ||
+			ownerInsecureUnix(fi) ||
 			aclAccessBeyondOwner(tmp, 0o7) ||
 			(exactMode && fi.Mode().Perm() != mode) ||
 			(!exactMode && fi.Mode().Perm()&0o077 != 0) {
@@ -923,8 +937,8 @@ func createDummyConfig(path string,
 		return false, err
 	}
 	if fi, err := f.Stat(); err != nil ||
-		fi.Mode().Perm() != 0600 || ownerInsecureUnix(fi) ||
-		aclAccessBeyondOwner(f, 0o7) {
+		fi.Mode().Perm() != 0600 ||
+		fileBroadlyAccessibleUnix(fi, f) {
 		removeCreated()
 		if err != nil {
 			return false, err
@@ -951,6 +965,7 @@ func createDummyConfig(path string,
 	if err := unix.Fstatat(int(w.parent.Fd()), w.name, &st,
 		unix.AT_SYMLINK_NOFOLLOW); err != nil ||
 		uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG ||
+		st.Nlink != 1 ||
 		statIdentity(&st) != createdID {
 		removeCreated()
 		return false, errors.New(
@@ -988,7 +1003,8 @@ func createDummyConfig(path string,
 // root directory publishes relative to the held root
 // handle the same way.
 func publishHeld(t *heldTemp, target string,
-	tmpInfo, targetInfo os.FileInfo) error {
+	tmpInfo, targetInfo os.FileInfo,
+	refuseHardlinkedTarget bool) error {
 	if t.published || t.released {
 		return errors.New("temp file already published")
 	}
@@ -1009,6 +1025,7 @@ func publishHeld(t *heldTemp, target string,
 	if err := unix.Fstatat(int(t.parent.Fd()), t.base,
 		&tmpEntry, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
 		uint32(tmpEntry.Mode)&unix.S_IFMT != unix.S_IFREG ||
+		tmpEntry.Nlink != 1 ||
 		statIdentity(&tmpEntry) != t.createdID ||
 		!entryMatchesFile(&tmpEntry, tmpInfo) {
 		return errors.New(
@@ -1028,6 +1045,7 @@ func publishHeld(t *heldTemp, target string,
 	} else if err != nil ||
 		uint32(targetEntry.Mode)&unix.S_IFMT !=
 			unix.S_IFREG ||
+		(refuseHardlinkedTarget && targetEntry.Nlink != 1) ||
 		!entryMatchesFile(&targetEntry, targetInfo) {
 		return errors.New(
 			"target changed since it was checked")
@@ -1042,16 +1060,22 @@ func publishHeld(t *heldTemp, target string,
 
 // replaceMigratedFile publishes the migration temp file
 // over the config file under the held parent directory.
+// A hardlinked config is refused: replacement would
+// leave the old bytes, PSK included, at the other name.
 func replaceMigratedFile(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	return publishHeld(t, target, tmpInfo, targetInfo)
+	return publishHeld(t, target, tmpInfo, targetInfo, true)
 }
 
 // publishTicketTemp renames the ticket temp file over the
-// cache file under the held parent directory.
+// cache file under the held parent directory. A
+// hardlinked cache is replaced rather than refused: its
+// entries were already treated as exposed and dropped,
+// and the replacement breaks the link instead of writing
+// new tickets through it.
 func publishTicketTemp(t *heldTemp, target string,
 	tmpInfo, targetInfo os.FileInfo) error {
-	return publishHeld(t, target, tmpInfo, targetInfo)
+	return publishHeld(t, target, tmpInfo, targetInfo, false)
 }
 
 // configBroadlyAccessible reports whether the config file

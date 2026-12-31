@@ -28,6 +28,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
@@ -207,16 +209,48 @@ var (
 	psk     []byte
 )
 
-func configFilePath() string {
-	for _, a := range os.Args[1:] {
-		if !strings.HasPrefix(a, "-") {
-			return a
+// parseClientArgs returns the config path argument, if
+// any. At most one path is accepted, "--" separates it
+// from options, and an unknown option is an error rather
+// than a path or a silently ignored flag. Version and
+// help are handled by main only as the sole argument, so
+// they never override a config path here.
+func parseClientArgs(args []string) (string, bool, error) {
+	var path string
+	literal := false
+	for _, a := range args {
+		if a == "" || strings.ContainsRune(a, 0) {
+			return "", false, errors.New("invalid argument")
 		}
+		if !literal && a == "--" {
+			literal = true
+			continue
+		}
+		if !literal && strings.HasPrefix(a, "-") {
+			return "", false,
+				fmt.Errorf("unknown argument: %s", a)
+		}
+		if path != "" {
+			return "", false,
+				fmt.Errorf("unexpected extra argument: %s", a)
+		}
+		path = a
+	}
+	return path, path != "", nil
+}
+
+func configFilePath() (string, bool) {
+	path, explicit, err := parseClientArgs(os.Args[1:])
+	if err != nil {
+		log.Fatal(err)
+	}
+	if explicit {
+		return path, true
 	}
 	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "config.json")
+		return filepath.Join(filepath.Dir(exe), "config.json"), false
 	}
-	return "config.json"
+	return "config.json", false
 }
 
 // configDefaults are the built-in defaults for every config key
@@ -225,7 +259,7 @@ func configFilePath() string {
 var configDefaults = map[string]string{
 	"port":                "43117",
 	"transport":           `"auto"`,
-	"mux":                 `"on"`,
+	"mux":                 `"auto"`,
 	"mux_trunks":          "4",
 	"early_reply":         "false",
 	"socks_listen":        `"127.0.0.1:10867"`,
@@ -288,16 +322,222 @@ func parseConfigFields(data []byte) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
+// cleanConfigString reports whether a config string can
+// be encoded, resolved or sent as written: no control
+// characters, which would crash an encode or truncate
+// at a C boundary instead of failing as a config error.
+func cleanConfigString(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// rawStringHasLoneSurrogate reports whether a JSON string
+// token carries an unpaired surrogate escape. Decoding
+// alone would replace it with U+FFFD, silently reading a
+// different value than the one written.
+func rawStringHasLoneSurrogate(raw json.RawMessage) bool {
+	s := string(raw)
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		i++
+		if s[i] != 'u' || i+4 >= len(s) {
+			continue
+		}
+		v, err := strconv.ParseUint(s[i+1:i+5], 16, 32)
+		if err != nil {
+			continue
+		}
+		i += 4
+		if v >= 0xD800 && v <= 0xDBFF {
+			if i+6 < len(s) && s[i+1] == '\\' &&
+				s[i+2] == 'u' {
+				w, err := strconv.ParseUint(
+					s[i+3:i+7], 16, 32)
+				if err == nil && w >= 0xDC00 &&
+					w <= 0xDFFF {
+					i += 6
+					continue
+				}
+			}
+			return true
+		}
+		if v >= 0xDC00 && v <= 0xDFFF {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeConfigString decodes one present config string
+// value, refusing a lone surrogate escape and control
+// characters.
+func decodeConfigString(raw json.RawMessage) (string, bool) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil ||
+		rawStringHasLoneSurrogate(raw) ||
+		!cleanConfigString(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// parseSocksListen validates a SOCKS listen address as
+// host:port with a plain decimal port. A service name, a
+// signed or padded port, an empty host, or an unbracketed
+// host carrying a colon is a config error, not an address
+// to launder through the resolver.
+func parseSocksListen(s string) (string, int, error) {
+	if !cleanConfigString(s) {
+		return "", 0, errors.New("socks_listen must be host:port")
+	}
+	host, portText, ok := strings.Cut(s, ":")
+	// Cut splits at the first colon; the port is taken
+	// from the last colon so a bracketed IPv6 host keeps
+	// its colons.
+	if i := strings.LastIndex(s, ":"); i >= 0 {
+		host, portText, ok = s[:i], s[i+1:], true
+	}
+	if !ok || host == "" || utf8.RuneCountInString(host) > 255 {
+		return "", 0, errors.New("socks_listen must be host:port")
+	}
+	for _, r := range host {
+		if unicode.IsSpace(r) {
+			return "", 0,
+				errors.New("socks_listen must be host:port")
+		}
+	}
+	if strings.HasPrefix(host, "[") ||
+		strings.HasSuffix(host, "]") {
+		if !strings.HasPrefix(host, "[") ||
+			!strings.HasSuffix(host, "]") || len(host) <= 2 {
+			return "", 0,
+				errors.New("socks_listen must be host:port")
+		}
+		inner := host[1 : len(host)-1]
+		ip := net.ParseIP(inner)
+		if ip == nil || !strings.Contains(inner, ":") {
+			return "", 0,
+				errors.New("socks_listen must be host:port")
+		}
+		host = inner
+	} else if strings.ContainsAny(host, "[]:") {
+		return "", 0, errors.New("socks_listen must be host:port")
+	}
+	port, err := parseDecimalInt(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0,
+			errors.New("socks_listen port must be 1..65535")
+	}
+	return host, port, nil
+}
+
+// parseDecimalInt reads an integer written as plain
+// decimal digits, with no sign, padding or underscores.
+func parseDecimalInt(s string) (int, error) {
+	if s == "" || len(s) > 10 {
+		return 0, errors.New("not a plain decimal integer")
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, errors.New("not a plain decimal integer")
+		}
+	}
+	return strconv.Atoi(s)
+}
+
+// parsePlainDecimalFloat reads a number in plain decimal
+// notation only: no underscores, hexadecimal form, nan or
+// inf spellings a general float parser would accept.
+func parsePlainDecimalFloat(s string) (float64, error) {
+	text := strings.TrimSpace(s)
+	if text == "" || len(text) > 32 {
+		return 0, errors.New("not a plain decimal number")
+	}
+	body := text
+	if body[0] == '+' || body[0] == '-' {
+		body = body[1:]
+	}
+	mantissa, exponent, hasExp := strings.Cut(
+		strings.ToLower(body), "e")
+	digits := strings.Replace(mantissa, ".", "", 1)
+	if digits == "" {
+		return 0, errors.New("not a plain decimal number")
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return 0, errors.New("not a plain decimal number")
+		}
+	}
+	if hasExp {
+		exp := exponent
+		if exp != "" && (exp[0] == '+' || exp[0] == '-') {
+			exp = exp[1:]
+		}
+		if exp == "" {
+			return 0, errors.New("not a plain decimal number")
+		}
+		for _, r := range exp {
+			if r < '0' || r > '9' {
+				return 0,
+					errors.New("not a plain decimal number")
+			}
+		}
+	}
+	return strconv.ParseFloat(text, 64)
+}
+
+// validServerValue reports whether a server value is a
+// usable host or an unset placeholder. A value with
+// whitespace or control characters, or longer than a DNS
+// name, is invalid even when an override masks it.
+func validServerValue(s string) bool {
+	if s == "" || s == "YOUR_SERVER_IP" || s == "REPLACE_ME" {
+		return true
+	}
+	if !cleanConfigString(s) ||
+		utf8.RuneCountInString(s) > 253 {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// validPSKValue reports whether a PSK value is 64 hex
+// characters or an unset placeholder.
+func validPSKValue(s string) bool {
+	text := strings.TrimSpace(s)
+	if text == "" || strings.HasPrefix(text, "REPLACE") {
+		return true
+	}
+	if len(text) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(text)
+	return err == nil
+}
+
 // normalizeConfigValue validates one present config value
 // against the same domain the loader accepts, without any
 // environment override, and returns the JSON the migrated
-// file should carry. Null, empty, and zero forms of a
-// defaulted key normalize to the effective default, and
-// enum values normalize to the loader's canonical form.
-// Any other invalid value is an error: migration must
-// preserve it untouched rather than rewrite it into a
-// different value, including when an environment override
-// masked it at load.
+// file should carry. A null defaulted key normalizes to
+// its default and enum values normalize to canonical
+// form; an explicit zero, empty string, or wrong type
+// for a key whose default is neither zero nor empty is
+// invalid, never silently replaced by a different
+// effective value. Any invalid value is an error:
+// migration must preserve it untouched rather than
+// rewrite it into a different value, and the loader
+// refuses it even when an environment override masks it.
 func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, error) {
 	invalid := func() (json.RawMessage, error) {
 		// The value itself is not echoed: it may be a
@@ -312,8 +552,11 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 	}
 	switch key {
 	case "server", "psk", "socks_user", "socks_pass":
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
+		s, ok := decodeConfigString(raw)
+		if !ok {
+			return invalid()
+		}
+		if key == "server" && !validServerValue(s) {
 			return invalid()
 		}
 		if (key == "socks_user" || key == "socks_pass") &&
@@ -329,19 +572,14 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 		return raw, nil
 	case "transport", "mux", "udp_cc":
 		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
+		if err := json.Unmarshal(raw, &s); err != nil ||
+			rawStringHasLoneSurrogate(raw) {
 			return invalid()
 		}
 		s = strings.ToLower(strings.TrimSpace(s))
-		if s == "" {
-			return json.RawMessage(configDefaults[key]), nil
-		}
-		if key == "mux" && s == "auto" {
-			s = "on" // legacy alias the loader maps to on
-		}
 		valid := map[string][]string{
 			"transport": {"tcp", "udp", "auto"},
-			"mux":       {"on", "off"},
+			"mux":       {"on", "off", "auto"},
 			"udp_cc":    {"delay", "aimd"},
 		}[key]
 		for _, v := range valid {
@@ -351,23 +589,21 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 		}
 		return invalid()
 	case "socks_listen":
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
+		s, ok := decodeConfigString(raw)
+		if !ok {
 			return invalid()
 		}
-		if s == "" {
-			return json.RawMessage(configDefaults[key]), nil
-		}
-		if _, _, err := net.SplitHostPort(s); err != nil {
+		if _, _, err := parseSocksListen(s); err != nil {
 			return invalid()
 		}
 		return raw, nil
 	case "server_ip":
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
+		s, ok := decodeConfigString(raw)
+		if !ok {
 			return invalid()
 		}
-		if s != "" && net.ParseIP(s) == nil {
+		if s != "" && (strings.Contains(s, "%") ||
+			net.ParseIP(s) == nil) {
 			return invalid()
 		}
 		return raw, nil
@@ -380,9 +616,6 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 		n, err := strconv.ParseInt(string(raw), 10, 64)
 		if err != nil {
 			return invalid()
-		}
-		if n == 0 {
-			return json.RawMessage(configDefaults[key]), nil
 		}
 		ranges := map[string][2]int64{
 			"port":             {1, 65535},
@@ -398,9 +631,6 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return invalid()
 		}
-		if f == 0 {
-			return json.RawMessage(configDefaults[key]), nil
-		}
 		if f < 1 || f > 10000 {
 			return invalid()
 		}
@@ -409,10 +639,98 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 	return nil, fmt.Errorf("unknown config key %q", key)
 }
 
+// validateConfigFileValues checks every value present
+// in the config file against its domain, before any
+// environment override is applied. An invalid present
+// value is fatal even when an override would mask it for
+// this start: the file stays invalid for a later start
+// without the override, and migration must never carry
+// it forward as a repaired value. Unset placeholders for
+// server and psk are the one exception, so a dummy file
+// can be bypassed by a complete environment.
+func validateConfigFileValues(
+	fields map[string]json.RawMessage) error {
+	for key, raw := range fields {
+		if _, err := normalizeConfigValue(key, raw); err != nil {
+			return err
+		}
+		if key == "psk" && string(raw) != "null" {
+			s, _ := decodeConfigString(raw)
+			if !validPSKValue(s) {
+				return fmt.Errorf(
+					"config key %q has an invalid value", key)
+			}
+		}
+	}
+	cred := func(key string) string {
+		raw, ok := fields[key]
+		if !ok || string(raw) == "null" {
+			return ""
+		}
+		s, _ := decodeConfigString(raw)
+		return s
+	}
+	if (cred("socks_user") == "") != (cred("socks_pass") == "") {
+		return errors.New(
+			"socks_user and socks_pass must be set together")
+	}
+	return nil
+}
+
+// applyConfigDefaults fills cfg fields for defaulted
+// keys that are missing or null in the file. A present
+// non-null value was already validated as written, so
+// no zero or empty form is replaced here.
+func applyConfigDefaults(fields map[string]json.RawMessage) {
+	unset := func(key string) bool {
+		raw, ok := fields[key]
+		return !ok || string(raw) == "null"
+	}
+	if unset("port") {
+		cfg.Port = 43117
+	}
+	if unset("transport") {
+		cfg.Transport = "auto"
+	}
+	if unset("mux") {
+		cfg.Mux = "auto"
+	}
+	if unset("mux_trunks") {
+		cfg.MuxTrunks = 4
+	}
+	if unset("socks_listen") {
+		cfg.SocksListen = "127.0.0.1:10867"
+	}
+	if unset("idle_timeout_sec") {
+		cfg.IdleTimeoutSec = 180
+	}
+	if unset("udp_mbps") {
+		cfg.UdpMbps = 400
+	}
+	if unset("udp_cc") {
+		cfg.UdpCC = "delay"
+	}
+}
+
+// dummyConfigContent is the first-run config both
+// clients write: only the keys the user must fill in,
+// with the shared mux value both clients read the same
+// way. Zero and empty forms of the other defaulted keys
+// are never written, since both clients refuse them.
+func dummyConfigContent() []byte {
+	out, _ := json.MarshalIndent(map[string]any{
+		"server":    "203.0.113.10",
+		"port":      43117,
+		"psk":       "REPLACE_WITH_64_HEX_CHARS_FROM_SERVER",
+		"transport": "auto",
+		"mux":       "auto",
+	}, "", "  ")
+	return append(out, '\n')
+}
+
 // migrateConfigFile rewrites the config file once, filling every
-// missing defaulted key with its built-in default and
-// normalizing null, empty, and zero forms to the effective
-// default. Valid values already in the file are carried over
+// missing or null defaulted key with its built-in default.
+// Valid values already in the file are carried over
 // as their original JSON. A complete file is left untouched,
 // and a file that does not parse or carries an invalid value
 // is never overwritten. It reports whether the file was
@@ -607,7 +925,23 @@ func loadConfig() {
 		v != "0" && v != "1" {
 		log.Fatal("SPECTER_STRICT_CONFIG must be 0 or 1")
 	}
-	cfgPath = configFilePath()
+	// An environment variable set to an empty value is an
+	// error, never a silent fallback to the config file.
+	for _, name := range []string{
+		"SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
+		"SPECTER_TRANSPORT", "SPECTER_MUX", "SPECTER_SOCKS_LISTEN",
+		"SPECTER_SOCKS_USER", "SPECTER_SOCKS_PASS",
+		"SPECTER_UDP_MBPS", "SPECTER_UDP_CC", "SPECTER_LOG",
+		"SPECTER_STRICT_CONFIG",
+	} {
+		if v, ok := os.LookupEnv(name); ok &&
+			strings.TrimSpace(v) == "" {
+			log.Fatalf("%s is set but empty", name)
+		}
+	}
+	cfg = Config{}
+	var explicitPath bool
+	cfgPath, explicitPath = configFilePath()
 	// Presence first, then read through the regular-file
 	// opener, both walking every component: following the
 	// path with a plain stat or open could connect to a
@@ -632,6 +966,12 @@ func loadConfig() {
 		if err != nil {
 			log.Fatalf("config %s: %v", cfgPath, err)
 		}
+	} else if explicitPath {
+		// A named config file must exist: silently
+		// running on environment values, or planting a
+		// dummy at a mistyped path, would hide the
+		// mistake. Only the default path may be absent.
+		log.Fatalf("config file not found: %s", cfgPath)
 	} else {
 		err = os.ErrNotExist
 	}
@@ -643,7 +983,18 @@ func loadConfig() {
 		// which value was meant, a non-object document is
 		// not a config, and trailing data must not be
 		// silently carried or dropped by a later rewrite.
-		if _, err := parseConfigFields(data); err != nil {
+		if !utf8.Valid(data) {
+			log.Fatalf("config %s: not valid UTF-8", cfgPath)
+		}
+		fields, err := parseConfigFields(data)
+		if err != nil {
+			log.Fatalf("config %s: %v", cfgPath, err)
+		}
+		// Every present value is validated as written,
+		// before environment overrides: an invalid value
+		// masked by an override is fatal now, not on a
+		// later start without it.
+		if err := validateConfigFileValues(fields); err != nil {
 			log.Fatalf("config %s: %v", cfgPath, err)
 		}
 		dec := json.NewDecoder(bytes.NewReader(data))
@@ -654,6 +1005,7 @@ func loadConfig() {
 		if _, err := dec.Token(); err != io.EOF {
 			log.Fatalf("config %s: trailing data after JSON object", cfgPath)
 		}
+		applyConfigDefaults(fields)
 		// The check runs on every platform: mode and
 		// owner on Unix, owner and DACL on Windows,
 		// including write, delete, WRITE_DAC and
@@ -673,11 +1025,14 @@ func loadConfig() {
 	} else if !os.IsNotExist(err) {
 		log.Fatalf("config %s: %v", cfgPath, err)
 	}
+	if configData == nil {
+		applyConfigDefaults(nil)
+	}
 	if v := os.Getenv("SPECTER_SERVER"); v != "" {
 		cfg.Server = v
 	}
 	if v := os.Getenv("SPECTER_PORT"); v != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(v))
+		n, err := parseDecimalInt(strings.TrimSpace(v))
 		if err != nil {
 			log.Fatalf("SPECTER_PORT: %v", err)
 		}
@@ -701,70 +1056,42 @@ func loadConfig() {
 	if v := os.Getenv("SPECTER_SOCKS_PASS"); v != "" {
 		cfg.SocksPass = v
 	}
-	// An environment variable set to an empty value is an
-	// error, never a silent fallback to the config file.
-	for _, name := range []string{
-		"SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
-		"SPECTER_TRANSPORT", "SPECTER_MUX", "SPECTER_SOCKS_LISTEN",
-		"SPECTER_SOCKS_USER", "SPECTER_SOCKS_PASS",
-		"SPECTER_UDP_MBPS", "SPECTER_UDP_CC", "SPECTER_LOG",
-		"SPECTER_STRICT_CONFIG",
-	} {
-		if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) == "" {
-			log.Fatalf("%s is set but empty", name)
-		}
-	}
 	if v := os.Getenv("SPECTER_UDP_MBPS"); v != "" {
-		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		f, err := parsePlainDecimalFloat(v)
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) ||
 			f < 1 || f > 10000 {
 			log.Fatal("SPECTER_UDP_MBPS must be a number 1..10000 (Mbit/s)")
 		}
 		cfg.UdpMbps = f
 	}
-	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
-	if cfg.Transport == "" {
-		cfg.Transport = "auto"
+	if !validServerValue(cfg.Server) {
+		log.Fatal("config server is not a valid host")
 	}
+	if !cleanConfigString(cfg.Psk) {
+		log.Fatal("config psk contains invalid characters")
+	}
+	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
 	if cfg.Transport != "tcp" && cfg.Transport != "udp" && cfg.Transport != "auto" {
 		log.Fatal(`transport must be "tcp", "udp" or "auto"`)
 	}
 	cfg.Mux = strings.ToLower(strings.TrimSpace(cfg.Mux))
-	if cfg.Mux == "" {
-		cfg.Mux = "on"
-	}
 	if cfg.Mux == "auto" {
-		cfg.Mux = "on" // legacy alias; v4 has no network-selected fallback
+		cfg.Mux = "on" // shared-file value; v4 has no network-selected fallback
 	}
 	if cfg.Mux != "on" && cfg.Mux != "off" {
-		log.Fatal(`mux must be "on" or "off"`)
-	}
-	if cfg.Port == 0 {
-		cfg.Port = 43117
+		log.Fatal(`mux must be "on", "off" or "auto"`)
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		log.Fatal("port must be 1..65535")
 	}
-	if cfg.MuxTrunks == 0 {
-		cfg.MuxTrunks = 4
-	}
 	if cfg.MuxTrunks < 1 || cfg.MuxTrunks > 8 {
 		log.Fatal("mux_trunks must be 1..8")
 	}
-	if cfg.SocksListen == "" {
-		cfg.SocksListen = "127.0.0.1:10867"
-	}
-	if _, _, err := net.SplitHostPort(cfg.SocksListen); err != nil {
+	if _, _, err := parseSocksListen(cfg.SocksListen); err != nil {
 		log.Fatalf("socks_listen: %v", err)
-	}
-	if cfg.IdleTimeoutSec == 0 {
-		cfg.IdleTimeoutSec = 180
 	}
 	if cfg.IdleTimeoutSec < 10 || cfg.IdleTimeoutSec > 86400 {
 		log.Fatal("idle_timeout_sec must be 10..86400")
-	}
-	if cfg.UdpMbps == 0 {
-		cfg.UdpMbps = 400
 	}
 	if math.IsNaN(cfg.UdpMbps) || math.IsInf(cfg.UdpMbps, 0) ||
 		cfg.UdpMbps < 1 || cfg.UdpMbps > 10000 {
@@ -773,9 +1100,6 @@ func loadConfig() {
 	cfg.UdpCC = strings.ToLower(strings.TrimSpace(cfg.UdpCC))
 	if v := os.Getenv("SPECTER_UDP_CC"); v != "" {
 		cfg.UdpCC = strings.ToLower(strings.TrimSpace(v))
-	}
-	if cfg.UdpCC == "" {
-		cfg.UdpCC = "delay"
 	}
 	if cfg.UdpCC != "delay" && cfg.UdpCC != "aimd" {
 		log.Fatal("udp_cc / SPECTER_UDP_CC must be delay|aimd")
@@ -787,29 +1111,32 @@ func loadConfig() {
 	if cfg.SocksUser != "" && cfg.SocksPass == "" {
 		log.Fatal("socks_user set with empty socks_pass")
 	}
+	if !cleanConfigString(cfg.SocksUser) ||
+		!cleanConfigString(cfg.SocksPass) {
+		log.Fatal("socks credentials contain invalid characters")
+	}
 	if err := validateSocksCredentials(
 		cfg.SocksUser, cfg.SocksPass); err != nil {
 		log.Fatal(err)
 	}
-	if cfg.ServerIP != "" && net.ParseIP(cfg.ServerIP) == nil {
+	if cfg.ServerIP != "" &&
+		(strings.Contains(cfg.ServerIP, "%") ||
+			net.ParseIP(cfg.ServerIP) == nil) {
 		log.Fatal("server_ip must be an IP literal")
 	}
 	missing := cfg.Server == "" || cfg.Server == "YOUR_SERVER_IP" ||
-		cfg.Psk == "" || strings.HasPrefix(cfg.Psk, "REPLACE")
+		cfg.Server == "REPLACE_ME" ||
+		strings.TrimSpace(cfg.Psk) == "" ||
+		strings.HasPrefix(strings.TrimSpace(cfg.Psk), "REPLACE")
 	if missing {
 		wrote := false
 		var dummyErr error
 		if !configPresent {
-			dummy, _ := json.MarshalIndent(Config{
-				Server: "203.0.113.10", Port: 43117,
-				Psk:       "REPLACE_WITH_64_HEX_CHARS_FROM_SERVER",
-				Transport: "auto", Mux: "on",
-			}, "", "  ")
 			// Created owner-only at creation, never
 			// under a broad directory ACL or mode: the
 			// user is about to put a PSK into it.
 			wrote, dummyErr = createDummyConfig(cfgPath,
-				append(dummy, '\n'))
+				dummyConfigContent())
 		}
 		var msg string
 		switch {
@@ -2053,28 +2380,25 @@ func dialServerTCP() (net.Conn, error) {
 }
 
 type singleConn struct {
-	conn           net.Conn
-	br             *bufio.Reader
-	ks             *keySet
-	wmu            sync.Mutex
-	sendSeq        uint64
-	recvSeq        uint64
-	earlyRecvSeq   uint64
-	earlyRecvBytes int
-	earlyUntil     time.Time
-	rng            uint64
-	readBuf        []byte
-	pending        [][]byte
-	pendingBytes   int
-	eof            bool
-	finSent        atomic.Bool
-	closed         atomic.Bool
-	dgMu           sync.Mutex
-	dgHandler      func([]byte)
-	onDead         func()
-	deadOnce       sync.Once
-	lastActivity   atomic.Int64
-	deadline       time.Time // establishment deadline override
+	conn         net.Conn
+	br           *bufio.Reader
+	ks           *keySet
+	wmu          sync.Mutex
+	sendSeq      uint64
+	recvSeq      uint64
+	rng          uint64
+	readBuf      []byte
+	pending      [][]byte
+	pendingBytes int
+	eof          bool
+	finSent      atomic.Bool
+	closed       atomic.Bool
+	dgMu         sync.Mutex
+	dgHandler    func([]byte)
+	onDead       func()
+	deadOnce     sync.Once
+	lastActivity atomic.Int64
+	deadline     time.Time // establishment deadline override
 }
 
 func (s *singleConn) touch() { s.lastActivity.Store(time.Now().UnixNano()) }
@@ -2137,31 +2461,20 @@ func (s *singleConn) readRecord() (byte, []byte, error) {
 	if _, err := io.ReadFull(s.br, body); err != nil {
 		return 0, nil, err
 	}
+	// TCP single mode has no early server-to-client data:
+	// every record after the reply, STATUS and DATA alike,
+	// must open under the FS keys. A record sealed under
+	// the early keys fails here and closes the session
+	// instead of being buffered for delivery.
 	typ, data, err := openRecordPt(body, s.ks.s2c, s.ks.s2cIV, s.recvSeq, modeSingle)
-	if err == nil {
-		s.recvSeq++
-		if s.ks.hasEarlyS2C() {
-			s.ks.retireEarly()
-		}
-		if typ != recData || len(data) > 0 {
-			s.touch()
-		}
-		return typ, data, nil
+	if err != nil {
+		return 0, nil, errors.New("record decrypt failed")
 	}
-	// Early acceptance is DATA only; control records must arrive under
-	// FS keys.
-	if aead, iv := s.ks.earlySnapshot(false); aead != nil && time.Now().Before(s.earlyUntil) {
-		typ, data, err2 := openRecordPt(body, aead, iv, s.earlyRecvSeq, modeSingle)
-		if err2 == nil && typ == recData && s.earlyRecvBytes+len(data) <= earlyMaxBytes {
-			s.earlyRecvSeq++
-			s.earlyRecvBytes += len(data)
-			if len(data) > 0 {
-				s.touch()
-			}
-			return typ, data, nil
-		}
+	s.recvSeq++
+	if typ != recData || len(data) > 0 {
+		s.touch()
 	}
-	return 0, nil, errors.New("record decrypt failed")
+	return typ, data, nil
 }
 
 func (s *singleConn) sendRecord(typ byte, data []byte) error {
@@ -2339,7 +2652,7 @@ func establishSingle(target []byte) (*singleConn, error) {
 	}
 	defer h.discard()
 	s := &singleConn{conn: c, br: bufio.NewReaderSize(c, 64<<10), ks: h.ks,
-		earlyUntil: time.Now().Add(3 * time.Second), rng: randSeed()}
+		rng: randSeed()}
 	s.touch()
 	// Hello + early target record in one write (0-RTT dial when ticket valid).
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
@@ -2367,12 +2680,10 @@ func establishSingle(target []byte) (*singleConn, error) {
 		_ = c.Close()
 		return nil, fmt.Errorf("handshake reply padding: %w", err)
 	}
-	// Early acceptance is bounded by hello+3s and at
-	// most reply+2s, whichever is tighter; a slow reply
-	// does not extend it.
-	if until := time.Now().Add(2 * time.Second); until.Before(s.earlyUntil) {
-		s.earlyUntil = until
-	}
+	// The early and hello keys have no further use on
+	// TCP: the early record is sent, and no early
+	// server-to-client data exists in single mode.
+	h.ks.retireEarly()
 	if earlyAccepted {
 		// FS proof right after the reply: an empty DATA record under
 		// FS keys, so a download-only session is not held at the
@@ -2388,7 +2699,7 @@ func establishSingle(target []byte) (*singleConn, error) {
 			return nil, err
 		}
 	}
-	// Wait for STATUS, buffering any early/FS data that races ahead of it.
+	// Wait for STATUS, buffering any FS data that races ahead of it.
 	deadline := time.Now().Add(statusTimeout)
 	s.deadline = deadline
 	defer func() { s.deadline = time.Time{} }()
@@ -9836,24 +10147,22 @@ func (c *bufferedConn) CloseWrite() error {
 }
 
 func main() {
-	positional := 0
-	for _, a := range os.Args[1:] {
-		switch {
-		case a == "-version" || a == "--version" || a == "version":
+	// Version and help are commands only as the sole
+	// argument; alongside a config path they are an
+	// error or a path, never a silent override of it.
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case "-version", "--version", "version":
 			fmt.Println("specter-client", version)
 			return
-		case strings.HasPrefix(a, "-"):
-			log.Fatalf("unknown flag %q (usage: specter-client [config.json] | -version)", a)
-		default:
-			positional++
-			if positional > 1 {
-				log.Fatalf("unexpected extra argument %q", a)
-			}
+		case "-help", "--help", "-h", "help":
+			fmt.Println("usage: specter-client [config.json] [--version]")
+			return
 		}
 	}
 	initLog()
 	loadConfig()
-	host, _, _ := net.SplitHostPort(cfg.SocksListen)
+	host, _, _ := parseSocksListen(cfg.SocksListen)
 	ip := net.ParseIP(host)
 	loopback := ip != nil && ip.IsLoopback()
 	if host == "localhost" {

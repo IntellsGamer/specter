@@ -10,3 +10,6 @@ server/config.json
 specter-server.json
 .specter-tickets.json
 .specter-tickets.lock
+psk.txt
+.specter-server.json.tmp-*
+.config-*.tmp

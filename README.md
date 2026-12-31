@@ -246,11 +246,15 @@ Early keys have no forward secrecy, so they are bounded hard:
   fresh, and after it the captured ticket has expired (120 s validity,
   per-boot key, so restarts invalidate it too). The session is
   established under forward-secret keys and dialing waits for the
-  client to re-send under FS keys. One bounded exception: on UDP, a
-  captured hello that was only ever answered with RETRY can be
-  presented with a cookie the attacker gets for its own address and
-  will early-dial (caps below; no early data delivered, and the
-  attacker still cannot read or inject FS traffic). A cold client
+  client to re-send under FS keys. Answering a hello with RETRY
+  records its nonce as issued to the presenting address, so a
+  captured hello replayed from another address cannot combine with
+  a cookie issued to the replaying address to dial early; the cookie
+  retry is fresh only from the address that first presented the
+  hello. (If a captured hello reaches the server from the replaying
+  address before the original client's does, that first presentation
+  binds the issuance there, indistinguishable from the client
+  appearing at a new address.) A cold client
   with no ticket pays one extra RTT once, then steady-state 0-RTT.
   Early acceptance covers data only — early ACK/status/datagram/reset/
   FIN/mux-control frames are not acted on, and a FIN waits for
@@ -485,7 +489,14 @@ it is served or acknowledged: non-WIN droppable first
 transmissions shed behind it, a WIN first transmission sends
 and serves the turn that releases one gated retransmission
 below the WIN gate (a gated retransmission is never exempt
-from that reserve), other retransmissions and essential
+from that reserve while WIN can serve; while unacked urgent
+volume sits at its half bound and the WIN first transmission
+and essential flush wait for that volume to drain, the
+retransmission does not reserve a gate those lanes cannot use
+at any bucket level — at the slow-rate cap the reserve made a
+maximum-size retransmission need 5248 bytes against a
+4224-byte cap and stranded every lane — and the
+acknowledgements it elicits drain the volume), other retransmissions and essential
 control leave its gate affordable (2560 bytes, or 3840 while
 essential frames wait), and a keepalive-only packet sheds
 behind waiting WIN credit. Droppable retransmissions spend the
@@ -675,8 +686,10 @@ Receivers ACK every second data datagram or
 after 10 ms (Python: 25 ms), whichever comes first. Full constants:
 SPEC Section 9.4.
 
-Return routability: a cold client (no valid ticket) first gets a stateless
-RETRY cookie and must echo it before the server allocates state or dials.
+Return routability: a cold client (no valid ticket) first gets a
+RETRY cookie and must echo it before the server allocates session
+state or dials; the issuance records the hello nonce against the
+presenting address, so the echo is fresh only from that address.
 Until a peer is **validated** — by presenting a valid cookie or by
 proving the forward-secret keys — total server-to-client bytes (data,
 ACKs, status, resets, challenges and NAT replies combined) are capped
@@ -711,7 +724,9 @@ was named: anyone who can write it could disable private-range
 blocking or swap the PSK. The same refusal applies on a
 filesystem whose ACLs do not map onto the POSIX mask and
 other mode bits — NFS, CIFS/SMB, FUSE and virtiofs, 9p, ZFS,
-NTFS, and foreign filesystems with a synthesized mode — on a
+NTFS, overlayfs (whose upper filesystem decides what an ACL
+grant means, and may not surface it through the overlay), and
+foreign filesystems with a synthesized mode — on a
 filesystem type not known to map its ACLs that way, and where
 the ACL interface is unsupported outside a filesystem with no
 ACL mechanism at all, openable or not: a clean mode and a clean
@@ -731,7 +746,11 @@ including the parents of every symlink traversed to reach
 it — must be owned by root or the server user and must not let others
 replace entries in it (a sticky directory owned by root or the
 server user, which still protects another owner's file from
-replacement, does not count; an execute-only ancestor with no
+replacement, does not count, unless it carries an NFSv4 ACL,
+whose delete-child grant the sticky bit does not bound and the
+POSIX ACL record does not describe — and on a filesystem that
+can carry such an ACL, an ancestor that cannot be opened for
+reading to check for one fails closed; an execute-only ancestor with no
 group/other write bit, such as mode 0711, cannot replace
 entries and passes, while a write-and-execute ancestor that
 cannot be opened for reading, such as mode 0733, is refused,
@@ -768,16 +787,19 @@ existing config file that is missing keys is auto-migrated
 once, after the whole configuration validates: the missing keys
 are filled with their defaults and the file is rewritten
 atomically as pretty JSON, preserving existing values, the file
-mode, the owner, and the access ACL. The temporary file takes
-its final owner and ACL before its mode is widened to the
-final mode and before any content is written — widening first
-would unmask an inherited default ACL's named entries, and a
-grantee opening the empty temporary file then would keep that
-access to the content written afterwards — so the content
-never sits under wider access than the file it replaces; an
-inherited NFSv4 ACL (surfaced through an overlay upper
-filesystem, for example) is stripped first or the rewrite is
-refused. If preserving the owner or ACL fails, the rewrite is
+mode, the owner, and the access ACL. Where the filesystem
+supports it the temporary file is created unnamed and linked
+into the directory only once it holds its final owner, ACL,
+mode, and content, so no grantee of an inherited ACL can open
+it by name before that ACL is stripped and keep the descriptor
+for the content written afterwards. On the named fallback the
+inherited NFSv4 and POSIX ACLs are stripped immediately at
+creation, before owner or content; the temporary file then
+takes its final owner and ACL before its mode is widened to
+the final mode — widening first would unmask an inherited
+default ACL's named entries — so the content never sits under
+wider access than the file it replaces. An inherited NFSv4 ACL
+that cannot be stripped refuses the rewrite. If preserving the owner or ACL fails, the rewrite is
 aborted and startup warns and continues with in-memory defaults
 (group preservation is best-effort when the process is not a
 member of the file's group). A complete file is left untouched,
@@ -817,7 +839,7 @@ PSK if the directory it sat in was accessible to anyone else.
 export SPECTER_PSK="$(openssl rand -hex 32)"   # 64 hex chars, keep secret!
 export SPECTER_LISTEN=":43117"                 # optional, TCP+UDP, dual-stack
 export SPECTER_TRANSPORT=both                  # tcp | udp | both
-go build -o specter-server ./server
+(cd server && go build -o ../specter-server .)
 ./specter-server
 ```
 
@@ -840,7 +862,9 @@ is fatal. In JSON, `mux` and `block_private` take a boolean (or
 exactly `"on"`/`"off"`, case-insensitive; padded or quoted
 spellings such as `" on "` or `"true"` are fatal when effective,
 never migrated into a clean boolean), `stats_sec` an integer, `udp_mbps` and
-`udp_global_mbps` numbers, and the rest strings. For example, a
+`udp_global_mbps` numbers (numeric keys also accept numeric
+strings in exact JSON number spelling, such as `"250"`; padded
+spellings are invalid), and the rest strings. For example, a
 `specter-server.json` beside the binary with just
 `{"psk_file": "psk.txt", "listen": ":43117"}` is a complete
 starting point: the first start fills in every other key with its
@@ -862,7 +886,8 @@ the config file. At most 64 PSKs. A PSK file writable by group
 or others (mode or ACL) is refused — anyone who can write it
 can replace the credential — while group/world readability
 draws a loud warning, since some deployments share the file
-with a service group. An explicitly named config file
+with a service group (a group/world-accessible PSK file named
+by an auto-discovered config is refused instead). An explicitly named config file
 containing a PSK that is group/world-readable likewise draws a
 warning (an auto-discovered one is refused, above). Prefer a
 file or credential over the env var: environment variables are
@@ -903,8 +928,13 @@ its grants cannot be proven private, while the
 
 ### Server hardening notes
 
-Unauthenticated handshakes have a 10 s absolute deadline and their own
-concurrency budget, so idle-connection floods cannot starve real clients.
+Unauthenticated handshakes have a 10 s absolute deadline from
+connection acceptance — covering the hello read, the reply write,
+and the forward-secret proof — and their own concurrency budget,
+held until that proof (a hello tag alone can be a captured hello
+replayed without the ephemeral), so idle-connection floods cannot
+starve real clients. An early-accepted TCP target dial starts while
+the proof record is read; STATUS still waits for the proof.
 Caches and queues have hard caps (nonce, DNS, streams, buffered bytes and
 chunk counts, target connections). Token-bucket rate limits apply per
 client address and globally: handshakes burst 240, refill 80/s per
@@ -935,7 +965,7 @@ cp client/config.example.json config.json
 
 **Go client (fast, use this):** download the `specter-client-*` binary for
 your platform, put it next to `config.json`, run it (double-click works on
-Windows). Or build: `go build -o specter-client ./client-go`.
+Windows). Or build: `(cd client-go && go build -o ../specter-client .)`.
 
 **Python client (legacy, portable, slower):** `client/client.py` — same
 config file, with one change: it speaks single-stream TCP and UDP modes
@@ -965,10 +995,17 @@ plain decimal only (no underscores, `nan`, or `inf`).
 
 Config parsing is strict in both clients: malformed JSON, a
 non-object document, trailing data after the object, unknown
-fields, wrong types and out-of-range values are fatal when
-effective, not silently ignored, and duplicate keys are fatal
-whether or not an environment override masks the duplicated
-key. The config read is bounded at 1 MiB in both clients. A
+fields, wrong types and out-of-range values are fatal, not
+silently ignored, and every invalid value present in the file
+is fatal whether or not an environment override masks it, so a
+masked typo cannot wait for a later start without the override
+to take effect. The unset placeholders for `server` and `psk`
+are the one exception, so a dummy file can be bypassed by a
+complete environment. Both clients read the same file the same
+way: a `null` defaulted key means unset, and an explicit zero,
+empty string, or wrong type for a key whose default is neither
+zero nor empty is fatal in both, never silently replaced by a
+different effective value. The config read is bounded at 1 MiB in both clients. A
 config path that is not a regular file is refused rather than
 opened, and a dangling symlink is a present but unreadable
 config, never a missing one replaced with a dummy. A file that
@@ -988,9 +1025,23 @@ ACLs mode bits cannot bound, such as NFS/CIFS, FUSE,
 virtiofs, 9p, ZFS, NTFS or a filesystem with a synthesized
 mode, an unknown filesystem type in either client, a present
 NFSv4 ACL the POSIX record does not describe (including one
-an overlay upper filesystem surfaces), and an ACL that cannot
+an overlay upper filesystem surfaces; on a filesystem that can
+carry an NFSv4 ACL, an unsupported NFSv4 interface proves
+nothing and only an absent answer clears it, and an
+execute-only directory on overlayfs or such a filesystem, or
+the caller's own execute-only directory whose latent ACL
+grants cannot be read, fails closed), and an ACL that cannot
 be read or an unsupported ACL interface outside a filesystem
-with no ACL mechanism at all fail closed), an owner other
+with no ACL mechanism at all fail closed). A POSIX ACL grant
+tightened only by the ACL mask counts as a grant: the group
+mode bits are the mask, so a later `chmod` of those bits
+unmasks it, and removing the ACL entry, not `chmod` alone, is
+the remediation. A hardlinked config or ticket file counts as
+accessible beyond its owner, since the other name sits in a
+directory the walk never judged and a rewrite by rename would
+leave the old bytes behind at that name; temp and dummy files
+are verified to have exactly one link before they are
+published or reported. An owner other
 than you or root, and every traversed directory — the parent,
 ancestors, the parents of every symlink traversed, and
 link-target ancestors — that is group/other-writable, a
@@ -1022,35 +1073,19 @@ default is filled with that default and the file is rewritten
 atomically as pretty JSON, preserving the values already present,
 so the defaults are visible in the file. `server` and `psk` have
 no defaults and are never filled in. A complete file is left
-untouched. (The filled `mux` default is `"on"` from the Go client
-and `"auto"` from the Python client; both read as mux in the Go
-client and single-stream in the Python client, so migration by
-either client never changes the other's behavior.) An invalid
-value masked by an environment override is never rewritten into
-a different value: the Go client's migration refuses and leaves
-the file byte-identical with a warning, and the Python client
-carries the present value through unchanged if it rewrites for
-missing keys — except a SOCKS credential over 255 bytes, which
-the one-byte SOCKS5 length field can never carry: both
-clients' migrations refuse to carry it forward and leave the
-file untouched, and it is fatal whenever it is the effective
-value. Strictness otherwise scopes the same way in both
-clients and the server: duplicate and unknown keys are fatal
-whether or not an override masks them, an invalid value is
-fatal when effective, and a masked invalid value stays in the
-file, fatal on a later start without the override, rather
-than being silently repaired into a different setting.
-
-The two clients differ on null, zero, and empty forms of a
-defaulted key. The Go client treats all three as unset: `null`,
-an empty string (for example `"transport": ""`), and a zero
-number (for example `"port": 0`) read as the default and
-migration normalizes them to that default in the file. The
-Python client treats only `null` as unset; an explicit zero,
-empty string, or wrong type for a key whose default is neither
-zero nor empty is fatal and the file is preserved. Either way,
-migration never turns an invalid value into a silently different
-effective value.
+untouched, apart from canonicalizing enum values to their
+trimmed lowercase form in the same rewrite. The filled `mux`
+default is `"auto"` from both clients; it reads as mux in the
+Go client and single-stream in the Python client, so migration
+by either client never changes the other's behavior, and the
+first-run dummy config carries the same `"mux": "auto"` with
+only `server`, `port`, `psk`, `transport`, and `mux` present.
+An invalid present value is fatal at load in both clients,
+masked by an override or not, and migration likewise refuses
+to carry one forward, leaving the file byte-identical with a
+warning rather than rewriting it into a different value. A
+hardlinked config is not migrated: replacement would leave
+the old bytes, PSK included, at the other name.
 
 Migration rewrites a symlinked config's target and refuses to
 overwrite a file that changed since it was read, rechecking
@@ -1081,7 +1116,16 @@ cloud placeholder or another state a replacement cannot
 reproduce, or whose security cannot be preserved, refuses the
 migration — original untouched, warning only — so the
 rewritten file is never readable by directory grantees who
-could not read the original. Config and ticket files on
+could not read the original. Preservation is verified exactly
+before any config bytes are written: owner, group, DACL, and
+mandatory label of the temp file must equal the original's,
+presence and defaulted state included, since two different
+grants can both be broad and a null DACL replaced by an
+inherited one is a different descriptor, not a preserved one.
+Cleanup handles are reopened by walking every component
+without following a final link, so an intermediate component
+swapped to a junction is never followed into whatever it
+names. Config and ticket files on
 Windows are walked component by component: every directory
 component is opened as a reparse point under the verified
 prefix and held without delete sharing, and a junction or
@@ -1089,7 +1133,11 @@ symlink at any depth — not only the final component — is
 expanded from its reparse data and rechecked before the next
 component is opened, so an intermediate junction resolving to
 a UNC named-pipe share is refused without ever connecting to
-it. A stored component ending in a dot or space is never
+it, and a link naming a UNC root the walk is not already on
+is refused before that root is opened: following a planted
+link must not contact an SMB server the user never named,
+while an explicitly named UNC config path and a hop within
+the same share remain allowed. A stored component ending in a dot or space is never
 silently mapped to its stripped sibling: the Go client
 refuses such components in every path form, long-path
 included, and the Python client opens long-path/NT forms,
@@ -1134,7 +1182,7 @@ next save.
 | `port` | `43117` | Server port |
 | `psk` | — | 64 hex chars, must match one of the server's PSKs |
 | `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
-| `mux` | `on` | Go client: `on` = mux trunks (TCP and UDP carriers), `off` = single-stream / udp-stream, `auto` = legacy alias for `on` (no network-selected fallback). Python never muxes: `on` and `auto` run single-stream with a warning, `off` selects single-stream in both, so one file serves either client |
+| `mux` | `auto` | Go client: `on` and `auto` = mux trunks (TCP and UDP carriers, no network-selected fallback), `off` = single-stream / udp-stream. Python never muxes: `on` and `auto` run single-stream with a warning, `off` selects single-stream in both, so one file serves either client |
 | `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
 | `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides. Python accepts it but always runs legacy AIMD |
 | `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s (see semantics warning above) |
@@ -1154,7 +1202,9 @@ Keep your real `config.json` out of version control: it contains the
 PSK. The repo `.gitignore` covers `config.json` at the root and in
 `client/`, `client-go/`, and `server/`, plus `specter-server.json`
 and the ticket cache `.specter-tickets.json` with its
-`.specter-tickets.lock` lock file at any level; check before
+`.specter-tickets.lock` lock file, `psk.txt`, and migration
+temporaries `.specter-server.json.tmp-*` and `.config-*.tmp`
+at any level; check before
 committing a config placed anywhere else.
 
 If `server` is a hostname it is resolved by your local resolver, which

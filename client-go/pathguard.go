@@ -66,11 +66,11 @@ func fsACLClass(typ int64) int {
 		0x9123683E, // Btrfs
 		0x01021994, // tmpfs
 		0xF2F52010, // F2FS
-		0x794C7630, // overlayfs: ACL xattr passes through
-		// to the upper filesystem, and an upper that
-		// cannot answer it fails closed below; an
-		// upper whose unmapped ACL the overlay does
-		// not surface is a residual this cannot see
+		0x794C7630, // overlayfs: the ACL xattrs pass
+		// through to the upper filesystem, a present
+		// NFSv4 ACL fails closed, and an execute-only
+		// directory that cannot answer either check
+		// fails closed in the held-directory verdict
 		0x3153464A, // JFS
 		0x52654973, // ReiserFS
 		0x3434,     // NILFS2
@@ -546,9 +546,12 @@ func migrationOwnerError(ownerSID, currentSID string,
 // posixACLGrants reports whether a present POSIX access
 // ACL grants perm (4 read, 2 write, 1 execute) to anyone
 // beyond the owner: a named user or group, the owning
-// group, or others. Named and group entries are bounded
-// by the mask entry when one is present; the other entry
-// is not. A malformed ACL fails closed: a wrong version
+// group, or others. The mask entry does not clear a
+// named or group grant: the group mode bits are the
+// mask, so a later chmod of those bits unmasks the grant
+// without touching the ACL, and a grant tightened only
+// by the mask is latent rather than removed. A malformed
+// ACL fails closed: a wrong version
 // or length, permission bits outside rwx, an entry type
 // this parser does not model, or a repeated singleton
 // entry (owner, owning group, mask, other) whose second
@@ -560,8 +563,6 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 	}
 	type entry struct{ tag, perm uint16 }
 	var entries []entry
-	mask := uint16(0o7)
-	hasMask := false
 	seen := map[uint16]bool{}
 	for off := 4; off+8 <= len(buf); off += 8 {
 		tag := binary.LittleEndian.Uint16(buf[off:])
@@ -581,9 +582,6 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 			seen[tag] = true
 		}
 		entries = append(entries, entry{tag, p})
-		if tag == 0x10 { // ACL_MASK
-			mask, hasMask = p, true
-		}
 	}
 	// A repeated named entry for one user or group is
 	// a second reading that could contradict the first.
@@ -604,12 +602,9 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 		switch e.tag {
 		case 0x02, 0x04, 0x08, 0x20:
 			// Named user, owning group, named
-			// group, other.
-			p := e.perm
-			if hasMask && e.tag != 0x20 {
-				p &= mask
-			}
-			if p&perm != 0 {
+			// group, other. The mask is not applied:
+			// see the latent-grant note above.
+			if e.perm&perm != 0 {
 				return true
 			}
 		}

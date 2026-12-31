@@ -768,6 +768,14 @@ func createTempWithSecurity(dir, prefix string,
 		}
 		f := os.NewFile(uintptr(h), name)
 		info, err := f.Stat()
+		if err == nil {
+			var winInfo windows.ByHandleFileInformation
+			winInfo, err = winHandleInfo(h)
+			if err == nil && winInfo.NumberOfLinks != 1 {
+				err = errors.New(
+					"temp file cannot be restricted to the owner")
+			}
+		}
 		if err != nil {
 			// Without the created identity, cleanup
 			// by path cannot be verified, so the
@@ -860,6 +868,89 @@ func deleteWinHandle(h windows.Handle) error {
 		(*byte)(unsafe.Pointer(&flags)), 4)
 }
 
+// aclEntriesEqual reports whether two ACLs carry the
+// same entries in the same order, byte for byte. A null
+// ACL equals only a null ACL.
+func aclEntriesEqual(a, b *windows.ACL) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if a.AceCount != b.AceCount {
+		return false
+	}
+	// The 8-byte ACL header carries the revision and
+	// entry count; its size field may differ by padding
+	// the entries do not use, so only the revision byte
+	// is compared from it.
+	if *(*byte)(unsafe.Pointer(a)) !=
+		*(*byte)(unsafe.Pointer(b)) {
+		return false
+	}
+	for i := uint16(0); i < a.AceCount; i++ {
+		var aceA, aceB *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(a, uint32(i), &aceA); err != nil {
+			return false
+		}
+		if err := windows.GetAce(b, uint32(i), &aceB); err != nil {
+			return false
+		}
+		if aceA.Header.AceSize != aceB.Header.AceSize {
+			return false
+		}
+		size := int(aceA.Header.AceSize)
+		bytesA := unsafe.Slice((*byte)(unsafe.Pointer(aceA)), size)
+		bytesB := unsafe.Slice((*byte)(unsafe.Pointer(aceB)), size)
+		for j := range bytesA {
+			if bytesA[j] != bytesB[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// securityDescriptorsEqual reports whether two security
+// descriptors carry the same owner, group, DACL and
+// SACL (the mandatory label rides in the SACL), including
+// whether each part is present and whether it was
+// defaulted. A broad/not-broad verdict is not enough for
+// migration: a temp file everyone can read and a source
+// one named user can read are both broad, and writing
+// the PSK into the temp would widen access.
+func securityDescriptorsEqual(
+	a, b *windows.SECURITY_DESCRIPTOR) bool {
+	ownerA, defA, errA := a.Owner()
+	ownerB, defB, errB := b.Owner()
+	if (errA == nil) != (errB == nil) || defA != defB ||
+		(ownerA == nil) != (ownerB == nil) ||
+		(ownerA != nil && ownerA.String() != ownerB.String()) {
+		return false
+	}
+	groupA, defA, errA := a.Group()
+	groupB, defB, errB := b.Group()
+	if (errA == nil) != (errB == nil) || defA != defB ||
+		(groupA == nil) != (groupB == nil) ||
+		(groupA != nil && groupA.String() != groupB.String()) {
+		return false
+	}
+	daclA, defA, errA := a.DACL()
+	daclB, defB, errB := b.DACL()
+	if (errA == nil) != (errB == nil) || defA != defB ||
+		!aclEntriesEqual(daclA, daclB) {
+		return false
+	}
+	saclA, defA, errA := a.SACL()
+	saclB, defB, errB := b.SACL()
+	if (errA == nil) != (errB == nil) || defA != defB ||
+		!aclEntriesEqual(saclA, saclB) {
+		return false
+	}
+	return true
+}
+
 // createMigratedTemp creates the config migration temp
 // file carrying the original file's owner, group, DACL
 // and mandatory label from the moment it is created. The
@@ -937,8 +1028,6 @@ func createMigratedTemp(target string, before os.FileInfo,
 	if err != nil {
 		return nil, nil, err
 	}
-	srcBroad, srcCheckErr := handleBroadlyAccessible(
-		h, aceAccessFile, sid)
 	parent := res.dirPaths[len(res.dirPaths)-1]
 	tmp, err := createTempWithSecurity(parent, ".config-",
 		sd, createFlags, bound)
@@ -987,13 +1076,27 @@ func createMigratedTemp(target string, before os.FileInfo,
 			"config file attributes cannot be preserved; " +
 				"not rewriting"))
 	}
-	// A volume that cannot carry the copied ACL (a FAT
-	// volume, for example) must not leave the temp file
-	// wider than the original while it holds the PSK.
-	tmpBroad, tmpCheckErr := handleBroadlyAccessible(
-		windows.Handle(tmp.file.Fd()), aceAccessFile, sid)
-	if tmpCheckErr != nil || (tmpBroad && !srcBroad) ||
-		(srcCheckErr != nil && tmpBroad) {
+	// A volume that cannot carry the copied security
+	// (a FAT volume, for example) must not leave the
+	// temp file under different access than the
+	// original while it holds the PSK. The comparison
+	// is exact, owner, group, DACL and label included:
+	// two different grants can both be broad, and a
+	// null DACL replaced by an inherited one is a
+	// different descriptor, not a preserved one.
+	tmpSD, err := windows.GetSecurityInfo(
+		windows.Handle(tmp.file.Fd()),
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|
+			windows.GROUP_SECURITY_INFORMATION|
+			windows.DACL_SECURITY_INFORMATION|
+			windows.LABEL_SECURITY_INFORMATION)
+	if err != nil {
+		return cleanup(err)
+	}
+	equal := securityDescriptorsEqual(sd, tmpSD)
+	windows.LocalFree(windows.Handle(unsafe.Pointer(tmpSD)))
+	if !equal {
 		return cleanup(errors.New(
 			"config file access cannot be preserved; " +
 				"not rewriting"))
@@ -1181,7 +1284,14 @@ func createDummyConfig(path string,
 		return false, err
 	}
 	defer closeWinResult(res, false)
-	if err := verifyWinIdentity(res, full, info); err != nil {
+	winInfo, winInfoErr := winHandleInfo(
+		res.handle.(windows.Handle))
+	if err := verifyWinIdentity(res, full, info); err != nil ||
+		winInfoErr != nil || winInfo.NumberOfLinks != 1 {
+		if err == nil {
+			err = errors.New(
+				"dummy config cannot be restricted to the owner")
+		}
 		// Remove only the created file, and only while
 		// its path still names it; a swapped path is
 		// left alone, and the created file is emptied
@@ -1223,6 +1333,13 @@ func verifyWinPublishPair(tmpName, target string,
 		tmpInfo); err != nil {
 		closeWinResult(tmpRes, false)
 		return nil, nil, err
+	}
+	if info, err := winHandleInfo(
+		tmpRes.handle.(windows.Handle)); err != nil ||
+		info.NumberOfLinks != 1 {
+		closeWinResult(tmpRes, false)
+		return nil, nil, errors.New(
+			"temp file changed since it was written")
 	}
 	if targetInfo == nil {
 		return tmpRes, nil, nil
@@ -1379,6 +1496,16 @@ func replaceMigratedFileWin(t *heldTemp, target string,
 	}
 	defer closeWinResult(tmpRes, false)
 	defer closeWinResult(targetRes, false)
+	// A hardlinked target keeps its old bytes at the
+	// other name after replacement, PSK included, in a
+	// directory this walk never judged.
+	if info, err := winHandleInfo(
+		targetRes.handle.(windows.Handle)); err != nil ||
+		info.NumberOfLinks != 1 {
+		return errors.New(
+			"config file access cannot be preserved; " +
+				"not rewriting")
+	}
 	// Close the final handles; ReplaceFile replaces the
 	// files themselves. The directory handles stay held.
 	if h, ok := tmpRes.handle.(windows.Handle); ok && h != 0 {
@@ -1627,10 +1754,23 @@ func removeTempFileBound(path string, expected os.FileInfo,
 // handleBroadlyAccessible reports whether the object named
 // by h is accessible beyond its owner for the given kind:
 // a null DACL, an owner other than the current user or a
-// privileged principal, or an allow entry granting
-// relevant access to anyone else.
+// privileged principal, an allow entry granting relevant
+// access to anyone else, or, for a file, a hard link
+// count other than one (another name for the same file
+// sits in a directory this walk never judged, and a
+// rewrite by replacement would leave the old bytes
+// behind at that name).
 func handleBroadlyAccessible(h windows.Handle, kind int,
 	currentSID string) (bool, error) {
+	if kind == aceAccessFile {
+		info, err := winHandleInfo(h)
+		if err != nil {
+			return false, err
+		}
+		if info.NumberOfLinks != 1 {
+			return true, nil
+		}
+	}
 	sd, err := windows.GetSecurityInfo(h,
 		windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|

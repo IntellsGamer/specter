@@ -84,6 +84,15 @@ func TestGatedDroppableRetxNotWinExempt(t *testing.T) {
 // a writable ancestor can rename the subtree and plant a
 // config the operator never named.
 func TestAutoConfigWritableAncestorRefused(t *testing.T) {
+	// Pin the mapped filesystem class: ancestors above
+	// the temp tree may sit on an unverifiable
+	// filesystem (overlayfs root) and refuse for that
+	// reason instead of the mode bits under test.
+	oldFSType := fileFSType
+	t.Cleanup(func() { fileFSType = oldFSType })
+	fileFSType = func(*os.File) (int64, error) {
+		return 0x01021994, nil // tmpfs
+	}
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o755); err != nil {
 		t.Fatal(err)

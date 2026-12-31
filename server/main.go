@@ -932,11 +932,6 @@ func fsACLClass(typ int64) int {
 		0x9123683E, // Btrfs
 		0x01021994, // tmpfs
 		0xF2F52010, // F2FS
-		0x794C7630, // overlayfs: ACL xattr passes through
-		// to the upper filesystem, and an upper that
-		// cannot answer it fails closed below; an
-		// upper whose unmapped ACL the overlay does
-		// not surface is a residual this cannot see
 		0x3153464A, // JFS
 		0x52654973, // ReiserFS
 		0x3434,     // NILFS2
@@ -959,6 +954,12 @@ func fsACLClass(typ int64) int {
 		// only the mode they were built with.
 		return fsACLModeOnly
 	case 0x6969, // NFS
+		0x794C7630, // overlayfs: the upper filesystem
+		// decides what grants apply, and an upper whose
+		// ACLs do not map onto the POSIX mask and other
+		// bits is not reliably surfaced through the
+		// overlay xattrs, so a clean mode and a clean
+		// POSIX record cannot prove the file private
 		0xFF534D42, // CIFS
 		0xFE534D42, // SMB2
 		0x517B,     // SMB
@@ -1074,8 +1075,12 @@ func openDirForCheck(dir string) (*os.File, os.FileInfo,
 
 // dirWritableByOthers reports whether group or others can
 // replace entries in dir. A sticky directory still protects
-// files owned by someone else from replacement, so it does
-// not count. A directory that cannot be opened is judged
+// files owned by someone else from replacement under mode
+// bits and POSIX ACLs, so it does not count on those
+// terms; an NFSv4 ACL is judged first, since its
+// delete-child grant is not bounded by the sticky bit or
+// described by the POSIX record. A directory that cannot
+// be opened is judged
 // by its mode bits: execute-only for group and others
 // (0711) refuses the open but grants no write, so entries
 // cannot be replaced, while write-and-execute (0733)
@@ -1116,6 +1121,28 @@ func checkDir(dir string) (os.FileInfo, bool) {
 	if fileACLUnmapped(f) {
 		return fi, true
 	}
+	// An NFSv4 ACL is judged before the sticky bit and
+	// the mode bits: a delete-child grant there replaces
+	// entries the sticky bit would otherwise protect,
+	// and the POSIX record does not describe it. On a
+	// mapped filesystem that can carry one — CephFS,
+	// Lustre — an execute-only directory cannot be
+	// cleared either, since the presence check needs a
+	// readable handle.
+	if aclReadable {
+		if nfs4ACLPresent(f) {
+			return fi, true
+		}
+	} else {
+		typ, err := fileFSType(f)
+		if err != nil {
+			return fi, true
+		}
+		switch typ {
+		case 0x00C36400, 0x0BD00BD0:
+			return fi, true
+		}
+	}
 	if fi.Mode()&os.ModeSticky != 0 {
 		return fi, false
 	}
@@ -1125,46 +1152,104 @@ func checkDir(dir string) (os.FileInfo, bool) {
 	if !aclReadable {
 		// Execute-only: the mode bits bound any POSIX
 		// ACL grant, and an unverifiable filesystem
-		// already failed closed above. A mapped
-		// filesystem that can also carry an NFSv4 ACL
-		// the POSIX record does not describe —
-		// overlayfs over such an upper, CephFS,
-		// Lustre — cannot be cleared this way, since
-		// the NFSv4 presence check needs a readable
-		// handle.
-		typ, err := fileFSType(f)
-		if err != nil {
-			return fi, true
-		}
-		switch typ {
-		case 0x794C7630, 0x00C36400, 0x0BD00BD0:
-			return fi, true
-		}
+		// already failed closed above.
 		return fi, false
 	}
 	return fi, aclGrantsFile(f, 0o2)
 }
 
+// createConfigTemp creates the migration temp file in
+// dir, unnamed where the filesystem supports it. The
+// named fallback is for filesystems without unnamed
+// creation; its inherited ACLs are stripped by the
+// caller immediately on creation.
+func createConfigTemp(dir string) (*os.File, string, bool, error) {
+	// No O_EXCL: that form of unnamed file cannot be
+	// linked into the directory afterwards.
+	fd, err := unix.Open(dir,
+		unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC,
+		0o600)
+	if err == nil {
+		return os.NewFile(uintptr(fd), dir), "", true, nil
+	}
+	if !errors.Is(err, syscall.EOPNOTSUPP) &&
+		!errors.Is(err, syscall.EINVAL) &&
+		!errors.Is(err, syscall.ENOSYS) &&
+		!errors.Is(err, syscall.EISDIR) {
+		return nil, "", false, err
+	}
+	tmp, err := os.CreateTemp(dir, ".specter-server.json.tmp-*")
+	if err != nil {
+		return nil, "", false, err
+	}
+	return tmp, tmp.Name(), false, nil
+}
+
+// linkConfigTemp gives an unnamed temp file its
+// temporary entry in dir, under a random name no
+// existing entry uses.
+func linkConfigTemp(dir string, tmp *os.File) (string, error) {
+	dfd, err := unix.Open(dir,
+		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|
+			unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	defer unix.Close(dfd)
+	for i := 0; i < 100; i++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return "", err
+		}
+		name := ".specter-server.json.tmp-" +
+			hex.EncodeToString(suffix[:])
+		err := unix.Linkat(int(tmp.Fd()), "", dfd, name,
+			unix.AT_EMPTY_PATH)
+		if err != nil && !errors.Is(err, syscall.EEXIST) {
+			// Naming an unnamed file through the empty
+			// path needs a capability some sandboxes
+			// drop; the proc descriptor link names the
+			// same inode without it.
+			proc := "/proc/self/fd/" +
+				strconv.Itoa(int(tmp.Fd()))
+			err = unix.Linkat(unix.AT_FDCWD, proc,
+				dfd, name, unix.AT_SYMLINK_FOLLOW)
+		}
+		if err == nil {
+			return filepath.Join(dir, name), nil
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			return "", err
+		}
+	}
+	return "", errors.New("create config temp entry: name collision")
+}
+
 // rewriteConfigFile atomically replaces path with data,
 // preserving the existing file mode, owner, and access ACL.
-// The temporary file takes its final owner and ACL before
-// its mode is widened to the final mode and before any
-// content is written, so the content never sits under
-// wider access than the file it replaces: widening first
-// would unmask an inherited default ACL's named entries,
-// and a grantee opening the empty temp file then would
-// keep that access to the content written afterwards.
-// The rename does not silently drop an ACL or change the
-// owner. verify, when set, runs immediately before the
-// rename and must still hold for the replacement to
-// proceed.
+// The temporary file is created unnamed where the
+// filesystem supports it, so no pathname names it while
+// inherited ACL grants are stripped and its final owner,
+// ACL, and mode are set: a grantee of an inherited
+// default or NFSv4 ACL opening a named empty temp file
+// would keep that access to the content written
+// afterwards, and stripping the ACL does not revoke an
+// open descriptor. Where unnamed creation is unsupported
+// the named temp file's inherited ACLs are stripped
+// immediately on creation, before the owner change.
+// Either way the final owner and ACL are set before the
+// mode is widened and before any content is written, so
+// the content never sits under wider access than the
+// file it replaces. The rename does not silently drop an
+// ACL or change the owner. verify, when set, runs
+// immediately before the rename and must still hold for
+// the replacement to proceed.
 func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdentity, acl []byte, verify func() bool) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".specter-server.json.tmp-*")
+	tmp, tmpName, unnamed, err := createConfigTemp(dir)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
 	// Cleanup is armed before anything else can fail,
 	// so no failure path leaves an orphan temp file
 	// behind. The descriptor stays open through the
@@ -1182,7 +1267,7 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 		if !renamed {
 			_ = tmp.Truncate(0)
 			_ = tmp.Sync()
-			if tmpIDOK {
+			if tmpIDOK && tmpName != "" {
 				if fi, err := os.Lstat(tmpName); err == nil {
 					if fid, ok := identityOf(fi); ok &&
 						fid.dev == tmpID.dev &&
@@ -1214,6 +1299,36 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 	if !tmpIDOK {
 		return errors.New("preserve config identity: temp file identity unavailable")
 	}
+	// Strip inherited ACL grants first, before the owner
+	// change and any content: an inherited NFSv4 ACL from
+	// a directory default is not the original file's ACL
+	// and is not described by the POSIX record, and a
+	// POSIX access ACL inherited the same way has named
+	// entries the creation mode only masks. Refuse the
+	// rewrite when either cannot be stripped rather than
+	// publishing under grants the original did not carry.
+	if nfs4ACLPresent(tmp) {
+		_ = unix.Fremovexattr(int(tmp.Fd()),
+			"system.nfs4_acl")
+		if nfs4ACLPresent(tmp) {
+			return errors.New(
+				"clear inherited config ACL: NFSv4 ACL " +
+					"cannot be removed")
+		}
+	}
+	if acl == nil {
+		if err := unix.Fremovexattr(int(tmp.Fd()),
+			"system.posix_acl_access"); err != nil &&
+			!errors.Is(err, syscall.ENODATA) {
+			// Unsupported proves there is no inherited
+			// ACL only where no ACL mechanism exists.
+			class, ok := fileACLClass(tmp)
+			if !ok || class != fsACLModeOnly ||
+				!errors.Is(err, syscall.EOPNOTSUPP) {
+				return fmt.Errorf("clear inherited config ACL: %w", err)
+			}
+		}
+	}
 	if euid := os.Geteuid(); int(id.uid) != euid {
 		if err := tmp.Chown(int(id.uid), int(id.gid)); err != nil {
 			return fmt.Errorf("preserve config owner: %w", err)
@@ -1237,46 +1352,10 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 			(aclHasGroupEntry(acl) || mode&0o070 != 0)) {
 		return errors.New("preserve config group: group changed")
 	}
-	// An inherited NFSv4 ACL, surfaced through an
-	// overlay upper filesystem or a directory default,
-	// is not the original file's ACL and is not
-	// described by the POSIX record below: strip it
-	// while the temp file is still owner-only, and
-	// refuse the rewrite when it cannot be stripped
-	// rather than publishing under grants the original
-	// did not carry.
-	if nfs4ACLPresent(tmp) {
-		_ = unix.Fremovexattr(int(tmp.Fd()),
-			"system.nfs4_acl")
-		if nfs4ACLPresent(tmp) {
-			return errors.New(
-				"clear inherited config ACL: NFSv4 ACL " +
-					"cannot be removed")
-		}
-	}
 	if acl != nil {
 		if err := unix.Fsetxattr(int(tmp.Fd()),
 			"system.posix_acl_access", acl, 0); err != nil {
 			return fmt.Errorf("preserve config ACL: %w", err)
-		}
-	} else {
-		// No access ACL on the original: strip any access
-		// ACL the temp file inherited from the directory's
-		// default ACL, whose named entries the creation
-		// mode only masks. This happens before the mode
-		// is widened below, while the mask still keeps
-		// those entries ineffective. The migrated file
-		// must not gain readers the original did not have.
-		if err := unix.Fremovexattr(int(tmp.Fd()),
-			"system.posix_acl_access"); err != nil &&
-			!errors.Is(err, syscall.ENODATA) {
-			// Unsupported proves there is no inherited
-			// ACL only where no ACL mechanism exists.
-			class, ok := fileACLClass(tmp)
-			if !ok || class != fsACLModeOnly ||
-				!errors.Is(err, syscall.EOPNOTSUPP) {
-				return fmt.Errorf("clear inherited config ACL: %w", err)
-			}
 		}
 	}
 	// Only now widen to the final mode: the inherited
@@ -1299,6 +1378,15 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 	}
 	if err := tmp.Sync(); err != nil {
 		return err
+	}
+	if unnamed {
+		// Publish the temp entry only now, with the
+		// final owner, ACL, mode, and content in place.
+		name, err := linkConfigTemp(dir, tmp)
+		if err != nil {
+			return err
+		}
+		tmpName = name
 	}
 	if verify != nil && !verify() {
 		return errors.New("config file changed since it was read")
@@ -2895,13 +2983,27 @@ type nonceEntry struct {
 	key [32]byte
 	exp time.Time
 }
+
+// nonceRecord is one cached hello nonce. A record created
+// when a RETRY cookie is issued is bound to the address
+// that first presented the hello and is not yet consumed:
+// the cookie retry from that address is still fresh, and
+// a presentation from any other address is not. A consumed
+// record is a nonce a session was admitted on, fresh for
+// no later presentation from any address.
+type nonceRecord struct {
+	exp      time.Time
+	issuedIP netip.Addr
+	issued   bool
+}
+
 type nonceCacheT struct {
 	mu    sync.Mutex
-	m     map[[32]byte]time.Time
+	m     map[[32]byte]nonceRecord
 	order []nonceEntry
 }
 
-var nonceCache = &nonceCacheT{m: map[[32]byte]time.Time{}}
+var nonceCache = &nonceCacheT{m: map[[32]byte]nonceRecord{}}
 
 func nonceKey(nonce, identity []byte) [32]byte {
 	h := sha256.New()
@@ -2912,36 +3014,114 @@ func nonceKey(nonce, identity []byte) [32]byte {
 	return k
 }
 
-// checkAndRecord records nonce under nonce+identity (PSK fingerprint and
-// client IP), so one client's nonce cannot burn another's. Callers invoke
-// it only after hello authentication has succeeded. Where the record must
-// precede a later admission check (the TCP reply carries the freshness
-// flag), the caller rolls back with unrecord if admission then fails, so
-// a replayed hello that never proves itself cannot burn the nonce.
+const nonceCacheCap = 262144
+const nonceCacheWindow = 130 * time.Second
+
+// pruneLocked drops expired records from the head of the
+// expiry order. Caller holds nc.mu.
+func (nc *nonceCacheT) pruneLocked(now time.Time) {
+	for len(nc.order) > 0 && !nc.order[0].exp.After(now) {
+		e := nc.order[0]
+		nc.order = nc.order[1:]
+		if rec, ok := nc.m[e.key]; ok && !rec.exp.After(now) {
+			delete(nc.m, e.key)
+		}
+	}
+	if len(nc.order) > 2*len(nc.m)+1024 {
+		nc.compactLocked()
+	}
+}
+
+// checkAndRecord records nonce under nonce+identity (the
+// matched PSK fingerprint) and reports whether it was
+// fresh: never seen, from any address. Keying by address
+// as well made a captured hello replayed from another
+// address fresh again. Callers invoke it only after hello
+// authentication has succeeded. Where the record must
+// precede a later admission check (the TCP reply carries
+// the freshness flag), the caller rolls back with
+// unrecord if admission then fails, so a replayed hello
+// that never proves itself cannot burn the nonce. A nonce
+// previously seen only as a RETRY issuance is not fresh
+// on this path; the cookie path below is the one that
+// presentation was issued for.
 func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
-	for len(nc.order) > 0 && !nc.order[0].exp.After(now) {
-		e := nc.order[0]
-		nc.order = nc.order[1:]
-		if exp, ok := nc.m[e.key]; ok && !exp.After(now) {
-			delete(nc.m, e.key)
-		}
-	}
-	if _, seen := nc.m[k]; seen {
+	nc.pruneLocked(now)
+	if rec, seen := nc.m[k]; seen {
+		rec.issued = false
+		nc.m[k] = rec
 		return false
 	}
-	if len(nc.order) > 2*len(nc.m)+1024 {
-		nc.compactLocked()
-	}
-	if len(nc.m) >= 262144 {
+	if len(nc.m) >= nonceCacheCap {
 		statInc("nonce_cache_full")
 		return false
 	}
-	exp := now.Add(130 * time.Second)
-	nc.m[k] = exp
+	exp := now.Add(nonceCacheWindow)
+	nc.m[k] = nonceRecord{exp: exp}
+	nc.order = append(nc.order, nonceEntry{k, exp})
+	return true
+}
+
+// recordRetryIssued notes that a RETRY cookie was issued
+// for this nonce to clientIP, the first address to
+// present the hello. The first binding stands: a replay
+// from another address earns its own cookie for that
+// address, but presenting it does not make the nonce
+// fresh there. When the cache is full the issuance goes
+// unrecorded and the cookie presentation is refused
+// freshness by the same cap, so a full cache cannot be
+// used to launder a replay into a fresh nonce.
+func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
+	clientIP netip.Addr) {
+	k := nonceKey(nonce, identity)
+	now := time.Now()
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	nc.pruneLocked(now)
+	if _, seen := nc.m[k]; seen {
+		return
+	}
+	if len(nc.m) >= nonceCacheCap {
+		statInc("nonce_cache_full")
+		return
+	}
+	exp := now.Add(nonceCacheWindow)
+	nc.m[k] = nonceRecord{
+		exp: exp, issuedIP: clientIP.Unmap(), issued: true,
+	}
+	nc.order = append(nc.order, nonceEntry{k, exp})
+}
+
+// checkAndRecordCookie is checkAndRecord for a hello
+// presenting a valid RETRY cookie: fresh when the nonce
+// was never seen, or when its only prior sighting was
+// the RETRY issuance to this same address. Either way
+// the record is consumed, so the cookie cannot be
+// presented twice for two early dials.
+func (nc *nonceCacheT) checkAndRecordCookie(nonce, identity []byte,
+	clientIP netip.Addr) bool {
+	k := nonceKey(nonce, identity)
+	now := time.Now()
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	nc.pruneLocked(now)
+	if rec, seen := nc.m[k]; seen {
+		fresh := rec.issued &&
+			rec.issuedIP == clientIP.Unmap()
+		rec.issued = false
+		nc.m[k] = rec
+		return fresh
+	}
+	if len(nc.m) >= nonceCacheCap {
+		statInc("nonce_cache_full")
+		return false
+	}
+	exp := now.Add(nonceCacheWindow)
+	nc.m[k] = nonceRecord{exp: exp}
 	nc.order = append(nc.order, nonceEntry{k, exp})
 	return true
 }
@@ -2952,7 +3132,7 @@ func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 func (nc *nonceCacheT) compactLocked() {
 	kept := nc.order[:0]
 	for _, e := range nc.order {
-		if exp, ok := nc.m[e.key]; ok && exp.Equal(e.exp) {
+		if rec, ok := nc.m[e.key]; ok && rec.exp.Equal(e.exp) {
 			kept = append(kept, e)
 		}
 	}
@@ -3208,13 +3388,7 @@ func resolveHost(host string) ([]netip.Addr, error) {
 			err = &net.DNSError{Err: "no addresses", Name: host, IsNotFound: true}
 		}
 	}
-	sort.SliceStable(ips, func(i, j int) bool { return ips[i].Is4() && !ips[j].Is4() })
-	// Bound the cached list, but do not truncate to the dial set here:
-	// address policy filtering happens first, in the caller, so blocked
-	// addresses cannot crowd allowed ones out of the dial set.
-	if len(ips) > 64 {
-		ips = ips[:64]
-	}
+	ips = boundResolvedIPs(ips)
 
 	dnsMu.Lock()
 	delete(dnsFlight, key)
@@ -3233,6 +3407,39 @@ func resolveHost(host string) ([]netip.Addr, error) {
 	close(call.done)
 	dnsMu.Unlock()
 	return ips, err
+}
+
+// boundResolvedIPs bounds a resolved address list for the
+// cache at 32 addresses per family, interleaved with IPv4
+// first and resolver order preserved within each family.
+// Sorting IPv4 first and truncating the whole list let 64
+// IPv4 addresses crowd every IPv6 address out before
+// address policy filtering ran, and left the four-address
+// dial set with no IPv6 address to try when IPv4 was
+// unreachable. Interleaving keeps both families in the
+// retained list and in the dial set the caller truncates
+// after filtering.
+func boundResolvedIPs(ips []netip.Addr) []netip.Addr {
+	var v4, v6 []netip.Addr
+	for _, ip := range ips {
+		if ip.Is4() {
+			if len(v4) < 32 {
+				v4 = append(v4, ip)
+			}
+		} else if len(v6) < 32 {
+			v6 = append(v6, ip)
+		}
+	}
+	out := make([]netip.Addr, 0, len(v4)+len(v6))
+	for i := 0; i < len(v4) || i < len(v6); i++ {
+		if i < len(v4) {
+			out = append(out, v4[i])
+		}
+		if i < len(v6) {
+			out = append(out, v6[i])
+		}
+	}
+	return out
 }
 
 func filterDialIPs(ips []netip.Addr, port int) []netip.Addr {
@@ -7152,14 +7359,16 @@ const (
 // and UDP mux (udpOut set; frames ride the reliable-UDP byte stream,
 // each prefixed with a u16 length). Exactly one transport is set.
 type muxTrunk struct {
-	conn         net.Conn
-	br           *bufio.Reader
-	sk           *sessionKeys
-	writer       *muxWriter
-	clientIP     netip.Addr
-	helloTime    time.Time
-	releaseNonce func()
-	nat          *natTable
+	conn              net.Conn
+	br                *bufio.Reader
+	sk                *sessionKeys
+	writer            *muxWriter
+	clientIP          netip.Addr
+	helloTime         time.Time
+	handshakeDeadline time.Time
+	releaseNonce      func()
+	releaseUnauth     func()
+	nat               *natTable
 
 	// UDP mux only: framed outbound bytes for the session actor, a
 	// callback that closes the owning session, and the SYN dial gate
@@ -8804,11 +9013,17 @@ func (t *muxTrunk) lookup(sid uint32) (*muxStream, *muxPending) {
 func (t *muxTrunk) run() {
 	go t.writer.run()
 	rr := newRecordReader(t.br, t.sk, &t.sk.c2s, muxRecordMaxData)
-	// FS proof: the first FS record is due within 5s of the hello.
-	// After that, empty DATA frames do not refresh the idle deadline.
+	// FS proof: the first FS record is due within 5s of the
+	// hello and within the absolute handshake deadline
+	// from acceptance, whichever is sooner. After that,
+	// empty DATA frames do not refresh the idle deadline.
 	deadline := t.helloTime.Add(5 * time.Second)
 	if t.helloTime.IsZero() {
 		deadline = time.Now().Add(5 * time.Second)
+	}
+	if !t.handshakeDeadline.IsZero() &&
+		t.handshakeDeadline.Before(deadline) {
+		deadline = t.handshakeDeadline
 	}
 	fsProven := false
 	for {
@@ -8826,6 +9041,9 @@ func (t *muxTrunk) run() {
 		}
 		if !fsProven {
 			fsProven = true
+			if t.releaseUnauth != nil {
+				t.releaseUnauth()
+			}
 			deadline = time.Now().Add(idleTimeout)
 		}
 		if typ != recData {
@@ -9152,7 +9370,7 @@ func (s *singleSession) targetPump() {
 	}
 }
 
-func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool, helloTime time.Time, releaseNonce func()) {
+func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool, helloTime, handshakeDeadline time.Time, releaseNonce, releaseUnauth func()) {
 	if !reserveCounter(&globalStreams, globalStreamCap) {
 		releaseNonce()
 		c.Close()
@@ -9172,10 +9390,16 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 
 	// Early record (hello key, seq 0) always sent by the client. The
 	// early record alone is not FS proof: the first FS record is due
-	// within 5s of the hello.
+	// within 5s of the hello and within the absolute
+	// handshake deadline from connection acceptance,
+	// whichever is sooner.
 	fsDeadline := helloTime.Add(5 * time.Second)
 	if helloTime.IsZero() {
 		fsDeadline = time.Now().Add(5 * time.Second)
+	}
+	if !handshakeDeadline.IsZero() &&
+		handshakeDeadline.Before(fsDeadline) {
+		fsDeadline = handshakeDeadline
 	}
 	c.SetReadDeadline(fsDeadline)
 	earlyReader := newRecordReader(br, sk, &sk.hello, 16384)
@@ -9194,17 +9418,35 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 	fsReader := newRecordReader(br, sk, &sk.c2s, 16384)
 	if earlyAccepted {
 		targetData = append([]byte{}, earlyData...)
-		// Read the FS proof record now, before dialing, so a slow dial
-		// cannot make a prompt proof look late. It is processed by the
-		// relay loop after STATUS.
+		// Dial the early target now, concurrently with
+		// reading the FS proof record: waiting for the
+		// proof first spent the round trip early
+		// acceptance exists to save, and a slow dial
+		// must not make a prompt proof look late either.
+		// STATUS and any target bytes still wait for the
+		// proof; without it the dialed connection is
+		// closed unused and the nonce record rolled back.
+		earlyDial := make(chan earlyDialResult, 1)
+		go func() {
+			earlyDial <- dialEarlyTarget(s.clientIP,
+				targetData)
+		}()
 		typ, data, err := fsReader.read()
 		if err != nil {
 			// A replayed early record without FS proof burns nothing.
 			releaseNonce()
 			statInc("tcp_no_fs_proof")
+			go func() {
+				if r := <-earlyDial; r.target != nil {
+					r.target.Close()
+				}
+			}()
 			return
 		}
-		s.runRelay(fsReader, targetData, &pendingRecord{typ: typ, data: append([]byte{}, data...)})
+		if releaseUnauth != nil {
+			releaseUnauth()
+		}
+		s.runRelay(fsReader, targetData, &pendingRecord{typ: typ, data: append([]byte{}, data...)}, earlyDial)
 		return
 	}
 	// Wait for the FS target record; it is also the FS proof.
@@ -9213,9 +9455,12 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 		statInc("tcp_no_fs_proof")
 		return
 	}
+	if releaseUnauth != nil {
+		releaseUnauth()
+	}
 	targetData = append([]byte{}, data...)
 	// Continue with this reader (counter advanced).
-	s.runRelay(fsReader, targetData, nil)
+	s.runRelay(fsReader, targetData, nil, nil)
 }
 
 type pendingRecord struct {
@@ -9223,8 +9468,48 @@ type pendingRecord struct {
 	data []byte
 }
 
-func (s *singleSession) runRelay(rr *recordReader, targetData []byte, first *pendingRecord) {
-	if len(targetData) > 0 {
+// earlyDialResult is the outcome of dialing an
+// early-accepted target while the FS proof record is
+// read. status is the STATUS code to report when no
+// target connection was made.
+type earlyDialResult struct {
+	target net.Conn
+	status byte
+}
+
+func dialEarlyTarget(clientIP netip.Addr,
+	targetData []byte) earlyDialResult {
+	if len(targetData) == 0 {
+		return earlyDialResult{status: statusOK}
+	}
+	host, port, consumed, ok := parseAddr(targetData)
+	if !ok || consumed != len(targetData) || port < 1 || port > 65535 {
+		return earlyDialResult{status: statusGeneral}
+	}
+	target, err := dialTarget("single", clientIP, host, port)
+	if err != nil {
+		return earlyDialResult{status: classifyDialErr(err)}
+	}
+	return earlyDialResult{target: target, status: statusOK}
+}
+
+func (s *singleSession) runRelay(rr *recordReader, targetData []byte, first *pendingRecord, earlyDial chan earlyDialResult) {
+	if earlyDial != nil {
+		r := <-earlyDial
+		if r.target == nil && len(targetData) > 0 {
+			s.sendRecord(recStatus, []byte{r.status})
+			return
+		}
+		if r.target != nil {
+			if !reserveCounter(&globalTargets, globalTargetCap) {
+				r.target.Close()
+				s.sendRecord(recStatus, []byte{statusGeneral})
+				return
+			}
+			s.target = r.target
+			tuneTCP(s.target)
+		}
+	} else if len(targetData) > 0 {
 		host, port, consumed, ok := parseAddr(targetData)
 		if !ok || consumed != len(targetData) || port < 1 || port > 65535 {
 			s.sendRecord(recStatus, []byte{statusGeneral})
@@ -9373,7 +9658,12 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		c.Close()
 		return
 	}
-	releaseUnauth()
+	// The unauthenticated slot is held until FS proof:
+	// a hello tag alone can be a captured hello replayed
+	// by someone who cannot prove the ephemeral, and
+	// releasing the slot here let such replays hold
+	// connections past the unauthenticated budget until
+	// the FS deadline.
 	priv, ephS := genEphemeral()
 	shared, ok := x25519Shared(priv, hi.ephC)
 	clear(priv)
@@ -9389,7 +9679,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	// so it cannot re-dial or re-deliver early data. Without early
 	// acceptance the client resends the target under FS keys. Mux has
 	// no early data; its flag reports the same condition.
-	identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
+	identity := pskFingerprint(hi.psk)
 	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
 	earlyAccepted := freshNonce && validTicket(hi.ticket, hi.psk, clientIP, hi.helloC[2])
 	// The reply below must carry the freshness flag, so the record
@@ -9408,7 +9698,12 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	clear(shared)
 	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted,
 		commonPadLen())
-	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	// The handshake deadline is absolute from acceptance:
+	// the reply write and the FS proof share the same
+	// bound the hello read started under, instead of
+	// each stage minting a fresh window.
+	handshakeDeadline := acceptTime.Add(handshakeTimeout)
+	c.SetWriteDeadline(handshakeDeadline)
 	if _, err := c.Write(reply); err != nil {
 		releaseNonce()
 		sk.c2s.zeroize()
@@ -9424,11 +9719,13 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		tuneTrunkTCP(c)
 		trunk := &muxTrunk{
 			conn: c, br: br, sk: sk, clientIP: clientIP, helloTime: helloTime,
-			releaseNonce: releaseNonce,
-			streams:      map[uint32]*muxStream{},
-			pending:      map[uint32]*muxPending{},
-			dead:         make(chan struct{}),
-			drained:      make(chan struct{}),
+			handshakeDeadline: handshakeDeadline,
+			releaseNonce:      releaseNonce,
+			releaseUnauth:     releaseUnauth,
+			streams:           map[uint32]*muxStream{},
+			pending:           map[uint32]*muxPending{},
+			dead:              make(chan struct{}),
+			drained:           make(chan struct{}),
 		}
 		trunk.initIPAccounting(clientIP)
 		trunk.writer = &muxWriter{
@@ -9448,7 +9745,8 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		trunk.run()
 		return
 	}
-	handleSingle(c, br, sk, clientIP, earlyAccepted, helloTime, releaseNonce)
+	handleSingle(c, br, sk, clientIP, earlyAccepted, helloTime,
+		handshakeDeadline, releaseNonce, releaseUnauth)
 }
 
 // ---- UDP ----
@@ -10256,6 +10554,49 @@ func (s *udpSession) winWaiting() bool {
 		}
 	}
 	return false
+}
+
+// urgentHalfBound reports whether unacked urgent volume
+// is at half its bound, where droppable first
+// transmissions shed and held shed WIN credit and the
+// essential retry flush normally wait for volume to
+// drain.
+func (s *udpSession) urgentHalfBound() bool {
+	return s.urgentPkts >= urgentMaxPkts/2 ||
+		s.urgentByt >= urgentMaxByt/2
+}
+
+// winVolumeBlocked reports whether waiting WIN credit
+// cannot send however far the exempt bucket refills:
+// urgent volume is at the half bound a smallest WIN
+// packet would cross, and no owed WIN first turn exempts
+// that packet from the bound. Reserving the WIN gate
+// against retransmissions in this state deadlocks all
+// three lanes at the slow-rate cap: the essential flush
+// and the WIN packet wait on volume draining, a
+// maximum-size retransmission leaving the 3968-byte WIN
+// gate needs 5248 bytes against a 4224-byte cap, and no
+// competing serve ever ages the gated pool to its
+// protected turn. Volume drains through the
+// acknowledgements a retransmission elicits, so the
+// retransmission is the lane that must move first.
+func (s *udpSession) winVolumeBlocked() bool {
+	if s.finSent || s.winFirstTurnOwed() {
+		return false
+	}
+	return s.urgentPkts >= urgentMaxPkts/2 ||
+		s.urgentByt+paddedWireLen(24) > urgentMaxByt/2
+}
+
+// essentialFlushVolumeBlocked reports whether the
+// essential retry flush cannot admit a packet however
+// far the bucket refills: urgent volume is at the half
+// bound and no held shed WIN credit owed the first turn
+// earns the blocking-SYNACK exception. The flush gate
+// is not reserved against retransmissions in this
+// state, for the same reason as the WIN gate above.
+func (s *udpSession) essentialFlushVolumeBlocked() bool {
+	return s.urgentHalfBound() && !s.shedWinFirstTurn()
 }
 
 // winGate is the bucket level a maximum-size WIN packet
@@ -12872,7 +13213,7 @@ func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool)
 	if s.essentialWaiting {
 		reserve = ackExemptFloor()
 	}
-	if !hasWin && s.winWaiting() &&
+	if !hasWin && s.winWaiting() && !s.winVolumeBlocked() &&
 		(s.winFirstTurnOwed() ||
 			(!s.winTurnValid() && !s.droppableRetxWinServed)) &&
 		s.winGate() > reserve {
@@ -12924,7 +13265,8 @@ func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool)
 		s.droppableRetxGateMax() > reserve {
 		reserve = s.droppableRetxGateMax()
 	}
-	if s.essentialFlushDebtRetx {
+	if s.essentialFlushDebtRetx &&
+		!s.essentialFlushVolumeBlocked() {
 		if r := s.flushDebtReserve(); r > reserve {
 			reserve = r
 		}
@@ -14788,10 +15130,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 	if mc.parked && s.mux != nil {
 		defer s.mux.writer.releaseChunkParked(mc)
 	}
-	s.releaseGatheredChunk(mc)
-	mc.winGathered, mc.winGatheredCredit = 0, 0
 	chunk := mc.data
 	if s.finSent {
+		s.releaseGatheredChunk(mc)
 		// The peer's cumulative ACK stops at the FIN; a control
 		// packet sequenced after it would never be acknowledged
 		// and would wedge the graceful close.
@@ -14805,10 +15146,17 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// would in a control packet. Identity is carried
 		// into the send buffer, so a reuse while the bytes
 		// wait for packetization still drops them.
+		// appendMuxChunk ends the gathered-WIN count for
+		// this chunk; releasing it here as well counted
+		// the same frames twice and could clear the count
+		// of another batch the writer still holds, making
+		// its WIN credit invisible to winWaiting.
 		s.appendMuxChunk(mc)
 		s.trySend()
 		return false
 	}
+	s.releaseGatheredChunk(mc)
+	mc.winGathered, mc.winGatheredCredit = 0, 0
 	frames, rest, ok := splitMuxFrames(chunk)
 	if !ok || len(rest) > 0 {
 		statInc("udp_mux_ctrl_bad_chunk")
@@ -16741,21 +17089,27 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	// The first hello seals at seq 0; a cookie-retry hello seals
 	// the shorter plaintext at seq 1 with expiry|cookie as the
 	// last 36 bytes. The datagram total stays in the common UDP
-	// hello range either way.
+	// hello range either way. Sequence 0 over the whole
+	// ciphertext is attempted first; only when that fails is
+	// the last 36 bytes treated as expiry|cookie and sequence
+	// 1 attempted over the rest. Appending a cookie to a
+	// captured seq-0 hello therefore opens under neither
+	// attempt: the appended bytes break the seq-0 tag, and
+	// the stripped ciphertext was never sealed at seq 1.
 	mode := hi.helloC[2]
 	earlyC2S, earlyS2C, helloKeys := deriveEarlyKeys(hi.psk, hi.helloC)
 	earlyC2S.zeroize()
 	earlyS2C.zeroize()
 	shell := &sessionKeys{transport: transportUDP, mode: mode, sid: append([]byte{}, sid...)}
 	ct := pkt[helloLen+25:]
-	if helloSeq == 1 {
-		if len(ct) < 36 {
-			statInc("udp_hello_reject")
-			return
+	pt, err := openWith(shell, &helloKeys, 0, udpHELLO, 0, ct)
+	cookieForm := false
+	if err != nil && len(ct) >= 36 {
+		if pt1, err1 := openWith(shell, &helloKeys, 0,
+			udpHELLO, 1, ct[:len(ct)-36]); err1 == nil {
+			pt, err, cookieForm = pt1, nil, true
 		}
-		ct = ct[:len(ct)-36]
 	}
-	pt, err := openWith(shell, &helloKeys, 0, udpHELLO, helloSeq, ct)
 	helloKeys.zeroize()
 	if err != nil {
 		statInc("udp_hello_reject")
@@ -16770,20 +17124,27 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 
 	ticketValid := validTicket(hi.ticket, hi.psk, clientIP, mode)
 	cookieValid := false
-	if helloSeq == 1 {
+	if cookieForm {
 		expiry := binary.BigEndian.Uint32(pkt[len(pkt)-36 : len(pkt)-32])
 		cookieValid = validCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData, expiry, pkt[len(pkt)-32:])
 	}
 	if !ticketValid && !cookieValid {
-		if helloSeq == 1 {
+		if cookieForm {
 			// A cookie that does not validate buys nothing; the
 			// client drops it and retries with a fresh hello.
 			statInc("udp_hello_reject")
 			return
 		}
-		// Stateless RETRY: no state, no dial, no nonce burn. The
-		// total is drawn from the common range and capped at the
-		// hello length; shaped padding fills past the cookie.
+		// RETRY: no session state and no dial. The nonce
+		// issuance is recorded against this address, the
+		// first to present the hello, so a cookie obtained
+		// by replaying the hello from another address does
+		// not make the nonce fresh there; the retry from
+		// this address remains fresh. The total is drawn
+		// from the common range and capped at the hello
+		// length; shaped padding fills past the cookie.
+		nonceCache.recordRetryIssued(hi.nonce,
+			pskFingerprint(hi.psk), clientIP)
 		expiry, cookie := makeCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
 		retry := make([]byte, retryTotalLen(len(pkt)))
 		copy(retry[0:16], sid)
@@ -16834,9 +17195,18 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	udpPerIP[ipKey(clientIP)]++
 	// Admission has succeeded (AEAD validated above, caps passed, sid
 	// claimed below under this lock): only now record the nonce, so a
-	// rejected session never burns it.
-	identity := append(pskFingerprint(hi.psk), ipBytes(clientIP)...)
-	freshNonce := nonceCache.checkAndRecord(hi.nonce, identity)
+	// rejected session never burns it. A valid cookie consumes
+	// the issuance record for this address; any other
+	// presentation is fresh only when the nonce was never
+	// seen from any address.
+	identity := pskFingerprint(hi.psk)
+	freshNonce := false
+	if cookieValid {
+		freshNonce = nonceCache.checkAndRecordCookie(
+			hi.nonce, identity, clientIP)
+	} else {
+		freshNonce = nonceCache.checkAndRecord(hi.nonce, identity)
+	}
 	earlyAccepted := ticketValid && freshNonce
 	canDialEarly := freshNonce && (ticketValid || cookieValid)
 
@@ -16971,12 +17341,20 @@ func udpHelloWorker(conn *net.UDPConn, queue chan udpEvent) {
 	}
 }
 
-// isUDPHello reports whether a datagram is a session hello (as
-// opposed to a session packet routed by sid). Every UDP mode must be
-// listed here or its hellos fall through to sid routing and drop.
+// isUDPHello reports whether a datagram is shaped like a
+// session hello (as opposed to a session packet routed by
+// sid). Every UDP mode must be listed here or its hellos
+// fall through to sid routing and drop. The version byte
+// is not part of the shape: a hello from a peer speaking
+// another wire version must reach hello handling, which
+// logs the mismatch rate-limited and drops it, instead of
+// falling through to sid routing where the log line was
+// unreachable. A datagram naming a live session sid is
+// routed to that session first, so a session packet whose
+// sid happens to match the hello shape is not stolen.
 func isUDPHello(pkt []byte) bool {
 	return len(pkt) >= udpHelloMinLen && len(pkt) <= udpMaxDatagram &&
-		pkt[0] == wireVer && pkt[1] == transportUDP &&
+		pkt[1] == transportUDP &&
 		(pkt[2] == modeUDPStream || pkt[2] == modeUDPDgram || pkt[2] == modeUDPMux)
 }
 
@@ -17014,6 +17392,12 @@ func udpLoop(conn *net.UDPConn) {
 		pkt := append([]byte{}, buf[:n]...)
 		ev := udpEvent{pkt: pkt, addr: addr}
 		isHello := isUDPHello(pkt)
+		if isHello && len(pkt) >= 16 {
+			udpMu.Lock()
+			_, live := udpSessions[string(pkt[:16])]
+			udpMu.Unlock()
+			isHello = !live
+		}
 		if isHello {
 			select {
 			case helloQueue <- ev:

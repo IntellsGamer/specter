@@ -248,10 +248,10 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 	}
 
 	nulls := `{"server":"203.0.113.10","psk":"abab","port":null,` +
-		`"transport":"","mux":null,"mux_trunks":0,"early_reply":null,` +
+		`"transport":null,"mux":null,"mux_trunks":null,"early_reply":null,` +
 		`"socks_listen":null,"socks_user":null,"socks_pass":null,` +
 		`"allow_insecure_bind":null,"server_ip":null,` +
-		`"idle_timeout_sec":0,"udp_mbps":0.0,"udp_cc":""}`
+		`"idle_timeout_sec":null,"udp_mbps":null,"udp_cc":null}`
 	path := writeConfig(t, nulls)
 	migrated, err := migrateConfigFile(path, []byte(nulls))
 	if err != nil || !migrated {
@@ -264,8 +264,27 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 		}
 	}
 
-	// Case, whitespace, and the legacy mux alias normalize
-	// to the effective value the loader uses.
+	// An explicit zero or empty value for a key whose
+	// default is neither is invalid, not unset: migration
+	// refuses it instead of silently substituting the
+	// default.
+	for _, content := range []string{
+		`{"server":"203.0.113.10","psk":"abab","transport":""}`,
+		`{"server":"203.0.113.10","psk":"abab","mux_trunks":0}`,
+		`{"server":"203.0.113.10","psk":"abab","idle_timeout_sec":0}`,
+		`{"server":"203.0.113.10","psk":"abab","udp_mbps":0.0}`,
+		`{"server":"203.0.113.10","psk":"abab","udp_cc":""}`,
+	} {
+		path := writeConfig(t, content)
+		if migrated, err := migrateConfigFile(path,
+			[]byte(content)); err == nil || migrated {
+			t.Fatalf("migrate %s: migrated=%v err=%v, want refusal",
+				content, migrated, err)
+		}
+	}
+
+	// Case and whitespace normalize; mux "auto" stays the
+	// shared value both clients read.
 	alias := `{"server":"203.0.113.10","psk":"abab","transport":" UDP ",` +
 		`"mux":"auto","udp_cc":"AIMD"}`
 	path = writeConfig(t, alias)
@@ -274,7 +293,7 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 	}
 	fields = readConfigMap(t, path)
 	for key, want := range map[string]string{
-		"transport": `"udp"`, "mux": `"on"`, "udp_cc": `"aimd"`,
+		"transport": `"udp"`, "mux": `"auto"`, "udp_cc": `"aimd"`,
 	} {
 		if got := string(fields[key]); got != want {
 			t.Fatalf("%s = %s, want %s", key, got, want)

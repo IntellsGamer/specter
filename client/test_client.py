@@ -976,7 +976,11 @@ class ConfigMigrationTest(unittest.TestCase):
                 self.assertNotIn("\\ipc$\\", candidate.lower())
 
     def test_traversal_intermediate_junction_resolves(self):
+        # A junction to a UNC share is refused before its
+        # root is opened: following a planted link must
+        # not contact an SMB server the user never named.
         links = {r"C:\link": r"\\server\share\real"}
+        roots = []
 
         def open_component(parent, prefix, comp, final):
             candidate = prefix + comp
@@ -987,14 +991,19 @@ class ConfigMigrationTest(unittest.TestCase):
             return {"handle": candidate, "reparse": False,
                     "directory": not final}
 
-        ops = {"open_root": lambda root: root,
+        def open_root(root):
+            roots.append(root)
+            return root
+
+        ops = {"open_root": open_root,
                "open_component": open_component,
                "close": lambda handle: None}
-        res = client._traverse_windows_path(
-            r"C:\link\config.json", "C:\\", True, ops)
-        self.assertEqual(
-            res["resolved"],
-            r"\\server\share\real\config.json")
+        with self.assertRaises(OSError):
+            client._traverse_windows_path(
+                r"C:\link\config.json", "C:\\", True, ops)
+        self.assertFalse(any(
+            root.lower().startswith("\\\\server\\")
+            for root in roots))
 
     @unittest.skipIf(os.name == "nt", "mode bits are Unix")
     def test_parent_writable_config_broad(self):
@@ -1237,12 +1246,16 @@ class ConfigMigrationTest(unittest.TestCase):
         published = traversal(r"C:\dir\config.json", "p1")
         identities = {"p1": (1, 10, 0, 0),
                       "p2": (1, 20, 0, 0)}
+        one_link = mock.Mock(links=1)
         with mock.patch.object(
                 client, "_win_dlls",
                 return_value=(kernel, None, None)), \
                 mock.patch.object(
                     client, "_win_traverse",
                     side_effect=[tmp_res, target_res]), \
+                mock.patch.object(
+                    client, "_win_file_attributes",
+                    return_value=one_link), \
                 mock.patch.object(
                     client, "_win_verify_identity"), \
                 mock.patch.object(
@@ -1266,6 +1279,9 @@ class ConfigMigrationTest(unittest.TestCase):
                     client, "_win_traverse",
                     side_effect=[tmp_res, target_res,
                                  published]), \
+                mock.patch.object(
+                    client, "_win_file_attributes",
+                    return_value=one_link), \
                 mock.patch.object(
                     client, "_win_verify_identity",
                     side_effect=lambda res, path, ident:
@@ -1520,8 +1536,10 @@ class ConfigMigrationTest(unittest.TestCase):
                                False))
         self.assertTrue(broad(
             acl([(user_obj, 6), (named, 4), (mask, 4)]), False))
-        # A named grant masked to nothing is not effective.
-        self.assertFalse(broad(
+        # A named grant masked to nothing is latent, not
+        # removed: a later chmod of the group bits
+        # unmasks it.
+        self.assertTrue(broad(
             acl([(user_obj, 6), (named, 7), (mask, 0)]), False))
         self.assertTrue(broad(
             acl([(user_obj, 7), (group, 2), (mask, 7)]), True))
@@ -1545,6 +1563,87 @@ class ConfigMigrationTest(unittest.TestCase):
             broad(acl([(other, 0), (other, 4)]), False)
         with self.assertRaises(OSError):
             broad(acl([(user_obj, 0o10)]), False)
+
+    def test_masked_invalid_config_values_fatal(self):
+        # Every present file value is validated as
+        # written, so an invalid value an environment
+        # override would mask is still fatal, and explicit
+        # zero/empty forms are invalid where null means
+        # unset.
+        for cfg in ({"port": "43117"}, {"port": 0},
+                    {"transport": ""},
+                    {"mux": "sometimes"},
+                    {"mux_trunks": 0},
+                    {"idle_timeout_sec": 180.5},
+                    {"udp_mbps": "400"},
+                    {"socks_listen": "::1:1080"},
+                    {"socks_listen": "127.0.0.1:http"},
+                    {"server_ip": "fe80::1%eth0"},
+                    {"server": "bad host"},
+                    {"psk": "abcd"},
+                    {"socks_user": "u"},
+                    {"early_reply": 1}):
+            with self.assertRaises(SystemExit):
+                client._validate_config_file_values(cfg)
+        for cfg in ({"port": None, "transport": None,
+                     "mux": "auto"},
+                    {"server": "REPLACE_ME",
+                     "psk": "REPLACE_WITH_X"},
+                    {"socks_listen": "[::1]:1080",
+                     "server_ip": "::1"}):
+            client._validate_config_file_values(cfg)
+
+    def test_sd_equal_exact_components(self):
+        def sd(owner_sub, dacl_aces, control=0x8004):
+            sid = struct.pack("<BB", 1, 1) + b"\x00" * 5 \
+                + b"\x05" + struct.pack("<I", owner_sub)
+            acl = struct.pack("<BBHHH", 2, 0, 8, 0, 0)
+            if dacl_aces is not None:
+                body = b""
+                for mask, sub in dacl_aces:
+                    ace_sid = struct.pack("<BB", 1, 1) \
+                        + b"\x00" * 5 + b"\x05" \
+                        + struct.pack("<I", sub)
+                    body += struct.pack(
+                        "<BBHI", 0, 0, 8 + len(ace_sid), mask) \
+                        + ace_sid
+                acl = struct.pack(
+                    "<BBHHH", 2, 0, 8 + len(body),
+                    len(dacl_aces), 0) + body
+            # Owner at 20, group absent, sacl absent,
+            # dacl after the owner SID.
+            header = struct.pack(
+                "<BBHIIII", 1, 0, control, 20, 0, 0,
+                20 + len(sid) if dacl_aces is not None else 0)
+            return header + sid + (acl if dacl_aces is not None
+                                   else b"")
+
+        named = sd(1001, [(0x1, 1002)])
+        everyone = sd(1001, [(0x1, 0)])
+        self.assertTrue(client._sd_equal(named, named))
+        # Both DACLs are broad; they are not the same.
+        self.assertFalse(client._sd_equal(named, everyone))
+        # A null DACL is not an empty DACL.
+        self.assertFalse(client._sd_equal(
+            sd(1001, None, control=0x8000), sd(1001, [])))
+        self.assertFalse(client._sd_equal(named, b"short"))
+
+    @unittest.skipIf(os.name == "nt", "mode bits are Unix")
+    def test_hardlinked_config_broad(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o700)
+            path = os.path.join(d, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.chmod(path, 0o600)
+            self.assertFalse(
+                client._config_broadly_accessible(path))
+            try:
+                os.link(path, os.path.join(d, "other.json"))
+            except OSError:
+                self.skipTest("hard links unavailable")
+            self.assertTrue(
+                client._config_broadly_accessible(path))
 
     @unittest.skipIf(os.name == "nt", "POSIX ACLs are Unix")
     def test_posix_acl_live_file_broad(self):

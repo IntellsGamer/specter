@@ -492,6 +492,22 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				queue = append(append([]string{},
 					target.comps...), queue...)
 			default:
+				// A link naming a UNC root the walk
+				// is not already on would make the
+				// client contact that SMB server
+				// merely by following a planted
+				// link. Only a root the user named
+				// (or the working directory supplied)
+				// may open a network share; a hop
+				// within the same share contacts
+				// nothing new.
+				if target.server != "" &&
+					!(strings.EqualFold(target.server, server) &&
+						strings.EqualFold(target.share, share)) {
+					cleanup()
+					return nil, fmt.Errorf(
+						"%s is not a regular file", path)
+				}
 				stack = nil
 				root, server, share = target.root,
 					target.server, target.share

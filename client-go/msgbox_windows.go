@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	modUser32     = syscall.NewLazyDLL("user32.dll")
+	modUser32      = syscall.NewLazyDLL("user32.dll")
 	procMessageBox = modUser32.NewProc("MessageBoxW")
 )
 

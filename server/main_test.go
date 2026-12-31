@@ -200,7 +200,7 @@ func TestTicketAndCookie(t *testing.T) {
 }
 
 func TestNonceCache(t *testing.T) {
-	nc := &nonceCacheT{m: map[[32]byte]time.Time{}}
+	nc := &nonceCacheT{m: map[[32]byte]nonceRecord{}}
 	n := make([]byte, 16)
 	n[0] = 1
 	if !nc.checkAndRecord(n, []byte("client-a")) {
@@ -746,7 +746,7 @@ func TestBucketMapEvictsFullOnly(t *testing.T) {
 }
 
 func TestNonceOrderCompaction(t *testing.T) {
-	nc := &nonceCacheT{m: map[[32]byte]time.Time{}}
+	nc := &nonceCacheT{m: map[[32]byte]nonceRecord{}}
 	n := make([]byte, 16)
 	for i := 0; i < 5000; i++ {
 		n[0] = byte(i)

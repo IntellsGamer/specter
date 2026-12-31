@@ -211,6 +211,15 @@ func TestConfigStrictAndErrors(t *testing.T) {
 }
 
 func TestConfigDiscoveryAndNoCreate(t *testing.T) {
+	// Ancestors above the temp tree may sit on an
+	// unverifiable filesystem (overlayfs root), which
+	// auto-discovery refuses; pin the mapped class so
+	// this test exercises discovery, not the host fs.
+	oldFSType := fileFSType
+	t.Cleanup(func() { fileFSType = oldFSType })
+	fileFSType = func(*os.File) (int64, error) {
+		return 0x01021994, nil // tmpfs
+	}
 	binDir := t.TempDir()
 	cwdDir := t.TempDir()
 	for _, d := range []string{binDir, cwdDir} {

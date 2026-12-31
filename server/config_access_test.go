@@ -147,6 +147,15 @@ func TestConfigPaddedNumericNotLaundered(t *testing.T) {
 // whoever can replace the intermediate link repoints the
 // config.
 func TestCheckAutoConfigLinkParentReplaceable(t *testing.T) {
+	// Pin the mapped filesystem class: ancestors above
+	// the temp tree may sit on an unverifiable
+	// filesystem (overlayfs root) and refuse for that
+	// reason instead of the mode bits under test.
+	oldFSType := fileFSType
+	t.Cleanup(func() { fileFSType = oldFSType })
+	fileFSType = func(*os.File) (int64, error) {
+		return 0x01021994, nil // tmpfs
+	}
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o700); err != nil {
 		t.Fatal(err)

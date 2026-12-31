@@ -139,9 +139,11 @@ func TestTraversalIntermediateJunctionToPipeRefused(t *testing.T) {
 	}
 }
 
-// An intermediate junction to an ordinary directory or UNC
-// file share resolves, with the remaining components
-// spliced onto the target.
+// An intermediate junction to a UNC file share is
+// refused before its root is opened: following a planted
+// link must not contact an SMB server the user never
+// named. A relative junction target resolves against the
+// link's parent, including dot-dot components.
 func TestTraversalIntermediateJunctionResolves(t *testing.T) {
 	fs := &fakeWinFS{
 		dirs: map[string]bool{},
@@ -149,13 +151,15 @@ func TestTraversalIntermediateJunctionResolves(t *testing.T) {
 			`C:\link`: `\\server\share\real`,
 		},
 	}
-	res, err := traverseWindowsPath(`C:\link\config.json`,
-		`C:\`, true, fs.ops())
-	if err != nil {
-		t.Fatal(err)
+	if _, err := traverseWindowsPath(`C:\link\config.json`,
+		`C:\`, true, fs.ops()); err == nil {
+		t.Fatal("junction to a new UNC root was followed")
 	}
-	if res.resolved != `\\server\share\real\config.json` {
-		t.Fatalf("resolved %q", res.resolved)
+	for _, root := range fs.roots {
+		if strings.Contains(strings.ToLower(root),
+			`\\server\`) {
+			t.Fatalf("walk opened UNC root %q", root)
+		}
 	}
 	// A relative junction target resolves against the
 	// link's parent, including dot-dot components.
@@ -165,7 +169,7 @@ func TestTraversalIntermediateJunctionResolves(t *testing.T) {
 			`C:\a\b\link`: `..\real`,
 		},
 	}
-	res, err = traverseWindowsPath(`C:\a\b\link\config.json`,
+	res, err := traverseWindowsPath(`C:\a\b\link\config.json`,
 		`C:\`, true, fs.ops())
 	if err != nil {
 		t.Fatal(err)

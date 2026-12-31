@@ -333,6 +333,7 @@ func TestACLUnmappedFSTypes(t *testing.T) {
 		0x7366746e, // NTFS3
 		0x4d44,     // VFAT
 		0x2011bab0, // exFAT
+		0x794c7630, // overlayfs: upper filesystem decides
 		0xdeadbeef, // unknown
 		0,          // unknown
 	} {
@@ -346,7 +347,6 @@ func TestACLUnmappedFSTypes(t *testing.T) {
 		0x58465342, // XFS
 		0x9123683e, // Btrfs
 		0xf2f52010, // F2FS
-		0x794c7630, // overlayfs
 		0x858458f6, // ramfs, mode-only
 		0x73717368, // SquashFS, mode-only
 		0xe0f5e1e2, // EROFS, mode-only

@@ -48,16 +48,21 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 	}
 	// A present NFSv4 ACL is not described by the
 	// POSIX ACL xattr, whatever the filesystem type
-	// reports: an overlay whose upper filesystem
-	// carries one surfaces it here even though the
-	// overlay type itself is mapped. Its presence
-	// fails closed rather than being cleared by a
-	// synthesized or absent POSIX ACL.
+	// reports. Its presence fails closed rather than
+	// being cleared by a synthesized or absent POSIX
+	// ACL, and on a filesystem that can carry one an
+	// unsupported NFSv4 xattr proves nothing either:
+	// only an absent answer clears it there.
 	if _, err := unix.Fgetxattr(int(f.Fd()),
 		"system.nfs4_acl", nil); err == nil {
 		return true
-	} else if !errors.Is(err, syscall.ENODATA) &&
-		!errors.Is(err, syscall.EOPNOTSUPP) {
+	} else if errors.Is(err, syscall.EOPNOTSUPP) {
+		switch st.Type {
+		case 0x00C36400, // CephFS
+			0x0BD00BD0: // Lustre
+			return true
+		}
+	} else if !errors.Is(err, syscall.ENODATA) {
 		return true
 	}
 	n, err := unix.Fgetxattr(int(f.Fd()),
@@ -88,15 +93,21 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 // for a held directory handle, so the verdict is bound
 // to the directory inode that was traversed. A
 // path-only handle (an execute-only directory) cannot
-// have its ACL read; it is judged by its mode bits,
-// which bound POSIX ACL grants through the mask, unless
-// it sits on a filesystem whose ACLs mode bits cannot
-// bound or whose type is unknown. A mapped filesystem
-// that can also carry an NFSv4 ACL the POSIX record
-// does not describe — overlayfs over such an upper,
-// CephFS, Lustre — cannot be cleared this way either,
-// since the NFSv4 presence check needs a readable
-// handle.
+// have its ACL read. Mode bits bound its effective
+// grants, but not a latent named grant the mask holds
+// at zero: a later chmod of the group bits unmasks it.
+// When the directory is the caller's own, that chmod is
+// an ordinary operation on it, so the unreadable ACL
+// fails closed on a filesystem that can carry one.
+// When another owner holds it, unmasking takes that
+// owner's chmod, and the owner can already replace
+// entries, so the mode verdict stands. A mapped
+// filesystem that can also carry an NFSv4 ACL the
+// POSIX record does not describe — CephFS, Lustre —
+// cannot be cleared this way either, since the NFSv4
+// presence check needs a readable handle, and neither
+// can a filesystem whose ACLs mode bits cannot bound
+// or whose type is unknown.
 func dirACLAccessBeyondOwnerHeld(f *os.File,
 	pathOnly, parent bool, perm uint16) bool {
 	if pathOnly {
@@ -110,6 +121,16 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 			0x00C36400, // CephFS
 			0x0BD00BD0: // Lustre
 			return true
+		}
+		if fsACLClass(st.Type) == fsACLMapped {
+			fi, err := f.Stat()
+			if err != nil {
+				return true
+			}
+			if stat, ok := fi.Sys().(*syscall.Stat_t); !ok ||
+				int(stat.Uid) == os.Geteuid() {
+				return true
+			}
 		}
 		return false
 	}

@@ -279,8 +279,13 @@ link is.
 ### 3.5 RETRY cookie (UDP)
 
 A UDP client that presents no valid ticket is first answered with a
-stateless RETRY datagram. The server allocates no session state and
-dials no target in response to such a hello.
+RETRY datagram. The server allocates no session state and
+dials no target in response to such a hello. It does record the
+hello nonce in the nonce cache (Section 5.3) as issued to the
+presenting address: the cookie retry is fresh only from that same
+address, so a captured hello replayed from another address cannot
+combine with a cookie issued to the replaying address to dial
+early.
 
 The RETRY datagram is plaintext (no session keys exist yet):
 
@@ -334,8 +339,11 @@ with sequence number 1 under the hello key (Section 5.2); the first
 hello uses sequence number 0. The server verifies the cookie and its
 expiry before allocating state. A valid cookie proves return
 routability for the purposes of Sections 5.3 and 11; it does not
-prove hello freshness, so early dialing on a cookie still
-requires a fresh nonce (Section 5.3), and a cookie never
+by itself prove hello freshness, so early dialing on a cookie still
+requires a fresh nonce (Section 5.3): the nonce must either be
+unseen, or have been recorded only as a RETRY issuance to the same
+address that now presents the cookie. A cookie presented from any
+other address establishes at most an FS session. A cookie never
 authorizes delivery of the client's early DATA or pre-FS-proof
 udp-mux SYN dialing. The cookie is
 bound to the client port as well as the address: if a NAT rebinds the
@@ -451,8 +459,16 @@ exists so the behavior is defined rather than accidental.
 The UDP hello datagram payload and the TCP single-mode early record are
 sealed under the hello key. The first hello uses sequence number 0. A
 cookie-retry hello (Section 3.5) uses sequence number 1. The server
-attempts sequence 0 first; if that fails and a valid cookie is
-present, it attempts sequence 1.
+attempts sequence 0 over the whole ciphertext first; if that fails
+and at least 36 bytes are present, it strips the last 36 bytes as
+the appended `expiry || cookie` and attempts sequence 1 over the
+remainder. The cookie is validated only for that sequence-1 form,
+after opening, because the cookie binds the target inside the
+plaintext. Appending a cookie to a captured sequence-0 hello opens
+under neither attempt: the appended bytes break the sequence-0 tag,
+and the stripped ciphertext was never sealed at sequence 1. The
+server must not strip a cookie and then retry sequence 0; that
+would accept exactly that append.
 
 The hello plaintext (UDP) is `dlen u16 || data || shaped pad`,
 where `data` is the target address (udp-stream) or empty
@@ -514,13 +530,18 @@ cache entry expires, the ticket in a captured hello has also expired
 not survive a server restart (per-boot key), so a captured TCP hello
 cannot early-dial again; it establishes an FS session only, and the
 attacker cannot read or inject FS traffic without the ephemeral
-private key. One bounded exception remains on UDP: a captured hello
-whose nonce was never recorded (for example it was only ever answered
-with RETRY) can be combined with a cookie the attacker obtains for
-its own address. The cookie proves the presenter's return
-routability, not the hello's freshness, so such a presentation
-early-dials, bounded by the early-data caps of Section 5.4, and
-`earlyAccepted` stays 0 so early data is not delivered.
+private key. On UDP, answering a hello with RETRY records its nonce
+as issued to the presenting address (Section 3.5), so a captured
+hello replayed from another address cannot combine with a cookie
+issued to the replaying address to dial early; such a presentation
+establishes at most an FS session, and `earlyAccepted` stays 0. The
+remaining bound is first presentation: if a captured hello reaches
+the server from the replaying address before the original client's
+hello does, the issuance binds to the replaying address, which is
+indistinguishable from the original client appearing at a new
+address. A same-PSK presenter can likewise consume another client's
+early-dial freshness by presenting first; the session still works
+after FS proof.
 
 Early acceptance covers DATA only. Early ACK, STATUS, UDPDG, RST,
 FIN and MUXCTRL messages are not acted on; MUXCTRL is sealed under
@@ -540,16 +561,18 @@ and first application bytes should be sent early. FS traffic is not
 affected: it additionally requires the ephemeral secret.
 
 The server records a hello nonce in its nonce cache only after the
-hello tag, ephemeral, and AEAD validation succeed. The cache retains
-nonces for 130 seconds and holds at most 262144 entries; when full,
-early acceptance is refused and the handshake proceeds without it.
-Cache entries are keyed by a hash of the nonce and the client
-identity, where identity is the matched PSK's fingerprint together
-with the client IP address (unmapped form). The same nonce from a
-different address, or under a different PSK, is a different entry and
-does not burn the original client's freshness; the same nonce
-replayed from the same address under the same PSK is not fresh, even
-with a different ephemeral or ticket.
+hello tag, ephemeral, and AEAD validation succeed; a RETRY answer
+records the nonce as issued to the presenting address. The cache
+retains nonces for 130 seconds and holds at most 262144 entries;
+when full, RETRY issuance goes unrecorded and cookie freshness is
+refused by the same bound, so a full cache cannot launder a replay
+into a fresh cookie presentation. Cache entries are keyed by a hash
+of the nonce and the matched PSK's fingerprint only, not the client
+address: the same nonce under the same PSK is one entry from any
+address. A ticket or TCP presentation is fresh only when the nonce
+was never seen; a cookie presentation is fresh only when the nonce
+was never seen or was recorded solely as a RETRY issuance to the
+presenting address, and either presentation consumes the record.
 
 ### 5.4 Early bounds and retirement
 
@@ -643,7 +666,11 @@ The first FS DATA record from the client carries the target address,
 unless the target was already accepted from the early record
 (Section 6.3). The server's first FS record is a STATUS record with
 the dial result code; there is no early server-to-client data on TCP,
-so no target bytes precede STATUS. If STATUS reports failure, the
+so no target bytes precede STATUS. Every record the client reads
+after the reply, STATUS and DATA alike, must open under the FS
+keys: a record sealed under the early keys is a protocol
+violation that closes the session, never buffered for delivery
+after STATUS. If STATUS reports failure, the
 client discards any buffered application bytes and reports the
 failure; nothing was relayed. Subsequent DATA records carry stream
 bytes in both directions.
@@ -671,9 +698,13 @@ hello, sealed under the hello key with sequence number 0, type DATA
 (empty for ASSOCIATE). The server reads it before any FS record; a
 missing, undecryptable, or non-DATA early record closes the
 connection. The server dials on it only under the conditions of
-Section 5.3. Otherwise the client sends the target again as the
-first FS DATA record after the reply, and the server waits for that
-record before dialing or sending STATUS.
+Section 5.3. When it does, the dial starts as soon as the early
+record is read, concurrently with reading the FS proof record;
+STATUS and any target bytes still wait for the proof, and a dialed
+connection is closed unused if the proof never arrives. Otherwise
+the client sends the target again as the first FS DATA record after
+the reply, and the server waits for that record before dialing or
+sending STATUS.
 
 ### 6.4 Mux mode
 
@@ -983,12 +1014,17 @@ status code 4, never a dial):
 - no IDNA processing: non-ASCII bytes fail validation, so
   internationalized names must arrive already punycode-encoded
   (`xn--…`) from the application; the server neither encodes nor
-  decodes them. The server dials resolved IP literals only. Address
-policy is applied to every resolved address first, and only then is
-the allowed list truncated (to 4 addresses for TCP dialing, tried in
-order; the first allowed address for UDP ASSOCIATE); if all resolved
-addresses are blocked, the dial fails with code 2 (Section 10). The
-policy is rechecked at connect time on the literal being dialed.
+  decodes them. The server dials resolved IP literals only. The
+retained resolved list is bounded per family — at most 32 IPv4 and
+32 IPv6 addresses, interleaved IPv4-first in resolver order within
+each family — so a long list from one family cannot crowd the other
+out of the retained set. Address policy is applied to every retained
+address first, and only then is the allowed list truncated (to 4
+addresses for TCP dialing, tried in order, so the dial set can hold
+both families; the first allowed address for UDP ASSOCIATE); if all
+retained addresses are blocked, the dial fails with code 2
+(Section 10). The policy is rechecked at connect time on the literal
+being dialed.
 
 With private blocking on (the default), blocked destinations are:
 loopback, private (RFC 1918 and unique-local), link-local unicast
@@ -1144,12 +1180,13 @@ The AEAD plaintext is `dlen u16 || data || shaped pad`
 The data is the target address (udp-stream) or empty (udp-dgram,
 udp-mux), sealed under the hello key.
 
-Hello retransmissions resend the cached sealed datagram
-byte-identically, and a cookie-retry hello reuses the same sealed
-bytes with only the appended expiry and cookie differing:
-rebuilding would seal fresh shaped padding under the same hello
-key and sequence, reusing the AEAD nonce with different
-plaintext. Once the session closes or the early keys retire,
+Hello retransmissions resend that form's cached sealed datagram
+byte-identically. The cookie-retry form is a distinct seal under
+sequence 1 with a 36-byte-shorter plaintext at the same total
+length (Sections 3.5, 5.2), built once and likewise resent
+byte-identically: rebuilding either form would seal fresh shaped
+padding under the same hello key and sequence, reusing the AEAD
+nonce with different plaintext. Once the session closes or the early keys retire,
 neither form is sent again: the cached datagrams are dropped
 and no fresh seal is made under the retired hello key. The hello total (576–1214 bytes) can IP-fragment on
 paths with a smaller MTU; there is no shrink-and-retry fallback,
@@ -1444,7 +1481,18 @@ Sender rules:
   its turn, and the WIN first transmission that serves the turn
   does not shed behind the retransmission hold, so the lanes
   alternate instead of deadlocking or draining the bucket to
-  the plain floor on every tick. On the client, a WIN-carrying
+  the plain floor on every tick. One state suspends the reserve:
+  while unacknowledged urgent volume sits at its half bound, the
+  essential flush and the WIN first transmission wait for that
+  volume to drain and cannot serve at any bucket level, so a
+  retransmission does not reserve their gate — at the slow-rate
+  cap a maximum-size retransmission plus the 3968-byte gate needs
+  5248 bytes against the 4224-byte cap, and reserving it would
+  strand every lane, since no served packet would age the waiting
+  pool either. The retransmission instead leaves the plain
+  essential floor affordable, and the acknowledgements it elicits
+  drain the volume that holds the other lanes. An owed WIN first
+  turn, which may cross the half bound, keeps its reserve. On the client, a WIN-carrying
   send serves the retransmit reserve turn in every form
   (droppable-only first transmission, mixed essential+WIN first
   transmission, WIN retransmission), so mixed WIN churn cannot
@@ -2152,7 +2200,11 @@ Invalid input is handled without protocol error messages:
   channel.
 
 Session limits enforced by the server include: handshake completion
-within 10 seconds of connection acceptance, at most 4096 UDP sessions
+within 10 seconds of connection acceptance — one absolute deadline
+covering the hello read, the reply write, and the FS proof, with the
+unauthenticated-handshake slot held until that proof, since a hello
+tag alone can be a captured hello replayed without the ephemeral —
+at most 4096 UDP sessions
 globally and 256 per client address, and global budgets for streams
 (4096), queued bytes (64 MiB), target connections (8192), and
 concurrent dials (256). Excess work is refused with a STATUS or

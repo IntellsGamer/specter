@@ -209,6 +209,123 @@ def _has_surrogate(text):
     return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
 
 
+def _clean_config_string(value):
+    """True for a config string that can be encoded,
+    resolved or sent as written: no lone surrogates, NUL
+    or other control characters."""
+    return isinstance(value, str) \
+        and not _has_surrogate(value) \
+        and not any(ord(c) < 0x20 or ord(c) == 0x7F
+                    for c in value)
+
+
+def _valid_server_value(value):
+    """True for a usable server host or an unset
+    placeholder. Whitespace, control characters, or a
+    name longer than a DNS name is invalid even when an
+    override masks it."""
+    if value in ("", "YOUR_SERVER_IP", "REPLACE_ME"):
+        return True
+    return _clean_config_string(value) \
+        and len(value) <= 253 \
+        and not any(c.isspace() for c in value)
+
+
+def _valid_psk_value(value):
+    """True for 64 hex characters or an unset
+    placeholder."""
+    if not _clean_config_string(value):
+        return False
+    text = value.strip()
+    if not text or text.startswith("REPLACE"):
+        return True
+    return len(text) == 64 and all(
+        c in "0123456789abcdefABCDEF" for c in text)
+
+
+def _config_value_invalid(key, value):
+    """True when one present config value is outside the
+    domain both clients accept for its key, without any
+    environment override. A null defaulted key is unset
+    and valid; an explicit zero, empty string, or wrong
+    type for a key whose default is neither zero nor
+    empty is invalid, never silently replaced by a
+    different effective value."""
+    if value is None:
+        return key not in _CONFIG_DEFAULTS
+    if key == "server":
+        return not _valid_server_value(value)
+    if key == "psk":
+        return not _valid_psk_value(value)
+    if key in ("socks_user", "socks_pass"):
+        return not _clean_config_string(value) \
+            or len(value.encode("utf-8")) > 255
+    if key in ("transport", "mux", "udp_cc"):
+        if not isinstance(value, str) \
+                or _has_surrogate(value):
+            return True
+        valid = {"transport": ("tcp", "udp", "auto"),
+                 "mux": ("on", "off", "auto"),
+                 "udp_cc": ("delay", "aimd")}[key]
+        return value.strip().lower() not in valid
+    if key == "socks_listen":
+        if not _clean_config_string(value):
+            return True
+        try:
+            parse_listen(value)
+        except SystemExit:
+            return True
+        return False
+    if key == "server_ip":
+        if not _clean_config_string(value):
+            return True
+        if not value:
+            return False
+        if "%" in value:
+            return True
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            return True
+        return False
+    if key in ("early_reply", "allow_insecure_bind"):
+        return not isinstance(value, bool)
+    if key in ("port", "mux_trunks", "idle_timeout_sec"):
+        if isinstance(value, bool) \
+                or not isinstance(value, int):
+            return True
+        low, high = {"port": (1, 65535),
+                     "mux_trunks": (1, 8),
+                     "idle_timeout_sec": (10, 86400)}[key]
+        return not low <= value <= high
+    if key == "udp_mbps":
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)):
+            return True
+        return not 1 <= value <= 10000 \
+            or not math.isfinite(value)
+    return True
+
+
+def _validate_config_file_values(cfg):
+    """Refuse every invalid value present in the config
+    file, before any environment override is applied: an
+    invalid value masked by an override is fatal now,
+    not on a later start without it, and migration must
+    never carry it forward as a repaired value. Unset
+    placeholders for server and psk are the one
+    exception, so a dummy file can be bypassed by a
+    complete environment."""
+    for key, value in cfg.items():
+        if _config_value_invalid(key, value):
+            _fatal("config key %r has an invalid value" % key)
+    user = cfg.get("socks_user") or ""
+    password = cfg.get("socks_pass") or ""
+    if bool(user) != bool(password):
+        _fatal("socks_user and socks_pass must be set "
+               "together")
+
+
 def _check_windows_components(path, components):
     for component in components:
         if component in ("", ".", ".."):
@@ -628,6 +745,21 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
                     retain_stack()
                     queue = list(target["comps"]) + queue
                 else:
+                    # A link naming a UNC root the walk
+                    # is not already on would make the
+                    # client contact that SMB server
+                    # merely by following a planted link.
+                    # Only a root the user named (or the
+                    # working directory supplied) may open
+                    # a network share; a hop within the
+                    # same share contacts nothing new.
+                    if target["server"] and not (
+                            target["server"].lower()
+                            == (server or "").lower()
+                            and target["share"].lower()
+                            == (share or "").lower()):
+                        raise OSError(
+                            "not a regular file: %s" % path)
                     retain_stack()
                     if root_handle is not None:
                         retained.append(
@@ -879,6 +1011,61 @@ def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
 
 def _dacl_broadly_readable(sd):
     return _sd_broadly_accessible(sd)
+
+
+def _sd_components(sd):
+    """(control, owner, group, sacl, dacl) of a
+    self-relative security descriptor for exact
+    comparison, or None when it cannot be parsed within
+    its bounds. An absent ACL is None; a present empty
+    ACL is its header bytes, a different value."""
+    if len(sd) < 20:
+        return None
+    control = struct.unpack_from("<H", sd, 2)[0]
+    if not control & 0x8000:  # SE_SELF_RELATIVE
+        return None
+    parts = []
+    for offset_field in (4, 8):
+        offset = struct.unpack_from(
+            "<I", sd, offset_field)[0]
+        if not offset:
+            parts.append(None)
+            continue
+        sid = _sid_string(sd, offset)
+        if sid is None:
+            return None
+        parts.append(sid)
+    for offset_field, present_bit in ((12, 0x0010),
+                                      (16, 0x0004)):
+        offset = struct.unpack_from(
+            "<I", sd, offset_field)[0]
+        if not control & present_bit or not offset:
+            parts.append(None)
+            continue
+        if offset + 8 > len(sd):
+            return None
+        acl_size = struct.unpack_from(
+            "<H", sd, offset + 2)[0]
+        if acl_size < 8 or offset + acl_size > len(sd):
+            return None
+        parts.append(sd[offset:offset + acl_size])
+    # Owner/group defaulted, DACL/SACL present and
+    # defaulted, DACL/SACL protected: the control bits
+    # that change what the parts mean.
+    return (control & 0x303F, parts[0], parts[1],
+            parts[2], parts[3])
+
+
+def _sd_equal(a, b):
+    """True when two security descriptors carry the same
+    owner, group, DACL and SACL (the mandatory label
+    rides in the SACL), presence and defaulted state
+    included. A broad/not-broad verdict is not enough
+    for migration: a temp file everyone can read and a
+    source one named user can read are both broad, and
+    writing the PSK into the temp would widen access."""
+    left = _sd_components(a)
+    return left is not None and left == _sd_components(b)
 
 
 def _sd_owner_sid(sd):
@@ -1198,7 +1385,14 @@ def _win_sd_bytes(handle, info):
 
 def _win_handle_broadly_accessible(handle, kind, current_sid):
     """Broad-access verdict for one open handle, from its
-    owner and DACL."""
+    owner and DACL. A file with a hard link count other
+    than one is broad: another name for the same file
+    sits in a directory this walk never judged, and a
+    rewrite by replacement would leave the old bytes
+    behind at that name."""
+    if kind == _ACE_FILE \
+            and _win_file_attributes(handle).links != 1:
+        return True
     # OWNER | DACL
     data = _win_sd_bytes(handle, 0x1 | 0x4)
     try:
@@ -1564,6 +1758,12 @@ def _win_create_temp_with_security(directory, prefix,
                         share=0x1 | 0x2 | 0x4, disposition=1,
                         flags=create_flags | 0x02000000,
                         security=sd_value)
+                    if _win_file_attributes(handle).links != 1:
+                        _win_delete_handle(handle)
+                        _win_close(handle)
+                        raise OSError(
+                            "temp file cannot be restricted "
+                            "to the owner")
                     return handle, tmp_path
                 except OSError as e:
                     if e.errno in (80, 183):  # exists
@@ -1587,31 +1787,37 @@ def _win_handle_identity(handle):
 
 
 def _win_reopen_scrub(tmp_path, tmp_ident):
-    """Reopen a created temp file by name with full
-    sharing, verified against the created identity, as
-    the scrub handle cleanup empties the file through
-    even after its name was swapped or moved. Returns
-    the handle, or None when the reopen cannot be
-    verified, in which case cleanup falls back to the
+    """Reopen a created temp file with full sharing,
+    verified against the created identity, as the scrub
+    handle cleanup empties the file through even after
+    its name was swapped or moved. The path is walked
+    component by component without following a final
+    link: opening the full path directly would follow an
+    intermediate component swapped to a junction, into
+    whatever directory or share it names, before the
+    identity check could refuse it. Returns the handle,
+    or None when the reopen cannot be verified, in
+    which case cleanup falls back to the
     identity-checked path."""
     try:
         # GENERIC_READ | GENERIC_WRITE | DELETE,
-        # OPEN_EXISTING, reparse point and backup
-        # semantics so the entry itself is opened.
-        handle = _win_create_file(
+        # OPEN_EXISTING.
+        res = _win_traverse(
             tmp_path, 0x80000000 | 0x40000000 | 0x10000,
             share=0x1 | 0x2 | 0x4, disposition=3,
-            flags=0x00200000 | 0x02000000)
+            follow_final=False)
     except OSError:
         return None
     try:
-        _win_validate_regular(handle, tmp_path)
-        if _win_handle_identity(handle)[:2] \
+        _win_validate_regular(res["handle"], tmp_path)
+        if _win_handle_identity(res["handle"])[:2] \
                 != tuple(tmp_ident[:2]):
             raise OSError("temp file changed")
     except OSError:
-        _win_close(handle)
+        _win_close_result(res)
         return None
+    handle = res["handle"]
+    _win_close_result(res, keep_handle=True)
     return handle
 
 
@@ -1692,8 +1898,6 @@ def _win_create_migrated_temp(target, ident,
             if not advapi32.SetSecurityDescriptorControl(
                     sd, 0x1000 | 0x2000, 0x1000 | 0x2000):
                 raise _win_error()
-            src_broad = _win_handle_broadly_accessible(
-                src_handle, _ACE_FILE, sid)
             parent = res["dir_paths"][-1]
             handle, tmp_path = _win_create_temp_with_security(
                 parent, ".config-", sd.value, create_flags,
@@ -1722,11 +1926,23 @@ def _win_create_migrated_temp(target, ident,
                         "config file attributes cannot be "
                         "preserved; not rewriting")
                 # A volume that cannot carry the copied
-                # ACL must not leave the temp file wider
-                # than the original while it holds the PSK.
-                if _win_handle_broadly_accessible(
-                        handle, _ACE_FILE, sid) \
-                        and not src_broad:
+                # security must not leave the temp file
+                # under different access than the
+                # original while it holds the PSK. The
+                # comparison is exact, owner, group,
+                # DACL and label included: two different
+                # grants can both be broad, and a null
+                # DACL replaced by an inherited one is a
+                # different descriptor, not a preserved
+                # one.
+                length = advapi32.GetSecurityDescriptorLength(
+                    sd)
+                expected = ctypes.string_at(sd.value, length) \
+                    if length else b""
+                if not _sd_equal(
+                        expected,
+                        _win_sd_bytes(
+                            handle, 0x1 | 0x2 | 0x4 | 0x10)):
                     raise OSError(
                         "config file access cannot be "
                         "preserved; not rewriting")
@@ -1792,11 +2008,24 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
         follow_final=False)
     try:
         _win_verify_identity(tmp_res, tmp_path, tmp_ident)
+        if _win_file_attributes(tmp_res["handle"]).links != 1:
+            raise OSError(
+                "temp file changed since it was written; "
+                "not rewriting")
         target_res = _win_traverse(
             target, 0x80 | 0x20000, follow_final=False)
         try:
             _win_verify_identity(
                 target_res, target, target_ident)
+            # A hardlinked target keeps its old bytes at
+            # the other name after replacement, PSK
+            # included, in a directory this walk never
+            # judged.
+            if _win_file_attributes(
+                    target_res["handle"]).links != 1:
+                raise OSError(
+                    "config file access cannot be "
+                    "preserved; not rewriting")
             if _win_handle_identity(tmp_res["parent"])[:2] \
                     != _win_handle_identity(
                         target_res["parent"])[:2] \
@@ -1957,19 +2186,22 @@ def _owner_insecure_unix(st):
 
 
 def _posix_acl_broad(data, write_only):
-    """True when a POSIX access ACL grants effective
-    access beyond the owner: any permission for a file,
-    write permission for a directory. Named-user, group
-    and other entries count, masked by the ACL mask entry
-    where one is present. Unparsable data raises OSError
-    so the caller can fail closed."""
+    """True when a POSIX access ACL grants access beyond
+    the owner: any permission for a file, write
+    permission for a directory. Named-user, group and
+    other entries count at their stored permission bits.
+    The mask entry does not clear a named or group
+    grant: the group mode bits are the mask, so a later
+    chmod of those bits unmasks the grant without
+    touching the ACL, and a grant tightened only by the
+    mask is latent rather than removed. Unparsable data
+    raises OSError so the caller can fail closed."""
     if len(data) < 4:
         raise OSError("cannot parse file ACL")
     version = struct.unpack_from("<I", data, 0)[0]
     if version != 2 or (len(data) - 4) % 8:
         raise OSError("cannot parse file ACL")
     entries = []
-    mask = None
     seen = set()
     named = set()
     for offset in range(4, len(data), 8):
@@ -1996,29 +2228,27 @@ def _posix_acl_broad(data, write_only):
                 raise OSError("cannot parse file ACL")
             named.add((tag, ident))
         entries.append((tag, perm))
-        if tag == 0x10:  # ACL_MASK
-            mask = perm
     for tag, perm in entries:
         if tag == 0x01:  # ACL_USER_OBJ, the owner
             continue
         if tag == 0x10:  # the mask itself grants nothing
             continue
-        effective = perm
-        if mask is not None and tag != 0x20:  # ACL_OTHER
-            effective &= mask
         if write_only:
-            if effective & 0o2:
+            if perm & 0o2:
                 return True
-        elif effective & 0o7:
+        elif perm & 0o7:
             return True
     return False
 
 
 # Filesystem ACL classes for the Linux statfs type,
 # mirroring the Go clients. A mapped filesystem describes
-# every ACL grant through the POSIX access ACL xattr
-# bounded by the mask and other mode bits. A mode-only
-# filesystem has no ACL grants beyond its mode bits.
+# every ACL grant through the POSIX access ACL xattr. A
+# mode-only filesystem has no ACL grants beyond its mode
+# bits. Overlayfs maps through its upper filesystem: the
+# ACL xattrs pass through, a present NFSv4 ACL fails
+# closed, and an execute-only directory that cannot
+# answer either check fails closed.
 # Everything else is unverifiable: its ACLs either do not
 # map onto the POSIX mask and other bits (a grant there
 # can allow access a private-looking mode denies, and the
@@ -2036,10 +2266,7 @@ _ACL_MAPPED_FS_TYPES = frozenset((
     0x9123683E,  # Btrfs
     0x01021994,  # tmpfs
     0xF2F52010,  # F2FS
-    0x794C7630,  # overlayfs: the ACL xattr passes
-    # through to the upper filesystem, and an upper that
-    # cannot answer it, or that carries an NFSv4 ACL the
-    # overlay surfaces, fails closed below
+    0x794C7630,  # overlayfs, through the upper filesystem
     0x3153464A,  # JFS
     0x52654973,  # ReiserFS
     0x3434,      # NILFS2
@@ -2128,35 +2355,44 @@ def _unix_fs_type(fd=None, path=None):
 
 
 # Mapped filesystem types that can also carry an NFSv4
-# ACL the POSIX record does not describe: overlayfs over
-# such an upper filesystem, CephFS and Lustre. A readable
-# handle answers the NFSv4 presence check; an
-# execute-only directory cannot, so it is not cleared by
-# mode bits alone.
+# ACL the POSIX record does not describe: CephFS and
+# Lustre. A readable handle answers the NFSv4 presence
+# check, and only an absent answer clears it there; an
+# execute-only directory cannot answer it, so it is not
+# cleared by mode bits alone.
 _ACL_NFS4_CAPABLE_FS_TYPES = frozenset((
-    0x794C7630,  # overlayfs
     0x00C36400,  # CephFS
     0x0BD00BD0,  # Lustre
 ))
 
 
-def _unix_acl_unmapped(fd=None, path=None):
-    """True when the filesystem's ACLs cannot be bounded
-    by mode bits, or its type cannot be verified on a
-    platform where the check applies. A type known to
-    map its ACLs, and a mode-only type, are the only
-    clearances; an unlisted type is not known to map,
-    and a mapped type that can carry an NFSv4 ACL is
-    not cleared for an execute-only directory whose
-    ACL cannot be read."""
+def _unix_acl_unmapped(fd=None, path=None, st=None):
+    """True when an execute-only directory's ACL cannot
+    be bounded by its mode bits, or its filesystem type
+    cannot be verified on a platform where the check
+    applies. Mode bits bound effective grants but not a
+    latent named grant the mask holds at zero, which a
+    later chmod of the group bits unmasks; when the
+    directory is the caller's own that chmod is an
+    ordinary operation on it, so a mapped type is not
+    cleared for it. When another owner holds it,
+    unmasking takes that owner's chmod and the owner
+    can already replace entries, so the mode verdict
+    stands. A mapped type that can carry an NFSv4 ACL
+    is never cleared here, and neither is an unlisted
+    type, which is not known to map."""
     try:
         fs_type = _unix_fs_type(fd=fd, path=path)
     except OSError:
         return True
-    if fs_type in _ACL_NFS4_CAPABLE_FS_TYPES:
+    if fs_type in _ACL_NFS4_CAPABLE_FS_TYPES \
+            or fs_type == 0x794C7630:  # overlayfs
         return True
-    return fs_type not in _ACL_MAPPED_FS_TYPES \
-        and fs_type not in _ACL_MODE_ONLY_FS_TYPES
+    if fs_type in _ACL_MAPPED_FS_TYPES:
+        if st is None or not hasattr(os, "geteuid"):
+            return True
+        return st.st_uid == os.geteuid()
+    return fs_type not in _ACL_MODE_ONLY_FS_TYPES
 
 
 # Extended ACL permission values on Darwin. Read and
@@ -2452,12 +2688,17 @@ def _unix_acl_broad(fd, write_only, st=None):
     try:
         # A present NFSv4 ACL, even an empty one, is not
         # parsed here and is broad rather than cleared.
+        # On a filesystem that can carry one, an
+        # unsupported NFSv4 xattr proves nothing either:
+        # only an absent answer clears it there.
         getxattr(fd, "system.nfs4_acl")
         return True
     except OSError as e:
-        if e.errno not in (errno.ENODATA,
-                           getattr(errno, "EOPNOTSUPP", -1),
-                           getattr(errno, "ENOTSUP", -2)):
+        if e.errno in (getattr(errno, "EOPNOTSUPP", -1),
+                       getattr(errno, "ENOTSUP", -2)):
+            if fs_type in _ACL_NFS4_CAPABLE_FS_TYPES:
+                return True
+        elif e.errno != errno.ENODATA:
             raise
     try:
         data = getxattr(fd, "system.posix_acl_access")
@@ -2483,9 +2724,9 @@ def _unix_dir_broad(fd, st, execute_only=False, path=None):
     entry in it. An execute-only directory cannot be
     opened for reading. On Linux its ACL cannot be read
     from the search-only fd either, so it is judged by
-    its mode bits, which bound POSIX ACL grants through
-    the mask and other bits, unless it sits on a
-    filesystem whose ACLs mode bits cannot bound. Darwin
+    its mode bits and filesystem class, with a latent
+    masked grant on the caller's own directory failing
+    closed. Darwin
     mode bits bound no ACL grant, so the extended ACL is
     read from the search fd and an unreadable one is
     broad; the same fail-closed verdict applies on a
@@ -2503,7 +2744,7 @@ def _unix_dir_broad(fd, st, execute_only=False, path=None):
                 return True
         if not sys.platform.startswith("linux"):
             return True
-        return _unix_acl_unmapped(fd=fd, path=path)
+        return _unix_acl_unmapped(fd=fd, path=path, st=st)
     return _unix_acl_broad(fd, True, st)
 
 
@@ -2554,7 +2795,12 @@ def _unix_open_dir(name, dir_fd=None, follow=False):
 
 
 def _unix_file_broad(fd, st):
-    if st.st_mode & 0o077 or _owner_insecure_unix(st):
+    # A hard link count other than one is broad: another
+    # name for the same inode sits in a directory this
+    # walk never judged, and a rewrite by rename would
+    # leave the old bytes behind at that name.
+    if st.st_mode & 0o077 or _owner_insecure_unix(st) \
+            or st.st_nlink != 1:
         return True
     return _unix_acl_broad(fd, False, st)
 
@@ -3046,25 +3292,34 @@ def _migrate_config(path, cfg):
     Windows)."""
     fill = {k: v for k, v in _CONFIG_DEFAULTS.items()
             if cfg.get(k) is None}
-    if not fill:
-        return False
-    for key in ("socks_user", "socks_pass"):
+    # Enum values are canonicalized to their trimmed
+    # lowercase form in the same rewrite, so both clients
+    # leave the same file behind.
+    canonical = {}
+    for key in ("transport", "mux", "udp_cc"):
         value = cfg.get(key)
-        if value is None:
+        if isinstance(value, str) \
+                and not _has_surrogate(value):
+            norm = value.strip().lower()
+            if norm != value \
+                    and not _config_value_invalid(key, value):
+                canonical[key] = norm
+    if not fill and not canonical:
+        return False
+    for key, value in cfg.items():
+        if key not in _CONFIG_DEFAULTS or value is None:
             continue
-        # A credential over the one-byte SOCKS5 length
-        # limit can never be presented; an environment
-        # override may mask it for this start, but the
-        # rewrite must not carry it forward as a migrated
-        # value. The file is left untouched instead.
-        if not isinstance(value, str) \
-                or _has_surrogate(value) \
-                or len(value.encode("utf-8")) > 255:
+        # An invalid defaulted value is never carried
+        # forward as a migrated value, even when an
+        # environment override masks it for this start.
+        # The file is left untouched instead.
+        if _config_value_invalid(key, value):
             raise OSError(
-                "config %s exceeds 255 bytes; not rewriting"
+                "config %s has an invalid value; not rewriting"
                 % key)
     merged = dict(cfg)
     merged.update(fill)
+    merged.update(canonical)
     try:
         out_len = len(json.dumps(
             merged, indent=2, sort_keys=True).encode("utf-8")) + 1
@@ -3259,12 +3514,14 @@ def _migrate_config(path, cfg):
             st = os.stat(tmp, dir_fd=parent_fd,
                          follow_symlinks=False)
             if not statmod.S_ISREG(st.st_mode) \
+                    or st.st_nlink != 1 \
                     or (st.st_dev, st.st_ino) != tmp_ident[:2]:
                 raise OSError(
                     "temp file changed since it was written")
             st = os.stat(final_name, dir_fd=parent_fd,
                          follow_symlinks=False)
             if not statmod.S_ISREG(st.st_mode) \
+                    or st.st_nlink != 1 \
                     or (st.st_dev, st.st_ino) != ident[:2]:
                 raise OSError("config changed since it was read; "
                               "not rewriting")
@@ -3638,6 +3895,7 @@ def _create_dummy_config(target, content):
             st = os.stat(walked["name"], dir_fd=parent_fd,
                          follow_symlinks=False)
             if not statmod.S_ISREG(st.st_mode) \
+                    or st.st_nlink != 1 \
                     or (st.st_dev, st.st_ino) != ident \
                     or statmod.S_IMODE(st.st_mode) != 0o600:
                 raise OSError(
@@ -3687,7 +3945,7 @@ def _first_run(target, present=False):
     if target and not present:
         content = (json.dumps(
             {"server": "203.0.113.10", "port": DEFAULT_PORT,
-             "transport": "auto",
+             "transport": "auto", "mux": "auto",
              "psk": "REPLACE_WITH_64_HEX_CHARS_FROM_SERVER"},
             indent=2) + "\n").encode("utf-8")
         try:
@@ -3782,6 +4040,11 @@ def load_config(argv):
         if unknown:
             _fatal("unknown config key(s): %s" % ", ".join(unknown))
         raw_cfg = dict(cfg)
+        # Every present value is validated as written,
+        # before environment overrides: an invalid value
+        # masked by an override is fatal now, not on a
+        # later start without it.
+        _validate_config_file_values(cfg)
         # A null value for a defaulted key means unset: it reads
         # as the default and migration writes that default into
         # the file once. Any other value is taken as written and
@@ -3821,7 +4084,8 @@ def load_config(argv):
     raw_psk = env.get("SPECTER_PSK") or cfg.get("psk", "")
     _check_type("psk", raw_psk, str)
     if (not c.server or c.server in ("YOUR_SERVER_IP", "REPLACE_ME")
-            or not raw_psk or "REPLACE" in raw_psk):
+            or not raw_psk.strip()
+            or raw_psk.strip().startswith("REPLACE")):
         _first_run(path, present)
     psk_text = raw_psk.strip()
     if len(psk_text) != 64 or not all(
@@ -3922,20 +4186,19 @@ def load_config(argv):
     if len(c.socks_user.encode()) > 255 or len(c.socks_pass.encode()) > 255:
         _fatal("socks_user/socks_pass too long (max 255 bytes).")
 
-    c.server_ip = cfg.get("server_ip", "")
+    c.server_ip = cfg.get("server_ip", "") or ""
     _check_type("server_ip", c.server_ip, str)
     if c.server_ip:
+        if "%" in c.server_ip:
+            _fatal("server_ip is not an IP literal.")
         try:
             ipaddress.ip_address(c.server_ip)
         except ValueError:
             _fatal("server_ip is not an IP literal.")
 
     c.idle_timeout = cfg.get("idle_timeout_sec", 180)
-    _check_type("idle_timeout_sec", c.idle_timeout, (int, float))
-    # Range first: a huge integer is out of range without
-    # converting it to float, which would overflow.
-    if not 10 <= c.idle_timeout <= 86400 \
-            or not math.isfinite(c.idle_timeout):
+    _check_type("idle_timeout_sec", c.idle_timeout, int)
+    if not 10 <= c.idle_timeout <= 86400:
         _fatal("idle_timeout_sec must be 10..86400.")
 
     udp_mbps = env.get("SPECTER_UDP_MBPS") or cfg.get("udp_mbps", 400)
@@ -4009,7 +4272,10 @@ def parse_listen(s):
             ipaddress.IPv6Address(host)
         except ValueError:
             _fatal("socks_listen must be host:port.")
-    elif "[" in host or "]" in host:
+    elif "[" in host or "]" in host or ":" in host:
+        # An unbracketed colon in the host is an IPv6
+        # literal without its brackets; the last colon
+        # is not a host/port separator for it.
         _fatal("socks_listen must be host:port.")
     port = _parse_decimal_int("socks_listen port", port)
     if not 1 <= port <= 65535:
@@ -4022,8 +4288,13 @@ def is_loopback_host(host):
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         pass
-    # Hostnames (including "localhost") count as loopback only if every
-    # resolved address is loopback.
+    # Only "localhost" may name loopback: any other
+    # hostname is a bind the user did not spell as an
+    # address, and what it resolves to can change
+    # between this check and the bind. Even localhost
+    # counts only if every resolved address is loopback.
+    if host.lower() != "localhost":
+        return False
     try:
         infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC,
                                    socket.SOCK_STREAM)

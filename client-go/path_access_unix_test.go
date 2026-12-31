@@ -85,10 +85,10 @@ func TestSplitParentNameRoot(t *testing.T) {
 	}
 }
 
-// A config under an execute-only directory is read and
-// judged from the held directory handle: the verdict is
-// established for the traversed inode even though the
-// directory cannot be opened for reading.
+// A config under the caller's own execute-only
+// directory is read, but the directory's ACL cannot be
+// read from the held handle, so a latent masked grant
+// cannot be ruled out and the verdict fails closed.
 func TestReadConfigExecuteOnlyParent(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("path-only directory handles are Linux")
@@ -114,7 +114,11 @@ func TestReadConfigExecuteOnlyParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(read.data) != "{}" || read.broad ||
+	// Root opens the directory for reading despite the
+	// mode, so its ACL is readable and clears; any other
+	// owner gets the path-only verdict above.
+	wantBroad := os.Geteuid() != 0
+	if string(read.data) != "{}" || read.broad != wantBroad ||
 		read.checkErr != nil {
 		t.Fatalf("execute-only parent read: %q broad %v "+
 			"checkErr %v", read.data, read.broad,
