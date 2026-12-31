@@ -248,8 +248,9 @@ func TestRetransmitBudget(t *testing.T) {
 		retransmitBudget(128<<10, 0) != 64<<10 {
 		t.Fatal("retransmit budget bounds wrong")
 	}
-	// 50KB/s estimate: budget floors at 16KiB, not cwnd/2.
-	if got := retransmitBudget(1<<20, 50_000); got != 16<<10 {
+	// 50KB/s estimate: floor scales with rate (50ms of it),
+	// not a fixed 16KiB per tick at 30x line rate.
+	if got := retransmitBudget(1<<20, 50_000); got != 2500 {
 		t.Fatalf("slow-link retransmit budget=%d", got)
 	}
 	// 10MB/s estimate: ~20ms of rate.
