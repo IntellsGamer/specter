@@ -338,9 +338,10 @@ actual deficit; a deferred STATUS retries from the tick at
 its refill deadline, and a deferred RST drops with no
 waiting state latched. A write error keeps the charge but
 serves no turn. While an ACK waits, every other lane
-leaves its full need affordable (2688 bytes, or 4096 while
-essential frames wait, or 4224 while a STATUS also waits
-and cross-floors its charge), and never spends the
+leaves its full need affordable (2688 bytes, or 2816 while
+a STATUS also waits and cross-floors its charge, or 4096
+while essential frames wait, or 4224 with both), and never
+spends the
 served turn a gated lane is waiting for: that turn is
 owned by the WIN/retransmission lanes it releases, and
 only their sends consume it. Waiting WIN
@@ -350,8 +351,9 @@ other lane — essential, droppable, and mixed first transmissions
 and retransmissions of any size, ACK charges included — leaves
 the WIN gate affordable (2560 bytes, or 3968 while essential
 frames wait), and a waiting STATUS/RST keeps its full need
-(2624 bytes, or 4032 while essential frames wait, or 4160
-while an ACK also waits, with the same served-turn release)
+(2624 bytes, or 2752 while an ACK also waits and
+cross-floors its charge, or 4032 while essential frames
+wait, or 4160 with both, with the same served-turn release)
 affordable against
 the same lanes, so small packets cannot skim every refill
 increment below either gate. A served WIN turn is measured
@@ -391,7 +393,16 @@ is accumulating toward. The share bucket also alternates
 between droppable first transmissions and droppable
 retransmissions: after one send on either side against the
 other lane waiting, further sends on that side leave the
-waiting lane's share gate affordable. While essential frames or held WIN
+waiting lane's share gate affordable. A WIN packet is exempt
+from that share gate until one reaches the wire against the
+gated retransmission — its send is what makes a maximum-size
+retransmission reachable under the WIN reserve — and that
+served state stands until the retransmission hold drains,
+even if the essential flush spends the served WIN turn or new
+credit makes it stale, so the retransmission is never
+stranded above the bucket cap and no further WIN packet
+re-waives the gate to skim the share refill. While essential
+frames or held WIN
 credit wait, packed droppable frames are split to the budget
 currently available instead of filling a maximum-size packet
 that then sheds whole for want of the full share charge, and
@@ -572,7 +583,9 @@ PSK; every ancestor directory of the link and its target must
 be owned by root or the server user and must not let others
 replace entries in it (a sticky directory owned by root or the
 server user, which still protects another owner's file from
-replacement, does not count), and the file identity is
+replacement, does not count; a directory that cannot be
+opened, such as an execute-only ancestor, fails the check
+closed), and the file identity is
 re-checked after loading so a symlink swapped mid-read is
 refused. A dangling symlink beside the binary is treated as a
 discovered config and refused loudly, never silently skipped

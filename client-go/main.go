@@ -727,8 +727,21 @@ func idleTimeout() time.Duration { return time.Duration(cfg.IdleTimeoutSec) * ti
 // Ticket cache: memory plus a 0600 file next to the config, keyed by
 // server, transport, and mode (tickets are MAC'd over the mode, so a
 // ticket issued for one mode never verifies for another).
+//
+// ticketMu guards only the memory map and the dirty flag; it is
+// never held across file IO. Opening the cache file can block if
+// the path is swapped for a named pipe between the type check
+// and the open, and that must not stall every handshake behind
+// the lock: memory hits stay available, and at most the one
+// goroutine doing the IO waits. File persistence is serialized
+// separately by ticketFileMu, taken with TryLock so a blocked
+// or busy persister never blocks a save either; the dirty flag
+// makes the active persister pick up tickets saved while it
+// was writing.
 var ticketMu sync.Mutex
 var ticketMem = map[string][]byte{}
+var ticketDirty bool
+var ticketFileMu sync.Mutex
 
 func ticketKey(transport, mode byte) string {
 	// The ticket MAC also covers the PSK fingerprint, so the cache key
@@ -743,11 +756,13 @@ func ticketFile() string {
 }
 
 func loadTicket(transport, mode byte) []byte {
+	key := ticketKey(transport, mode)
 	ticketMu.Lock()
-	defer ticketMu.Unlock()
-	if t, ok := ticketMem[ticketKey(transport, mode)]; ok {
+	if t, ok := ticketMem[key]; ok {
+		ticketMu.Unlock()
 		return append([]byte(nil), t...)
 	}
+	ticketMu.Unlock()
 	data, err := readRegularFile(ticketFile(), 64<<10)
 	if err != nil {
 		return make([]byte, 24)
@@ -756,11 +771,19 @@ func loadTicket(transport, mode byte) []byte {
 	if json.Unmarshal(data, &m) != nil {
 		return make([]byte, 24)
 	}
-	raw, err := base64.StdEncoding.DecodeString(m[ticketKey(transport, mode)])
+	raw, err := base64.StdEncoding.DecodeString(m[key])
 	if err != nil || len(raw) != 24 {
 		return make([]byte, 24)
 	}
-	ticketMem[ticketKey(transport, mode)] = raw
+	ticketMu.Lock()
+	defer ticketMu.Unlock()
+	// A save may have landed while the file was being read;
+	// the memory entry is newer than the file snapshot and
+	// must not be overwritten with the stale ticket.
+	if t, ok := ticketMem[key]; ok {
+		return append([]byte(nil), t...)
+	}
+	ticketMem[key] = raw
 	return append([]byte(nil), raw...)
 }
 
@@ -769,27 +792,89 @@ func saveTicket(t []byte, transport, mode byte) {
 		return
 	}
 	ticketMu.Lock()
-	defer ticketMu.Unlock()
 	ticketMem[ticketKey(transport, mode)] = append([]byte(nil), t...)
-	m := map[string]string{}
-	if data, err := readRegularFile(ticketFile(), 64<<10); err == nil {
-		_ = json.Unmarshal(data, &m)
+	ticketDirty = true
+	ticketMu.Unlock()
+	persistTickets()
+}
+
+// persistTickets writes the memory cache merged into the cache
+// file, unless another goroutine is already persisting, in
+// which case that persister observes the dirty flag and writes
+// the newer snapshot itself. It loops while saves keep
+// arriving during a write, and re-checks after releasing the
+// file lock so a save that raced the final dirty check is not
+// left unpersisted until the next save.
+func persistTickets() {
+	for {
+		if !ticketFileMu.TryLock() {
+			return
+		}
+		for {
+			ticketMu.Lock()
+			if !ticketDirty {
+				ticketMu.Unlock()
+				break
+			}
+			ticketDirty = false
+			snapshot := make(map[string][]byte, len(ticketMem))
+			for k, v := range ticketMem {
+				snapshot[k] = append([]byte(nil), v...)
+			}
+			ticketMu.Unlock()
+			writeTicketFile(snapshot)
+		}
+		ticketFileMu.Unlock()
+		ticketMu.Lock()
+		dirty := ticketDirty
+		ticketMu.Unlock()
+		if !dirty {
+			return
+		}
 	}
-	m[ticketKey(transport, mode)] = base64.StdEncoding.EncodeToString(t)
-	// Bound the cache well under the 64 KiB read cap: an
-	// unbounded map eventually exceeds it, the read then
-	// fails, and the next save silently loses every
-	// stored ticket. Tickets are short-lived, so dropping
-	// arbitrary older entries past the bound is safe; the
-	// entry just saved always stays.
+}
+
+// pruneTicketCache bounds the stored cache well under the
+// 64 KiB read cap: an unbounded map eventually exceeds it,
+// the read then fails, and the next save silently loses
+// every stored ticket. Tickets are short-lived, so dropping
+// entries past the bound is safe, but entries held in memory
+// (the keys this process is actively using) are dropped
+// last so eviction does not lose a live ticket while stale
+// entries for other servers or rotated keys remain.
+func pruneTicketCache(m map[string]string, keep map[string][]byte) {
 	for len(m) > 128 {
+		evicted := false
 		for k := range m {
-			if k != ticketKey(transport, mode) {
+			if _, ok := keep[k]; !ok {
+				delete(m, k)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			// Every stored entry is in memory; the bound
+			// still applies to the file. Memory keeps
+			// serving the evicted keys for this process.
+			for k := range m {
 				delete(m, k)
 				break
 			}
 		}
 	}
+}
+
+func writeTicketFile(snapshot map[string][]byte) {
+	m := map[string]string{}
+	if data, err := readRegularFile(ticketFile(), 64<<10); err == nil {
+		if json.Unmarshal(data, &m) != nil || m == nil {
+			m = map[string]string{}
+		}
+	}
+	for k, v := range snapshot {
+		m[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	pruneTicketCache(m, snapshot)
 	out, err := json.Marshal(m)
 	if err != nil {
 		return

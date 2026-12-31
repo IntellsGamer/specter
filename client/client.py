@@ -1060,6 +1060,9 @@ class TCPSession:
         self.sock = None
         self.buf = bytearray()
         self.send_lock = threading.Lock()
+        # Leaf lock around AEAD use of the session keys, so
+        # close() cannot zeroize a key mid-seal or mid-open.
+        self._crypto_lock = threading.Lock()
         self.send_seq = 0
         self.recv_seq = 0
         self.keys = None
@@ -1108,7 +1111,10 @@ class TCPSession:
         full = full or len(data) >= MAX_TCP_DATA
         pt += b"\x00" * bucket_pad_len(total, MAX_TCP_TOTAL, self.rng, full)
         ad = make_ad(TR_TCP, MODE_SINGLE, 0, 0, seq, b"")
-        ct = aead_seal(key, make_nonce(iv, seq), pt, ad)
+        with self._crypto_lock:
+            if self.closed:
+                raise OSError("session closed")
+            ct = aead_seal(key, make_nonce(iv, seq), pt, ad)
         return struct.pack(">H", len(ct)) + ct
 
     def handshake(self):
@@ -1234,9 +1240,13 @@ class TCPSession:
                 raise ValueError("bad record length")
             ct = self._read_exact(ln, deadline)
             ad = make_ad(TR_TCP, MODE_SINGLE, 1, 0, self.recv_seq, b"")
-            pt = aead_open(self.keys["s2c_key"],
-                           make_nonce(self.keys["s2c_iv"], self.recv_seq),
-                           ct, ad)
+            with self._crypto_lock:
+                if self.closed:
+                    raise OSError("session closed")
+                pt = aead_open(self.keys["s2c_key"],
+                               make_nonce(self.keys["s2c_iv"],
+                                          self.recv_seq),
+                               ct, ad)
             self.recv_seq += 1
             if len(pt) < 3 or len(pt) > MAX_TCP_PT:
                 raise ValueError("bad record body")
@@ -1265,9 +1275,12 @@ class TCPSession:
             return typ, data
 
     def close(self):
+        # Shut the socket down first so blocked senders and
+        # readers wake, then zeroize under the crypto lock:
+        # a seal or open already in flight finishes with the
+        # real key, and any later one refuses above instead
+        # of running under a zeroed key. Idempotent.
         self.closed = True
-        if self.keys is not None:
-            _zeroize(self.keys)
         if self.sock is not None:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
@@ -1277,6 +1290,9 @@ class TCPSession:
                 self.sock.close()
             except OSError:
                 pass
+        if self.keys is not None:
+            with self._crypto_lock:
+                _zeroize(self.keys)
 
 
 def relay_tcp(app, sess):
@@ -1398,6 +1414,13 @@ class UDPSession:
         self.sid = os.urandom(16)
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
+        # Leaf lock around AEAD use of the session keys, so
+        # zeroizing them cannot interleave with a seal or
+        # open. Lock order: cond/lock or _hello_lock first,
+        # then this lock, never reverse.
+        self._crypto_lock = threading.Lock()
+        self._closed = False  # close() cleanup has run
+        self._keys_zeroized = False
         self.dead = threading.Event()
         self.reply_event = threading.Event()
         self.status_event = threading.Event()
@@ -1540,9 +1563,13 @@ class UDPSession:
                                    _draw(PAD_ONES_MIN, PAD_ONES_MAX)))
                 ad = make_ad(TR_UDP, self.mode, 0, DG_HELLO, seq,
                              self.sid)
-                ct = aead_seal(self.early["hello_key"],
-                               make_nonce(self.early["hello_iv"], seq),
-                               pt, ad)
+                with self._crypto_lock:
+                    if self._keys_zeroized:
+                        raise ValueError("session closed")
+                    ct = aead_seal(self.early["hello_key"],
+                                   make_nonce(self.early["hello_iv"],
+                                              seq),
+                                   pt, ad)
                 dg = header + ct
                 if len(dg) + cookie_len != self.hello_total:
                     raise ValueError("hello datagram length mismatch")
@@ -1629,6 +1656,16 @@ class UDPSession:
                 return self.status
         return None
 
+    def _set_dead_locked(self):
+        """Mark the session dead and wake cond waiters (the
+        send loop, a queue_data call blocked on the cap) at
+        once instead of leaving them to their wait timeout.
+        Caller must hold self.lock. Cleanup (socket, key
+        zeroizing) stays with close(), which runs even when
+        the session is already dead."""
+        self.dead.set()
+        self.cond.notify_all()
+
     # -- sealing --
     def _ack_fields(self):
         sack = 0
@@ -1650,7 +1687,7 @@ class UDPSession:
         marked dead and None returned; _seal/_send_raw refuse it, so
         no datagram is sent with a wrapped counter."""
         if self.ack_counter >= CTRL_SEQ_CEILING:
-            self.dead.set()
+            self._set_dead_locked()
             return None
         seq = (typ << 56) | self.ack_counter
         self.ack_counter += 1
@@ -1668,15 +1705,21 @@ class UDPSession:
             full = len(data) >= MAX_UDP_STREAM + DATA_PREFIX
             pt += b"\x00" * bucket_pad_len(total, UDP_MAX_TOTAL, self.rng,
                                            full)
-        if early:
-            key, iv = self.early["early_c2s_key"], self.early["early_c2s_iv"]
-        else:
-            if self.keys is None:
-                raise ValueError("FS keys not established yet")
-            key, iv = self.keys["c2s_key"], self.keys["c2s_iv"]
         ad = make_ad(TR_UDP, self.mode, 0, typ, seq, self.sid)
-        return (self.sid + bytes((typ,)) + struct.pack(">Q", seq)
-                + aead_seal(key, make_nonce(iv, seq), pt, ad))
+        with self._crypto_lock:
+            if self._keys_zeroized:
+                # close() has run: never seal under a zeroed
+                # key. _send_raw drops a None datagram.
+                return None
+            if early:
+                key = self.early["early_c2s_key"]
+                iv = self.early["early_c2s_iv"]
+            else:
+                if self.keys is None:
+                    raise ValueError("FS keys not established yet")
+                key, iv = self.keys["c2s_key"], self.keys["c2s_iv"]
+            ct = aead_seal(key, make_nonce(iv, seq), pt, ad)
+        return (self.sid + bytes((typ,)) + struct.pack(">Q", seq) + ct)
 
     def _send_raw(self, dg, addr=None):
         if dg is None:
@@ -1725,6 +1768,9 @@ class UDPSession:
                 self._send_ack_locked()
             elif self.ack_due_at is None:
                 self.ack_due_at = time.monotonic() + 0.025
+                # Wake the send loop so its wait ends at the
+                # ACK deadline, not at its safety cap.
+                self.cond.notify_all()
 
     # -- public sender API --
     def queue_data(self, data):
@@ -1740,6 +1786,12 @@ class UDPSession:
                     self.cond.wait(0.5)
                 if self.dead.is_set():
                     raise OSError("session dead")
+                if self.fin_sent:
+                    # Data packetized now would land after
+                    # the FIN on the wire. Data queued while
+                    # FIN is only pending still goes first:
+                    # packetizing drains out_buf before FIN.
+                    raise OSError("DATA after FIN")
                 room = (UNACKED_MAX_BYTES - len(self.out_buf)
                         - self.unacked_bytes)
                 take = min(room, len(view))
@@ -1771,7 +1823,7 @@ class UDPSession:
             if self.assoc_tokens < cost:
                 return False
             if self.dgram_seq >= CTRL_SEQ_CEILING:
-                self.dead.set()
+                self._set_dead_locked()
                 return False
             self.assoc_tokens -= cost
             seq = (DG_UDPDG << 56) | self.dgram_seq
@@ -1781,9 +1833,22 @@ class UDPSession:
         return self._send_raw(dg)
 
     def close(self, send_rst=False):
-        if self.dead.is_set():
-            return
-        if send_rst and self.keys and self.sock is not None:
+        # Cleanup runs exactly once, even when the session
+        # is already dead: the send loop marks a completed
+        # FIN exchange, an idle timeout and a retry-budget
+        # exhaustion dead and stops, and the socket close
+        # and key zeroizing still have to happen here. An
+        # RST is only sent for a session that was not
+        # already dead.
+        with self.cond:
+            if self._closed:
+                return
+            self._closed = True
+            was_dead = self.dead.is_set()
+            self._set_dead_locked()
+        self.status_event.set()
+        if send_rst and not was_dead and self.keys \
+                and self.sock is not None:
             try:
                 with self.lock:
                     seq = self._next_ctrl_seq_locked(DG_RST)
@@ -1791,20 +1856,23 @@ class UDPSession:
                 self._send_raw(dg)
             except Exception:
                 pass
-        self.dead.set()
-        with self.cond:
-            self.cond.notify_all()
         if self.sock is not None:
             try:
                 self.sock.close()
             except OSError:
                 pass
-        if self.keys is not None:
-            _zeroize(self.keys)
-        if getattr(self, "early", None) is not None:
-            _zeroize(self.early)
-        if getattr(self, "eph_priv", None):
-            _zeroize(self.eph_priv)
+        # Zeroize under the crypto lock: a seal or open in
+        # flight finishes with the real key first, and the
+        # flag makes every later seal refuse instead of
+        # running under a zeroed key.
+        with self._crypto_lock:
+            self._keys_zeroized = True
+            if self.keys is not None:
+                _zeroize(self.keys)
+            if getattr(self, "early", None) is not None:
+                _zeroize(self.early)
+            if getattr(self, "eph_priv", None):
+                _zeroize(self.eph_priv)
 
     # -- sender loop --
     def _pacing_rate(self):
@@ -1824,17 +1892,32 @@ class UDPSession:
             return True
         return False
 
+    def _token_wait(self, cost, now):
+        """Seconds until the pacing bucket holds cost tokens,
+        after a failed _take_tokens at now. Lets the send
+        loop sleep until pacing actually allows the next
+        packet instead of polling for it."""
+        rate = self._pacing_rate()
+        if rate <= 0 or self.tokens >= cost:
+            return 0.0
+        return (cost - self.tokens) / rate
+
     def _packetize_locked(self, now, budget=64):
         # Bounded per call: sealing and sending a whole token
         # burst under cond stalls ACK processing and app
-        # queueing behind it. Returns True when the budget
-        # ran out with work remaining, so the caller releases
-        # cond and retries at once instead of waiting.
+        # queueing behind it. Return value tells the caller
+        # how to wait: 0.0 when the budget ran out with work
+        # remaining (release cond and retry at once), a
+        # positive pacing wait when the token bucket is the
+        # blocker, or None when progress is event-driven
+        # (ACK, reply, queueing, close all notify).
         sent = 0
         while not self.dead.is_set():
             if sent >= budget:
-                return bool(self.out_buf) or (
-                    self.fin_pending and not self.fin_sent)
+                if self.out_buf or (self.fin_pending
+                                    and not self.fin_sent):
+                    return 0.0
+                return None
             if self.out_buf:
                 typ = DG_DATA
             elif self.fin_pending and not self.fin_sent:
@@ -1877,11 +1960,11 @@ class UDPSession:
                 if chunk_len <= 0:
                     return
             if self.next_seq >= SEQ_CEILING:
-                self.dead.set()
+                self._set_dead_locked()
                 return
             cost = UDP_HDR + 2 + DATA_PREFIX + chunk_len + 16
             if not self._take_tokens(cost, now):
-                return
+                return self._token_wait(cost, now)
             data = bytes(self.out_buf[:chunk_len])
             del self.out_buf[:chunk_len]
             pkt = _Pkt(self.next_seq, typ, data)
@@ -1942,6 +2025,59 @@ class UDPSession:
         self.ssthresh = max(self.cwnd / 2.0, 16384.0)
         self.cwnd = self.ssthresh
 
+    def _send_wait_locked(self, now, hint=None):
+        """How long the send loop may sleep on cond. Only
+        timers that are actually live contribute a deadline:
+        a stale one (the hello retransmit time after the
+        reply, the idle deadline before STATUS, a keepalive
+        whose send keeps failing) must not clamp the wait
+        to a millisecond and spin the loop. A deadline
+        already past at this point means its action ran
+        this iteration and could not progress, so it backs
+        off to the next future deadline or the half-second
+        safety cap instead of polling. Event-driven
+        progress (queueing, ACK and rwnd updates, reply,
+        FIN, close) notifies cond and wakes the wait early.
+        hint is a pacing wait from packetizing or a
+        token-blocked retransmission."""
+        deadlines = []
+        if hint:
+            deadlines.append(now + hint)
+        if self.ack_due_at:
+            deadlines.append(self.ack_due_at)
+        if not self.reply_event.is_set():
+            deadlines.append(self.last_hello_at + 0.15)
+            if self.hello_started is not None:
+                deadlines.append(self.hello_started + 8)
+            if self.cookie and self.cookie_deadline:
+                deadlines.append(self.cookie_deadline)
+        if self.keys and not self.status_event.is_set():
+            deadlines.append(self.status_requested_at + 0.5)
+        if not self.early_retired and self.reply_at is not None:
+            deadlines.append(self.reply_at + 2)
+        if self.fin_hole_since is not None:
+            deadlines.append(self.fin_hole_since + 4 * self.rto)
+        if self.mode == MODE_UDP_STREAM:
+            for pkt in self.unacked.values():
+                if pkt.wire is not None:
+                    deadlines.append(pkt.deadline)
+            if len(self.unacked) == 1 and self.srtt:
+                oldest = self.unacked[min(self.unacked)]
+                if oldest.wire is not None \
+                        and now - oldest.first_sent <= 30:
+                    deadlines.append(max(
+                        self.last_ack_at + 2 * self.srtt,
+                        self.last_probe_at + self.srtt))
+            if self.out_buf and self.peer_rwnd == 0 \
+                    and not self.unacked:
+                deadlines.append(self.last_persist_at + 1.0)
+        if self.keys:
+            deadlines.append(self.last_send_at + 25)
+        if self.status_event.is_set() and CFG is not None:
+            deadlines.append(self.last_activity + CFG.idle_timeout)
+        future = [d - now for d in deadlines if d > now]
+        return min([0.5] + future)
+
     def _send_loop(self):
         while not self.dead.is_set():
             with self.cond:
@@ -1949,7 +2085,7 @@ class UDPSession:
                 # hello retransmit every 150ms until reply
                 if not self.reply_event.is_set():
                     if now - self.hello_started > 8:
-                        self.dead.set()
+                        self._set_dead_locked()
                         self.status_event.set()
                         break
                     # Cookie state is read and changed under
@@ -1981,17 +2117,18 @@ class UDPSession:
                 if (not self.early_retired and self.reply_at is not None
                         and now - self.reply_at > 2):
                     self.early_retired = True
-                    _zeroize(self.early)
-                more_work = False
+                    with self._crypto_lock:
+                        _zeroize(self.early)
+                wait_hint = None
                 if self.mode == MODE_UDP_STREAM:
-                    more_work = self._packetize_locked(now)
+                    wait_hint = self._packetize_locked(now)
                     # FIN with a hole older than 4*RTO: RST, never splice.
                     if (self.fin_hole_since is not None
                             and now - self.fin_hole_since > 4 * self.rto):
                         log("warn", "udp FIN with hole older than 4*RTO, "
                             "closing")
                         self._send_rst_locked()
-                        self.dead.set()
+                        self._set_dead_locked()
                         self.on_rst()
                         break
                     # retransmissions (byte-identical, paced)
@@ -1999,17 +2136,27 @@ class UDPSession:
                         if pkt.wire is None:
                             if self.keys is None:
                                 continue  # FS seal impossible pre-reply
-                            if self._take_tokens(len(pkt.data) + 64, now):
+                            cost = len(pkt.data) + 64
+                            if self._take_tokens(cost, now):
                                 self._transmit_locked(pkt, now, early=False)
+                            elif wait_hint is None or (wait_hint and
+                                    self._token_wait(cost, now)
+                                    < wait_hint):
+                                wait_hint = self._token_wait(cost, now)
                         elif now >= pkt.deadline:
                             if now - pkt.first_sent > 30:
                                 log("warn", "udp stream retry budget "
                                     "exhausted, closing")
                                 self._send_rst_locked()
-                                self.dead.set()
+                                self._set_dead_locked()
                                 self.on_rst()
                                 break
                             if not self._take_tokens(len(pkt.wire), now):
+                                token_wait = self._token_wait(
+                                    len(pkt.wire), now)
+                                if wait_hint is None or (wait_hint and
+                                        token_wait < wait_hint):
+                                    wait_hint = token_wait
                                 continue
                             pkt.retries += 1
                             self._loss_event_locked(now)
@@ -2034,7 +2181,7 @@ class UDPSession:
                 if (self.mode == MODE_UDP_STREAM and self.recv_fin
                         and self.fin_sent and not self.unacked
                         and not self.out_buf):
-                    self.dead.set()
+                    self._set_dead_locked()
                     break
                 # keepalive + idle. Activity in either direction (app
                 # data queued, authenticated data/datagrams received)
@@ -2044,37 +2191,23 @@ class UDPSession:
                     self._send_ack_locked()
                 if (self.status_event.is_set()
                         and now - self.last_activity > CFG.idle_timeout):
-                    self.dead.set()
+                    self._set_dead_locked()
                     self.on_rst()
                     break
-                # Packetize budget exhausted with work left:
-                # release cond and retry at once so ACK
-                # processing and app queueing interleave with
-                # the burst instead of waiting behind it.
-                # Otherwise wait until the next timer is
-                # actually due instead of polling: queueing,
-                # ACK progress, reply, FIN, and close all
-                # notify, so an idle session need not wake
-                # hundreds of times a second. The half-second
-                # cap is a safety net for any missed notify.
-                if not more_work:
-                    if self.out_buf or self.unacked:
-                        self.cond.wait(0.005)
-                    else:
-                        deadlines = [now + 0.5,
-                                     self.last_send_at + 25,
-                                     self.last_activity
-                                     + CFG.idle_timeout]
-                        if self.ack_due_at:
-                            deadlines.append(self.ack_due_at)
-                        if not self.status_event.is_set():
-                            deadlines.append(self.last_hello_at
-                                             + 0.15)
-                            if self.keys:
-                                deadlines.append(
-                                    self.status_requested_at + 0.5)
-                        wait = min(deadlines) - now
-                        self.cond.wait(max(0.001, min(0.5, wait)))
+                # Packetize budget exhausted with work left
+                # (hint 0.0): release cond and retry at once
+                # so ACK processing and app queueing
+                # interleave with the burst instead of
+                # waiting behind it. Otherwise sleep until
+                # the next live timer is due; queued or
+                # unacked data alone is not a reason to poll,
+                # since ACK, rwnd, reply, FIN and close all
+                # notify. The half-second cap inside
+                # _send_wait_locked is a safety net for any
+                # missed notify.
+                if wait_hint != 0.0:
+                    self.cond.wait(
+                        self._send_wait_locked(now, wait_hint))
 
     def _send_rst_locked(self):
         if self.keys:
@@ -2094,7 +2227,13 @@ class UDPSession:
         # an older receiver state than the one already applied.
         if ack_next < self.last_ack_next:
             return
-        self.peer_rwnd = min(max(rwnd, 0), UNACKED_MAX_BYTES)
+        new_rwnd = min(max(rwnd, 0), UNACKED_MAX_BYTES)
+        if new_rwnd != self.peer_rwnd:
+            self.peer_rwnd = new_rwnd
+            # A window reopening with nothing acked is the
+            # only event that unblocks packetizing; wake
+            # the send loop instead of leaving it to poll.
+            self.cond.notify_all()
         acked = 0
         sacked = set()
         for i in range(64):
@@ -2158,6 +2297,10 @@ class UDPSession:
                     self.rttvar = 0.75 * self.rttvar + 0.25 * err
                     self.srtt = 0.875 * self.srtt + 0.125 * sample
                 self.rto = min(3.0, max(0.25, self.srtt + 4 * self.rttvar))
+                # The pacing rate derives from srtt; wake a
+                # send loop sleeping out a pacing wait so it
+                # recomputes against the new rate.
+                self.cond.notify_all()
 
     def _dup_ack_locked(self, now):
         # Duplicate/gap ACKs are rate-limited so a replay flood cannot
@@ -2167,6 +2310,7 @@ class UDPSession:
             self._send_ack_locked()
         elif self.ack_due_at is None:
             self.ack_due_at = now + 0.025
+            self.cond.notify_all()
 
     def _deliver_locked(self, seq, typ, data, now):
         """Returns list of (typ, data) to deliver in order. DATA after
@@ -2230,8 +2374,12 @@ class UDPSession:
         except ValueError:
             return False
         with self.lock:
-            if self.keys is not None:
-                return True  # verified retransmit; nothing to redo
+            if self.keys is not None or self.dead.is_set():
+                # Verified retransmit, or the session died
+                # (and close() may already have zeroized the
+                # ephemeral) while the reply was in flight:
+                # nothing to derive into a dead session.
+                return True
             try:
                 shared = bytearray(x25519_exchange(self.eph_priv, eph_s))
             except ValueError:
@@ -2389,28 +2537,35 @@ class UDPSession:
         pt = None
         used_early = False
         ad = make_ad(TR_UDP, self.mode, 1, typ, seq, self.sid)
-        if self.keys is not None:
-            try:
-                pt = aead_open(self.keys["s2c_key"],
-                               make_nonce(self.keys["s2c_iv"], seq),
-                               dg[UDP_HDR:], ad)
-            except ValueError:
-                pt = None
-        if pt is None and typ == DG_DATA and addr == self.peer \
-                and not self.early_retired:
-            early_ok = (
-                self.early_recv_dgrams < EARLY_MAX_DGRAMS
-                and now - self.hello_started <= EARLY_MAX_SEC + 2
-                and (self.reply_at is None or now - self.reply_at <= 2))
-            if early_ok:
+        # Opens run under the crypto lock so close() or
+        # early-key retirement cannot zeroize a key
+        # mid-open; after close() the keys are zeroized
+        # and nothing opens.
+        with self._crypto_lock:
+            if not self._keys_zeroized and self.keys is not None:
                 try:
-                    pt = aead_open(self.early["early_s2c_key"],
-                                   make_nonce(self.early["early_s2c_iv"],
-                                              seq),
+                    pt = aead_open(self.keys["s2c_key"],
+                                   make_nonce(self.keys["s2c_iv"], seq),
                                    dg[UDP_HDR:], ad)
-                    used_early = True
                 except ValueError:
                     pt = None
+            if pt is None and typ == DG_DATA and addr == self.peer \
+                    and not self.early_retired \
+                    and not self._keys_zeroized:
+                early_ok = (
+                    self.early_recv_dgrams < EARLY_MAX_DGRAMS
+                    and now - self.hello_started <= EARLY_MAX_SEC + 2
+                    and (self.reply_at is None
+                         or now - self.reply_at <= 2))
+                if early_ok:
+                    try:
+                        pt = aead_open(
+                            self.early["early_s2c_key"],
+                            make_nonce(self.early["early_s2c_iv"], seq),
+                            dg[UDP_HDR:], ad)
+                        used_early = True
+                    except ValueError:
+                        pt = None
         if pt is None:
             # FS datagram that beat the reply (STATUS above all): buffer
             # it raw and replay once keys exist. Pinned peer only, capped.
@@ -2470,7 +2625,8 @@ class UDPSession:
             if not used_early and self.keys is not None:
                 if not self.early_retired:
                     self.early_retired = True
-                    _zeroize(self.early)
+                    with self._crypto_lock:
+                        _zeroize(self.early)
             self.last_recv_at = now
             if typ in (DG_DATA, DG_FIN):
                 send_ts, ack_next, sack, rwnd = struct.unpack(
@@ -2506,7 +2662,7 @@ class UDPSession:
                         code = data[0] if data else 1
                         self.status = code if 1 <= code <= 6 else 1
                         self.status_event.set()
-                    self.dead.set()
+                    self._set_dead_locked()
                     self.on_rst()
             elif typ == DG_CHALLENGE:
                 # Answered only from the pinned peer, rate-limited.
@@ -2632,13 +2788,20 @@ class AppWriter:
                     if item is not None:
                         self.queued -= len(item)
                     elif self.q or self.put_waiters or self.producers:
-                        # Data is still arriving ahead of the EOF marker
-                        # (a producer blocked on a full queue, or one
-                        # in flight that has not queued yet): keep the
-                        # marker last until every producer has landed.
+                        # Data is still arriving ahead of the EOF
+                        # marker (a producer blocked on a full
+                        # queue, or one in flight that has not
+                        # queued yet): keep the marker last
+                        # until every producer has landed.
+                        # Queued data ahead of the marker is
+                        # sent at once; only an otherwise empty
+                        # queue waits, and producer landing and
+                        # abort both notify, so the wait is not
+                        # a poll (the timeout is a safety net).
                         self.q.append(None)
                         self.cond.notify_all()
-                        self.cond.wait(0.05)
+                        if len(self.q) == 1:
+                            self.cond.wait(0.5)
                         continue
                     self.cond.notify_all()
                 if item is None:

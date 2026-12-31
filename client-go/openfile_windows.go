@@ -6,23 +6,37 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 // readRegularFile reads at most limit bytes from path,
 // refusing a non-regular file before opening it: opening a
 // named pipe by path can block or connect to a pipe server,
-// so the type check must precede the open. The opened file
-// is checked again for a swap between the two. A file
+// so the type check must precede the open. A symlink (or a
+// bounded chain of them) to a regular file is followed, as
+// on other platforms; the resolved target is what gets
+// checked and opened, so a link to a pipe or device is
+// refused before any open. The opened file is checked
+// again for a swap between the check and the open. A file
 // longer than the limit is an error, never a silent
 // truncation.
 func readRegularFile(path string, limit int64) ([]byte, error) {
 	before, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
-	} else if !before.Mode().IsRegular() {
-		// Lstat, not Stat: a reparse point swapped in
-		// for the config must not redirect the open to
-		// a named pipe, whose open can block.
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, err
+		}
+		path = resolved
+		before, err = os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !before.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	f, err := os.Open(path)

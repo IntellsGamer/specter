@@ -1234,7 +1234,16 @@ Sender rules:
   retransmission against waiting WIN credit, further
   droppable retransmissions leave a smallest WIN packet's
   share charge affordable, so neither supply skims every
-  share refill increment ahead of the other lane. A keepalive-only packet
+  share refill increment ahead of the other lane. A WIN
+  packet is exempt from that share gate until one reaches
+  the wire against the gated retransmission, since its send
+  is what makes a maximum-size retransmission reachable
+  under the WIN reserve; that served state stands until the
+  retransmission hold drains, even if the essential flush
+  spends the served WIN turn or new credit makes it stale,
+  so the retransmission is never stranded above the bucket
+  cap and no further WIN packet re-waives the gate to skim
+  the share refill. A keepalive-only packet
   likewise sheds behind waiting WIN credit instead of skimming
   the share bucket ahead of it. While essential frames or held
   WIN credit wait, packed droppable frames are split to the
@@ -1266,8 +1275,9 @@ Sender rules:
   serves no turn, since nothing reached the wire. While an ACK waits,
   retransmissions, essential and droppable control, and
   the essential retry flush leave the ACK full need
-  affordable (2688 bytes, or 4096 bytes while essential
-  frames wait, or 4224 bytes while a STATUS also waits),
+  affordable (2688 bytes, or 2816 bytes while a STATUS
+  also waits and cross-floors its charge, or 4096 bytes
+  while essential frames wait, or 4224 bytes with both),
   and an ACK attempted on the wire while a
   gated lane waits serves a turn releasing the reserve for
   one bounded bypass, so the lanes alternate. Waiting
@@ -1277,8 +1287,9 @@ Sender rules:
   retransmissions of any size, ACK charges included — leaves
   the WIN gate affordable (2560 bytes, or 3968 bytes while
   essential frames wait), and a waiting STATUS/RST keeps its
-  full need (2624 bytes, or 4032 bytes while essential
-  frames wait, or 4160 bytes while an ACK also waits, with
+  full need (2624 bytes, or 2752 bytes while an ACK also
+  waits and cross-floors its charge, or 4032 bytes while
+  essential frames wait, or 4160 bytes with both, with
   the same served-turn release)
   affordable against the same lanes, so small packets cannot
   skim every refill increment below either gate and neither
@@ -1745,7 +1756,10 @@ peer: on migration the old address count is decremented and the new
 one incremented. The client answers with PATHRESP echoing the nonce
 under FS keys from the candidate address; only a fresh PATHRESP
 with a matching nonce before expiry moves the session peer address,
-and congestion window and RTT estimates reset. The client never
+and congestion window and RTT estimates reset. The exempt-bucket
+balance carries over and the confirming ACK charges it instead
+of waiting for the gate, so repeated migrations cannot mint
+exempt tokens. The client never
 moves its pinned server address on its own; if the server address
 changes, the client re-establishes the session.
 

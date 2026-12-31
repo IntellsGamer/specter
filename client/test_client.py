@@ -7,6 +7,7 @@ import hmac
 import importlib.util
 import json
 import os
+import socket
 import stat
 import struct
 import tempfile
@@ -635,6 +636,292 @@ class ConfigMigrationTest(unittest.TestCase):
         with self._clean_env():
             with self.assertRaises(SystemExit):
                 client.load_config([path])
+
+
+class _FakeSock:
+    def __init__(self):
+        self.sent = []
+        self.closed = False
+        self.shutdowns = []
+
+    def sendto(self, dg, addr):
+        self.sent.append(dg)
+        return len(dg)
+
+    def shutdown(self, how):
+        self.shutdowns.append(how)
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeApp:
+    def __init__(self):
+        self.events = []
+        self.sent_event = threading.Event()
+
+    def sendall(self, data):
+        self.events.append(("data", bytes(data)))
+        self.sent_event.set()
+
+    def shutdown(self, how):
+        self.events.append(("shutdown", how))
+
+
+class CondFinZeroizeTest(unittest.TestCase):
+    def _cfg(self, **kw):
+        old = client.CFG
+        cfg = client.Config()
+        cfg.idle_timeout = kw.get("idle_timeout", 180)
+        cfg.udp_mbps = kw.get("udp_mbps", 400)
+        client.CFG = cfg
+        self.addCleanup(setattr, client, "CFG", old)
+        return cfg
+
+    def _keys(self):
+        return {"c2s_key": bytearray(b"K" * 32),
+                "c2s_iv": bytearray(b"I" * 12),
+                "s2c_key": bytearray(b"S" * 32),
+                "s2c_iv": bytearray(b"J" * 12)}
+
+    def _assert_zeroed(self, mapping):
+        for value in mapping.values():
+            self.assertEqual(bytes(value), bytes(len(value)))
+
+    def test_udp_close_after_dead_zeroizes_and_closes(self):
+        # A completed FIN exchange (and the other terminal
+        # send-loop paths) mark the session dead first;
+        # close() must still close the socket and zeroize,
+        # without sending an RST for a dead session.
+        s = make_udp_session()
+        s.keys = self._keys()
+        s.eph_priv = bytearray(b"E" * 32)
+        s.sock = _FakeSock()
+        s.peer = ("127.0.0.1", 43117)
+        s.dead.set()
+        s.close(send_rst=True)
+        self._assert_zeroed(s.keys)
+        self._assert_zeroed(s.early)
+        self.assertEqual(bytes(s.eph_priv), bytes(32))
+        self.assertTrue(s.sock.closed)
+        self.assertEqual(s.sock.sent, [])
+        self.assertTrue(s.status_event.is_set())
+        s.close()  # idempotent
+        self.assertIsNone(s._seal(client.DG_ACK, 1 << 56, b"x" * 24))
+        with self.assertRaises(ValueError):
+            s._hello_datagram()
+
+    def test_udp_fin_completion_then_close_zeroizes(self):
+        self._cfg()
+        s = make_udp_session()
+        s.keys = self._keys()
+        s.eph_priv = bytearray(b"E" * 32)
+        s.sock = _FakeSock()
+        s.peer = ("127.0.0.1", 43117)
+        s.hello_started = time.monotonic()
+        s.reply_event.set()
+        s.status_event.set()
+        s.recv_fin = True
+        s.fin_sent = True
+        thread = threading.Thread(target=s._send_loop, daemon=True)
+        thread.start()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(s.dead.is_set())
+        s.close()
+        self._assert_zeroed(s.keys)
+        self._assert_zeroed(s.early)
+        self.assertTrue(s.sock.closed)
+
+    def test_udp_close_sends_rst_once_then_zeroizes(self):
+        s = make_udp_session()
+        s.keys = self._keys()
+        s.sock = _FakeSock()
+        s.peer = ("127.0.0.1", 43117)
+        s.close(send_rst=True)
+        self.assertEqual(len(s.sock.sent), 1)
+        self.assertEqual(s.sock.sent[0][16], client.DG_RST)
+        self._assert_zeroed(s.keys)
+        s.close(send_rst=True)
+        self.assertEqual(len(s.sock.sent), 1)
+
+    def test_tcp_close_zeroizes_idempotent(self):
+        sess = client.TCPSession(b"")
+        sess.keys = self._keys()
+        sess.sock = _FakeSock()
+        sess.close()
+        sess.close()
+        self._assert_zeroed(sess.keys)
+        self.assertTrue(sess.sock.closed)
+        self.assertEqual(sess.sock.shutdowns, [socket.SHUT_RDWR] * 2)
+        with self.assertRaises(OSError):
+            sess.send_record(client.REC_FIN, b"")
+
+    def test_send_wait_ignores_stale_deadlines(self):
+        self._cfg()
+        s = make_udp_session()
+        s.keys = self._keys()
+        now = 10000.0
+        s.reply_event.set()
+        # STATUS still pending: the hello retransmit time,
+        # the idle deadline and the early-retire time are
+        # all long past and must not clamp the wait to a
+        # millisecond; the next live timer is the STATUS
+        # re-request.
+        s.last_hello_at = now - 100
+        s.hello_started = now - 100
+        s.status_requested_at = now - 0.2
+        s.last_activity = now - 10000
+        s.last_send_at = now
+        s.reply_at = now - 100
+        s.out_buf = bytearray(b"x")
+        s.peer_rwnd = 0
+        s.last_persist_at = now
+        self.assertAlmostEqual(s._send_wait_locked(now), 0.3)
+        self.assertAlmostEqual(s._send_wait_locked(now, 0.03), 0.03)
+        # Queued/unacked data waits for the retransmit
+        # deadline, not a fixed short poll.
+        s.status_event.set()
+        pkt = client._Pkt(1, client.DG_DATA, b"x")
+        pkt.wire = b"w"
+        pkt.first_sent = now
+        pkt.deadline = now + 0.2
+        s.unacked = {1: pkt}
+        self.assertAlmostEqual(s._send_wait_locked(now), 0.2)
+
+    def test_packetize_token_blocked_returns_pacing_wait(self):
+        self._cfg(udp_mbps=1)
+        s = make_udp_session()
+        s.keys = self._keys()
+        s.sock = _FakeSock()
+        s.peer = ("127.0.0.1", 43117)
+        s.hello_started = time.monotonic()
+        s.out_buf = bytearray(b"x" * client.MAX_UDP_STREAM)
+        s.cwnd = float(client.UNACKED_MAX_BYTES)
+        s.peer_rwnd = client.UNACKED_MAX_BYTES
+        s.tokens = 0.0
+        now = time.monotonic()
+        s.last_token_at = now
+        with s.cond:
+            hint = s._packetize_locked(now)
+        self.assertIsNotNone(hint)
+        self.assertGreater(hint, 0.005)
+        self.assertEqual(len(s.out_buf), client.MAX_UDP_STREAM)
+        self.assertEqual(s.next_seq, 1)
+        self.assertEqual(s.unacked, {})
+
+    def _waiter(self, sess):
+        woke = threading.Event()
+
+        def wait():
+            with sess.cond:
+                sess.cond.wait(2)
+            woke.set()
+
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+        time.sleep(0.05)
+        return thread, woke
+
+    def test_rwnd_reopen_and_ack_due_notify(self):
+        s = make_udp_session()
+        s.peer_rwnd = 0
+        s.next_seq = 2
+        s.last_ack_next = 1
+        thread, woke = self._waiter(s)
+        with s.lock:
+            s._process_ack_locked(1, 0, 100000, 0, time.monotonic())
+        thread.join(timeout=1)
+        self.assertTrue(woke.is_set())
+        self.assertEqual(s.peer_rwnd, 100000)
+
+        s2 = make_udp_session()
+        thread, woke = self._waiter(s2)
+        with s2.lock:
+            s2._request_ack_locked(False)
+        thread.join(timeout=1)
+        self.assertTrue(woke.is_set())
+        self.assertIsNotNone(s2.ack_due_at)
+
+    def test_queue_data_after_fin_sent(self):
+        s = make_udp_session()
+        s.fin_sent = True
+        s.queue_data(b"")  # empty queueing stays a no-op
+        with self.assertRaises(OSError):
+            s.queue_data(b"x")
+        self.assertEqual(bytes(s.out_buf), b"")
+        # FIN only pending: queued data still packetizes
+        # ahead of the FIN.
+        s2 = make_udp_session()
+        s2.fin_pending = True
+        s2.queue_data(b"abc")
+        self.assertEqual(bytes(s2.out_buf), b"abc")
+
+    def test_queue_data_blocked_wakes_on_dead(self):
+        s = make_udp_session()
+        s.out_buf = bytearray(client.UNACKED_MAX_BYTES)
+        errors = []
+
+        def queue():
+            try:
+                s.queue_data(b"x")
+            except OSError as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=queue, daemon=True)
+        thread.start()
+        time.sleep(0.05)
+        self.assertTrue(thread.is_alive())
+        with s.cond:
+            s._set_dead_locked()
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+
+
+class AppWriterQueueTest(unittest.TestCase):
+    def test_empty_queue_eof(self):
+        app = _FakeApp()
+        writer = client.AppWriter(app)
+        writer.finish()
+        writer.open()
+        writer.wait_drained(no_progress_timeout=2)
+        self.assertEqual(app.events, [("shutdown", socket.SHUT_WR)])
+
+    def test_queued_data_ahead_of_eof_sent_without_defer_wait(self):
+        app = _FakeApp()
+        writer = client.AppWriter(app)
+        writer.data(b"abc")
+        with writer.cond:
+            writer.producers += 1  # a producer still in flight
+        writer.finish()
+        start = time.monotonic()
+        writer.open()
+        self.assertTrue(app.sent_event.wait(1))
+        # Queued data is not held behind the deferred EOF.
+        self.assertLess(time.monotonic() - start, 0.04)
+        self.assertEqual(app.events, [("data", b"abc")])
+        with writer.cond:
+            writer.producers -= 1
+            writer.cond.notify_all()
+        writer.wait_drained(no_progress_timeout=2)
+        self.assertEqual(app.events, [("data", b"abc"),
+                                      ("shutdown", socket.SHUT_WR)])
+
+    def test_producer_only_eof_waits_for_producer(self):
+        app = _FakeApp()
+        writer = client.AppWriter(app)
+        with writer.cond:
+            writer.producers += 1
+        writer.finish()
+        writer.open()
+        time.sleep(0.1)
+        self.assertEqual(app.events, [])
+        with writer.cond:
+            writer.producers -= 1
+            writer.cond.notify_all()
+        writer.wait_drained(no_progress_timeout=2)
+        self.assertEqual(app.events, [("shutdown", socket.SHUT_WR)])
 
 
 if __name__ == "__main__":
