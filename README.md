@@ -13,10 +13,11 @@ Servers silently reject `0x03`/`0x04` hellos and clients never fall back to
 an older mode: the mode is chosen by client configuration and authenticated
 in the handshake, never negotiated down by the network. Upgrading
 across the wire break requires both ends: a 4.x client cannot talk to
-a 3.x server or vice versa. Within 4.x, releases interoperate for the
-modes both ends know, so one end can upgrade first; the `udp-mux`
-mode added in 4.1.0 needs a 4.1.0+ server (an older server silently
-rejects it and the client fails honestly, with no fallback).
+a 3.x server or vice versa. The 4.1.0 handshake (per-PSK size profile,
+padded hello/reply) also requires both ends on 4.1.0+: a 4.1.0 client
+cannot talk to a 4.0.x server or vice versa, and the `udp-mux` mode
+added in 4.1.0 likewise needs a 4.1.0+ server (an older server
+silently rejects it and the client fails honestly, with no fallback).
 
 **Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases):
 
@@ -47,7 +48,7 @@ specter/
 ├── server/                  # Go relay server (stdlib + x/crypto only)
 │   ├── main.go
 │   ├── go.mod / go.sum
-│   └── env.example          # server is configured by environment only
+│   └── env.example          # server env vars; optional JSON config too
 ├── client-go/               # Go SOCKS5 client (use this)
 ├── client/                  # Python SOCKS5 client (legacy, portable)
 │   ├── client.py
@@ -104,20 +105,58 @@ ephemerals are discarded after the handshake). ChaCha20-Poly1305 everywhere.
 
 ### Handshake
 
-Client hello (95 bytes):
+Handshake sizes come from a per-PSK profile, so different PSKs
+produce differently sized handshakes. Both peers derive it from
+`seed = HMAC-SHA256(PSK, "specter-v4 profile")` (the server uses
+the PSK that matched the hello tag): hello and reply padding
+minimums are each 32–159 with spans of 128–383, the UDP hello
+datagram total minimum is 576–767 with a span of 192–447 (so
+576–1214 across PSKs), and the padding one-bit ratio target
+(`onesPermille`) is 350–650. Each length is drawn uniformly from
+its inclusive `[min, min+span]` range for the PSK in use. The
+profile also derives a `firstChunk` value (768–1200); it is not
+applied to DATA chunking, which still uses the 1200-byte cap.
+Exact seed offsets are in SPEC Section 3.1. Handshake padding is
+shaped padding: random bytes bit-adjusted so the fraction of one
+bits sits within about 0.02 of `onesPermille/1000`, never an
+all-zero run.
+
+Client hello (`95 + padLen` bytes, `padLen` from the profile hello
+padding range):
 
 ```
-ver(0x05) | transport | mode | clientRandom(4) | nonce(16) | ephC(32) | ticket(24) | tag(16)
-tag = HMAC-SHA256(PSK, "specter-v4 client-hello" || hello)[0:16]
+helloC = ver(0x05) | transport | mode | padLenMasked(2) | random(2) |
+         nonce(16) | ephC(32) | ticket(24) | shapedPad(padLen)
+padLenMasked = padLen XOR nonce[0:2] (big-endian)
+tag = HMAC-SHA256(PSK, "specter-v4 client-hello" || helloC)[0:16]
 ```
 
-Server reply (74 bytes on TCP; on UDP prefixed with the session id and
-padded to 576):
+`helloC` is `79 + padLen` bytes; the tag, transcript hash, and
+early keys cover all of it, padding included. The server rejects
+a `padLen` outside the matched PSK's profile range.
+
+Server reply (`76 + padLen` bytes on TCP; on UDP prefixed with
+the 16-byte session id, `92 + padLen` bytes total exactly):
 
 ```
-ver(0x05) | ephS(32) | ticket'(24) | earlyAccepted(1) | tag(16)
+reply = ver(0x05) | ephS(32) | ticket'(24) | earlyAccepted(1) | padLenMasked(2)
+padLenMasked = padLen XOR ephS[0:2] (big-endian)
 tag = HMAC-SHA256(PSK, "specter-v4 server-hello" || helloC || sid || reply)[0:16]
+wire = reply | tag(16) | shapedPad(padLen)
 ```
+
+The reply body is 60 bytes and the tag covers the body only, not
+the shaped padding after it. On TCP `padLen` is drawn from the
+profile reply padding range; on UDP the draw is capped so the
+whole reply datagram stays within three times the hello datagram
+length. On UDP the hello datagram total is drawn from the profile
+UDP hello range, the cookie-retry hello reuses that same total
+with a 36-byte-shorter AEAD plaintext (the appended
+expiry and cookie take the room), and the hello plaintext padding
+is shaped padding, not zero padding. A RETRY datagram is
+variable-length too: drawn from the same profile range, capped at
+the hello length so it never amplifies, floored at 128 bytes, with
+shaped padding after the cookie; clients accept 128–1280 bytes.
 
 (`sid` here is the 16-byte session id on UDP and zero bytes on TCP —
 `sidOrEmpty` in the spec; the transcript hash below uses the same
@@ -427,8 +466,11 @@ Until a peer is **validated** — by presenting a valid cookie or by
 proving the forward-secret keys — total server-to-client bytes (data,
 ACKs, status, resets, challenges and NAT replies combined) are capped
 at 3× the credited bytes received from that peer — a bounded ratio,
-not zero amplification, and replays earn no credit. Returning clients with a ticket skip the cookie
-exchange and keep 0-RTT.
+not zero amplification, and replays earn no credit. Credit and
+charges are actual wire lengths, shaped padding included: the hello
+counts once at its drawn total, the reply is charged at its actual
+length, and a RETRY is capped at the hello length. Returning
+clients with a ticket skip the cookie exchange and keep 0-RTT.
 
 `SPECTER_UDP_MBPS` is a pacing ceiling in **true Mbit/s** (default 400).
 Note the semantics change from 3.x, where the same variable was
@@ -438,10 +480,23 @@ server UDP egress across sessions.
 
 ## Run the server
 
-The server is configured by environment only (see `server/env.example`).
-Configuration parsing is strict: unknown or malformed values are fatal at
-startup, with the valid values named — a typo can no longer silently
-enable a transport you meant to disable.
+The server is configured by environment variables (see
+`server/env.example`), by an optional JSON config file, or both.
+With `-config path` the file at that path is used and must exist;
+without it, `specter-server.json` beside the binary is used when
+present, else `specter-server.json` in the working directory when
+present. The server never creates a config file unasked: with no
+file present it runs on environment variables and defaults alone.
+Environment variables override config file values, key by key.
+Configuration parsing is strict: unknown config keys, unknown or
+malformed values are fatal at startup, with the valid values named
+— a typo can no longer silently enable a transport you meant to
+disable. An existing config file that is missing keys is
+auto-migrated once, after the whole configuration validates: the
+missing keys are filled with their defaults and the file is
+rewritten atomically as pretty JSON, preserving existing values
+and the file mode. A complete file is left untouched, and a file
+that fails to parse or validate is never rewritten.
 
 ```bash
 export SPECTER_PSK="$(openssl rand -hex 32)"   # 64 hex chars, keep secret!
@@ -451,27 +506,43 @@ go build -o specter-server ./server
 ./specter-server
 ```
 
-| Variable | Default | Meaning |
-|----------|---------|---------|
-| `SPECTER_PSK` | — | 64 hex chars; comma-separated list = per-client PSKs |
-| `SPECTER_PSK_FILE` | — | Read PSK(s) from this file instead (see below) |
-| `SPECTER_LISTEN` | `:43117` | Listen address, TCP+UDP same port |
-| `SPECTER_TRANSPORT` | `both` | `tcp`, `udp`, or `both` |
-| `SPECTER_MUX` | `on` | `off` refuses mux trunks on both carriers (single-stream / udp-stream only) |
-| `SPECTER_BLOCK_PRIVATE` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
-| `SPECTER_UDP_CC` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (legacy loss-only) |
-| `SPECTER_UDP_MBPS` | `400` | Per-session UDP pacing ceiling, true Mbit/s |
-| `SPECTER_UDP_GLOBAL_MBPS` | `1600` | Total server UDP egress ceiling, Mbit/s |
-| `SPECTER_LOG` | `warn` | `error` \| `warn` \| `info` \| `debug` |
-| `SPECTER_STATS_SEC` | `300` | Counters summary interval (5–86400) |
+| Variable | Config key | Default | Meaning |
+|----------|------------|---------|---------|
+| `SPECTER_PSK` | `psk` | — | 64 hex chars; comma-separated list = per-client PSKs |
+| `SPECTER_PSK_FILE` | `psk_file` | — | Read PSK(s) from this file instead (see below) |
+| `SPECTER_LISTEN` | `listen` | `:43117` | Listen address, TCP+UDP same port |
+| `SPECTER_TRANSPORT` | `transport` | `both` | `tcp`, `udp`, or `both` |
+| `SPECTER_MUX` | `mux` | `on` | `off` refuses mux trunks on both carriers (single-stream / udp-stream only) |
+| `SPECTER_BLOCK_PRIVATE` | `block_private` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
+| `SPECTER_LOG` | `log` | `warn` | `error` \| `warn` \| `info` \| `debug` |
+| `SPECTER_STATS_SEC` | `stats_sec` | `300` | Counters summary interval (5–86400) |
+| `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (legacy loss-only) |
+| `SPECTER_UDP_MBPS` | `udp_mbps` | `400` | Per-session UDP pacing ceiling, true Mbit/s |
+| `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s |
 
-PSK sources: `SPECTER_PSK_FILE`, or `$CREDENTIALS_DIRECTORY/specter-psk`
-(systemd `LoadCredential`) when the file variable is unset, or
-`SPECTER_PSK`. Setting both a file source and the env var is fatal;
-there is no silent precedence between them. At most 64 PSKs. A
-group/world-readable PSK file draws a loud warning. Prefer the file or
-credential over the env var: environment variables are visible to
-same-user processes via `/proc`.
+Those eleven keys are the whole config file schema; any other key
+is fatal. In JSON, `mux` and `block_private` take a boolean (or
+`"on"`/`"off"`), `stats_sec` an integer, `udp_mbps` and
+`udp_global_mbps` numbers, and the rest strings. For example, a
+`specter-server.json` beside the binary with just
+`{"psk_file": "psk.txt", "listen": ":43117"}` is a complete
+starting point: the first start fills in every other key with its
+default (a relative `psk_file` resolves beside the config file),
+and `./specter-server -config /etc/specter/server.json` points at
+a file elsewhere. A config file containing a PSK that is
+group/world-readable draws a warning.
+
+PSK sources: an environment source — `SPECTER_PSK_FILE`, or
+`$CREDENTIALS_DIRECTORY/specter-psk` (systemd `LoadCredential`)
+when the file variable is unset, or `SPECTER_PSK` — overrides the
+config file's `psk`/`psk_file` as a whole. Setting both an
+environment file source and `SPECTER_PSK` is fatal, and setting
+both `psk` and `psk_file` in the config file (with no environment
+source set) is fatal; there is no silent precedence within a
+source. At most 64 PSKs. A group/world-readable PSK file draws a
+loud warning. Prefer a file or credential over the env var:
+environment variables are visible to same-user processes via
+`/proc`.
 
 ### systemd
 
@@ -551,6 +622,17 @@ Config parsing is strict in both clients: malformed JSON, unknown fields,
 wrong types and out-of-range values are fatal, not silently ignored. A
 config file containing a PSK that is group/world-readable draws a warning
 (`SPECTER_STRICT_CONFIG=1` makes it fatal).
+
+An existing config file that is missing keys is auto-migrated
+once, after it parses and validates: every missing key that has a
+default is filled with that default and the file is rewritten
+atomically as pretty JSON, preserving the values already present
+and the file mode, so the defaults are visible in the file.
+`server` and `psk` have no defaults and are never
+filled in. A complete file is left untouched, and a file that
+fails to parse or validate is never rewritten. (The filled `mux`
+default is each client's own: `"on"` for the Go client, `"off"`
+for the Python client.)
 
 | Field | Default | Meaning |
 |-------|---------|---------|

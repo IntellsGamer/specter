@@ -59,12 +59,7 @@ func TestParseHelloModeTransportPairing(t *testing.T) {
 	cfg.psks = [][]byte{psk}
 	defer func() { cfg.psks = old }()
 	mk := func(transport, mode byte) []byte {
-		helloC := make([]byte, 79)
-		helloC[0] = wireVer
-		helloC[1] = transport
-		helloC[2] = mode
-		tag := hmacSHA256(psk, []byte("specter-v4 client-hello"), helloC)[:16]
-		return append(helloC, tag...)
+		return makeTestHello(psk, transport, mode, profileForPSK(psk).helloPadMin)
 	}
 	cases := []struct {
 		transport, mode byte
@@ -221,20 +216,25 @@ func TestIsUDPHelloModes(t *testing.T) {
 		return pkt
 	}
 	for _, mode := range []byte{modeUDPStream, modeUDPDgram, modeUDPMux} {
-		if !isUDPHello(mk(transportUDP, mode, udpHelloTotal)) {
-			t.Fatalf("mode %#x hello not classified as hello", mode)
+		for _, n := range []int{udpHelloMinLen, 900, udpMaxDatagram} {
+			if !isUDPHello(mk(transportUDP, mode, n)) {
+				t.Fatalf("mode %#x len %d hello not classified as hello", mode, n)
+			}
 		}
 	}
 	for _, mode := range []byte{modeMux, modeSingle, 0x06} {
-		if isUDPHello(mk(transportUDP, mode, udpHelloTotal)) {
+		if isUDPHello(mk(transportUDP, mode, udpHelloMinLen)) {
 			t.Fatalf("mode %#x classified as UDP hello", mode)
 		}
 	}
-	if isUDPHello(mk(transportTCP, modeUDPMux, udpHelloTotal)) {
+	if isUDPHello(mk(transportTCP, modeUDPMux, udpHelloMinLen)) {
 		t.Fatalf("TCP transport classified as UDP hello")
 	}
-	if isUDPHello(mk(transportUDP, modeUDPMux, udpHelloTotal-1)) {
+	if isUDPHello(mk(transportUDP, modeUDPMux, udpHelloMinLen-1)) {
 		t.Fatalf("short datagram classified as hello")
+	}
+	if isUDPHello(mk(transportUDP, modeUDPMux, udpMaxDatagram+1)) {
+		t.Fatalf("oversize datagram classified as hello")
 	}
 	if isUDPHello(nil) {
 		t.Fatalf("empty datagram classified as hello")

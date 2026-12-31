@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"testing"
 
 	"golang.org/x/crypto/curve25519"
@@ -22,18 +23,18 @@ func TestVerifyReplyForgedFirst(t *testing.T) {
 	sid := bytes.Repeat([]byte{7}, 16)
 	privBefore := append([]byte(nil), h.priv...)
 
-	forged := make([]byte, 74)
+	forged := make([]byte, replyFixedLen)
 	forged[0] = wireVer
 	_, _ = rand.Read(forged[1:])
-	if _, err := h.verifyReply(forged, sid); err == nil {
+	if _, _, err := h.verifyReply(forged, sid); err == nil {
 		t.Fatal("forged reply accepted")
 	}
-	if _, err := h.verifyReply(forged[:40], sid); err == nil {
+	if _, _, err := h.verifyReply(forged[:40], sid); err == nil {
 		t.Fatal("short reply accepted")
 	}
 	badVer := append([]byte(nil), forged...)
 	badVer[0] = wireVer + 1
-	if _, err := h.verifyReply(badVer, sid); err == nil {
+	if _, _, err := h.verifyReply(badVer, sid); err == nil {
 		t.Fatal("bad-version reply accepted")
 	}
 	if !bytes.Equal(h.priv, privBefore) {
@@ -56,6 +57,8 @@ func TestVerifyReplyForgedFirst(t *testing.T) {
 	reply = append(reply, ephS...)
 	reply = append(reply, make([]byte, 24)...)
 	reply = append(reply, 1)
+	masked := uint16(200) ^ binary.BigEndian.Uint16(ephS[0:2])
+	reply = append(reply, byte(masked>>8), byte(masked))
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 server-hello"))
 	mac.Write(h.helloC)
@@ -63,9 +66,9 @@ func TestVerifyReplyForgedFirst(t *testing.T) {
 	mac.Write(reply)
 	replyTag := append(reply, mac.Sum(nil)[:16]...)
 
-	accepted, err := h.verifyReply(replyTag, sid)
-	if err != nil || !accepted {
-		t.Fatalf("genuine reply after forged: err=%v accepted=%v", err, accepted)
+	accepted, replyPad, err := h.verifyReply(replyTag, sid)
+	if err != nil || !accepted || replyPad != 200 {
+		t.Fatalf("genuine reply after forged: err=%v accepted=%v pad=%d", err, accepted, replyPad)
 	}
 	if h.priv != nil {
 		t.Fatal("ephemeral private key not discarded after success")
@@ -85,7 +88,7 @@ func TestVerifyReplyForgedFirst(t *testing.T) {
 		t.Fatalf("FS keys do not match server side: %v", err)
 	}
 	// A consumed hello cannot verify a second reply.
-	if _, err := h.verifyReply(replyTag, sid); err == nil {
+	if _, _, err := h.verifyReply(replyTag, sid); err == nil {
 		t.Fatal("second verifyReply on consumed hello accepted")
 	}
 	h.discard() // idempotent
@@ -106,7 +109,7 @@ func TestHelloDiscard(t *testing.T) {
 	if !bytes.Equal(priv, make([]byte, 32)) {
 		t.Fatal("priv bytes not cleared by discard")
 	}
-	if _, err := h.verifyReply(make([]byte, 74), nil); err == nil {
+	if _, _, err := h.verifyReply(make([]byte, replyFixedLen), nil); err == nil {
 		t.Fatal("verifyReply after discard accepted")
 	}
 	h.discard()

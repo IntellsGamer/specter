@@ -15,9 +15,11 @@ fallback (the pure-Python X25519 ladder is not constant-time).
 Not audited crypto.
 
 Wire summary (v4, version byte 0x05):
-  helloC = ver|transport|mode|clientRandom(4)|nonce(16)|ephC(32)|ticket(24)
+  helloC = ver|transport|mode|padLenMasked(2)|random(2)|nonce(16)|
+           ephC(32)|ticket(24)|shapedPad(padLen)
   tagC   = HMAC-SHA256(PSK, "specter-v4 client-hello"|helloC)[:16]
-  reply  = ver|ephS(32)|ticket'(24)|earlyAccepted(1), tagS appended (16)
+  reply  = ver|ephS(32)|ticket'(24)|earlyAccepted(1)|padLenMasked(2),
+           tagS appended (16), then shapedPad(padLen)
   TH     = SHA256("specter-v4"|helloC|ephS|sidOrEmpty)
   PRK    = HKDF-Extract(salt=TH, IKM=shared|PSK); per-direction key/iv labels
   nonce  = IV XOR seq (u64be in low 8 bytes); AD binds ver/transport/mode/
@@ -29,10 +31,12 @@ import ipaddress
 import json
 import math
 import os
+import secrets
 import select
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 
@@ -64,7 +68,11 @@ UDP_HDR = 16 + 1 + 8
 MAX_UDP_DATA = UDP_MAX_TOTAL - UDP_HDR - 2 - 16  # pt data budget: 1237
 DATA_PREFIX = 4 + 8 + 8 + 4  # sendTs|ackNext|sack|rwnd
 MAX_UDP_STREAM = 1200  # stream bytes per datagram
-HELLO_TOTAL = 576
+HELLO_FIXED = 79   # hello fixed part, before shaped padding
+HELLO_TAG = 16
+REPLY_BODY = 60    # reply body, before tag and shaped padding
+REPLY_FIXED = 76   # reply body + tag, before shaped padding
+MAX_HELLO_TARGET = 259  # longest target form (domain) in a UDP hello
 EARLY_MAX_BYTES = 16 * 1024
 EARLY_MAX_DGRAMS = 64
 EARLY_MAX_SEC = 3.0
@@ -133,6 +141,57 @@ _ALLOWED_KEYS = {
     "socks_listen", "socks_user", "socks_pass", "allow_insecure_bind",
     "server_ip", "idle_timeout_sec", "udp_mbps", "udp_cc",
 }
+
+# Built-in defaults for every config key that has one. server and
+# psk have no default and are never filled in. The mux default is
+# this client's "off".
+_CONFIG_DEFAULTS = {
+    "port": DEFAULT_PORT,
+    "transport": "auto",
+    "mux": "off",
+    "mux_trunks": 4,
+    "early_reply": False,
+    "socks_listen": "127.0.0.1:10867",
+    "socks_user": "",
+    "socks_pass": "",
+    "allow_insecure_bind": False,
+    "server_ip": "",
+    "idle_timeout_sec": 180,
+    "udp_mbps": 400,
+    "udp_cc": "delay",
+}
+
+
+def _migrate_config(path, cfg):
+    """Rewrite the config file once, filling every missing defaulted
+    key with its built-in default and preserving the values already
+    present. A complete file is left untouched. Returns True iff
+    the file was rewritten. The write is atomic (temp file in the
+    same directory, then rename) and keeps the file mode."""
+    missing = {k: v for k, v in _CONFIG_DEFAULTS.items() if k not in cfg}
+    if not missing:
+        return False
+    merged = dict(cfg)
+    merged.update(missing)
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)),
+                               prefix=".config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def _fatal(msg):
@@ -338,6 +397,17 @@ def load_config(argv):
     if lvl not in LOG_LEVELS:
         _fatal("SPECTER_LOG must be error|warn|info|debug.")
     _log_level = LOG_LEVELS[lvl]
+    # The config parsed and validated; fill in any missing keys on
+    # disk so the file shows the full effective configuration. A
+    # file that did not parse never reaches this point.
+    if cfg_from_file:
+        try:
+            if _migrate_config(path, cfg):
+                log("info", "config %s updated: missing keys filled "
+                            "with defaults" % path)
+        except OSError as e:
+            log("warn", "could not update config %s with missing "
+                        "keys: %s" % (path, e))
     return c
 
 
@@ -548,24 +618,136 @@ def hkdf(ikm, salt, info, out_len=32):
     return hkdf_expand(hkdf_extract(salt, ikm), info, out_len)
 
 
-def build_hello(psk, transport, mode, client_random, nonce, eph_pub, ticket):
-    hello_c = (bytes((WIRE_VER, transport, mode)) + client_random + nonce
-               + eph_pub + ticket)
-    assert len(hello_c) == 79
+def profile_for_psk(psk):
+    """Per-PSK size and padding shape shared by both peers. Ranges
+    are inclusive: a length drawn for a field lies in [min, min+span].
+    first_chunk is part of the profile for data chunking; it is not
+    applied to DATA chunking yet."""
+    seed = hmac.new(psk, b"specter-v4 profile", hashlib.sha256).digest()
+    u16 = lambda off: int.from_bytes(seed[off:off + 2], "big")
+    return {
+        "hello_pad_min": 32 + seed[0] % 128,
+        "hello_pad_span": 128 + u16(1) % 256,
+        "reply_pad_min": 32 + seed[3] % 128,
+        "reply_pad_span": 128 + u16(4) % 256,
+        "udp_hello_min": 576 + seed[6] % 192,
+        "udp_hello_span": 192 + u16(7) % 256,
+        "ones_permille": 350 + u16(9) % 301,
+        "first_chunk": 768 + u16(11) % 433,
+    }
+
+
+def profile_len(minimum, span):
+    """Uniform length in [minimum, minimum+span]."""
+    return minimum + secrets.randbelow(span + 1)
+
+
+def shaped_pad(n, ones_permille):
+    """n random bytes whose one-bit ratio sits within about two
+    percent of ones_permille/1000. Never a run of zero bytes."""
+    if n <= 0:
+        return b""
+    pad = bytearray(os.urandom(n))
+    bits = n * 8
+    target = (bits * ones_permille + 500) // 1000
+    # Jitter the target by up to one percent of the bits so the
+    # ratio is near the profile value without being exact.
+    jitter = bits // 100
+    if jitter:
+        target += secrets.randbelow(2 * jitter + 1) - jitter
+    target = max(0, min(bits, target))
+    ones = sum(bin(b).count("1") for b in pad)
+    while ones != target:
+        want_one = ones < target
+        need = abs(target - ones)
+        pos = [i for i in range(bits)
+               if ((pad[i // 8] >> (i % 8)) & 1 == 1) != want_one]
+        for i in range(len(pos) - 1, 0, -1):
+            j = secrets.randbelow(i + 1)
+            pos[i], pos[j] = pos[j], pos[i]
+        need = min(need, len(pos))
+        if not need:
+            break
+        for i in pos[:need]:
+            pad[i // 8] ^= 1 << (i % 8)
+        ones += need if want_one else -need
+    # Break up any run of four or more zero bytes, compensating
+    # the one-bit count elsewhere so the ratio stays in band.
+    i = 0
+    while i < n:
+        if pad[i] != 0:
+            i += 1
+            continue
+        j = i
+        while j < n and pad[j] == 0:
+            j += 1
+        for k in range(i + 3, j, 4):
+            pad[k] = 1 << secrets.randbelow(8)
+            ones += 1
+            for _ in range(64):
+                idx = secrets.randbelow(n)
+                if idx != k and bin(pad[idx]).count("1") >= 2:
+                    for bit in range(8):
+                        if pad[idx] & (1 << bit):
+                            pad[idx] &= ~(1 << bit)
+                            ones -= 1
+                            break
+                    break
+        i = j
+    return bytes(pad)
+
+
+def build_hello(psk, transport, mode, nonce, eph_pub, ticket):
+    profile = profile_for_psk(psk)
+    hello_pad = profile_len(profile["hello_pad_min"],
+                            profile["hello_pad_span"])
+    if transport == TR_UDP:
+        # The hello padding and the datagram total both stay in
+        # their profile ranges, and the total must still leave room
+        # for the tag, sid, header, AEAD tag, a longest-form target
+        # and the appended expiry|cookie. Cap the padding draw to
+        # the part of its range that keeps a feasible total.
+        cap_pad = (profile["udp_hello_min"] + profile["udp_hello_span"]
+                   - HELLO_FIXED - HELLO_TAG - 16 - 9 - 16 - 36 - 2
+                   - MAX_HELLO_TARGET)
+        cap_pad = max(cap_pad, profile["hello_pad_min"])
+        if cap_pad < profile["hello_pad_min"] + profile["hello_pad_span"]:
+            hello_pad = profile["hello_pad_min"] + secrets.randbelow(
+                cap_pad - profile["hello_pad_min"] + 1)
+    # Fixed part: ver|transport|mode, the padding length masked
+    # with nonce[0:2], two random bytes, nonce, ephemeral, ticket.
+    # Shaped padding follows; the tag and the transcript cover the
+    # fixed part and the padding together.
+    masked = hello_pad ^ int.from_bytes(nonce[0:2], "big")
+    hello_c = (bytes((WIRE_VER, transport, mode))
+               + masked.to_bytes(2, "big") + os.urandom(2) + nonce
+               + eph_pub + ticket
+               + shaped_pad(hello_pad, profile["ones_permille"]))
+    assert len(hello_c) == HELLO_FIXED + hello_pad
     tag = hmac.new(psk, b"specter-v4 client-hello" + hello_c,
                    hashlib.sha256).digest()[:16]
     return hello_c, tag
 
 
+def reply_pad_len(reply):
+    """Padding length from a reply body: the last two bytes hold it
+    masked with ephS[0:2]. Only trusted after the tag verifies;
+    before that it is a length hint for framing."""
+    return (int.from_bytes(reply[58:60], "big")
+            ^ int.from_bytes(reply[1:3], "big"))
+
+
 def verify_reply(psk, hello_c, sid, reply, tag_s):
-    """reply = ver|ephS|ticket'|earlyAccepted (58B). Returns (ephS, ticket, early)."""
-    if len(reply) != 58 or reply[0] != WIRE_VER:
+    """reply = ver|ephS|ticket'|earlyAccepted|padLenMasked (60B).
+    Returns (ephS, ticket, early, pad_len), where pad_len counts the
+    padding bytes that follow the tag on the wire."""
+    if len(reply) != REPLY_BODY or reply[0] != WIRE_VER:
         raise ValueError("bad reply")
     want = hmac.new(psk, b"specter-v4 server-hello" + hello_c + (sid or b"")
                     + reply, hashlib.sha256).digest()[:16]
     if not hmac.compare_digest(want, tag_s):
         raise ValueError("bad reply tag")
-    return reply[1:33], reply[33:57], reply[57]
+    return reply[1:33], reply[33:57], reply[57], reply_pad_len(reply)
 
 
 def derive_fs(psk, hello_c, eph_s, sid, shared):
@@ -805,7 +987,7 @@ class TCPSession:
         eph_priv = bytearray(os.urandom(32))
         eph_pub = x25519_pub(eph_priv)
         hello_c, tag = build_hello(CFG.psk, TR_TCP, MODE_SINGLE,
-                                   os.urandom(4), nonce, eph_pub,
+                                   nonce, eph_pub,
                                    get_ticket(TR_TCP, MODE_SINGLE))
         early = derive_early(CFG.psk, hello_c, nonce)
         try:
@@ -816,10 +998,14 @@ class TCPSession:
                                           0, REC_DATA, self.target)
             self.sock.sendall(hello_c + tag + early_rec)
             self._touch()
-            rep = self._read_exact(74,
-                                   deadline=time.monotonic() + 15)
-            eph_s, ticket, self.early_accepted = verify_reply(
-                CFG.psk, hello_c, b"", rep[:58], rep[58:74])
+            deadline = time.monotonic() + 15
+            rep = self._read_exact(REPLY_FIXED, deadline=deadline)
+            eph_s, ticket, self.early_accepted, pad_len = verify_reply(
+                CFG.psk, hello_c, b"", rep[:REPLY_BODY], rep[REPLY_BODY:])
+            # Shaped padding follows the reply tag; consume it
+            # before the record stream starts.
+            if pad_len:
+                self._read_exact(pad_len, deadline=deadline)
             put_ticket(ticket, TR_TCP, MODE_SINGLE)
             shared = bytearray(x25519_exchange(eph_priv, eph_s))
             try:
@@ -1151,27 +1337,44 @@ class UDPSession:
         self.cookie_deadline = 0.0  # absolute fallback time, first RETRY
         self.last_hello_at = 0.0
         self.hello_started = None
+        self.profile = None  # handshake profile, set in start()
+        self.hello_total = None  # drawn hello datagram length
 
     # -- handshake --
     def _hello_datagram(self):
         # First hello seals under the hello key at seq 0. The cookie-retry
         # hello has a different (shorter) plaintext, so it seals at seq 1:
-        # two different plaintexts never share a key+seq pair. Retransmits
-        # of either form are byte-identical (deterministic AEAD, same pt).
+        # two different plaintexts never share a key+seq pair. Both forms
+        # share the total drawn from the profile UDP hello range; the
+        # plaintext padding absorbs the appended expiry|cookie.
         seq = 1 if self.cookie else 0
         header = (self.hello_c + self.hello_tag + self.sid
                   + bytes((DG_HELLO,)) + struct.pack(">Q", seq))
+        if self.hello_total is None:
+            # Draw from the part of the profile range that fits the
+            # hello, its tag, the sid and header, the AEAD tag, the
+            # target and the appended expiry|cookie. The hello
+            # padding draw is capped so this part is never empty
+            # for a longest-form target.
+            lo = self.profile["udp_hello_min"]
+            need = len(header) + 16 + 36 + 2 + len(self.target)
+            lo = max(lo, need)
+            hi = self.profile["udp_hello_min"] \
+                + self.profile["udp_hello_span"]
+            lo = min(lo, hi)
+            self.hello_total = lo + secrets.randbelow(hi - lo + 1)
         cookie_len = 36 if self.cookie else 0
-        pt_len = HELLO_TOTAL - len(header) - 16 - cookie_len
+        pt_len = self.hello_total - len(header) - 16 - cookie_len
         pt = (struct.pack(">H", len(self.target)) + self.target
-              + b"\x00" * (pt_len - 2 - len(self.target)))
+              + shaped_pad(pt_len - 2 - len(self.target),
+                           self.profile["ones_permille"]))
         ad = make_ad(TR_UDP, self.mode, 0, DG_HELLO, seq, self.sid)
         ct = aead_seal(self.early["hello_key"],
                        make_nonce(self.early["hello_iv"], seq), pt, ad)
         dg = header + ct
         if self.cookie:
             dg += struct.pack(">I", self.cookie[0]) + self.cookie[1]
-        assert len(dg) == HELLO_TOTAL
+        assert len(dg) == self.hello_total
         return dg
 
     def start(self):
@@ -1186,8 +1389,9 @@ class UDPSession:
         self.nonce = os.urandom(16)
         self.eph_priv = bytearray(os.urandom(32))
         eph_pub = x25519_pub(self.eph_priv)
+        self.profile = profile_for_psk(CFG.psk)
         self.hello_c, self.hello_tag = build_hello(
-            CFG.psk, TR_UDP, self.mode, os.urandom(4), self.nonce, eph_pub,
+            CFG.psk, TR_UDP, self.mode, self.nonce, eph_pub,
             get_ticket(TR_UDP, self.mode))
         self.early = derive_early(CFG.psk, self.hello_c, self.nonce)
         self.hello_started = time.monotonic()
@@ -1749,16 +1953,19 @@ class UDPSession:
         return out
 
     def _handle_reply(self, dg):
-        """Returns True iff dg is a tag-verified hello reply. The reply
-        type byte equals DG_FIN, so callers distinguish by length (90 or
-        576 padded) plus this tag check; a FIN falls through on failure."""
-        if len(dg) not in (90, HELLO_TOTAL):
+        """Returns True iff dg is a tag-verified hello reply:
+        sid|body60|tag16|shaped padding, total exactly 92+padLen.
+        The reply type byte equals DG_FIN, so callers distinguish by
+        that exact length plus this tag check; a FIN falls through
+        on failure."""
+        if len(dg) < 16 + REPLY_FIXED:
             return False
-        if len(dg) == HELLO_TOTAL and any(dg[90:]):
+        if len(dg) != 16 + REPLY_FIXED + reply_pad_len(dg[16:16 + REPLY_BODY]):
             return False
         try:
-            eph_s, ticket, early_acc = verify_reply(
-                CFG.psk, self.hello_c, self.sid, dg[16:74], dg[74:90])
+            eph_s, ticket, early_acc, _pad_len = verify_reply(
+                CFG.psk, self.hello_c, self.sid,
+                dg[16:16 + REPLY_BODY], dg[16 + REPLY_BODY:16 + REPLY_FIXED])
         except ValueError:
             return False
         with self.lock:
@@ -1814,7 +2021,9 @@ class UDPSession:
         # by the cookie hello going unanswered (see _send_loop).
         if addr != self.peer or self.reply_event.is_set():
             return
-        if len(dg) != HELLO_TOTAL or seq != 0 or any(dg[61:]):
+        # 128..1280 bytes; the padding after the cookie is shaped
+        # random bytes and is not inspected.
+        if not 128 <= len(dg) <= UDP_MAX_TOTAL or seq != 0:
             return
         expiry = struct.unpack(">I", dg[25:29])[0]
         wall = time.time()
@@ -1872,9 +2081,9 @@ class UDPSession:
         if self.peer is not None and addr != self.peer:
             return []
         # Hello reply is sid|ver(0x05)|... and DG_FIN is also 5. A reply
-        # is 90B (or 576B padded) with a valid tag; anything else with
+        # is 92+padLen bytes with a valid tag; anything else with
         # type byte 5 is a FIN and falls through to AEAD processing.
-        if dg[16] == WIRE_VER and len(dg) in (90, HELLO_TOTAL) \
+        if dg[16] == WIRE_VER and len(dg) >= 16 + REPLY_FIXED \
                 and addr == self.peer:
             if self._handle_reply(dg):
                 # Replay anything buffered before the reply (STATUS can

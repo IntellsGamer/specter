@@ -216,10 +216,86 @@ func configFilePath() string {
 	return "config.json"
 }
 
+// configDefaults are the built-in defaults for every config key
+// that has one, as raw JSON values. server and psk have no default
+// and are never filled in.
+var configDefaults = map[string]string{
+	"port":                "43117",
+	"transport":           `"auto"`,
+	"mux":                 `"on"`,
+	"mux_trunks":          "4",
+	"early_reply":         "false",
+	"socks_listen":        `"127.0.0.1:10867"`,
+	"socks_user":          `""`,
+	"socks_pass":          `""`,
+	"allow_insecure_bind": "false",
+	"server_ip":           `""`,
+	"idle_timeout_sec":    "180",
+	"udp_mbps":            "400",
+	"udp_cc":              `"delay"`,
+}
+
+// migrateConfigFile rewrites the config file once, filling every
+// missing defaulted key with its built-in default. Values already
+// in the file are carried over as their original JSON. A complete
+// file is left untouched, and a file that does not parse is never
+// overwritten. It reports whether the file was rewritten.
+func migrateConfigFile(path string, data []byte) (bool, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return false, err
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	missing := false
+	for key, def := range configDefaults {
+		if _, ok := fields[key]; !ok {
+			fields[key] = json.RawMessage(def)
+			missing = true
+		}
+	}
+	if !missing {
+		return false, nil
+	}
+	out, err := json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	out = append(out, '\n')
+	mode := os.FileMode(0600)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
+	if err != nil {
+		return false, err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func loadConfig() {
 	cfgPath = configFilePath()
 	data, err := os.ReadFile(cfgPath)
+	var configData []byte
 	if err == nil {
+		configData = data
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&cfg); err != nil {
@@ -361,6 +437,15 @@ func loadConfig() {
 	psk = b
 	if net.ParseIP(cfg.Server) == nil && cfg.ServerIP == "" {
 		logf(logWarn, "server %q is a hostname: it resolves via the local resolver (leak/poison risk); prefer an IP literal or set server_ip", cfg.Server)
+	}
+	// The config parsed and validated; fill in any missing keys
+	// on disk so the file shows the full effective configuration.
+	if configData != nil {
+		if migrated, err := migrateConfigFile(cfgPath, configData); err != nil {
+			logf(logWarn, "warning: could not update config %s with missing keys: %v", cfgPath, err)
+		} else if migrated {
+			logf(logInfo, "config %s updated: missing keys filled with defaults", cfgPath)
+		}
 	}
 }
 
@@ -565,6 +650,178 @@ func (ks *keySet) retireFS() {
 	ks.fsRaw = nil
 }
 
+// Handshake wire sizes: the hello is a 79-byte fixed part plus
+// shaped padding, then a 16-byte tag. The reply is a 60-byte body
+// plus a 16-byte tag, then shaped padding.
+const (
+	helloFixedLen = 79
+	helloTagLen   = 16
+	replyBodyLen  = 60
+	replyFixedLen = 76
+	// maxHelloTarget bounds the target bytes carried in a UDP hello
+	// plaintext (a domain target is the longest form).
+	maxHelloTarget = 259
+)
+
+// handshakeProfile holds the per-PSK size and padding shape shared
+// by both peers. Ranges are inclusive: a length drawn for a field
+// lies in [min, min+span]. firstChunk is part of the profile for
+// data chunking; it is not applied to DATA chunking yet.
+type handshakeProfile struct {
+	helloPadMin  int
+	helloPadSpan int
+	replyPadMin  int
+	replyPadSpan int
+	udpHelloMin  int
+	udpHelloSpan int
+	onesPermille int
+	firstChunk   int
+}
+
+func profileForPSK(psk []byte) handshakeProfile {
+	mac := hmac.New(sha256.New, psk)
+	mac.Write([]byte("specter-v4 profile"))
+	seed := mac.Sum(nil)
+	u16 := func(off int) int {
+		return int(binary.BigEndian.Uint16(seed[off : off+2]))
+	}
+	return handshakeProfile{
+		helloPadMin:  32 + int(seed[0])%128,
+		helloPadSpan: 128 + u16(1)%256,
+		replyPadMin:  32 + int(seed[3])%128,
+		replyPadSpan: 128 + u16(4)%256,
+		udpHelloMin:  576 + int(seed[6])%192,
+		udpHelloSpan: 192 + u16(7)%256,
+		onesPermille: 350 + u16(9)%301,
+		firstChunk:   768 + u16(11)%433,
+	}
+}
+
+// randIntn returns a uniform value in [0, n). n must be positive.
+func randIntn(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	limit := uint32(1<<32-1) - uint32(1<<32-1)%uint32(n)
+	var b [4]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err)
+		}
+		if v := binary.BigEndian.Uint32(b[:]); v < limit {
+			return int(v % uint32(n))
+		}
+	}
+}
+
+// profileLen draws a uniform length in [min, min+span].
+func profileLen(min, span int) int {
+	return min + randIntn(span+1)
+}
+
+// shapedPad returns n random bytes whose one-bit ratio sits within
+// about two percent of onesPermille/1000. The padding is never a
+// run of zero bytes.
+func shapedPad(n, onesPermille int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	pad := make([]byte, n)
+	if _, err := rand.Read(pad); err != nil {
+		panic(err)
+	}
+	bits := n * 8
+	target := (bits*onesPermille + 500) / 1000
+	// Jitter the target by up to one percent of the bits so the
+	// ratio is near the profile value without being exact.
+	if jitter := bits / 100; jitter > 0 {
+		target += randIntn(2*jitter+1) - jitter
+	}
+	if target < 0 {
+		target = 0
+	}
+	if target > bits {
+		target = bits
+	}
+	ones := 0
+	for _, b := range pad {
+		ones += popcount8(b)
+	}
+	// Flip randomly chosen bits of the majority kind until the
+	// count reaches the target.
+	for ones != target {
+		wantOne := ones < target
+		need := target - ones
+		if need < 0 {
+			need = -need
+		}
+		var pos []int
+		for i := 0; i < bits; i++ {
+			if (pad[i/8]>>(uint(i)%8))&1 == 1 != wantOne {
+				pos = append(pos, i)
+			}
+		}
+		for i := len(pos) - 1; i > 0; i-- {
+			j := randIntn(i + 1)
+			pos[i], pos[j] = pos[j], pos[i]
+		}
+		if need > len(pos) {
+			need = len(pos)
+		}
+		for _, i := range pos[:need] {
+			pad[i/8] ^= 1 << (uint(i) % 8)
+		}
+		if wantOne {
+			ones += need
+		} else {
+			ones -= need
+		}
+		if need == 0 {
+			break
+		}
+	}
+	// Break up any run of four or more zero bytes, compensating
+	// the one-bit count elsewhere so the ratio stays in band.
+	for i := 0; i < n; {
+		if pad[i] != 0 {
+			i++
+			continue
+		}
+		j := i
+		for j < n && pad[j] == 0 {
+			j++
+		}
+		for k := i + 3; k < j; k += 4 {
+			pad[k] = 1 << uint(randIntn(8))
+			ones++
+			for t := 0; t < 64; t++ {
+				idx := randIntn(n)
+				if idx != k && popcount8(pad[idx]) >= 2 {
+					for bit := 0; bit < 8; bit++ {
+						if pad[idx]&(1<<uint(bit)) != 0 {
+							pad[idx] &^= 1 << uint(bit)
+							ones--
+							break
+						}
+					}
+					break
+				}
+			}
+		}
+		i = j
+	}
+	return pad
+}
+
+func popcount8(b byte) int {
+	n := 0
+	for b != 0 {
+		n += int(b & 1)
+		b >>= 1
+	}
+	return n
+}
+
 type helloState struct {
 	helloC    []byte
 	tag       []byte
@@ -573,6 +830,10 @@ type helloState struct {
 	ks        *keySet
 	transport byte
 	mode      byte
+	profile   handshakeProfile
+	// udpHelloTotal is the datagram length drawn for the first UDP
+	// hello; the cookie-retry hello reuses it. Zero until drawn.
+	udpHelloTotal int
 }
 
 func makeHello(transport, mode byte) (*helloState, error) {
@@ -586,15 +847,41 @@ func makeHello(transport, mode byte) (*helloState, error) {
 		clear(priv)
 		return nil, err
 	}
-	helloC := make([]byte, 0, 79)
-	helloC = append(helloC, wireVer, transport, mode)
-	rnd := make([]byte, 4)
+	profile := profileForPSK(psk)
+	helloPad := profileLen(profile.helloPadMin, profile.helloPadSpan)
+	if transport == transportUDP {
+		// The hello padding and the datagram total both stay in
+		// their profile ranges, and the total must still leave room
+		// for the tag, sid, header, AEAD tag, a longest-form target
+		// and the appended expiry|cookie. Cap the padding draw to
+		// the part of its range that keeps a feasible total.
+		capPad := profile.udpHelloMin + profile.udpHelloSpan -
+			helloFixedLen - helloTagLen - 16 - 9 - 16 - 36 - 2 - maxHelloTarget
+		if capPad < profile.helloPadMin {
+			capPad = profile.helloPadMin
+		}
+		if hi := profile.helloPadMin + profile.helloPadSpan; capPad < hi {
+			helloPad = profile.helloPadMin +
+				randIntn(capPad-profile.helloPadMin+1)
+		}
+	}
 	nonce := make([]byte, 16)
-	if _, err := rand.Read(rnd); err != nil {
+	if _, err := rand.Read(nonce); err != nil {
 		clear(priv)
 		return nil, err
 	}
-	if _, err := rand.Read(nonce); err != nil {
+	// Fixed part: ver|transport|mode, the padding length masked
+	// with nonce[0:2], two random bytes, nonce, ephemeral, ticket.
+	// Shaped padding follows; the tag and the transcript cover the
+	// fixed part and the padding together.
+	helloC := make([]byte, 0, helloFixedLen+helloPad)
+	helloC = append(helloC, wireVer, transport, mode)
+	masked := uint16(helloPad) ^ binary.BigEndian.Uint16(nonce[0:2])
+	var mb [2]byte
+	binary.BigEndian.PutUint16(mb[:], masked)
+	helloC = append(helloC, mb[:]...)
+	rnd := make([]byte, 2)
+	if _, err := rand.Read(rnd); err != nil {
 		clear(priv)
 		return nil, err
 	}
@@ -602,6 +889,7 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	helloC = append(helloC, nonce...)
 	helloC = append(helloC, pub...)
 	helloC = append(helloC, loadTicket(transport, mode)...)
+	helloC = append(helloC, shapedPad(helloPad, profile.onesPermille)...)
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 client-hello"))
 	mac.Write(helloC)
@@ -609,7 +897,7 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	ks := &keySet{}
 	ks.earlyC2S, ks.earlyS2C, ks.hello, ks.earlyC2SIV, ks.earlyS2CIV, ks.helloIV, ks.earlyRaw =
 		earlyKeys(helloC, nonce)
-	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode}, nil
+	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode, profile: profile}, nil
 }
 
 // discard clears the ephemeral private key. Callers defer it so the key
@@ -620,19 +908,31 @@ func (h *helloState) discard() {
 	h.priv = nil
 }
 
-func (h *helloState) verifyReply(replyTag, sid []byte) (bool, error) {
+// replyPadLen reads the padding length from a reply body:
+// ver|ephS(32)|ticket(24)|earlyAccepted(1)|padLenMasked(2), where
+// the mask is ephS[0:2]. The value is only trusted after the reply
+// tag verifies; before that it is a length hint for framing.
+func replyPadLen(reply []byte) int {
+	return int(binary.BigEndian.Uint16(reply[58:60]) ^
+		binary.BigEndian.Uint16(reply[1:3]))
+}
+
+// verifyReply checks the 76-byte reply body|tag and derives the FS
+// keys. It returns the early-accepted flag and the number of
+// padding bytes that follow the tag on the wire.
+func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	if h.priv == nil {
-		return false, errors.New("hello already consumed")
+		return false, 0, errors.New("hello already consumed")
 	}
 	// A reply that fails length, version, or tag checks may be forged
 	// and racing the genuine reply, so it must not destroy the
 	// ephemeral key: the caller may still accept the real reply.
-	if len(replyTag) != 74 {
-		return false, fmt.Errorf("bad reply length %d", len(replyTag))
+	if len(replyTag) != replyFixedLen {
+		return false, 0, fmt.Errorf("bad reply length %d", len(replyTag))
 	}
-	reply, tag := replyTag[:58], replyTag[58:]
+	reply, tag := replyTag[:replyBodyLen], replyTag[replyBodyLen:]
 	if reply[0] != wireVer {
-		return false, errors.New("bad reply version")
+		return false, 0, errors.New("bad reply version")
 	}
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 server-hello"))
@@ -640,7 +940,7 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, error) {
 	mac.Write(sid)
 	mac.Write(reply)
 	if !hmac.Equal(mac.Sum(nil)[:16], tag) {
-		return false, errors.New("bad reply tag (wrong PSK?)")
+		return false, 0, errors.New("bad reply tag (wrong PSK?)")
 	}
 	ephS := reply[1:33]
 	shared, err := curve25519.X25519(h.priv, ephS)
@@ -648,18 +948,18 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, error) {
 		// The tag verified, so this reply is genuine but unusable;
 		// no later reply can complete this hello.
 		h.discard()
-		return false, fmt.Errorf("bad server ephemeral: %w", err)
+		return false, 0, fmt.Errorf("bad server ephemeral: %w", err)
 	}
 	if subtle.ConstantTimeCompare(shared, make([]byte, 32)) == 1 {
 		clear(shared)
 		h.discard()
-		return false, errors.New("zero shared secret")
+		return false, 0, errors.New("zero shared secret")
 	}
 	deriveFSKeys(h.helloC, ephS, sid, shared, h.ks)
 	clear(shared)
 	h.discard()
 	saveTicket(reply[33:57], h.transport, h.mode)
-	return reply[57] == 1, nil
+	return reply[57] == 1, replyPadLen(reply), nil
 }
 
 func nonceFor(iv []byte, seq uint64) []byte {
@@ -1248,15 +1548,21 @@ func establishSingle(target []byte) (*singleConn, error) {
 		return nil, err
 	}
 	_ = c.SetReadDeadline(time.Now().Add(statusTimeout))
-	reply := make([]byte, 74)
+	reply := make([]byte, replyFixedLen)
 	if _, err := io.ReadFull(s.br, reply); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("handshake reply: %w", err)
 	}
-	earlyAccepted, err := h.verifyReply(reply, nil)
+	earlyAccepted, replyPad, err := h.verifyReply(reply, nil)
 	if err != nil {
 		_ = c.Close()
 		return nil, err
+	}
+	// Shaped padding follows the reply tag; consume it before the
+	// record stream starts.
+	if _, err := io.CopyN(io.Discard, s.br, int64(replyPad)); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("handshake reply padding: %w", err)
 	}
 	// Early acceptance is bounded strictly by hello+3s (earlyUntil set
 	// at construction); a slow reply does not extend it.
@@ -3157,14 +3463,21 @@ func createTrunk() (*muxTrunk, error) {
 	}
 	br := bufio.NewReaderSize(c, 64<<10)
 	_ = c.SetReadDeadline(time.Now().Add(statusTimeout))
-	reply := make([]byte, 74)
+	reply := make([]byte, replyFixedLen)
 	if _, err := io.ReadFull(br, reply); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("mux handshake reply: %w", err)
 	}
-	if _, err := h.verifyReply(reply, nil); err != nil {
+	_, replyPad, err := h.verifyReply(reply, nil)
+	if err != nil {
 		_ = c.Close()
 		return nil, err
+	}
+	// Shaped padding follows the reply tag; consume it before the
+	// record stream starts.
+	if _, err := io.CopyN(io.Discard, br, int64(replyPad)); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("mux handshake reply padding: %w", err)
 	}
 	h.ks.retireEarly()
 	var idb [4]byte
@@ -7394,23 +7707,41 @@ func (u *udpSession) sendDG(data []byte) error {
 	return err
 }
 
-// buildHelloDatagram builds the 576B hello datagram. The first hello
-// seals under the hello key at seq 0; a cookie-retry hello (same nonce,
-// cookie appended, shorter plaintext) seals at seq 1 so two different
-// plaintexts never share a key+seq.
+// buildHelloDatagram builds the hello datagram at a total length
+// drawn from the profile UDP hello range. The first hello seals
+// under the hello key at seq 0; a cookie-retry hello (same nonce,
+// cookie appended, shorter plaintext) seals at seq 1 so two
+// different plaintexts never share a key+seq, and reuses the total
+// drawn for the first hello.
 func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []byte) []byte {
 	seq := uint64(0)
 	if cookie != nil {
 		seq = 1
 	}
-	// Total stays 576 with or without the appended expiry|cookie.
-	ptLen := 576 - 95 - 16 - 9 - 16 - len(cookie)
+	if h.udpHelloTotal == 0 {
+		// Draw from the part of the profile range that fits the
+		// hello, its tag, the sid and header, the AEAD tag, the
+		// target and the appended expiry|cookie. The hello padding
+		// draw is capped so this part is never empty for a
+		// longest-form target.
+		lo := h.profile.udpHelloMin
+		need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 + len(target)
+		if need > lo {
+			lo = need
+		}
+		hi := h.profile.udpHelloMin + h.profile.udpHelloSpan
+		if lo > hi {
+			lo = hi
+		}
+		h.udpHelloTotal = lo + randIntn(hi-lo+1)
+	}
+	// The total stays the same with or without the appended
+	// expiry|cookie; the plaintext padding absorbs the difference.
+	ptLen := h.udpHelloTotal - len(h.helloC) - helloTagLen - 16 - 9 - 16 - len(cookie)
 	pt := make([]byte, 0, ptLen)
 	pt = append(pt, byte(len(target)>>8), byte(len(target)))
 	pt = append(pt, target...)
-	for len(pt) < ptLen {
-		pt = append(pt, 0)
-	}
+	pt = append(pt, shapedPad(ptLen-len(pt), h.profile.onesPermille)...)
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
 	out = append(out, sid...)
 	out = append(out, udpHello)
@@ -7424,19 +7755,16 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	return out
 }
 
-// parseRetry validates a RETRY datagram exactly as the server sends
-// it: 576 bytes, sid match, type 2, zero seq, plausible expiry, zero
-// padding. It returns the expiry||cookie bytes to append to the hello.
+// parseRetry validates a RETRY datagram: 128..1280 bytes, sid
+// match, type 2, zero seq, plausible expiry. The padding after the
+// cookie is shaped random bytes and is not inspected. It returns
+// the expiry||cookie bytes to append to the hello.
 func parseRetry(dg, sid []byte) ([]byte, bool) {
-	if len(dg) != 576 || !bytes.Equal(dg[:16], sid) || dg[16] != udpRetry {
+	if len(dg) < 128 || len(dg) > udpMaxTotal ||
+		!bytes.Equal(dg[:16], sid) || dg[16] != udpRetry {
 		return nil, false
 	}
 	for _, b := range dg[17:25] {
-		if b != 0 {
-			return nil, false
-		}
-	}
-	for _, b := range dg[61:] {
 		if b != 0 {
 			return nil, false
 		}
@@ -7540,22 +7868,17 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 		if len(dg) < 17 || !bytes.Equal(dg[:16], sid) {
 			return false
 		}
-		// Reply: sid || reply58 || tag16, total 90 or zero-padded 576.
-		// A FIN datagram shares byte 16 with the reply version, so a
+		// Reply: sid || body60 || tag16 || shaped padding, total
+		// exactly 92+padLen. The masked padLen is checked against
+		// the datagram length before verification so a reply with
+		// a mismatched total cannot consume the hello. A FIN
+		// datagram shares byte 16 with the reply version, so a
 		// failed tag check falls through to pre-reply buffering.
-		if dg[16] == wireVer && (len(dg) == 90 || len(dg) == 576) {
-			zeroPad := true
-			for _, b := range dg[90:] {
-				if b != 0 {
-					zeroPad = false
-					break
-				}
-			}
-			if zeroPad {
-				if accepted, err := h.verifyReply(dg[16:16+74], sid); err == nil {
-					earlyAccepted = accepted
-					return true
-				}
+		if dg[16] == wireVer && len(dg) >= 16+replyFixedLen &&
+			len(dg) == 16+replyFixedLen+replyPadLen(dg[16:16+replyBodyLen]) {
+			if accepted, _, err := h.verifyReply(dg[16:16+replyFixedLen], sid); err == nil {
+				earlyAccepted = accepted
+				return true
 			}
 		}
 		if len(preReply) < 64 && len(dg) <= udpMaxTotal {
@@ -7571,7 +7894,7 @@ handshake:
 		}
 		if !time.Now().Before(nextHelloWrite) {
 			// Pace hello writes: a flood of bogus RETRY datagrams
-			// must not turn into a flood of 576-byte hellos.
+			// must not turn into a flood of hello datagrams.
 			if _, err := conn.Write(hello); err != nil {
 				_ = conn.Close()
 				return nil, err

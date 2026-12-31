@@ -27,8 +27,14 @@ func TestHandshakeAndRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(h.helloC) != 79 || len(h.tag) != 16 {
-		t.Fatalf("hello sizes %d %d", len(h.helloC), len(h.tag))
+	prof := profileForPSK(psk)
+	if pad := len(h.helloC) - helloFixedLen; pad < prof.helloPadMin ||
+		pad > prof.helloPadMin+prof.helloPadSpan || len(h.tag) != 16 {
+		t.Fatalf("hello sizes %d %d, pad outside profile range", len(h.helloC), len(h.tag))
+	}
+	if got := int(binary.BigEndian.Uint16(h.helloC[3:5]) ^
+		binary.BigEndian.Uint16(h.helloC[7:9])); got != len(h.helloC)-helloFixedLen {
+		t.Fatalf("masked hello padLen %d, want %d", got, len(h.helloC)-helloFixedLen)
 	}
 	// Server verifies tag.
 	mac := hmac.New(sha256.New, psk)
@@ -49,14 +55,16 @@ func TestHandshakeAndRecords(t *testing.T) {
 	reply = append(reply, ephS...)
 	reply = append(reply, make([]byte, 24)...) // ticket
 	reply = append(reply, 1)                   // earlyAccepted
+	masked := uint16(123) ^ binary.BigEndian.Uint16(ephS[0:2])
+	reply = append(reply, byte(masked>>8), byte(masked))
 	mac = hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 server-hello"))
 	mac.Write(h.helloC)
 	mac.Write(reply)
 	replyTag := append(reply, mac.Sum(nil)[:16]...)
-	accepted, err := h.verifyReply(replyTag, nil)
-	if err != nil || !accepted {
-		t.Fatalf("verifyReply: %v accepted=%v", err, accepted)
+	accepted, replyPad, err := h.verifyReply(replyTag, nil)
+	if err != nil || !accepted || replyPad != 123 {
+		t.Fatalf("verifyReply: %v accepted=%v pad=%d", err, accepted, replyPad)
 	}
 	// Server derives the same FS keys (directions swapped from its view).
 	serverKS := &keySet{}
@@ -404,7 +412,8 @@ finished:
 	_ = server.Close()
 }
 
-// Cookie-retry hello seals at seq 1, first hello at seq 0.
+// Cookie-retry hello seals at seq 1, first hello at seq 0, and both
+// datagrams share the total drawn from the profile UDP hello range.
 func TestCookieHelloSeq(t *testing.T) {
 	setupPSK(t)
 	h, err := makeHello(transportUDP, modeUDPStream)
@@ -413,25 +422,28 @@ func TestCookieHelloSeq(t *testing.T) {
 	}
 	sid := bytes.Repeat([]byte{7}, 16)
 	target := []byte{1, 127, 0, 0, 1, 0, 80}
+	helloLen := len(h.helloC) + helloTagLen
+	prof := profileForPSK(psk)
 	first := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
-	if len(first) != 576 {
-		t.Fatalf("hello len %d", len(first))
+	if len(first) < prof.udpHelloMin || len(first) > prof.udpHelloMin+prof.udpHelloSpan {
+		t.Fatalf("hello len %d outside profile range [%d,%d]",
+			len(first), prof.udpHelloMin, prof.udpHelloMin+prof.udpHelloSpan)
 	}
-	seq := binary.BigEndian.Uint64(first[95+16+1 : 95+16+9])
+	seq := binary.BigEndian.Uint64(first[helloLen+16+1 : helloLen+16+9])
 	if seq != 0 {
 		t.Fatalf("first hello seq %d", seq)
 	}
 	cookie := make([]byte, 36)
 	retry := buildHelloDatagram(h, sid, modeUDPStream, target, cookie)
-	if len(retry) != 576 {
-		t.Fatalf("retry hello len %d", len(retry))
+	if len(retry) != len(first) {
+		t.Fatalf("retry hello len %d, want same total %d", len(retry), len(first))
 	}
-	seq = binary.BigEndian.Uint64(retry[95+16+1 : 95+16+9])
+	seq = binary.BigEndian.Uint64(retry[helloLen+16+1 : helloLen+16+9])
 	if seq != 1 {
 		t.Fatalf("cookie hello seq %d, want 1", seq)
 	}
 	// Retry plaintext opens under hello key seq 1, not seq 0.
-	body := retry[95+16+9 : 576-36]
+	body := retry[helloLen+16+9 : len(retry)-36]
 	if _, err := h.ks.hello.Open(nil, nonceFor(h.ks.helloIV, 1), body,
 		adFor(transportUDP, modeUDPStream, 0, udpHello, 1, sid)); err != nil {
 		t.Fatalf("cookie hello open seq1: %v", err)

@@ -1,5 +1,6 @@
 // Specter server: X25519 forward secrecy, HKDF session keys, AEAD records.
-// Configuration is via environment variables; see env.example.
+// Configuration is via environment variables or an optional JSON
+// config file; see env.example.
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -123,7 +125,12 @@ const (
 	globalTargetCap  = 8192
 	globalDialCap    = 256
 	udpMaxDatagram   = 1280
-	udpHelloTotal    = 576
+	helloFixedLen    = 79
+	helloTagLen      = 16
+	helloPadMax      = 1024
+	replyBodyLen     = 60
+	replyFixedLen    = 76
+	udpHelloMinLen   = 576
 	udpSessionCap    = 4096
 	udpPerIPCap      = 256
 	earlyMaxBytes    = 16 << 10
@@ -233,62 +240,345 @@ func statReport() {
 	}
 }
 
-func envLower(name string) string {
-	return strings.ToLower(strings.TrimSpace(os.Getenv(name)))
+func envLower(getenv func(string) string, name string) string {
+	return strings.ToLower(strings.TrimSpace(getenv(name)))
 }
 
-func loadPSKs() [][]byte {
-	file := strings.TrimSpace(os.Getenv("SPECTER_PSK_FILE"))
-	env := strings.TrimSpace(os.Getenv("SPECTER_PSK"))
+// loadPSKs resolves the PSK source. Environment (including a
+// systemd credential) overrides the config file as a whole: when
+// either environment source is set, the file keys are ignored.
+// Within one source, psk and psk_file are mutually exclusive. A
+// relative config psk_file resolves beside the config file.
+func loadPSKs(getenv func(string) string, fc *fileConfig, configDir string) ([][]byte, error) {
+	file := strings.TrimSpace(getenv("SPECTER_PSK_FILE"))
+	env := strings.TrimSpace(getenv("SPECTER_PSK"))
 	if file == "" {
-		if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
+		if dir := getenv("CREDENTIALS_DIRECTORY"); dir != "" {
 			p := filepath.Join(dir, "specter-psk")
 			if _, err := os.Stat(p); err == nil {
 				file = p
 			}
 		}
 	}
-	var raw string
-	if file != "" && env != "" {
-		log.Fatalf("SPECTER_PSK_FILE and SPECTER_PSK are both set; set only one")
+	if file == "" && env == "" && fc != nil {
+		filePSK, filePath := "", ""
+		if fc.PSK != nil {
+			filePSK = strings.TrimSpace(*fc.PSK)
+		}
+		if fc.PSKFile != nil {
+			filePath = strings.TrimSpace(*fc.PSKFile)
+		}
+		if filePSK != "" && filePath != "" {
+			return nil, errors.New("config psk and psk_file are both set; set only one")
+		}
+		if filePath != "" && !filepath.IsAbs(filePath) {
+			filePath = filepath.Join(configDir, filePath)
+		}
+		file, env = filePath, filePSK
+	} else if file != "" && env != "" {
+		return nil, errors.New("SPECTER_PSK_FILE and SPECTER_PSK are both set; set only one")
 	}
+	var raw string
 	if file != "" {
 		if fi, err := os.Stat(file); err == nil && fi.Mode().Perm()&0o077 != 0 {
 			log.Printf("warn: PSK file %s is group/world accessible (mode %o)", file, fi.Mode().Perm())
 		}
 		f, err := os.Open(file)
 		if err != nil {
-			log.Fatalf("read PSK file: %v", err)
+			return nil, fmt.Errorf("read PSK file: %w", err)
 		}
 		b, err := io.ReadAll(io.LimitReader(f, 16385))
 		f.Close()
 		if err != nil {
-			log.Fatalf("read PSK file: %v", err)
+			return nil, fmt.Errorf("read PSK file: %w", err)
 		}
 		if len(b) > 16384 {
-			log.Fatalf("PSK file too large")
+			return nil, errors.New("PSK file too large")
 		}
 		raw = strings.TrimSpace(string(b))
 	} else {
 		raw = env
 	}
 	if raw == "" {
-		log.Fatalf("SPECTER_PSK (64 hex chars) or SPECTER_PSK_FILE is required")
+		return nil, errors.New("SPECTER_PSK (64 hex chars) or SPECTER_PSK_FILE is required, or psk/psk_file in the config file")
 	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > 64 {
-		log.Fatalf("at most 64 PSKs may be configured")
+		return nil, errors.New("at most 64 PSKs may be configured")
 	}
 	var out [][]byte
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		b, err := hex.DecodeString(part)
 		if err != nil || len(b) != 32 {
-			log.Fatalf("each PSK must be 64 hex chars (32 bytes)")
+			return nil, errors.New("each PSK must be 64 hex chars (32 bytes)")
 		}
 		out = append(out, b)
 	}
-	return out
+	return out, nil
+}
+
+// onOff is a config boolean that also accepts the environment
+// spelling "on"/"off". It marshals as a JSON boolean.
+type onOff bool
+
+func (v *onOff) UnmarshalJSON(b []byte) error {
+	s := strings.ToLower(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	switch strings.TrimSpace(s) {
+	case "true", "on":
+		*v = true
+	case "false", "off":
+		*v = false
+	default:
+		return fmt.Errorf("must be true, false, \"on\", or \"off\"")
+	}
+	return nil
+}
+
+// flexInt and flexFloat accept a JSON number or a numeric string,
+// mirroring the environment values, and marshal as numbers.
+type flexInt int
+
+func (v *flexInt) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return fmt.Errorf("must be an integer")
+	}
+	*v = flexInt(n)
+	return nil
+}
+
+type flexFloat float64
+
+func (v *flexFloat) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return fmt.Errorf("must be a number")
+	}
+	*v = flexFloat(f)
+	return nil
+}
+
+// fileConfig mirrors the SPECTER_* environment variables. Pointer
+// fields distinguish a missing key (filled with its default on
+// migration) from a key set to a zero value.
+type fileConfig struct {
+	PSK           *string    `json:"psk"`
+	PSKFile       *string    `json:"psk_file"`
+	Listen        *string    `json:"listen"`
+	Transport     *string    `json:"transport"`
+	Mux           *onOff     `json:"mux"`
+	BlockPrivate  *onOff     `json:"block_private"`
+	Log           *string    `json:"log"`
+	StatsSec      *flexInt   `json:"stats_sec"`
+	UDPCC         *string    `json:"udp_cc"`
+	UDPMbps       *flexFloat `json:"udp_mbps"`
+	UDPGlobalMbps *flexFloat `json:"udp_global_mbps"`
+}
+
+func defaultFileConfig() fileConfig {
+	str := func(s string) *string { return &s }
+	on := func(b bool) *onOff { v := onOff(b); return &v }
+	stats := flexInt(300)
+	udpMbps := flexFloat(400)
+	udpGlobal := flexFloat(1600)
+	return fileConfig{
+		PSK:           str(""),
+		PSKFile:       str(""),
+		Listen:        str(":43117"),
+		Transport:     str("both"),
+		Mux:           on(true),
+		BlockPrivate:  on(true),
+		Log:           str("warn"),
+		StatsSec:      &stats,
+		UDPCC:         str("delay"),
+		UDPMbps:       &udpMbps,
+		UDPGlobalMbps: &udpGlobal,
+	}
+}
+
+// fillMissingDefaults sets every nil field from the defaults and
+// reports whether any field was missing.
+func (fc *fileConfig) fillMissingDefaults() bool {
+	d := defaultFileConfig()
+	missing := false
+	if fc.PSK == nil {
+		fc.PSK, missing = d.PSK, true
+	}
+	if fc.PSKFile == nil {
+		fc.PSKFile, missing = d.PSKFile, true
+	}
+	if fc.Listen == nil {
+		fc.Listen, missing = d.Listen, true
+	}
+	if fc.Transport == nil {
+		fc.Transport, missing = d.Transport, true
+	}
+	if fc.Mux == nil {
+		fc.Mux, missing = d.Mux, true
+	}
+	if fc.BlockPrivate == nil {
+		fc.BlockPrivate, missing = d.BlockPrivate, true
+	}
+	if fc.Log == nil {
+		fc.Log, missing = d.Log, true
+	}
+	if fc.StatsSec == nil {
+		fc.StatsSec, missing = d.StatsSec, true
+	}
+	if fc.UDPCC == nil {
+		fc.UDPCC, missing = d.UDPCC, true
+	}
+	if fc.UDPMbps == nil {
+		fc.UDPMbps, missing = d.UDPMbps, true
+	}
+	if fc.UDPGlobalMbps == nil {
+		fc.UDPGlobalMbps, missing = d.UDPGlobalMbps, true
+	}
+	return missing
+}
+
+// rewriteConfigFile atomically replaces path with the pretty JSON
+// form of fc, preserving the existing file mode.
+func rewriteConfigFile(path string, fc *fileConfig, mode os.FileMode) error {
+	b, err := json.MarshalIndent(fc, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".specter-server.json.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// loadedConfig is a decoded config file plus the bookkeeping
+// needed to migrate it after the whole configuration validates.
+type loadedConfig struct {
+	fc      *fileConfig
+	path    string
+	mode    os.FileMode
+	missing bool
+}
+
+// migrate rewrites the file once with defaults filled in and
+// existing values preserved. A rewrite failure (for example a
+// read-only directory) warns and startup continues with the
+// in-memory defaults.
+func (lc *loadedConfig) migrate() {
+	if lc == nil || !lc.missing {
+		return
+	}
+	mode := lc.mode
+	if mode == 0 {
+		mode = 0o600
+	}
+	if err := rewriteConfigFile(lc.path, lc.fc, mode); err != nil {
+		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
+	}
+}
+
+// loadFileConfig reads and strictly decodes the JSON config at
+// path. Unknown keys and trailing data are errors. Missing keys
+// are filled with defaults in memory; the caller migrates the
+// file on disk once validation succeeds.
+func loadFileConfig(path string) (*loadedConfig, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("config file %s is not a regular file", path)
+	}
+	// Migration rewrites the resolved target so a symlinked
+	// config stays a symlink.
+	rewritePath := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		rewritePath = resolved
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 65537))
+	f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	if len(b) > 65536 {
+		return nil, fmt.Errorf("config file %s is too large", path)
+	}
+	var fc fileConfig
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&fc); err != nil {
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("config file %s: trailing data after JSON object", path)
+	}
+	if fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" && fi.Mode().Perm()&0o077 != 0 {
+		log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o)", path, fi.Mode().Perm())
+	}
+	missing := fc.fillMissingDefaults()
+	return &loadedConfig{fc: &fc, path: rewritePath, mode: fi.Mode().Perm(), missing: missing}, nil
+}
+
+const defaultConfigName = "specter-server.json"
+
+// findDefaultConfig returns the first existing default config:
+// beside the binary, then in the working directory. It returns ""
+// when neither exists; no file is created.
+func findDefaultConfig(searchDirs []string) string {
+	for _, dir := range searchDirs {
+		if dir == "" {
+			continue
+		}
+		p := filepath.Join(dir, defaultConfigName)
+		if _, err := os.Stat(p); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return p
+		}
+	}
+	return ""
+}
+
+func defaultConfigSearchDirs() []string {
+	var dirs []string
+	if exe, err := os.Executable(); err == nil {
+		dirs = append(dirs, filepath.Dir(exe))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		dirs = append(dirs, cwd)
+	}
+	return dirs
 }
 
 // parseMbps parses a Mbit/s rate, rejecting NaN and infinities so
@@ -301,89 +591,174 @@ func parseMbps(s string, lo, hi float64) (float64, bool) {
 	return f, true
 }
 
-func parseConfig() config {
-	var c config
-	c.psks = loadPSKs()
-	c.listen = strings.TrimSpace(os.Getenv("SPECTER_LISTEN"))
-	if c.listen == "" {
-		c.listen = ":43117"
+// parseConfig loads configuration for startup. An explicit
+// -config path must exist; without one, specter-server.json
+// beside the binary or in the working directory is used when
+// present. Environment variables override config file values.
+func parseConfig(configPath string) config {
+	c, err := parseConfigInternal(configPath, defaultConfigSearchDirs(), os.Getenv)
+	if err != nil {
+		log.Fatal(err)
 	}
+	return c
+}
+
+func parseConfigInternal(configPath string, searchDirs []string, getenv func(string) string) (config, error) {
+	var c config
+	path := strings.TrimSpace(configPath)
+	if path == "" {
+		path = findDefaultConfig(searchDirs)
+	}
+	var fc *fileConfig
+	var loaded *loadedConfig
+	configDir := ""
+	if path != "" {
+		lc, err := loadFileConfig(path)
+		if err != nil {
+			return c, err
+		}
+		loaded = lc
+		fc = lc.fc
+		if abs, err := filepath.Abs(path); err == nil {
+			configDir = filepath.Dir(abs)
+		} else {
+			configDir = filepath.Dir(path)
+		}
+	}
+	psks, err := loadPSKs(getenv, fc, configDir)
+	if err != nil {
+		return c, err
+	}
+	c.psks = psks
+
+	// pickString returns the environment value when set, else the
+	// config value, else the default, with a label naming the
+	// source for error messages.
+	pickString := func(envName, key string, fileVal *string, def string) (string, string) {
+		if v := strings.TrimSpace(getenv(envName)); v != "" {
+			return v, envName
+		}
+		if fc != nil && fileVal != nil && strings.TrimSpace(*fileVal) != "" {
+			return strings.TrimSpace(*fileVal), "config " + key
+		}
+		return def, "config " + key
+	}
+	pickOnOff := func(envName string, fileVal *onOff, def bool) (bool, error) {
+		switch v := envLower(getenv, envName); v {
+		case "on":
+			return true, nil
+		case "off":
+			return false, nil
+		case "":
+		default:
+			return false, fmt.Errorf("%s must be on or off (got %q)", envName, v)
+		}
+		if fc != nil && fileVal != nil {
+			return bool(*fileVal), nil
+		}
+		return def, nil
+	}
+
+	var listenLabel string
+	c.listen, listenLabel = pickString("SPECTER_LISTEN", "listen", fileString(fc, func(f *fileConfig) *string { return f.Listen }), ":43117")
 	host, portStr, err := net.SplitHostPort(c.listen)
 	if err != nil {
-		log.Fatalf("SPECTER_LISTEN %q: %v", c.listen, err)
+		return c, fmt.Errorf("%s %q: %w", listenLabel, c.listen, err)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		log.Fatalf("SPECTER_LISTEN port must be 1-65535")
+		return c, fmt.Errorf("%s port must be 1-65535", listenLabel)
 	}
 	listenPort = port
+	listenIP = netip.Addr{}
 	if host != "" {
 		if a, err := netip.ParseAddr(host); err == nil {
 			listenIP = a.Unmap()
 		}
 	}
-	switch t := envLower("SPECTER_TRANSPORT"); t {
-	case "", "both":
-		c.transport = "both"
-	case "tcp", "udp":
+	transport, transportLabel := pickString("SPECTER_TRANSPORT", "transport", fileString(fc, func(f *fileConfig) *string { return f.Transport }), "both")
+	switch t := strings.ToLower(transport); t {
+	case "both", "tcp", "udp":
 		c.transport = t
 	default:
-		log.Fatalf("SPECTER_TRANSPORT must be tcp, udp, or both (got %q)", t)
+		return c, fmt.Errorf("%s must be tcp, udp, or both (got %q)", transportLabel, t)
 	}
-	switch m := envLower("SPECTER_MUX"); m {
-	case "", "on":
-		c.muxOn = true
-	case "off":
-		c.muxOn = false
-	default:
-		log.Fatalf("SPECTER_MUX must be on or off (got %q)", m)
+	var muxVal, blockVal *onOff
+	if fc != nil {
+		muxVal, blockVal = fc.Mux, fc.BlockPrivate
 	}
-	lvl, ok := parseLogLevel(os.Getenv("SPECTER_LOG"))
+	if c.muxOn, err = pickOnOff("SPECTER_MUX", muxVal, true); err != nil {
+		return c, err
+	}
+	logVal, logLabel := pickString("SPECTER_LOG", "log", fileString(fc, func(f *fileConfig) *string { return f.Log }), "warn")
+	lvl, ok := parseLogLevel(logVal)
 	if !ok {
-		log.Fatalf("SPECTER_LOG must be error, warn, info, or debug")
+		return c, fmt.Errorf("%s must be error, warn, info, or debug", logLabel)
 	}
 	c.logLevel = lvl
 	c.statsEvery = 300 * time.Second
-	if s := strings.TrimSpace(os.Getenv("SPECTER_STATS_SEC")); s != "" {
+	if s := strings.TrimSpace(getenv("SPECTER_STATS_SEC")); s != "" {
 		n, err := strconv.Atoi(s)
 		if err != nil || n < 5 || n > 86400 {
-			log.Fatalf("SPECTER_STATS_SEC must be an integer 5-86400")
+			return c, errors.New("SPECTER_STATS_SEC must be an integer 5-86400")
+		}
+		c.statsEvery = time.Duration(n) * time.Second
+	} else if fc != nil && fc.StatsSec != nil {
+		n := int(*fc.StatsSec)
+		if n < 5 || n > 86400 {
+			return c, errors.New("config stats_sec must be an integer 5-86400")
 		}
 		c.statsEvery = time.Duration(n) * time.Second
 	}
 	c.udpMbps = 400
-	if s := strings.TrimSpace(os.Getenv("SPECTER_UDP_MBPS")); s != "" {
+	if s := strings.TrimSpace(getenv("SPECTER_UDP_MBPS")); s != "" {
 		f, ok := parseMbps(s, 1, 10000)
 		if !ok {
-			log.Fatalf("SPECTER_UDP_MBPS must be a number 1-10000 (Mbit/s)")
+			return c, errors.New("SPECTER_UDP_MBPS must be a number 1-10000 (Mbit/s)")
+		}
+		c.udpMbps = f
+	} else if fc != nil && fc.UDPMbps != nil {
+		f := float64(*fc.UDPMbps)
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 1 || f > 10000 {
+			return c, errors.New("config udp_mbps must be a number 1-10000 (Mbit/s)")
 		}
 		c.udpMbps = f
 	}
 	c.udpGlobalMbps = 1600
-	if s := strings.TrimSpace(os.Getenv("SPECTER_UDP_GLOBAL_MBPS")); s != "" {
+	if s := strings.TrimSpace(getenv("SPECTER_UDP_GLOBAL_MBPS")); s != "" {
 		f, ok := parseMbps(s, 0, 100000)
 		if !ok {
-			log.Fatalf("SPECTER_UDP_GLOBAL_MBPS must be a number 0-100000 (Mbit/s, 0=off)")
+			return c, errors.New("SPECTER_UDP_GLOBAL_MBPS must be a number 0-100000 (Mbit/s, 0=off)")
+		}
+		c.udpGlobalMbps = f
+	} else if fc != nil && fc.UDPGlobalMbps != nil {
+		f := float64(*fc.UDPGlobalMbps)
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100000 {
+			return c, errors.New("config udp_global_mbps must be a number 0-100000 (Mbit/s, 0=off)")
 		}
 		c.udpGlobalMbps = f
 	}
-	switch cc := envLower("SPECTER_UDP_CC"); cc {
-	case "", "delay":
+	ccVal, ccLabel := pickString("SPECTER_UDP_CC", "udp_cc", fileString(fc, func(f *fileConfig) *string { return f.UDPCC }), "delay")
+	switch cc := strings.ToLower(ccVal); cc {
+	case "delay":
 		c.udpCCDelay = true
 	case "aimd":
 		c.udpCCDelay = false
 	default:
-		log.Fatalf("SPECTER_UDP_CC must be delay or aimd (got %q)", cc)
+		return c, fmt.Errorf("%s must be delay or aimd (got %q)", ccLabel, cc)
 	}
-	switch b := envLower("SPECTER_BLOCK_PRIVATE"); b {
-	case "", "on":
-		c.blockPrivate = true
-	case "off":
-		c.blockPrivate = false
-	default:
-		log.Fatalf("SPECTER_BLOCK_PRIVATE must be on or off (got %q)", b)
+	if c.blockPrivate, err = pickOnOff("SPECTER_BLOCK_PRIVATE", blockVal, true); err != nil {
+		return c, err
 	}
-	return c
+	loaded.migrate()
+	return c, nil
+}
+
+func fileString(fc *fileConfig, get func(*fileConfig) *string) *string {
+	if fc == nil {
+		return nil
+	}
+	return get(fc)
 }
 
 // ---- rate limiting ----
@@ -1771,19 +2146,201 @@ func validCookie(clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, m
 	return subtle.ConstantTimeCompare(expect, cookie) == 1
 }
 
-type helloInfo struct {
-	helloC []byte
-	psk    []byte
-	nonce  []byte
-	ephC   []byte
-	ticket []byte
+// handshakeProfile holds the per-PSK size and padding shape shared
+// by both peers. Ranges are inclusive: a length drawn for a field
+// lies in [min, min+span]. firstChunk is part of the profile for
+// data chunking; it is not applied to DATA chunking yet.
+type handshakeProfile struct {
+	helloPadMin  int
+	helloPadSpan int
+	replyPadMin  int
+	replyPadSpan int
+	udpHelloMin  int
+	udpHelloSpan int
+	onesPermille int
+	firstChunk   int
 }
 
+func profileForPSK(psk []byte) handshakeProfile {
+	seed := hmacSHA256(psk, []byte("specter-v4 profile"))
+	u16 := func(off int) int {
+		return int(binary.BigEndian.Uint16(seed[off : off+2]))
+	}
+	return handshakeProfile{
+		helloPadMin:  32 + int(seed[0])%128,
+		helloPadSpan: 128 + u16(1)%256,
+		replyPadMin:  32 + int(seed[3])%128,
+		replyPadSpan: 128 + u16(4)%256,
+		udpHelloMin:  576 + int(seed[6])%192,
+		udpHelloSpan: 192 + u16(7)%256,
+		onesPermille: 350 + u16(9)%301,
+		firstChunk:   768 + u16(11)%433,
+	}
+}
+
+// randIntn returns a uniform value in [0, n). n must be positive.
+func randIntn(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	limit := uint32(1<<32-1) - uint32(1<<32-1)%uint32(n)
+	var b [4]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err)
+		}
+		if v := binary.BigEndian.Uint32(b[:]); v < limit {
+			return int(v % uint32(n))
+		}
+	}
+}
+
+// profileLen draws a uniform length in [min, min+span].
+func profileLen(min, span int) int {
+	return min + randIntn(span+1)
+}
+
+// shapedPad returns n random bytes whose one-bit ratio sits within
+// about two percent of onesPermille/1000. The padding is never a
+// run of zero bytes.
+func shapedPad(n, onesPermille int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	pad := make([]byte, n)
+	if _, err := rand.Read(pad); err != nil {
+		panic(err)
+	}
+	bits := n * 8
+	target := (bits*onesPermille + 500) / 1000
+	// Jitter the target by up to one percent of the bits so the
+	// ratio is near the profile value without being exact.
+	if jitter := bits / 100; jitter > 0 {
+		target += randIntn(2*jitter+1) - jitter
+	}
+	if target < 0 {
+		target = 0
+	}
+	if target > bits {
+		target = bits
+	}
+	ones := 0
+	for _, b := range pad {
+		ones += popcount8(b)
+	}
+	// Flip randomly chosen bits of the majority kind until the
+	// count reaches the target. Each pass flips at most the
+	// remaining difference, so this terminates in one pass.
+	for tries := 0; ones != target && tries < 4; tries++ {
+		wantOne := ones < target
+		need := target - ones
+		if need < 0 {
+			need = -need
+		}
+		var pos []int
+		for i := 0; i < bits; i++ {
+			if (pad[i/8]>>(uint(i)%8))&1 == 1 != wantOne {
+				pos = append(pos, i)
+			}
+		}
+		for i := len(pos) - 1; i > 0; i-- {
+			j := randIntn(i + 1)
+			pos[i], pos[j] = pos[j], pos[i]
+		}
+		if need > len(pos) {
+			need = len(pos)
+		}
+		for _, i := range pos[:need] {
+			pad[i/8] ^= 1 << (uint(i) % 8)
+		}
+		if wantOne {
+			ones += need
+		} else {
+			ones -= need
+		}
+	}
+	// Break up any run of four or more zero bytes, compensating
+	// the one-bit count elsewhere so the ratio stays in band.
+	for i := 0; i < n; {
+		if pad[i] != 0 {
+			i++
+			continue
+		}
+		j := i
+		for j < n && pad[j] == 0 {
+			j++
+		}
+		for k := i + 3; k < j; k += 4 {
+			pad[k] = 1 << uint(randIntn(8))
+			ones++
+			for t := 0; t < 64; t++ {
+				idx := randIntn(n)
+				if idx != k && popcount8(pad[idx]) >= 2 {
+					// Clear one set bit in a byte that
+					// stays nonzero.
+					for bit := 0; bit < 8; bit++ {
+						if pad[idx]&(1<<uint(bit)) != 0 {
+							pad[idx] &^= 1 << uint(bit)
+							ones--
+							break
+						}
+					}
+					break
+				}
+			}
+		}
+		i = j
+	}
+	if ones == 0 {
+		pad[randIntn(n)] = 1 << uint(randIntn(8))
+	}
+	return pad
+}
+
+func popcount8(b byte) int {
+	n := 0
+	for b != 0 {
+		n += int(b & 1)
+		b >>= 1
+	}
+	return n
+}
+
+// decodeHelloPadLen reads the masked padding length from the fixed
+// hello prefix: bytes 3:5 hold padLen XOR nonce[0:2], big-endian.
+func decodeHelloPadLen(prefix []byte) (int, bool) {
+	if len(prefix) < helloFixedLen {
+		return 0, false
+	}
+	padLen := int(binary.BigEndian.Uint16(prefix[3:5]) ^ binary.BigEndian.Uint16(prefix[7:9]))
+	if padLen > helloPadMax {
+		return 0, false
+	}
+	return padLen, true
+}
+
+type helloInfo struct {
+	helloC  []byte
+	psk     []byte
+	nonce   []byte
+	ephC    []byte
+	ticket  []byte
+	padLen  int
+	profile handshakeProfile
+}
+
+// parseHello validates a complete hello: the 79-byte fixed prefix,
+// padLen shaped padding, then the 16-byte tag. The transcript and
+// early keys cover the full helloC, padding included.
 func parseHello(hello []byte) (*helloInfo, bool) {
-	if len(hello) != 95 {
+	if len(hello) < helloFixedLen+helloTagLen {
 		return nil, false
 	}
-	helloC := hello[:79]
+	padLen, ok := decodeHelloPadLen(hello)
+	if !ok || len(hello) != helloFixedLen+padLen+helloTagLen {
+		return nil, false
+	}
+	helloC := hello[:helloFixedLen+padLen]
 	if helloC[0] != wireVer {
 		return nil, false
 	}
@@ -1793,21 +2350,35 @@ func parseHello(hello []byte) (*helloInfo, bool) {
 	if !valid {
 		return nil, false
 	}
-	psk := matchPSK(helloC, hello[79:95])
+	psk := matchPSK(helloC, hello[helloFixedLen+padLen:])
 	if psk == nil {
 		return nil, false
 	}
+	profile := profileForPSK(psk)
+	if padLen < profile.helloPadMin || padLen > profile.helloPadMin+profile.helloPadSpan {
+		return nil, false
+	}
+	full := append([]byte{}, helloC...)
 	return &helloInfo{
-		helloC: append([]byte{}, helloC...),
-		psk:    psk,
-		nonce:  helloC[7:23],
-		ephC:   helloC[23:55],
-		ticket: helloC[55:79],
+		helloC:  full,
+		psk:     psk,
+		nonce:   full[7:23],
+		ephC:    full[23:55],
+		ticket:  full[55:79],
+		padLen:  padLen,
+		profile: profile,
 	}, true
 }
 
-func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted bool) []byte {
-	reply := make([]byte, 0, 74)
+// buildReply returns the 76-byte fixed reply (60-byte body plus
+// 16-byte tag) followed by padLen shaped padding bytes. The body
+// carries padLen masked with ephS[0:2]; the tag covers the body.
+func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted bool, padLen int) []byte {
+	if padLen < 0 {
+		padLen = 0
+	}
+	profile := profileForPSK(psk)
+	reply := make([]byte, 0, replyFixedLen+padLen)
 	reply = append(reply, wireVer)
 	reply = append(reply, ephS...)
 	reply = append(reply, makeTicket(psk, clientIP, helloC[2])...)
@@ -1816,9 +2387,47 @@ func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepte
 	} else {
 		reply = append(reply, 0)
 	}
+	masked := uint16(padLen) ^ binary.BigEndian.Uint16(ephS[0:2])
+	var mb [2]byte
+	binary.BigEndian.PutUint16(mb[:], masked)
+	reply = append(reply, mb[:]...)
 	tag := hmacSHA256(psk, []byte("specter-v4 server-hello"), helloC, sid, reply)[:16]
 	reply = append(reply, tag...)
+	reply = append(reply, shapedPad(padLen, profile.onesPermille)...)
 	return reply
+}
+
+// replyPadLenForUDP draws a reply padding length from the profile
+// range, capped so the whole reply datagram (sid plus reply) stays
+// within three times the hello datagram. A cap below the profile
+// minimum wins over the minimum; the pad never goes negative.
+func replyPadLenForUDP(profile handshakeProfile, helloLen int) int {
+	capPad := 3*helloLen - 16 - replyFixedLen
+	if capPad < 0 {
+		return 0
+	}
+	if capPad < profile.replyPadMin {
+		return capPad
+	}
+	hi := profile.replyPadMin + profile.replyPadSpan
+	if hi > capPad {
+		hi = capPad
+	}
+	return profile.replyPadMin + randIntn(hi-profile.replyPadMin+1)
+}
+
+// retryTotalLen draws a RETRY datagram length from the profile UDP
+// hello range, capped at the hello length so a RETRY never
+// amplifies, with a floor of 128 bytes when the hello allows it.
+func retryTotalLen(profile handshakeProfile, helloLen int) int {
+	total := profileLen(profile.udpHelloMin, profile.udpHelloSpan)
+	if total > helloLen {
+		total = helloLen
+	}
+	if total < 128 && helloLen >= 128 {
+		total = 128
+	}
+	return total
 }
 
 // ---- TCP record layer ----
@@ -7099,8 +7708,21 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		c.Close()
 		return
 	}
-	hello := make([]byte, 95)
-	if _, err := io.ReadFull(br, hello); err != nil {
+	prefix := make([]byte, helloFixedLen)
+	if _, err := io.ReadFull(br, prefix); err != nil {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
+	padLen, padOK := decodeHelloPadLen(prefix)
+	if !padOK {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
+	hello := make([]byte, helloFixedLen+padLen+helloTagLen)
+	copy(hello, prefix)
+	if _, err := io.ReadFull(br, hello[helloFixedLen:]); err != nil {
 		statInc("tcp_hs_reject")
 		c.Close()
 		return
@@ -7149,7 +7771,8 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	helloTime := time.Now()
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, nil, shared)
 	clear(shared)
-	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted)
+	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted,
+		profileLen(hi.profile.replyPadMin, hi.profile.replyPadSpan))
 	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	if _, err := c.Write(reply); err != nil {
 		releaseNonce()
@@ -7312,7 +7935,7 @@ type udpSession struct {
 	// migration moves the charge so close decrements the right entry.
 	countedIP netip.Addr
 	peer      *net.UDPAddr
-	conn      *net.UDPConn
+	conn      udpPacketWriter
 
 	helloNonce []byte
 	ephC       []byte
@@ -7330,6 +7953,7 @@ type udpSession struct {
 	muxOut       chan muxCtrlChunk
 	muxCtrlOut   chan muxCtrlChunk
 	done         chan struct{}
+	runDone      chan struct{}
 	closedFlag   atomic.Bool
 	onClose      func(*udpSession)
 
@@ -11460,11 +12084,8 @@ func parsePtData(pt []byte) ([]byte, bool) {
 	if 2+dlen > len(pt) {
 		return nil, false
 	}
-	for _, b := range pt[2+dlen:] {
-		if b != 0 {
-			return nil, false
-		}
-	}
+	// Padding after the data is shaped random bytes; the AEAD tag
+	// already authenticates it, so any bytes are accepted here.
 	return pt[2 : 2+dlen], true
 }
 
@@ -12225,6 +12846,9 @@ func (s *udpSession) tick() {
 }
 
 func (s *udpSession) run() {
+	if s.runDone != nil {
+		defer close(s.runDone)
+	}
 	defer s.close()
 	// Early dial only for a fresh nonce with a valid ticket or cookie.
 	// A replayed hello establishes the FS session with no dial and no
@@ -12375,17 +12999,33 @@ func udpSessionClose(s *udpSession) {
 	udpMu.Unlock()
 }
 
-func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
+// udpPacketWriter is the write side of the UDP socket, as used by
+// hello handling and session sends.
+type udpPacketWriter interface {
+	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
+}
+
+func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	clientIP := remoteIP(addr)
 	if !handshakeBuckets.allow(ipKey(clientIP)) {
 		statInc("udp_hello_rate_limited")
 		return
 	}
-	if len(pkt) != udpHelloTotal {
+	if len(pkt) < udpHelloMinLen || len(pkt) > udpMaxDatagram {
 		return
 	}
-	hi, ok := parseHello(pkt[:95])
+	helloPadLen, padOK := decodeHelloPadLen(pkt)
+	helloLen := helloFixedLen + helloPadLen + helloTagLen
+	if !padOK || helloLen+25 > len(pkt) {
+		statInc("udp_hello_reject")
+		return
+	}
+	hi, ok := parseHello(pkt[:helloLen])
 	if !ok || hi.helloC[1] != transportUDP {
+		statInc("udp_hello_reject")
+		return
+	}
+	if len(pkt) < hi.profile.udpHelloMin || len(pkt) > hi.profile.udpHelloMin+hi.profile.udpHelloSpan {
 		statInc("udp_hello_reject")
 		return
 	}
@@ -12393,9 +13033,9 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 		statInc("udp_hello_reject")
 		return
 	}
-	sid := pkt[95:111]
-	helloSeq := binary.BigEndian.Uint64(pkt[112:120])
-	if pkt[111] != udpHELLO || helloSeq > 1 {
+	sid := pkt[helloLen : helloLen+16]
+	helloSeq := binary.BigEndian.Uint64(pkt[helloLen+17 : helloLen+25])
+	if pkt[helloLen+16] != udpHELLO || helloSeq > 1 {
 		statInc("udp_hello_reject")
 		return
 	}
@@ -12409,17 +13049,18 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 			// Repeated hellos earn no further amplification credit;
 			// only the first hello counted.
 			existing.helloMu.Lock()
+			replyLen := int64(len(existing.replyDgram))
 			ampOK := existing.fsProvenAtom.Load() || existing.cookieValid ||
-				existing.bytesSent.Load()+udpHelloTotal <= 3*existing.bytesRecv.Load()
+				existing.bytesSent.Load()+replyLen <= 3*existing.bytesRecv.Load()
 			if ampOK && existing.resendCnt < 10 && time.Since(existing.lastResend) >= 100*time.Millisecond &&
-				resendBuckets.allow(ipKey(clientIP)) && udpGlobalBucket.tryTake(udpHelloTotal) {
+				resendBuckets.allow(ipKey(clientIP)) && udpGlobalBucket.tryTake(int(replyLen)) {
 				if _, err := conn.WriteToUDP(existing.replyDgram, addr); err == nil {
 					existing.resendCnt++
 					existing.lastResend = time.Now()
-					existing.bytesSent.Add(udpHelloTotal)
+					existing.bytesSent.Add(replyLen)
 					statInc("udp_hello_resend")
 				} else {
-					udpGlobalBucket.refund(udpHelloTotal)
+					udpGlobalBucket.refund(int(replyLen))
 				}
 			}
 			existing.helloMu.Unlock()
@@ -12431,17 +13072,22 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 
 	// Open the hello target first: the cookie is bound to mode and
 	// target, and the nonce is recorded only after AEAD validation.
-	// The first hello seals at seq 0; a cookie-retry hello seals the
-	// shorter plaintext at seq 1 with expiry|cookie appended, total
-	// staying 576.
+	// The first hello seals at seq 0; a cookie-retry hello seals
+	// the shorter plaintext at seq 1 with expiry|cookie as the
+	// last 36 bytes. The datagram total stays in the profile UDP
+	// hello range either way.
 	mode := hi.helloC[2]
 	earlyC2S, earlyS2C, helloKeys := deriveEarlyKeys(hi.psk, hi.helloC)
 	earlyC2S.zeroize()
 	earlyS2C.zeroize()
 	shell := &sessionKeys{transport: transportUDP, mode: mode, sid: append([]byte{}, sid...)}
-	ct := pkt[120:udpHelloTotal]
+	ct := pkt[helloLen+25:]
 	if helloSeq == 1 {
-		ct = pkt[120 : udpHelloTotal-36]
+		if len(ct) < 36 {
+			statInc("udp_hello_reject")
+			return
+		}
+		ct = ct[:len(ct)-36]
 	}
 	pt, err := openWith(shell, &helloKeys, 0, udpHELLO, helloSeq, ct)
 	helloKeys.zeroize()
@@ -12459,8 +13105,8 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 	ticketValid := validTicket(hi.ticket, hi.psk, clientIP, mode)
 	cookieValid := false
 	if helloSeq == 1 {
-		expiry := binary.BigEndian.Uint32(pkt[udpHelloTotal-36 : udpHelloTotal-32])
-		cookieValid = validCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData, expiry, pkt[udpHelloTotal-32:])
+		expiry := binary.BigEndian.Uint32(pkt[len(pkt)-36 : len(pkt)-32])
+		cookieValid = validCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData, expiry, pkt[len(pkt)-32:])
 	}
 	if !ticketValid && !cookieValid {
 		if helloSeq == 1 {
@@ -12469,13 +13115,16 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 			statInc("udp_hello_reject")
 			return
 		}
-		// Stateless RETRY: no state, no dial, no nonce burn.
+		// Stateless RETRY: no state, no dial, no nonce burn. The
+		// total is drawn from the profile range and capped at the
+		// hello length; shaped padding fills past the cookie.
 		expiry, cookie := makeCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
-		retry := make([]byte, udpHelloTotal)
+		retry := make([]byte, retryTotalLen(hi.profile, len(pkt)))
 		copy(retry[0:16], sid)
 		retry[16] = udpRETRY
 		binary.BigEndian.PutUint32(retry[25:29], expiry)
 		copy(retry[29:61], cookie)
+		copy(retry[61:], shapedPad(len(retry)-61, hi.profile.onesPermille))
 		if udpGlobalBucket.tryTake(len(retry)) {
 			if _, err := conn.WriteToUDP(retry, addr); err == nil {
 				statInc("udp_retry_sent")
@@ -12525,11 +13174,13 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 	earlyAccepted := ticketValid && freshNonce
 	canDialEarly := freshNonce && (ticketValid || cookieValid)
 
-	reply := buildReply(hi.psk, hi.helloC, sid, ephS, clientIP, earlyAccepted)
-	// Reply datagram is sid || 74B reply, zero-padded to 576.
-	replyDgram := make([]byte, udpHelloTotal)
-	copy(replyDgram[0:16], sid)
-	copy(replyDgram[16:16+len(reply)], reply)
+	reply := buildReply(hi.psk, hi.helloC, sid, ephS, clientIP, earlyAccepted,
+		replyPadLenForUDP(hi.profile, len(pkt)))
+	// Reply datagram is sid || reply, where the reply carries its
+	// own shaped padding within the amplification cap.
+	replyDgram := make([]byte, 0, 16+len(reply))
+	replyDgram = append(replyDgram, sid...)
+	replyDgram = append(replyDgram, reply...)
 
 	s := &udpSession{
 		sid: append([]byte{}, sid...), sidKey: sidKey, sk: sk,
@@ -12548,6 +13199,7 @@ func handleUDPHello(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
 		muxOut:     make(chan muxCtrlChunk),
 		muxCtrlOut: make(chan muxCtrlChunk),
 		done:       make(chan struct{}),
+		runDone:    make(chan struct{}),
 		onClose:    udpSessionClose,
 		// A valid cookie proves routability; a ticket alone does
 		// not lift the amplification cap until FS proof.
@@ -12656,7 +13308,7 @@ func udpHelloWorker(conn *net.UDPConn, queue chan udpEvent) {
 // opposed to a session packet routed by sid). Every UDP mode must be
 // listed here or its hellos fall through to sid routing and drop.
 func isUDPHello(pkt []byte) bool {
-	return len(pkt) == udpHelloTotal &&
+	return len(pkt) >= udpHelloMinLen && len(pkt) <= udpMaxDatagram &&
 		pkt[0] == wireVer && pkt[1] == transportUDP &&
 		(pkt[2] == modeUDPStream || pkt[2] == modeUDPDgram || pkt[2] == modeUDPMux)
 }
@@ -12715,6 +13367,7 @@ func udpLoop(conn *net.UDPConn) {
 
 func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
+	configPath := flag.String("config", "", "path to JSON config file (default: specter-server.json beside the binary or in the working directory, if present)")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected arguments: %q\n", flag.Args())
@@ -12726,7 +13379,7 @@ func main() {
 		return
 	}
 	log.SetFlags(log.LstdFlags)
-	cfg = parseConfig()
+	cfg = parseConfig(*configPath)
 	initBlockedPrefixes()
 	ticketKey = make([]byte, 32)
 	cookieKey = make([]byte, 32)
@@ -12754,7 +13407,7 @@ func main() {
 		udpGlobalBucket = &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst}
 	}
 	if !cfg.blockPrivate {
-		log.Printf("warn: SPECTER_BLOCK_PRIVATE=off: clients can reach private/LAN addresses through this server")
+		log.Printf("warn: private/LAN destination blocking is off: clients can reach private/LAN addresses through this server")
 	}
 	logf(logInfo, "specter-server %s starting transport=%s mux=%v block_private=%v psks=%d",
 		version, cfg.transport, cfg.muxOn, cfg.blockPrivate, len(cfg.psks))

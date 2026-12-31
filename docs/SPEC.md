@@ -70,17 +70,60 @@ for a dial target.
 
 ### 3.1 Client hello
 
-The client hello body `helloC` is 79 bytes:
+Handshake sizes and padding shape come from a per-PSK profile, so
+different PSKs produce differently sized handshakes. Both peers
+derive it from the PSK (on the server, the PSK that matched the
+hello tag):
+
+```
+seed = HMAC-SHA256(PSK, "specter-v4 profile")
+```
+
+`u16(seed[a:b])` below is the big-endian u16 at that seed offset.
+Each length field is drawn uniformly from the inclusive range
+`[min, min+span]` for the PSK in use:
+
+| Field | Derivation | Range across PSKs |
+|-------|------------|-------------------|
+| helloPadMin | `32 + seed[0] % 128` | 32–159 |
+| helloPadSpan | `128 + u16(seed[1:3]) % 256` | 128–383 |
+| replyPadMin | `32 + seed[3] % 128` | 32–159 |
+| replyPadSpan | `128 + u16(seed[4:6]) % 256` | 128–383 |
+| udpHelloMin | `576 + seed[6] % 192` | 576–767 |
+| udpHelloSpan | `192 + u16(seed[7:9]) % 256` | 192–447 |
+| onesPermille | `350 + u16(seed[9:11]) % 301` | 350–650 |
+| firstChunk | `768 + u16(seed[11:13]) % 433` | 768–1200 |
+
+So a hello padding length lies in
+`[helloPadMin, helloPadMin+helloPadSpan]`, a reply padding length
+in `[replyPadMin, replyPadMin+replyPadSpan]`, and a UDP hello
+datagram total in `[udpHelloMin, udpHelloMin+udpHelloSpan]`
+(576–1214 across PSKs). `firstChunk` is derived as part of the
+profile but is not applied to DATA chunking: stream data is still
+chunked at the 1200-byte cap of Section 9.1.
+
+Handshake padding is shaped padding: random bytes bit-adjusted so
+the fraction of one bits sits within about 0.02 of
+`onesPermille/1000`. It is never an all-zero run. The sender
+constructs it to that ratio; a receiver does not verify the ratio
+(the hello padding is authenticated by the hello tag, and the
+reply and RETRY padding is not inspected).
+
+The client hello body `helloC` is a 79-byte fixed prefix followed
+by `padLen` bytes of shaped padding, where `padLen` is drawn from
+the hello padding range above:
 
 | Field        | Size | Value |
 |--------------|------|-------|
 | ver          | 1    | 0x05 |
 | transport    | 1    | Section 2 |
 | mode         | 1    | Section 2 |
-| clientRandom | 4    | random; no protocol meaning, it only varies the hello bytes (and therefore the transcript) between otherwise identical hellos |
+| padLenMasked | 2    | `padLen XOR u16(nonce[0:2])`, big-endian |
+| random       | 2    | random; no protocol meaning, it only varies the hello bytes (and therefore the transcript) between otherwise identical hellos |
 | nonce        | 16   | random, unique per hello |
 | ephC         | 32   | client X25519 ephemeral public key |
 | ticket       | 24   | Section 3.4, or 24 zero bytes if none |
+| shapedPad    | padLen | shaped padding (above) |
 
 The hello tag is appended:
 
@@ -88,9 +131,15 @@ The hello tag is appended:
 tagC = HMAC-SHA256(PSK, "specter-v4 client-hello" || helloC)[0:16]
 ```
 
-The complete hello is `helloC || tagC`, 95 bytes.
+`helloC` is `79 + padLen` bytes and the complete hello is
+`helloC || tagC`, `95 + padLen` bytes. The tag, the transcript
+hash, and the early keys all cover the full `helloC`, padding
+included. A receiver frames the hello from `padLenMasked` (a
+decoded `padLen` above 1024 is invalid framing) and, after the
+tag matches a PSK, rejects a `padLen` outside that PSK's hello
+padding range.
 
-On TCP, the client sends the 95-byte hello first. In single mode it
+On TCP, the client sends the complete hello first. In single mode it
 must then send one early record (Section 6.3). In mux mode it sends
 no early record and waits for the server reply before sending stream
 frames. `earlyAccepted` has one global definition in every mode
@@ -103,7 +152,7 @@ On UDP, the hello is sent as a HELLO datagram (Section 9.3).
 
 ### 3.2 Server reply
 
-The server reply body is 58 bytes:
+The server reply body `reply` is 60 bytes:
 
 | Field         | Size | Value |
 |---------------|------|-------|
@@ -111,19 +160,28 @@ The server reply body is 58 bytes:
 | ephS          | 32   | server X25519 ephemeral public key |
 | ticket'       | 24   | fresh ticket (Section 3.4) |
 | earlyAccepted | 1    | 0x00 or 0x01 (Section 5.3) |
+| padLenMasked  | 2    | `padLen XOR u16(ephS[0:2])`, big-endian |
 
-The reply tag is appended:
+The reply tag and then `padLen` bytes of shaped padding
+(Section 3.1) are appended:
 
 ```
 tagS = HMAC-SHA256(PSK, "specter-v4 server-hello" || helloC || sidOrEmpty || reply)[0:16]
 ```
 
 `sidOrEmpty` is the 16-byte session id on UDP and zero bytes on TCP.
-The complete reply is `reply || tagS`, 74 bytes. On TCP it is sent
-as-is. On UDP it is sent as `sid(16) || reply || tagS || pad`, padded
-with zero bytes to a total of 576 bytes; the client also accepts the
-unpadded 90-byte form (`sid || reply || tagS`). Any other length is
-not a reply.
+The tag covers the 60-byte body only, not the padding after it.
+The complete reply is `reply || tagS || shapedPad`, `76 + padLen`
+bytes. On TCP, `padLen` is drawn from the profile reply padding
+range and the reply is sent as-is; the client reads the 76-byte
+body and tag, verifies the tag, and then discards `padLen`
+padding bytes before the record stream starts. On UDP the reply
+is sent as `sid(16) || reply || tagS || shapedPad`, `92 + padLen`
+bytes total, exactly; the padding draw is capped so the whole
+reply datagram stays within three times the hello datagram length
+(the cap wins over the profile minimum if it is lower). A UDP
+datagram whose total is not exactly `92 + padLen` for its masked
+`padLen` is not a reply.
 
 The client verifies `tagS` before using any reply field, and rejects
 a reply whose `ver` is not 0x05 even if the tag verifies. On UDP the
@@ -209,15 +267,19 @@ offset 16     type = RETRY (2)
 offset 17–24  seq u64 = 0
 offset 25–28  expiry u32
 offset 29–60  cookie(32)
-offset 61–575 zero pad
+offset 61–end shaped pad (Section 3.1)
 ```
 
-576 bytes total. Note the RETRY header layout differs from the
-HELLO layout (Section 9.3): there is no helloC/tagC prefix, so the
-type byte is at offset 16, not 111. The client accepts a
-RETRY only when the sid matches its hello, the type is 2, the
-sequence is 0, the total length is 576, and it arrives from the
-pinned server address; anything else is ignored, so a forged RETRY
+The total length is variable: drawn from the profile UDP hello
+range (Section 3.1), capped at the length of the hello datagram
+that triggered it so a RETRY never amplifies, with a floor of 128
+bytes when the hello length allows it. Note the RETRY header
+layout differs from the HELLO layout (Section 9.3): there is no
+helloC/tagC prefix, so the type byte is at offset 16, not
+`111 + padLen`. The client accepts a RETRY only when the sid
+matches its hello, the type is 2, the sequence is 0, the total
+length is 128–1280 bytes, and it arrives from the pinned server
+address; anything else is ignored, so a forged RETRY
 can at most cause one wasted cookie round trip, never a dial. The
 cookie is
 
@@ -236,7 +298,9 @@ of the empty string; the cookie then binds address, port, nonce,
 ephemeral, sid, and mode, but no destination — there is none to
 bind, and per-destination policy still applies at dial/forward time. The client re-sends the HELLO datagram with
 `expiry(u32) || cookie(32)` appended after the hello AEAD ciphertext;
-the total datagram size remains 576 bytes. The re-sent hello is sealed
+the total datagram size is the same drawn total as the first hello
+(Section 9.3), with the AEAD plaintext 36 bytes shorter. The
+re-sent hello is sealed
 with sequence number 1 under the hello key (Section 5.2); the first
 hello uses sequence number 0. The server verifies the cookie and its
 expiry before allocating state. A valid cookie proves return
@@ -357,14 +421,17 @@ cookie-retry hello (Section 3.5) uses sequence number 1. The server
 attempts sequence 0 first; if that fails and a valid cookie is
 present, it attempts sequence 1.
 
-The hello plaintext (UDP) is `dlen u16 || data || zero pad`, where
-`data` is the target address (udp-stream) or empty (udp-dgram,
-udp-mux) and
-the padding fills the datagram to its fixed total (Section 9.3). The
-TCP early record plaintext is the record plaintext of Section 6.1
-(`type || dlen u16 || data || zero pad`, type DATA). In both cases a
-receiver rejects non-zero padding and a `dlen` that overruns the
-plaintext.
+The hello plaintext (UDP) is `dlen u16 || data || shaped pad`,
+where `data` is the target address (udp-stream) or empty
+(udp-dgram, udp-mux) and the shaped padding (Section 3.1) fills
+the datagram to its drawn total (Section 9.3). It is not zero
+padding: the receiver accepts any padding bytes after the data,
+since the AEAD tag already authenticates them, and rejects only a
+`dlen` that overruns the plaintext. The TCP early record
+plaintext is the record plaintext of Section 6.1
+(`type || dlen u16 || data || zero pad`, type DATA); there the
+padding is zero bytes and a receiver rejects non-zero padding, as
+for other records.
 
 ### 5.3 Early acceptance
 
@@ -908,7 +975,11 @@ The header is 25 bytes. Total datagram size is at most 1280 bytes and
 at least 64 bytes. `dlen` is the length of `data`; padding is zero
 bytes, verified by the receiver, sized in 64-byte bucket steps as in
 Section 6.1. Stream data is chunked at 1200 bytes of payload per
-datagram.
+datagram; the profile `firstChunk` field (Section 3.1) is not
+applied to this chunking. The HELLO datagram (Section 9.3), the
+RETRY datagram (Section 3.5), and the UDP server reply
+(Section 3.2) have their own layouts with shaped padding instead
+of this form.
 
 | Type     | Value | Use |
 |----------|-------|-----|
@@ -984,50 +1055,61 @@ the stream. FIN may still be sent when the window is closed.
 
 ### 9.3 Hello datagram
 
-Both forms are exactly 576 bytes. Byte offsets (0-based, ranges
-inclusive):
+The total length `T` is drawn once per handshake from the profile
+UDP hello range `[udpHelloMin, udpHelloMin+udpHelloSpan]`
+(Section 3.1; 576–1214 across PSKs), and both forms use that same
+total. Let `H = len(helloC) = 79 + padLen`. The hello padding draw
+and the total draw are constrained together so the datagram still
+leaves room for the tag, sid, header, AEAD tag, the target, and
+the appended expiry and cookie: `T` is at least
+`H + 95 + len(target)`, and the client caps the upper end of the
+hello padding draw where that would otherwise make the total
+range infeasible. Byte offsets (0-based, ranges inclusive):
 
 Initial hello (seq 0, no cookie):
 
 | Offset | Size | Field |
 |--------|------|-------|
-| 0–78   | 79   | helloC |
-| 79–94  | 16   | tagC |
-| 95–110 | 16   | sid |
-| 111    | 1    | type = HELLO (1) |
-| 112–119 | 8   | seq u64 = 0 |
-| 120–575 | 456 | AEAD ciphertext: 440 bytes plaintext + 16-byte tag |
+| 0–H-1     | H      | helloC |
+| H–H+15    | 16     | tagC |
+| H+16–H+31 | 16     | sid |
+| H+32      | 1      | type = HELLO (1) |
+| H+33–H+40 | 8      | seq u64 = 0 |
+| H+41–T-1  | T-H-41 | AEAD ciphertext: `T-H-57` bytes plaintext + 16-byte tag |
 
 Cookie-retry hello (seq 1, after RETRY, Section 3.5):
 
 | Offset | Size | Field |
 |--------|------|-------|
-| 0–78   | 79   | helloC (identical to the initial hello) |
-| 79–94  | 16   | tagC |
-| 95–110 | 16   | sid (identical) |
-| 111    | 1    | type = HELLO (1) |
-| 112–119 | 8   | seq u64 = 1 |
-| 120–539 | 420 | AEAD ciphertext: 404 bytes plaintext + 16-byte tag |
-| 540–543 | 4   | expiry u32, plaintext, copied from the RETRY |
-| 544–575 | 32  | cookie, plaintext, copied from the RETRY |
+| 0–H-1     | H      | helloC (identical to the initial hello) |
+| H–H+15    | 16     | tagC |
+| H+16–H+31 | 16     | sid (identical) |
+| H+32      | 1      | type = HELLO (1) |
+| H+33–H+40 | 8      | seq u64 = 1 |
+| H+41–T-37 | T-H-77 | AEAD ciphertext: `T-H-93` bytes plaintext + 16-byte tag |
+| T-36–T-33 | 4      | expiry u32, plaintext, copied from the RETRY |
+| T-32–T-1  | 32     | cookie, plaintext, copied from the RETRY |
 
 The expiry and cookie sit **after** the ciphertext, in plaintext;
 they are not part of the AEAD plaintext or associated data. The
 ciphertext boundary moves: the retry plaintext is 36 bytes shorter
-so the total stays 576. A receiver decides which form it has from
+so the total stays `T`. A receiver decides which form it has from
 the seq field alone (0 or 1; any other value is dropped) and slices
-the ciphertext accordingly before opening it.
+the ciphertext accordingly before opening it. The receiver frames
+`helloC` from the masked `padLen` in its fixed prefix
+(Section 3.1), which fixes `H` and therefore every later offset.
 
-The AEAD plaintext is `dlen u16 || data || zero pad` (Section 5.2),
-padded inside the plaintext to the fixed length above. The data is
-the target address (udp-stream) or empty (udp-dgram, udp-mux),
-sealed under the hello key.
+The AEAD plaintext is `dlen u16 || data || shaped pad`
+(Section 5.2), padded inside the plaintext to the length above.
+The data is the target address (udp-stream) or empty (udp-dgram,
+udp-mux), sealed under the hello key.
 
 Early DATA datagrams under the early client-to-server key, sequence
 1 and above, may follow immediately, subject to Section 5.
 
-The server reply follows Section 3.2. The hello datagram total is
-exactly 576 bytes; any other size is dropped. A repeated hello that
+The server reply follows Section 3.2. A hello datagram whose total
+is outside the matched PSK's profile UDP hello range is dropped.
+A repeated hello that
 matches an existing session (same nonce, ephemeral, and session id)
 may be answered with a byte-identical re-sent reply, sent to the
 source address of the repeated hello, at most once per 100 ms and at
@@ -1677,14 +1759,20 @@ exceed 3× cumulative credited received bytes. This is a bound on
 the ratio, not a promise that 3× is always available — rate limits,
 early bounds, and pacing may send less. Received bytes earn credit
 only when a datagram is accepted into the session: authenticated
-(AEAD verifies), length-valid, and not a replay. The 576-byte hello
-counts once; repeated hellos add no credit (Section 9.3);
-undecryptable, malformed, duplicate, or replayed datagrams earn
-none, so replaying captured datagrams cannot inflate the allowance.
+(AEAD verifies), length-valid, and not a replay. Credit and charges
+are the actual wire lengths, shaped padding included: the hello
+counts once at its actual drawn total (Section 9.3), repeated
+hellos add no credit, and the reply is charged at its actual
+`92 + padLen` length (Section 3.2), which is itself capped within
+three times the hello datagram. A RETRY is sent before any session
+exists and is capped at the hello length (Section 3.5), so it does
+not amplify either. Undecryptable, malformed, duplicate, or
+replayed datagrams earn no credit, so replaying captured datagrams
+cannot inflate the allowance.
 Credit is cumulative for the session's unvalidated phase and is not
-refunded. Sent bytes count every datagram type at full wire length:
-reply, DATA, ACK, STATUS, RST, CHALLENGE, and NAT replies, including
-retransmissions and reply resends. A peer becomes validated by
+refunded. Sent bytes count every datagram type at full actual wire
+length: reply, DATA, ACK, STATUS, RST, CHALLENGE, and NAT replies,
+including retransmissions and reply resends. A peer becomes validated by
 presenting a valid RETRY cookie or by FS proof (Section 5.4); a
 ticket alone does not validate. Stream data beyond the cap stays
 queued in the sender buffer (bounded by the 2 MiB unacknowledged
@@ -1751,7 +1839,10 @@ Invalid input is handled without protocol error messages:
 - A record or datagram that fails AEAD decryption, exceeds size caps,
   has non-zero padding, or violates frame rules closes the connection
   or session, or resets the affected stream where Section 7 defines
-  stream-level handling.
+  stream-level handling. Shaped handshake padding (hello, reply,
+  RETRY, and the UDP hello plaintext, Sections 3.1 and 5.2) is the
+  exception: it is not zero padding and its content is not checked
+  beyond the length rules of those sections.
 - No plaintext error text is sent at any stage. Dial outcomes are
   reported only through STATUS and SYNFAIL codes inside the encrypted
   channel.
@@ -1823,10 +1914,11 @@ releases 4.0.0 and later all speak wire 0x05.) Earlier wire versions
 and no automatic fallback. Client and server must both implement
 wire version 0x05 to interoperate. The mode and
 transport are authenticated in the hello, so a session cannot be
-moved to a different mode by network input. Releases within 4.x
-share wire version 0x05 and interoperate in any combination for the
-modes both ends implement; upgrading one end does not require
-upgrading the other. The udp-mux mode (0x05) was added in 4.1.0: a
+moved to a different mode by network input. The per-PSK profile
+handshake (Section 3.1) was added in 4.1.0 under the same wire
+version byte: a 4.1.0 client and a pre-4.1.0 server (or vice versa)
+do not interoperate, because the padded hello/reply framing differs;
+both ends must be 4.1.0 or later. The udp-mux mode (0x05) was added in 4.1.0: a
 pre-4.1.0 server treats it as an invalid combination and silently
 drops the hello, and the client must fail that connection honestly
 rather than falling back to another mode on its own.
@@ -1844,7 +1936,7 @@ Inputs:
 ```
 PSK          = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 transport    = 02 (UDP), mode = 05 (udp-mux)
-clientRandom = 01020304
+random       = 0304
 nonce        = 101112131415161718191a1b1c1d1e1f
 ephC         = 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 ticket       = 24 zero bytes
@@ -1853,37 +1945,50 @@ shared       = 606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f
 sid          = 808182838485868788898a8b8c8d8e8f
 ```
 
+The profile for this PSK (Section 3.1) is helloPadMin 128,
+helloPadSpan 258, replyPadMin 46, replyPadSpan 170, udpHelloMin
+633, udpHelloSpan 362, onesPermille 565, firstChunk 843. The
+hello below uses `padLen` 128 (the profile minimum), so
+`padLenMasked = 128 XOR 0x1011 = 0x1091`, and its shaped padding
+is the fixed 128 bytes at the end of `helloC` (one-bit ratio
+0.565). `helloC` is 207 bytes; with the tag, the complete hello
+is 223 bytes.
+
 Hello layout (Section 3.1) and tag:
 
 ```
-helloC = 05020501020304101112131415161718191a1b1c1d1e1f
-         202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
-         000000000000000000000000000000000000000000000000
-tagC   = 8abf253b428aea178231beda1656726d
+helloC = 05020510910304101112131415161718191a1b1c1d1e1f202122232425262728
+         292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000000
+         000000000000000000000000000000b5b9f003bdfdf3297586ff1b16f4325db3
+         43bb9647da5b5fbd52227d6c9fd2707dd491f996b7fa0bcb7c38972bf9b77e90
+         7fddc2fed06c39b125d1059bb68912739ecfdab87fe2da2fc73fdb598df03e5b
+         e6156e7bf1a5d81a48fbfa5ac01b75cc8faea8ea6aaf26f9bf0ee464aeab2d17
+         1b2330a7832ead165fd96de1ff389d
+tagC   = a9860e23c397b5c5728188c780f978e7
 ```
 
 Session keys (Section 4.1):
 
 ```
-TH      = 0c5b2bda41bc71681b7d9d1456ca56e5b6ec9ccabe474f5a414b9cc9b514e21c
-PRK     = ed4960c4ade4a5c1dface60954972464a8d1a2f317f342385830fa30ccdeb1df
-c2s key = c9e8ad81e150eab0a8df409ddb6ad50c0db3defdcb0b8db7ade3a697b6036211
-c2s iv  = 4d0f2e6aeee5d7629f8af994
-s2c key = 076cfacff2efe32581084ac52573942969d8b80782e55409a0373e4ffdea86df
-s2c iv  = a8b0e3c3be1117fb65119de2
+TH      = f51692bc0f46bab3cde0acfdf38688868d43fdff440bf8f30832682e31408c27
+PRK     = 9aebbb77c837eb50de89f9c95f7190a77a78d239cb8447dd10c98acdad4bf296
+c2s key = 7678f29f7abaf728a758d3a2243322f7d3846123c8b7c59fcab528e4160f9227
+c2s iv  = 2da2088b984b0f707fa69560
+s2c key = f79a51b39d13c77defba7f48927fecc1843239631240e0d8c80c271de7d008fe
+s2c iv  = 38c4b6c9d4e0d56a01e6b6ce
 ```
 
 Early keys (Section 4.2):
 
 ```
-SHA256(helloC) = dc23aa45b12c7b417c88b7c08d66d2b0485601134292d7e8a501b2a7414c178f
-EHK            = f53c78f0f550cc0993befcacb15d8e42462835dcf9dbf1aece3ef58b2c6761c9
-early c2s key  = f583cb578d14a94359dab722e16505c8041117dde89fc541c74653d548d9d7f3
-early c2s iv   = 6e2bc5fc51eb5b5b7f174e39
-early s2c key  = 384924e113c9833fa43e792c91ee20114888502ab00b4d2c16899419ffd353e3
-early s2c iv   = 42db3dd99420a5e28afbf64f
-hello key      = ec53aafffa01339af59818a0be796850757e8627108648271b1edf57c4fc3575
-hello iv       = 9705077930d97be21d34853e
+SHA256(helloC) = ea92ef387c284d7649742136ba1bd99ec11f5b1cd258af91a5e0c5db14fa68a4
+EHK            = 9a93ba8c69f674c6aacb1eab40161cbd8b1d3f15de1479b1e4baf2c13f02d257
+early c2s key  = f84dd395818fd8c4b37fd840be856a2e514f6f97610c28516014e74cf2211285
+early c2s iv   = 8bfb8122a041a318b17d82b7
+early s2c key  = b372f289503bc763b3ad546b227b6291d66ab9d9c3df7240b9226eb189ff8755
+early s2c iv   = 5f06639f5641f331b3d9d68a
+hello key      = aed3d1941641d59fabc2c7f165ca8ee698aa4f75795c5fdfd0899c52cbdaafd0
+hello iv       = e351f284bd2f7f736e7ec2b2
 ```
 
 AEAD: FS client-to-server DATA datagram, type 3, seq 1. The `data`
@@ -1899,24 +2004,27 @@ plaintext  = 001d || 24 zero bytes || 68656c6c6f ("hello")
              || 56 zero bytes                      (87 bytes)
 AD         = 737065637465722d763405020500030000000000000001
              808182838485868788898a8b8c8d8e8f
-AEAD nonce = 4d0f2e6aeee5d7629f8af995
-ciphertext = 022cfe23d0e4e6410d7716930c5b16874cb05fb10e0c813d32aba9
-             7eef2dc53f455d9dee0f2695342e9f0404975ca7aaed9f826485
-             e0d566afeb7e2dce3f1f7c422bc535b901879bb3e71d3eaab6a
-             cfefd1589bf923ef7c2978d12121778d0e65f6c9735840188
+AEAD nonce = 2da2088b984b0f707fa69561
+ciphertext = 0b12d268c414bbd451c3420944704ed69c26106cd9ad1ae955162d9223c6535f
+             92299960756fb444436c91927a4471910b9ee917d1dd406a7301bff162a9689a
+             741cda7d5445f5b67025a658f8d68364085e6eaf41e53214c5d279ad3f21a89b
+             ff3f980a159df6
 ```
 
-AEAD: initial UDP hello sealing, type 1 (HELLO), seq 0, empty target:
-plaintext is 440 zero bytes (`dlen` 0 plus zero pad, Section 9.3),
-sealed under the hello key. Ciphertext is 456 bytes; first 32 and
-last 16 bytes:
+AEAD: initial UDP hello sealing, type 1 (HELLO), seq 0, empty target,
+at total `T` 633 (the profile `udpHelloMin` above). The plaintext
+is 369 bytes: `dlen` 0 plus 367 bytes of shaped padding
+(Sections 5.2 and 9.3); for this vector the padding bytes are the
+128-byte hello padding above repeated and truncated to 367 bytes.
+Sealed under the hello key, the ciphertext is 385 bytes; first 32
+and last 16 bytes:
 
 ```
 AD            = 737065637465722d763405020500010000000000000000
                 808182838485868788898a8b8c8d8e8f
-AEAD nonce    = 9705077930d97be21d34853e
-ciphertext[0:32]   = fc5cfd8671ffb0517d9f20d1d5c544db8f638ad20503cfdb6e83a1fddeb41643
-ciphertext[440:456] = 1c16753e2a9e6f432779715a9e4f90c5
+AEAD nonce    = e351f284bd2f7f736e7ec2b2
+ciphertext[0:32]    = 8288dda7ee81d68d65ba49e9f79fd6f5870f2c663236eec8d4a93f91dd3d6d20
+ciphertext[369:385] = e5ef0f142af6385c48d1271304af3452
 ```
 
 Framing: a mux DATA frame, sid 0x01020304, flags FIN (0x01), payload

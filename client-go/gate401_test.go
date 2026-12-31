@@ -12,26 +12,28 @@ func TestParseRetryExactFormat(t *testing.T) {
 	for i := range sid {
 		sid[i] = byte(i + 1)
 	}
-	mk := func() []byte {
-		dg := make([]byte, 576)
+	mk := func(total int) []byte {
+		dg := make([]byte, total)
 		copy(dg, sid)
 		dg[16] = udpRetry
 		binary.BigEndian.PutUint32(dg[25:29], uint32(time.Now().Unix()+60))
-		for i := 29; i < 61; i++ {
+		for i := 29; i < total; i++ {
 			dg[i] = 0xAB
 		}
 		return dg
 	}
-	if c, ok := parseRetry(mk(), sid); !ok || len(c) != 36 {
-		t.Fatalf("valid RETRY rejected: ok=%v len=%d", ok, len(c))
+	// Any total in 128..1280 with shaped (nonzero) padding parses.
+	for _, total := range []int{128, 300, 576, 1280} {
+		if c, ok := parseRetry(mk(total), sid); !ok || len(c) != 36 {
+			t.Fatalf("valid RETRY total %d rejected: ok=%v len=%d", total, ok, len(c))
+		}
 	}
 	bad := map[string]func([]byte) []byte{
-		"short":       func(d []byte) []byte { return d[:61] },
-		"long":        func(d []byte) []byte { return append(d, 0) },
+		"short":       func(d []byte) []byte { return d[:127] },
+		"long":        func(d []byte) []byte { return append(d, make([]byte, 1281-len(d))...) },
 		"wrong sid":   func(d []byte) []byte { d[0] ^= 1; return d },
 		"wrong type":  func(d []byte) []byte { d[16] = udpData; return d },
 		"nonzero seq": func(d []byte) []byte { d[24] = 1; return d },
-		"nonzero pad": func(d []byte) []byte { d[575] = 1; return d },
 		"expired": func(d []byte) []byte {
 			binary.BigEndian.PutUint32(d[25:29], uint32(time.Now().Unix()-1))
 			return d
@@ -42,7 +44,7 @@ func TestParseRetryExactFormat(t *testing.T) {
 		},
 	}
 	for name, mut := range bad {
-		if _, ok := parseRetry(mut(mk()), sid); ok {
+		if _, ok := parseRetry(mut(mk(576)), sid); ok {
 			t.Fatalf("%s RETRY accepted", name)
 		}
 	}
