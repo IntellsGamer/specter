@@ -106,7 +106,7 @@ func TestCrossIPReplayCookieNotFresh(t *testing.T) {
 		IP: net.ParseIP("198.51.100.10"), Port: 54321}
 	attacker := &net.UDPAddr{
 		IP: net.ParseIP("198.51.100.20"), Port: 54321}
-	target := []byte{1, 127, 0, 0, 1, 0, 80}
+	target := []byte{}
 	closeSession := func(sid []byte) *udpSession {
 		udpMu.Lock()
 		s := udpSessions[string(sid)]

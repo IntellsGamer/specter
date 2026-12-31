@@ -330,7 +330,7 @@ func TestUDPHelloRetryThenReply(t *testing.T) {
 		sid[i] = byte(0x50 + i)
 	}
 	hello := makeTestHelloSeed(psk, transportUDP, modeUDPMux, commonPadMin, 0x31)
-	target := []byte{1, 127, 0, 0, 1, 0, 80}
+	target := []byte{}
 	total := commonHelloMin + 10
 	pkt0 := buildUDPHelloPkt(t, psk, hello, sid, modeUDPMux, 0, target, total, nil)
 

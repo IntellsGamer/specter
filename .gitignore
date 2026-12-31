@@ -11,16 +11,22 @@ __pycache__/
 *.pyc
 
 # Config files, wherever they are placed. The checked-in examples
-# (config.example.json, env.example) are explicitly un-ignored at
-# the end of this file.
+# are explicitly un-ignored by path at the end of this file; a
+# same-named file anywhere else stays ignored, since a filled-in
+# copy of an example carries a real PSK.
 config.json
 server.json
 client.json
+specter.json
 specter-server.json
 specter-client.json
-.env
-.env.*
-.env*
+config.example.json
+env.example
+.[Ee][Nn][Vv]*
+[Ee][Nn][Vv]
+[Ee][Nn][Vv].*
+*.[Ee][Nn][Vv]
+*.[Ee][Nn][Vv].*
 
 # PSK and key material: any file whose name contains "psk" in any
 # letter case, plus key files under their common names.
@@ -49,10 +55,12 @@ id_dsa*
 .config-*.tmp
 .config.json.tmp-*
 config.json.tmp-*
+specter.json.tmp-*
 specter-server.json.tmp-*
 config.json.*
 server.json.*
 client.json.*
+specter.json.*
 specter-server.json.*
 specter-client.json.*
 *.tmp
@@ -80,6 +88,8 @@ vgcore.*
 *.hprof
 
 # Checked-in examples, with placeholder values only. These
-# negations come last so no pattern above can cover them.
-!config.example.json
-!env.example
+# negations come last so no pattern above can cover them, and
+# they name the checked-in paths only: an example-named file
+# at any other path remains ignored.
+!/client/config.example.json
+!/server/env.example

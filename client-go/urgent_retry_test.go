@@ -95,7 +95,7 @@ func TestEssentialRetryCoalescing(t *testing.T) {
 	if !tr.essentialRetryPending() {
 		t.Fatal("retry queue empty after parking")
 	}
-	items, expired := tr.takeEssentialRetry()
+	items, expired := tr.takeEssentialRetry(essentialRetryCap)
 	if expired {
 		t.Fatal("fresh retry entries reported expired")
 	}
@@ -138,7 +138,7 @@ func TestEssentialRetryDeadline(t *testing.T) {
 		retrySince: time.Now().Add(-essentialRetryDeadline - time.Second),
 	}
 	tr.parkEssentialRetry([]ctrlItem{old})
-	if _, expired := tr.takeEssentialRetry(); !expired {
+	if _, expired := tr.takeEssentialRetry(essentialRetryCap); !expired {
 		t.Fatal("past-deadline retry not reported expired")
 	}
 	// A stale past-deadline frame does not expire the
@@ -151,7 +151,7 @@ func TestEssentialRetryDeadline(t *testing.T) {
 		retrySince: time.Now().Add(
 			-essentialRetryDeadline - time.Second),
 	}})
-	items, expired := tr.takeEssentialRetry()
+	items, expired := tr.takeEssentialRetry(essentialRetryCap)
 	if expired || len(items) != 0 {
 		t.Fatalf("stale retry expired=%v items=%d, want dropped",
 			expired, len(items))

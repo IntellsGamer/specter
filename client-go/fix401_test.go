@@ -104,16 +104,18 @@ func TestControlLengthBeforeFreshness(t *testing.T) {
 func TestEarlyDataReceiverCap(t *testing.T) {
 	u := testUDPSession(t, modeUDPStream)
 	payload := append(make([]byte, udpDataPrefix), make([]byte, udpMaxChunk)...)
-	accepted := 0
 	for seq := uint64(1); seq <= 20; seq++ {
-		dg := serverDatagram(u, udpData, seq, payload, true)
-		if _, _, _, early, err := u.open(dg); err == nil && early {
-			accepted++
-		}
+		u.handleDatagram(serverDatagram(u, udpData, seq, payload, true))
 	}
-	// 13*1200=15600 fits in 16KiB; the 14th would exceed it.
-	if accepted != 13 {
-		t.Fatalf("accepted %d early datagrams, want 13", accepted)
+	// 13*1200=15600 fits in 16KiB; the 14th would exceed
+	// it. The budget is charged at acceptance, after
+	// dedup, so the charged count is the accepted count.
+	if u.earlyDgrams != 13 {
+		t.Fatalf("charged %d early datagrams, want 13", u.earlyDgrams)
+	}
+	if u.earlyBytes != 13*udpMaxChunk {
+		t.Fatalf("charged %d early bytes, want %d",
+			u.earlyBytes, 13*udpMaxChunk)
 	}
 	if _, _, _, _, err := u.open(make([]byte, 63)); err == nil {
 		t.Fatal("datagram below 64-byte minimum accepted")

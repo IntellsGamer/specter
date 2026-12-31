@@ -131,8 +131,11 @@ UDP mux; with mux off, single against `udp-stream`.
 
 All integers big-endian. The PSK is a 32-byte long-term key used for
 handshake authentication and as key-schedule input — never directly as a
-traffic key. Stealing the PSK later does not decrypt past sessions (both
-ephemerals are discarded after the handshake). ChaCha20-Poly1305 everywhere.
+traffic key. Stealing the PSK later does not decrypt past sessions (the
+retained raw copies of both ephemeral private keys and the shared
+secret are overwritten after key derivation; AEAD cipher state
+derived from the session keys cannot be wiped and is dropped
+instead). ChaCha20-Poly1305 everywhere.
 
 ### Handshake
 
@@ -223,6 +226,10 @@ The transcript hash binds version, transport, mode, both ephemerals and
 the session id into every key. Directions use separate keys and IVs, so a
 record reflected back at its sender cannot decrypt. Nonces are counters
 (`IV XOR seq`), never transmitted and never reused under the same key.
+Counters never wrap: a session is terminated instead of sealing at
+or past its ceiling — 2^63 for TCP record and UDP stream sequences,
+2^55 for the UDP control counter, so the last usable values are
+one below each ceiling.
 Associated data binds version, transport, mode, direction, frame type,
 sequence number and session id.
 
@@ -301,8 +308,10 @@ Early keys have no forward secrecy, so they are bounded hard:
   pauses until forward-secret keys are proven. No FS
   proof within 5 s of the hello kills the session, so an attacker dropping
   FS packets cannot pin a session on early keys.
-- On the first FS packet, early keys are zeroized and early packets are
-  rejected outright. Unacked early data is re-sent under FS keys.
+- On the first FS packet, early and hello keys are retired (retained
+  raw key copies overwritten, further use barred, AEAD state dropped
+  rather than wiped) and early packets are rejected outright. Unacked
+  early data is re-sent under FS keys.
 
 ### TCP records
 
@@ -312,7 +321,9 @@ len u16 | AEAD(type u8 | dlen u16 | data | zero pad)
 
 Max payload 8 KiB per record in mux mode, 16 KiB single-stream. Full
 records carry no padding; short tail records are padded up to a size
-bucket (64/128/256 B steps plus jitter). Reads are coalesced, so bulk
+bucket (64/128/256 B steps plus jitter). Receivers accept at most
+512 bytes of zero padding on any record, full records included, and
+reject non-zero padding. Reads are coalesced, so bulk
 overhead is small — padding exists to blur small-message sizes, not to
 make every record the same size. Measured on loopback (counting proxy,
 bulk transfer, wire bytes vs payload):
@@ -353,7 +364,10 @@ keep alive with an ACK datagram on the same idle interval instead.
 
 ### UDP
 
-Datagrams are at most 1280 bytes: `sid(16) | type u8 | seq u64 | AEAD(...)`.
+Datagrams are 64 to 1280 bytes: `sid(16) | type u8 | seq u64 | AEAD(...)`,
+with plaintext `dlen u16 | data | zero pad`. Receivers drop a
+datagram with non-zero padding or padding over 512 bytes; the
+1280-byte total cap does not widen that bound.
 `udp-stream` is a reliable ordered stream: cumulative + selective ACKs,
 retransmission with Jacobson/Karels RTO, fast retransmit, congestion
 window with pacing, and FIN/RST semantics — both directions. Holes are
@@ -1437,7 +1451,7 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
 PSK. The repo `.gitignore` covers, at any level, `config.json`,
-`server.json`, `client.json`, `specter-server.json`, and
+`server.json`, `client.json`, `specter.json`, `specter-server.json`, and
 `specter-client.json`; the ticket cache
 `.specter-tickets.json` with its `.specter-tickets.lock` lock file
 and their temporaries and backups; any file whose name contains
@@ -1445,12 +1459,17 @@ and their temporaries and backups; any file whose name contains
 `*.pfx`, `*.der`, `id_rsa*` and friends); migration and editor temporaries and
 backups (`.config-*.tmp`, `.specter-server.json.tmp-*`,
 `.specter-tickets-*.tmp`, `*.tmp`, `*.bak*`, `*.orig`, `*~`,
-`*.swp`); `.env*` files; crash dumps (`core`, `core.*`, `*.core`,
+`*.swp`); env files in any letter case (`.env*`, `.ENV*`, `env`,
+`env.*`, `*.env`, and their case variants); crash dumps
+(`core`, `core.*`, `*.core`,
 `*.dmp`), which can carry key material from process memory; and
 built binaries including release-style names
 (`specter-server`, `specter-client`, `specter-server-*-*`,
 `specter-client-*-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`). The
-checked-in examples match none of those patterns.
+checked-in examples (`client/config.example.json` and
+`server/env.example`) are explicitly un-ignored by path; an
+example-named file at any other path stays ignored, since a
+filled-in copy carries a real PSK.
 Still check before committing a config or PSK file placed under a
 name none of them cover.
 

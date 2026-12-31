@@ -701,23 +701,44 @@ func migrationOwnerError(ownerSID, currentSID string,
 
 // posixACLGrants reports whether a present POSIX access
 // ACL grants perm (4 read, 2 write, 1 execute) to anyone
-// beyond the owner: a named user or group, the owning
-// group, or others. The mask entry does not clear a
-// named or group grant: the group mode bits are the
-// mask, so a later chmod of those bits unmasks the grant
-// without touching the ACL, and a grant tightened only
-// by the mask is latent rather than removed. A malformed
-// ACL fails closed: a wrong version
-// or length, permission bits outside rwx, an entry type
-// this parser does not model, or a repeated singleton
-// entry (owner, owning group, mask, other) whose second
-// reading could contradict the first.
+// beyond the owner, without owner context.
 func posixACLGrants(buf []byte, perm uint16) bool {
+	return posixACLGrantsFor(buf, perm, ^uint32(0), ^uint32(0))
+}
+
+// posixACLGrantsFor is posixACLGrants judged for an
+// object owned by ownerUID and read by a process with
+// effective uid euid: a named user or group, the owning
+// group, or others. A named-user grant to root grants
+// nothing root does not already hold, a grant to the
+// owner is not beyond the owner, and a grant to the
+// effective user is the access this process itself was
+// given, as on a root-owned file the account may read
+// only through that entry; none of the three widens
+// access to another account. Named-group and
+// owning-group grants still count whoever the group
+// is: a group can hold accounts beyond the owner and
+// this process, the root group included. The mask
+// entry does not clear a named or group grant: the
+// group mode bits are the mask, so a later chmod of
+// those bits unmasks the grant without touching the
+// ACL, and a grant tightened only by the mask is
+// latent rather than removed. A malformed ACL fails
+// closed: a wrong version or length, permission bits
+// outside rwx, an entry type this parser does not
+// model, or a repeated singleton entry (owner, owning
+// group, mask, other) whose second reading could
+// contradict the first.
+func posixACLGrantsFor(buf []byte, perm uint16,
+	ownerUID, euid uint32) bool {
 	if len(buf) < 4 || (len(buf)-4)%8 != 0 ||
 		binary.LittleEndian.Uint32(buf[0:4]) != 2 {
 		return true
 	}
-	type entry struct{ tag, perm uint16 }
+	type entry struct {
+		tag, perm uint16
+		ident     uint32
+	}
 	var entries []entry
 	seen := map[uint16]bool{}
 	for off := 4; off+8 <= len(buf); off += 8 {
@@ -737,7 +758,8 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 			}
 			seen[tag] = true
 		}
-		entries = append(entries, entry{tag, p})
+		entries = append(entries, entry{tag, p,
+			binary.LittleEndian.Uint32(buf[off+4:])})
 	}
 	// A repeated named entry for one user or group is
 	// a second reading that could contradict the first.
@@ -756,10 +778,18 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 	}
 	for _, e := range entries {
 		switch e.tag {
-		case 0x02, 0x04, 0x08, 0x20:
-			// Named user, owning group, named
-			// group, other. The mask is not applied:
-			// see the latent-grant note above.
+		case 0x02: // named user
+			if e.ident == 0 || e.ident == ownerUID ||
+				e.ident == euid {
+				continue
+			}
+			if e.perm&perm != 0 {
+				return true
+			}
+		case 0x04, 0x08, 0x20:
+			// Owning group, named group, other.
+			// The mask is not applied: see the
+			// latent-grant note above.
 			if e.perm&perm != 0 {
 				return true
 			}
@@ -768,14 +798,40 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 	return false
 }
 
+// darwinRootGUID is the generated GUID of uid 0,
+// FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000, in record byte
+// order. A grant to it grants root nothing it does not
+// already hold.
+var darwinRootGUID = []byte{
+	0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc,
+	0xbb, 0xbb, 0xaa, 0xaa, 0, 0, 0, 0,
+}
+
+// darwinGeneratedGUID is the generated GUID form of a
+// local uid, FFFFEEEE-DDDD-CCCC-BBBB-AAAAxxxxxxxx with
+// the uid in the last word, in record byte order.
+func darwinGeneratedGUID(uid uint32) []byte {
+	guid := append([]byte(nil), darwinRootGUID...)
+	binary.BigEndian.PutUint32(guid[12:16], uid)
+	return guid
+}
+
 // darwinACLGrants reports whether a kauth_filesec record
-// (the ATTR_CMN_EXTENDED_SECURITY payload) grants perm
-// (4 read, 2 write, 1 execute) beyond the owner. Only
+// grants perm beyond the owner, without self context.
+func darwinACLGrants(buf []byte, perm uint16,
+	isDir, parent bool) bool {
+	return darwinACLGrantsFor(buf, perm, isDir, parent, nil)
+}
+
+// darwinACLGrantsFor is darwinACLGrants with the
+// effective user's GUID: an entry for the owner GUID,
+// for root, or for the effective user itself is not a
+// grant beyond the owner, as on a root-owned file the
+// account may read only through that entry. Only
 // permit entries count: deny entries grant nothing, and
 // audit or alarm entries grant nothing either, so a
 // deny-only ACL on a system directory does not make
-// every path under it broadly accessible. An entry for
-// the owner GUID itself is not beyond the owner. An
+// every path under it broadly accessible. An
 // inherit-only entry does not apply to the object
 // itself. For a directory, parent selects the rights
 // that plant or replace entries beside the final
@@ -785,8 +841,8 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 // every path under it. A malformed record fails closed.
 // The record is native-endian; the supported Darwin
 // architectures are little-endian.
-func darwinACLGrants(buf []byte, perm uint16,
-	isDir, parent bool) bool {
+func darwinACLGrantsFor(buf []byte, perm uint16,
+	isDir, parent bool, selfGUID []byte) bool {
 	const (
 		headerSize = 44
 		aceSize    = 24
@@ -892,6 +948,11 @@ func darwinACLGrants(buf []byte, perm uint16,
 		}
 		if ownerKnown &&
 			string(ace[0:16]) == string(owner) {
+			continue
+		}
+		if string(ace[0:16]) == string(darwinRootGUID) ||
+			(len(selfGUID) == 16 &&
+				string(ace[0:16]) == string(selfGUID)) {
 			continue
 		}
 		granted := binary.LittleEndian.Uint32(ace[20:24])

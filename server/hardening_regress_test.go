@@ -329,7 +329,7 @@ func TestUDPRetryUnsentLeavesNoBinding(t *testing.T) {
 	}
 	hello := makeTestHelloSeed(psk, transportUDP,
 		modeUDPMux, commonPadMin, 0x61)
-	target := []byte{1, 127, 0, 0, 1, 0, 80}
+	target := []byte{}
 	pkt := buildUDPHelloPkt(t, psk, hello, sid,
 		modeUDPMux, 0, target, commonHelloMin, nil)
 
@@ -702,7 +702,7 @@ func TestUDPHelloSeqFieldSelectsForm(t *testing.T) {
 
 	addr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"),
 		Port: 54321}
-	target := []byte{1, 127, 0, 0, 1, 0, 80}
+	target := []byte{}
 	total := commonHelloMin + 10
 	helloWithTicket := func(seed byte) []byte {
 		hello := makeTestHelloSeed(psk, transportUDP,

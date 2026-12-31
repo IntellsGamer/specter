@@ -1906,6 +1906,29 @@ class ConfigMigrationTest(unittest.TestCase):
         with self.assertRaises(OSError):
             broad(acl([(user_obj, 0o10)]), False)
 
+        def acl_ident(entries):
+            data = struct.pack("<I", 2)
+            for tag, perm, ident in entries:
+                data += struct.pack("<HHI", tag, perm, ident)
+            return data
+
+        # A named-user grant to root, the owner or the
+        # effective user is not beyond the owner; a
+        # named-group grant is, the root group included.
+        for ident in (0, 1000, 1001):
+            self.assertFalse(broad(
+                acl_ident([(user_obj, 6, 0xFFFFFFFF),
+                           (named, 6, ident),
+                           (mask, 6, 0xFFFFFFFF),
+                           (other, 0, 0xFFFFFFFF)]),
+                False, owner_uid=1000, euid=1001))
+        self.assertTrue(broad(
+            acl_ident([(named, 4, 1002)]),
+            False, owner_uid=1000, euid=1001))
+        self.assertTrue(broad(
+            acl_ident([(group, 4, 0)]),
+            False, owner_uid=1000, euid=1001))
+
     def test_masked_invalid_config_values_fatal(self):
         # Every present file value is validated as
         # written, so an invalid value an environment
@@ -1969,6 +1992,27 @@ class ConfigMigrationTest(unittest.TestCase):
         self.assertFalse(client._sd_equal(
             sd(1001, None, control=0x8000), sd(1001, [])))
         self.assertFalse(client._sd_equal(named, b"short"))
+        # A protected bit beside an absent ACL carries
+        # no meaning and is not preserved by the
+        # filesystem: the migration copy forces both
+        # protected bits, and a file with no explicit
+        # label must still compare equal to its copy.
+        self.assertTrue(client._sd_equal(
+            sd(1001, [(0x1, 1002)], control=0x8004),
+            sd(1001, [(0x1, 1002)],
+               control=0x8004 | 0x2000)))
+        self.assertTrue(client._sd_equal(
+            sd(1001, None, control=0x8000),
+            sd(1001, None, control=0x8000 | 0x3000)))
+        # Beside a present DACL the protected bit is
+        # judged: an unprotected copy would take
+        # inherited entries the source does not have.
+        self.assertFalse(client._sd_equal(
+            sd(1001, [(0x1, 1002)], control=0x8004 | 0x1000),
+            sd(1001, [(0x1, 1002)], control=0x8004)))
+        # The owner is judged exactly.
+        self.assertFalse(client._sd_equal(
+            sd(1001, [(0x1, 1002)]), sd(1002, [(0x1, 1002)])))
 
     @unittest.skipIf(os.name == "nt", "mode bits are Unix")
     def test_hardlinked_config_broad(self):
@@ -3848,6 +3892,73 @@ class OwnQAClientTest(unittest.TestCase):
         s.last_recv_at = 1000.0
         s._handle_datagram(dg, s.peer, 3000.0)
         self.assertEqual(s.last_recv_at, 1000.0)
+
+    def test_incoming_seq_ceiling_rejected(self):
+        s = self._session()
+        prefix = struct.pack(">IQQI", 0, 1, 0, 1024)
+        got = s._handle_datagram(
+            self._dg(s, client.DG_DATA, client.SEQ_CEILING,
+                     prefix + b"hi"),
+            s.peer, 2000.0)
+        self.assertEqual(got, [])
+        self.assertEqual(s.last_recv_at, 1000.0)
+        self.assertFalse(s.early_retired)
+        seq = (client.DG_ACK << 56) | client.CTRL_SEQ_CEILING
+        s._handle_datagram(
+            self._dg(s, client.DG_ACK, seq, b"\x00" * 24),
+            s.peer, 2000.0)
+        self.assertEqual(s.last_recv_at, 1000.0)
+        self.assertFalse(s.early_retired)
+
+    def test_malformed_udpdg_no_credit(self):
+        s = self._session()
+        s.mode = client.MODE_UDP_DGRAM
+        seq = (client.DG_UDPDG << 56) | 7
+        got = s._handle_datagram(
+            self._dg(s, client.DG_UDPDG, seq, b"\x09\x01\x02"),
+            s.peer, 2000.0)
+        self.assertEqual(got, [])
+        self.assertEqual(s.last_recv_at, 1000.0)
+        self.assertFalse(s.early_retired)
+        # The counter was not burned: the same counter
+        # with a valid address form is accepted.
+        good = b"\x01\x7f\x00\x00\x01\x00\x35x"
+        got = s._handle_datagram(
+            self._dg(s, client.DG_UDPDG, seq, good),
+            s.peer, 2000.0)
+        self.assertEqual(got, [(client.DG_UDPDG, good)])
+        self.assertEqual(s.last_recv_at, 2000.0)
+
+    def test_ack_padding_buckets(self):
+        class Rng:
+            def __init__(self, value):
+                self.value = value
+
+            def below(self, n):
+                return self.value % n
+
+        # A 67-byte ACK seals to 128 or 192 bytes only.
+        totals = set()
+        for jitter in range(64):
+            pad = client.bucket_pad_len(67, 1280, Rng(jitter))
+            totals.add(67 + pad)
+        self.assertEqual(totals, {128, 192})
+        # Other totals land on step multiples too.
+        for total in (100, 500, 2000, 5000):
+            for jitter in (0, 1, 63, 127, 255):
+                pad = client.bucket_pad_len(
+                    total, 65535, Rng(jitter))
+                step = 64 if total < 1024 else \
+                    128 if total < 4096 else 256
+                self.assertEqual((total + pad) % step, 0)
+
+    def test_hello_target_mode_guard(self):
+        with self.assertRaises(ValueError):
+            client.UDPSession(client.MODE_UDP_DGRAM,
+                              b"\x01\x7f\x00\x00\x01\x00\x50")
+        client.UDPSession(client.MODE_UDP_DGRAM, b"")
+        client.UDPSession(client.MODE_UDP_STREAM,
+                          b"\x01\x7f\x00\x00\x01\x00\x50")
 
     def test_hkdf_rfc5869_and_zeroizable(self):
         ikm = b"\x0b" * 22

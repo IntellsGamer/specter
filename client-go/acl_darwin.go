@@ -91,8 +91,9 @@ func darwinACLAccessBeyondOwner(f *os.File, perm uint16,
 		// absent ACL, not an unreadable one.
 		return false
 	}
-	return darwinACLGrants(buf[start:start+size], perm,
-		isDir, parent)
+	return darwinACLGrantsFor(buf[start:start+size], perm,
+		isDir, parent,
+		darwinGeneratedGUID(uint32(os.Geteuid())))
 }
 
 // openHeldDirAt opens the directory named by name under

@@ -856,16 +856,55 @@ func deleteCreatedFile(f *os.File) {
 	_ = deleteWinHandle(h)
 }
 
+// winDeleteRetryable reports whether a failed temp-file
+// delete open or disposition is worth retrying: another
+// process briefly holding the file without delete sharing
+// (a scanner or indexer pass over a just-written temp
+// file) surfaces as a sharing, lock, or access-denied
+// failure that clears on its own. Any other failure is
+// final, so cleanup never spins on a real refusal.
+func winDeleteRetryable(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+// winDeleteRetrySleep waits between delete attempts,
+// doubling from 10 ms to a 100 ms cap.
+func winDeleteRetrySleep(attempt int) {
+	delay := 10 * time.Millisecond << attempt
+	if delay > 100*time.Millisecond {
+		delay = 100 * time.Millisecond
+	}
+	time.Sleep(delay)
+}
+
+const winDeleteAttempts = 10
+
 // deleteWinHandle unlinks the file named by an open handle
 // with delete access, so removal cannot be redirected by
-// swapping the path after it was checked.
+// swapping the path after it was checked. A transient
+// sharing, lock, or access-denied failure is retried a
+// bounded number of times: a single attempt would leave
+// the temp file behind whenever another process held it
+// briefly without delete sharing.
 func deleteWinHandle(h windows.Handle) error {
 	flags := uint32(windows.FILE_DISPOSITION_DELETE |
 		windows.FILE_DISPOSITION_POSIX_SEMANTICS |
 		windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
-	return windows.SetFileInformationByHandle(h,
-		windows.FileDispositionInfoEx,
-		(*byte)(unsafe.Pointer(&flags)), 4)
+	var err error
+	for attempt := 0; attempt < winDeleteAttempts; attempt++ {
+		err = windows.SetFileInformationByHandle(h,
+			windows.FileDispositionInfoEx,
+			(*byte)(unsafe.Pointer(&flags)), 4)
+		if err == nil || !winDeleteRetryable(err) {
+			return err
+		}
+		if attempt+1 < winDeleteAttempts {
+			winDeleteRetrySleep(attempt)
+		}
+	}
+	return err
 }
 
 // aclDeclaredSize reads the size field of an ACL header
@@ -1800,32 +1839,49 @@ func removeTempFileBound(path string, expected os.FileInfo,
 	if path == "" || expected == nil {
 		return
 	}
-	res, err := traverseWin(path, winOpenOptions{
-		access: windows.DELETE | windows.FILE_WRITE_ATTRIBUTES |
-			windows.FILE_READ_ATTRIBUTES,
-		share: windows.FILE_SHARE_READ |
-			windows.FILE_SHARE_WRITE |
-			windows.FILE_SHARE_DELETE,
-		disposition: windows.OPEN_EXISTING,
-		followFinal: false,
-	})
-	if err != nil {
-		return
-	}
-	defer closeWinResult(res, false)
-	if bound.ok {
-		parentID, err := parentIdentityOfHandle(
-			res.parent.(windows.Handle))
-		if err != nil || !parentID.equal(bound) {
+	// The DELETE open itself can lose to a process briefly
+	// holding the temp file without delete sharing, so a
+	// transient failure retries the whole verified open a
+	// bounded number of times. An identity or parent
+	// mismatch is never retried: the path no longer names
+	// the created file, and waiting cannot change that
+	// verdict safely.
+	for attempt := 0; attempt < winDeleteAttempts; attempt++ {
+		res, err := traverseWin(path, winOpenOptions{
+			access: windows.DELETE | windows.FILE_WRITE_ATTRIBUTES |
+				windows.FILE_READ_ATTRIBUTES,
+			share: windows.FILE_SHARE_READ |
+				windows.FILE_SHARE_WRITE |
+				windows.FILE_SHARE_DELETE,
+			disposition: windows.OPEN_EXISTING,
+			followFinal: false,
+		})
+		if err != nil {
+			if !winDeleteRetryable(err) ||
+				attempt+1 >= winDeleteAttempts {
+				return
+			}
+			winDeleteRetrySleep(attempt)
+			continue
+		}
+		if bound.ok {
+			parentID, err := parentIdentityOfHandle(
+				res.parent.(windows.Handle))
+			if err != nil || !parentID.equal(bound) {
+				closeWinResult(res, false)
+				return
+			}
+		}
+		if err := verifyWinIdentity(res, path, expected); err != nil {
+			closeWinResult(res, false)
 			return
 		}
-	}
-	if err := verifyWinIdentity(res, path, expected); err != nil {
+		h := res.handle.(windows.Handle)
+		_ = setBasicAttrsHandle(h, windows.FILE_ATTRIBUTE_NORMAL)
+		_ = deleteWinHandle(h)
+		closeWinResult(res, false)
 		return
 	}
-	h := res.handle.(windows.Handle)
-	_ = setBasicAttrsHandle(h, windows.FILE_ATTRIBUTE_NORMAL)
-	_ = deleteWinHandle(h)
 }
 
 // handleBroadlyAccessible reports whether the object named

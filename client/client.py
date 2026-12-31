@@ -1160,8 +1160,24 @@ def _sd_components(sd):
         parts.append(sd[offset:offset + acl_size])
     # Owner/group defaulted, DACL/SACL present and
     # defaulted, DACL/SACL protected: the control bits
-    # that change what the parts mean.
-    return (control & 0x303F, parts[0], parts[1],
+    # that change what the parts mean. A protected bit
+    # only carries meaning beside a present ACL: an
+    # absent SACL is the implicit mandatory label and
+    # an absent DACL is a null DACL, and the filesystem
+    # does not preserve a protected bit for either, so
+    # comparing it would refuse every migration of a
+    # file with no explicit label. The migration copy
+    # forces both protected bits on the descriptor it
+    # creates the temp file with; for a present ACL the
+    # bit must read back set, or the temp file would
+    # take inherited entries from a later parent ACL
+    # change while it holds the config.
+    judged = control & 0x003F
+    if parts[2] is not None:
+        judged |= control & 0x2000  # SE_SACL_PROTECTED
+    if parts[3] is not None:
+        judged |= control & 0x1000  # SE_DACL_PROTECTED
+    return (judged, parts[0], parts[1],
             parts[2], parts[3])
 
 
@@ -2044,12 +2060,6 @@ def _win_create_migrated_temp(target, ident,
         create_flags, basic_attrs, sparse = \
             _windows_attr_plan(attrs)
         sid = _win_current_sid()
-        # OWNER only.
-        if _sd_owner_sid(_win_sd_bytes(src_handle, 0x1)) \
-                != sid:
-            raise OSError(
-                "config file owner cannot be preserved; "
-                "not rewriting")
         sd = ctypes.c_void_p()
         # OWNER | GROUP | DACL | LABEL
         rc = advapi32.GetSecurityInfo(
@@ -2059,6 +2069,19 @@ def _win_create_migrated_temp(target, ident,
         if rc:
             raise OSError(rc, "cannot read config ACL")
         try:
+            # The owner judged is the owner in the copied
+            # descriptor itself, the one the temp file
+            # will be created with: a separate owner read
+            # could pass while the copied descriptor
+            # carries another principal the creation
+            # cannot assign.
+            length = advapi32.GetSecurityDescriptorLength(sd)
+            copied = ctypes.string_at(sd.value, length) \
+                if length else b""
+            if _sd_owner_sid(copied) != sid:
+                raise OSError(
+                    "config file owner cannot be preserved; "
+                    "not rewriting")
             # The copied DACL and label are complete as
             # read; protect them from inheriting directory
             # entries the original did not have.
@@ -2354,11 +2377,20 @@ def _owner_insecure_unix(st):
     return st.st_uid != geteuid() and st.st_uid != 0
 
 
-def _posix_acl_broad(data, write_only):
+def _posix_acl_broad(data, write_only, owner_uid=None,
+                     euid=None):
     """True when a POSIX access ACL grants access beyond
     the owner: any permission for a file, write
     permission for a directory. Named-user, group and
-    other entries count at their stored permission bits.
+    other entries count at their stored permission bits,
+    except a named-user grant to root, to the owner, or
+    to the effective user: root already holds every
+    access, the owner is not beyond itself, and the
+    effective user's grant is the access this process
+    itself was given, as on a root-owned file the
+    account may read only through that entry. Group
+    grants still count whoever the group is, the root
+    group included: a group can hold other accounts.
     The mask entry does not clear a named or group
     grant: the group mode bits are the mask, so a later
     chmod of those bits unmasks the grant without
@@ -2396,11 +2428,14 @@ def _posix_acl_broad(data, write_only):
             if (tag, ident) in named:
                 raise OSError("cannot parse file ACL")
             named.add((tag, ident))
-        entries.append((tag, perm))
-    for tag, perm in entries:
+        entries.append((tag, perm, ident))
+    for tag, perm, ident in entries:
         if tag == 0x01:  # ACL_USER_OBJ, the owner
             continue
         if tag == 0x10:  # the mask itself grants nothing
+            continue
+        if tag == 0x02 and ident in (0, owner_uid, euid):
+            # Named user root, owner, or effective user.
             continue
         if write_only:
             if perm & 0o2:
@@ -2742,11 +2777,22 @@ def _darwin_acl_broad(fd, write_only, st=None, parent=True):
         raise OSError(err or errno.EIO,
                       "cannot read file ACL")
 
-    owner_uuid = None
+    # An entry for the owner, for root, or for the
+    # effective user itself is not a grant beyond the
+    # owner: root already holds every access, and the
+    # effective user's grant is the access this process
+    # itself was given, as on a root-owned file the
+    # account may read only through that entry.
+    trusted_uuids = set()
+    trust_uids = [0]
     if st is not None:
+        trust_uids.append(st.st_uid)
+    if hasattr(os, "geteuid"):
+        trust_uids.append(os.geteuid())
+    for uid in trust_uids:
         buf = ctypes.create_string_buffer(16)
-        if lib.mbr_uid_to_uuid(st.st_uid, buf) == 0:
-            owner_uuid = buf.raw
+        if lib.mbr_uid_to_uuid(uid, buf) == 0:
+            trusted_uuids.add(buf.raw)
     ctypes.set_errno(0)
     # ACL_TYPE_EXTENDED
     acl = lib.acl_get_fd_np(fd, 256)
@@ -2833,8 +2879,7 @@ def _darwin_acl_broad(fd, write_only, st=None, parent=True):
                 trustee = ctypes.string_at(qualifier, 16)
             finally:
                 lib.acl_free(qualifier)
-            if owner_uuid is not None \
-                    and trustee == owner_uuid:
+            if trustee in trusted_uuids:
                 continue
             return True
         raise OSError("cannot parse file ACL")
@@ -2893,7 +2938,18 @@ def _unix_acl_broad(fd, write_only, st=None, parent=True):
                        getattr(errno, "ENOTSUP", -2)):
             return fs_type not in _ACL_MODE_ONLY_FS_TYPES
         raise
-    return _posix_acl_broad(data, write_only)
+    # The owner comes from the same held fd as the ACL
+    # record, so a named-user grant to the owner, to
+    # root, or to this process is judged as the access
+    # it is rather than a grant beyond the owner.
+    owner_uid = st.st_uid if st is not None else None
+    if owner_uid is None:
+        try:
+            owner_uid = os.fstat(fd).st_uid
+        except OSError:
+            owner_uid = None
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    return _posix_acl_broad(data, write_only, owner_uid, euid)
 
 
 def _unix_dir_broad(fd, st, execute_only=False, path=None,
@@ -5079,13 +5135,19 @@ class SplitMix:
 
 
 def bucket_pad_len(total, max_total, rng, full=False):
-    """Zero-pad length so total lands on a size step plus jitter."""
+    """Zero-pad length so total lands on a size bucket.
+
+    The jitter is drawn first and the sum rounded up to
+    the step, so the sealed total is a step multiple:
+    a 67-byte ACK seals to 128 or 192 bytes, never to a
+    length in between that only ACKs produce."""
     if full or total >= max_total:
         return 0
     step = 64 if total < 1024 else 128 if total < 4096 else 256
-    target = ((total + step - 1) // step) * step + rng.below(step)
-    if target <= total:
-        target = total + rng.below(step)
+    jitter = rng.below(step)
+    target = ((total + jitter + step - 1) // step) * step
+    if target < total:
+        target = total
     return max(0, min(target, max_total, total + MAX_PAD) - total)
 
 
@@ -6559,6 +6621,13 @@ class UDPSession:
 
     def __init__(self, mode, target, on_data=None, on_eof=None,
                  on_dgram=None, on_rst=None):
+        if mode != MODE_UDP_STREAM and target:
+            # Only the stream mode dials the hello target;
+            # a datagram session has no session target, so
+            # a target here would be carried unused in the
+            # hello. Refuse it instead of sealing it.
+            raise ValueError(
+                "hello target only in UDP stream mode")
         self.mode = mode
         self.target = target
         self.on_data = on_data or (lambda b: None)
@@ -7824,6 +7893,18 @@ class UDPSession:
                 return []
         elif seq >> 56:
             return []
+        # Incoming sequence ceilings, as on the TCP record
+        # path: a stream seq at or past the ceiling, or a
+        # control counter at or past its ceiling, is
+        # rejected before freshness, dedup, budget or
+        # credit state can be moved by it. The sender
+        # terminates before the ceiling, so such a
+        # datagram is never legitimate session traffic.
+        if typ in (DG_DATA, DG_FIN):
+            if seq >= SEQ_CEILING:
+                return []
+        elif (seq & ((1 << 56) - 1)) >= CTRL_SEQ_CEILING:
+            return []
         # AEAD datagram: FS first, then early (DATA-only, pinned peer,
         # bounded, retired on first FS datagram).
         pt = None
@@ -7911,6 +7992,19 @@ class UDPSession:
             return []
         elif typ == DG_CHALLENGE and len(data) != 16:
             return []
+        elif typ == DG_UDPDG:
+            # The address form is judged before dedup and
+            # credit: a malformed datagram must not burn
+            # its counter, refresh liveness or retire the
+            # early keys for a payload the delivery path
+            # would drop anyway.
+            try:
+                atyp, addr, port, nxt = parse_addr_bytes(data)
+            except ValueError:
+                return []
+            if port == b"\x00\x00" or nxt >= len(data) \
+                    or (atyp == 3 and not addr[1:]):
+                return []
         deliveries = []
         with self.lock:
             if typ in (DG_DATA, DG_FIN):

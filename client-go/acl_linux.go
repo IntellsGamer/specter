@@ -86,7 +86,20 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 	if m <= 0 {
 		return true
 	}
-	return posixACLGrants(buf[:m], perm)
+	// The owner comes from the same held handle as the
+	// ACL record, so a named-user grant to the owner,
+	// to root, or to this process is judged as the
+	// access it is rather than a grant beyond the owner.
+	fi, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	stat, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return true
+	}
+	return posixACLGrantsFor(buf[:m], perm, stat.Uid,
+		uint32(os.Geteuid()))
 }
 
 // dirACLAccessBeyondOwnerHeld is aclAccessBeyondOwner

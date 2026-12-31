@@ -7608,6 +7608,7 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 		winGathered: chunk.winGathered - droppedWin,
 		winGatheredCredit: chunk.winGatheredCredit -
 			droppedWinCredit,
+		onSent: chunk.onSent,
 	}
 }
 
@@ -7624,21 +7625,30 @@ func (w *muxWriter) run() {
 	var pendingData *muxCtrlChunk
 	defer func() {
 		if pendingData != nil {
+			// Custody never transferred: end the
+			// gathered count, release the parked
+			// references, and fire completion
+			// callbacks so no holder state leaks
+			// with the writer.
 			w.releaseWinGathered(pendingData.winGathered,
 				pendingData.winGatheredCredit)
+			w.releaseChunkParked(*pendingData)
+			for _, cb := range pendingData.onSent {
+				cb()
+			}
 		}
 	}()
-	var pendingOnSent []func()
 	var lastCtrlGather time.Time
 	for {
 		if pendingData != nil {
 			kept := w.revalidateChunk(*pendingData)
 			if len(kept.data) == 0 {
 				pendingData = nil
-				for _, cb := range pendingOnSent {
+				w.releaseWinGathered(kept.winGathered,
+					kept.winGatheredCredit)
+				for _, cb := range kept.onSent {
 					cb()
 				}
-				pendingOnSent = nil
 			} else {
 				pendingData = &kept
 			}
@@ -7664,10 +7674,6 @@ func (w *muxWriter) run() {
 				select {
 				case w.trunk.udpOut <- *pendingData:
 					pendingData = nil
-					for _, cb := range pendingOnSent {
-						cb()
-					}
-					pendingOnSent = nil
 					continue
 				case <-w.trunk.dead:
 					return
@@ -7688,10 +7694,6 @@ func (w *muxWriter) run() {
 				select {
 				case w.trunk.udpOut <- *pendingData:
 					pendingData = nil
-					for _, cb := range pendingOnSent {
-						cb()
-					}
-					pendingOnSent = nil
 					continue
 				case <-w.wake:
 					continue
@@ -7769,14 +7771,24 @@ func (w *muxWriter) run() {
 					data: ctrlChunk, ids: ctrlIDs, parked: true,
 					winGathered:       ctrlWin,
 					winGatheredCredit: ctrlWinCredit,
+					onSent:            ctrlOnSent,
 				}:
 				case <-w.trunk.dead:
 					w.releaseWinGathered(ctrlWin, ctrlWinCredit)
 					w.releaseWinGathered(dataWin, dataWinCredit)
+					w.releaseChunkParked(muxCtrlChunk{
+						data: ctrlChunk, ids: ctrlIDs,
+						parked: true})
+					w.releaseChunkParked(muxCtrlChunk{
+						data: dataChunk, ids: dataIDs,
+						parked: true})
+					for _, cb := range ctrlOnSent {
+						cb()
+					}
+					for _, cb := range dataOnSent {
+						cb()
+					}
 					return
-				}
-				for _, cb := range ctrlOnSent {
-					cb()
 				}
 			}
 			if len(dataChunk) > 0 && pendingData == nil {
@@ -7784,21 +7796,28 @@ func (w *muxWriter) run() {
 					data: dataChunk, ids: dataIDs, parked: true,
 					winGathered:       dataWin,
 					winGatheredCredit: dataWinCredit,
+					onSent:            dataOnSent,
 				}
-				pendingOnSent = dataOnSent
 			} else if len(dataChunk) > 0 {
-				w.releaseChunkParked(muxCtrlChunk{
-					data: dataChunk, ids: dataIDs, parked: true})
-				w.releaseWinGathered(dataWin, dataWinCredit)
+				// A data batch gathered while one is
+				// already pending merges behind it in
+				// order, with its identities, gathered
+				// count, parked references, and
+				// callbacks. Dropping it lost DATA/FIN
+				// frames and their completion state.
+				pendingData.data = append(
+					pendingData.data, dataChunk...)
+				pendingData.ids = append(
+					pendingData.ids, dataIDs...)
+				pendingData.winGathered += dataWin
+				pendingData.winGatheredCredit += dataWinCredit
+				pendingData.onSent = append(
+					pendingData.onSent, dataOnSent...)
 			}
 			if pendingData != nil {
 				select {
 				case w.trunk.udpOut <- *pendingData:
 					pendingData = nil
-					for _, cb := range pendingOnSent {
-						cb()
-					}
-					pendingOnSent = nil
 				case <-w.trunk.dead:
 					return
 				default:
@@ -10342,7 +10361,15 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 		// either way.
 		if err == nil {
 			ver := first[0]
-			c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			// The probe shares the absolute handshake
+			// deadline from acceptance: a first byte
+			// arriving near it must not mint a fresh
+			// two-second window past it.
+			probeDeadline := time.Now().Add(2 * time.Second)
+			if abs := acceptTime.Add(handshakeTimeout); probeDeadline.After(abs) {
+				probeDeadline = abs
+			}
+			c.SetReadDeadline(probeDeadline)
 			prefix := make([]byte, helloFixedLen)
 			if _, rerr := io.ReadFull(br, prefix); rerr == nil {
 				if padLen, padOK := decodeHelloPadLen(prefix); padOK {
@@ -10583,8 +10610,13 @@ type udpPkt struct {
 	// ride in flight for a fresh interval, and a
 	// duplicate coalescing behind this packet restarted
 	// the clock again each cycle while the session
-	// otherwise progressed.
-	essentialFirst time.Time
+	// otherwise progressed. essentialStamps keeps the
+	// shed time per frame, so delivery or supersession
+	// of one frame prunes only its stamp and never
+	// clears or keeps another frame's deadline by
+	// association. essentialFirst is their minimum.
+	essentialFirst  time.Time
+	essentialStamps map[essentialInFlightKey]time.Time
 }
 
 type deliverItem struct {
@@ -11124,6 +11156,39 @@ func (s *udpSession) sendControlAttempted(wire []byte, addr *net.UDPAddr) (bool,
 	return true, true
 }
 
+// sendChallenge sends a migration challenge to an
+// unproven candidate address. Amplification credit is
+// per-address: the challenge is balanced against the
+// triggering datagram from that same address alone
+// (never longer than it), so neither the trigger nor
+// the challenge touches the peer address's allowance.
+// Crediting triggers to the session-wide allowance let
+// datagrams from arbitrary candidate addresses inflate
+// what could be sent to the peer, and charging the
+// challenge against it let candidates spend the peer's
+// allowance. The global and control buckets still apply.
+func (s *udpSession) sendChallenge(wire []byte,
+	addr *net.UDPAddr, triggerLen int) bool {
+	if len(wire) == 0 || len(wire) > triggerLen {
+		return false
+	}
+	if !udpGlobalBucket.tryTake(len(wire)) {
+		statInc("udp_global_bucket_drop")
+		return false
+	}
+	if !udpControlBucket.tryTake(len(wire)) {
+		udpGlobalBucket.refund(len(wire))
+		statInc("udp_control_bucket_drop")
+		return false
+	}
+	if _, err := s.conn.WriteToUDP(wire, addr); err != nil {
+		udpGlobalBucket.refund(len(wire))
+		udpControlBucket.refund(len(wire))
+		return false
+	}
+	return true
+}
+
 // sealDatagram builds a full datagram. ptData is the inner data (after dlen).
 func (s *udpSession) sealDatagram(keys *dirKeys, typ byte, seq uint64, ptData []byte) []byte {
 	if seq == 0 || keys.retired.Load() {
@@ -11287,14 +11352,38 @@ func (s *udpSession) droppableRetxGateMax() float64 {
 	return 2 * udpMaxDatagram
 }
 
+// sendBufWinCredit totals WIN credit in send-buffer
+// segments. Custody of a gathered WIN chunk ends the
+// writer's gathered count when the actor appends it,
+// and the credit then waits in the send buffer: without
+// counting it here, waiting-credit checks went blind to
+// it between custody transfer and packetization, and
+// reserves measured against a smaller waiting total.
+func (s *udpSession) sendBufWinCredit() int64 {
+	var total int64
+	off := 0
+	for _, seg := range s.sendSegs {
+		if seg.n >= 14 && off+seg.n <= len(s.sendBuf) {
+			frame := s.sendBuf[off+2 : off+seg.n]
+			if len(frame) >= 12 && frame[4] == muxWIN {
+				total += int64(
+					binary.BigEndian.Uint32(frame[8:12]))
+			}
+		}
+		off += seg.n
+	}
+	return total
+}
+
 // winWaiting reports whether WIN credit is waiting for
 // the exempt refill: held shed credit, pending writer
 // credit, a gathered WIN frame the writer still holds,
-// or a WIN frame in the writer control queue.
+// a WIN frame in the writer control queue, or WIN
+// credit the actor holds in its send buffer.
 // PING/PONG keepalives do not count: they are droppable
 // and their send does not serve credit return.
 func (s *udpSession) winWaiting() bool {
-	if len(s.shedWin) > 0 {
+	if len(s.shedWin) > 0 || s.sendBufWinCredit() > 0 {
 		return true
 	}
 	if s.mux != nil {
@@ -12052,6 +12141,7 @@ func (s *udpSession) winWaitingCredit() int64 {
 	for _, e := range s.shedWin {
 		total += int64(e.credit)
 	}
+	total += s.sendBufWinCredit()
 	if s.mux != nil {
 		s.mux.writer.mu.Lock()
 		defer s.mux.writer.mu.Unlock()
@@ -13577,6 +13667,7 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	ackedBytes := 0
 	ackedRetransmitted := false
 	var echoPkt *udpPkt
+	var deliveredEssential []essentialInFlightKey
 	for seq, pkt := range s.unacked {
 		if pkt.sentAt.IsZero() || seq > s.maxSentSeq {
 			continue
@@ -13602,6 +13693,8 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 					s.urgentByt = 0
 				}
 				for _, f := range pkt.essentialFrames {
+					deliveredEssential = append(
+						deliveredEssential, f)
 					if s.essentialInFlight[f] <= 1 {
 						delete(s.essentialInFlight, f)
 					} else {
@@ -13616,6 +13709,10 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 			delete(s.unacked, seq)
 		}
 	}
+	// Delivered essential frames prune their stamps on
+	// duplicate copies still unacked behind a hole, and
+	// any exact retry entry, here at acknowledgement.
+	s.pruneDeliveredEssentialStamps(deliveredEssential)
 	// Acknowledged packets no longer wait for
 	// retransmission; their holds clear here, not on tick.
 	s.refreshRetxWaiting()
@@ -14462,31 +14559,17 @@ func (s *udpSession) releaseSendSegment(seg sendSegment) {
 // the actor's own queues: queued packets, held shed
 // credit, or send-buffer segments.
 func (s *udpSession) releaseGatheredChunk(chunk muxCtrlChunk) {
-	if s.mux == nil {
+	if s.mux == nil || chunk.winGathered <= 0 {
 		return
 	}
-	if chunk.winGathered > 0 {
-		s.mux.writer.releaseWinGathered(chunk.winGathered,
-			chunk.winGatheredCredit)
-		return
-	}
-	// An untagged chunk carrying WIN frames still
-	// ends the gathered count for those frames: WIN
-	// frames enter the actor only from a writer
-	// gather, which counted them when pending credit
-	// left the writer map.
-	frames, rest, ok := splitMuxFrames(chunk.data)
-	if !ok || len(rest) > 0 {
-		return
-	}
-	n, credit := 0, int64(0)
-	for _, f := range frames {
-		if len(f) >= 12 && f[4] == muxWIN {
-			n++
-			credit += int64(binary.BigEndian.Uint32(f[8:12]))
-		}
-	}
-	s.mux.writer.releaseWinGathered(n, credit)
+	// Only the tagged count ends here. Scanning the
+	// chunk for WIN frames and releasing that many
+	// units cleared gathered credit belonging to a
+	// different batch whenever an untagged or already
+	// released chunk carried WIN frames, making the
+	// other batch's credit invisible to winWaiting.
+	s.mux.writer.releaseWinGathered(chunk.winGathered,
+		chunk.winGatheredCredit)
 }
 
 func (s *udpSession) appendMuxChunk(chunk muxCtrlChunk) {
@@ -15182,6 +15265,15 @@ type muxCtrlChunk struct {
 	// session actor takes custody of the chunk.
 	winGathered       int
 	winGatheredCredit int64
+	// onSent carries frame completion callbacks with
+	// the chunk. Custody passes to the session actor
+	// with the chunk, and the callbacks fire only once
+	// the actor has appended or queued it: firing at
+	// channel hand-off let stream completion tear the
+	// stream down while its FIN still waited for the
+	// actor, where a sid reuse could then splice the
+	// FIN out of the send buffer as stale.
+	onSent []func()
 }
 
 // sendSegment is one length-prefixed mux frame inside the
@@ -15503,6 +15595,63 @@ func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdenti
 	}
 }
 
+// seedEssentialStamps expands a packet-level stamp into
+// per-frame stamps before one frame is pruned, so the
+// remaining frames keep the earliest time the packet
+// already held instead of losing it with the pruned one.
+func seedEssentialStamps(pkt *udpPkt) {
+	if pkt.essentialStamps != nil || pkt.essentialFirst.IsZero() {
+		return
+	}
+	pkt.essentialStamps = map[essentialInFlightKey]time.Time{}
+	for _, f := range pkt.essentialFrames {
+		pkt.essentialStamps[f] = pkt.essentialFirst
+	}
+}
+
+// recomputeEssentialFirst resets the packet stamp to the
+// earliest surviving per-frame stamp, or zero when none
+// survive.
+func recomputeEssentialFirst(pkt *udpPkt) {
+	pkt.essentialFirst = time.Time{}
+	for _, first := range pkt.essentialStamps {
+		if pkt.essentialFirst.IsZero() ||
+			first.Before(pkt.essentialFirst) {
+			pkt.essentialFirst = first
+		}
+	}
+}
+
+// setEssentialStamp records first for one frame on one
+// packet, keeping the earliest stamp that frame holds.
+func setEssentialStamp(pkt *udpPkt, key essentialInFlightKey,
+	first time.Time) {
+	if first.IsZero() {
+		return
+	}
+	seedEssentialStamps(pkt)
+	if pkt.essentialStamps == nil {
+		pkt.essentialStamps = map[essentialInFlightKey]time.Time{}
+	}
+	if cur, ok := pkt.essentialStamps[key]; !ok ||
+		first.Before(cur) {
+		pkt.essentialStamps[key] = first
+	}
+	recomputeEssentialFirst(pkt)
+}
+
+// clearEssentialStamp prunes one frame's stamp from one
+// packet. The frame stays in essentialFrames for
+// in-flight accounting; only its deadline is gone.
+func clearEssentialStamp(pkt *udpPkt, key essentialInFlightKey) {
+	if pkt.essentialFirst.IsZero() {
+		return
+	}
+	seedEssentialStamps(pkt)
+	delete(pkt.essentialStamps, key)
+	recomputeEssentialFirst(pkt)
+}
+
 // stampEssentialDeadline records first, the original
 // shed time of an essential frame, on every unacked
 // packet carrying that exact frame for that incarnation,
@@ -15512,12 +15661,117 @@ func (s *udpSession) stampEssentialDeadline(frame []byte,
 	want := essentialInFlightKey{frame: string(frame), id: id}
 	for _, pkt := range s.unacked {
 		for _, f := range pkt.essentialFrames {
-			if f == want &&
-				(pkt.essentialFirst.IsZero() ||
-					first.Before(pkt.essentialFirst)) {
-				pkt.essentialFirst = first
+			if f == want {
+				setEssentialStamp(pkt, want, first)
 			}
 		}
+	}
+}
+
+// transferEssentialStamp moves a retry entry's shed time
+// onto every unacked packet carrying its exact frame and
+// removes the entry: admission, including an owed WIN
+// packet bypassing the duplicate barrier, supersedes the
+// retry entry, and deleting it without the transfer lost
+// the deadline. It reports whether an entry was present.
+func (s *udpSession) transferEssentialStamp(
+	key essentialKey) bool {
+	e, ok := s.essentialRetry[key]
+	if !ok {
+		return false
+	}
+	s.stampEssentialDeadline(e.frame, essentialIdentity{
+		stream: e.stream, pending: e.pending,
+		queue: e.queue, gen: e.gen,
+	}, e.first)
+	s.deleteEssentialRetry(key)
+	return true
+}
+
+// coalesceEssentialStamps transfers retry stamps to the
+// in-flight copies a duplicate essential payload
+// coalesces behind, removing the entries. The deadline
+// then lives on the packets that can still deliver the
+// frame, at the earliest shed time, instead of in a
+// retry entry that would flush a second copy after the
+// in-flight one is acknowledged.
+func (s *udpSession) coalesceEssentialStamps(
+	payload []byte, ids []essentialIdentity) {
+	for _, f := range essentialFramesOf(payload, ids) {
+		if len(f.frame) >= 8 {
+			s.transferEssentialStamp(f.id.key(
+				binary.BigEndian.Uint32(
+					[]byte(f.frame[0:4])), f.frame[4]))
+		}
+	}
+}
+
+// pruneDeliveredEssentialStamps clears the deadline of
+// an essential frame an acknowledgement just delivered,
+// on every other packet still carrying it, and removes a
+// retry entry for the exact delivered frame. A duplicate
+// copy still behind an acknowledgement hole must not
+// close the session at the shed deadline for state the
+// peer already received, and a held copy must not be
+// flushed again after delivery.
+func (s *udpSession) pruneDeliveredEssentialStamps(
+	delivered []essentialInFlightKey) {
+	for _, f := range delivered {
+		for _, pkt := range s.unacked {
+			clearEssentialStamp(pkt, f)
+		}
+		if len(f.frame) >= 8 {
+			key := f.id.key(
+				binary.BigEndian.Uint32(
+					[]byte(f.frame[0:4])), f.frame[4])
+			if e, ok := s.essentialRetry[key]; ok &&
+				string(e.frame) == f.frame {
+				s.deleteEssentialRetry(key)
+			}
+		}
+	}
+	if len(delivered) > 0 {
+		s.syncEssentialWaiting()
+	}
+}
+
+// pruneSupersededEssentialStamps clears the deadline of
+// an essential frame whose incarnation has been
+// superseded while its packet waits behind an
+// acknowledgement hole. The frame must never be sent to
+// the new incarnation, so its shed deadline must not
+// close the session for the live streams either. A live
+// stream whose SYNACK cannot be delivered as gathered is
+// failed honestly, as in the retry queue prune.
+func (s *udpSession) pruneSupersededEssentialStamps() {
+	if s.mux == nil {
+		return
+	}
+	var fail []*muxStream
+	s.mux.mu.Lock()
+	s.mux.writer.mu.Lock()
+	for _, pkt := range s.unacked {
+		if pkt.essentialFirst.IsZero() {
+			continue
+		}
+		seedEssentialStamps(pkt)
+		for f := range pkt.essentialStamps {
+			stale, kill := s.mux.ctrlStaleLocked(
+				[]byte(f.frame), f.id)
+			if stale {
+				delete(pkt.essentialStamps, f)
+				statInc("udp_mux_ctrl_essential_stale_drop")
+				if kill != nil {
+					fail = append(fail, kill)
+				}
+			}
+		}
+		recomputeEssentialFirst(pkt)
+	}
+	s.mux.writer.mu.Unlock()
+	s.mux.mu.Unlock()
+	for _, stream := range fail {
+		s.mux.killStream(stream, true)
 	}
 }
 
@@ -15531,6 +15785,12 @@ func (s *udpSession) stampEssentialDeadline(frame []byte,
 // exists to avoid. Called from tick.
 func (s *udpSession) flushEssentialRetry() {
 	now := time.Now()
+	// Superseded stamps prune before the deadline check:
+	// a frame for a replaced incarnation is irrelevant
+	// state, and its deadline closing the session would
+	// punish the live streams for a frame that must
+	// never be sent.
+	s.pruneSupersededEssentialStamps()
 	// An essential frame flushed into an unacked packet
 	// keeps its original shed deadline on that packet.
 	// Checking only the retry map lost the deadline at
@@ -16111,6 +16371,7 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			}
 			if s.essentialCtrlDuplicate(payload, payloadIDs) {
 				statInc("udp_mux_ctrl_essential_coalesced")
+				s.coalesceEssentialStamps(payload, payloadIDs)
 				s.noteShedWinPayload(payload, payloadIDs)
 				s.syncEssentialWaiting()
 				payload, payloadIDs = nil, nil
@@ -16314,6 +16575,7 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			if !owedWin &&
 				s.essentialCtrlDuplicate(payload, payloadIDs) {
 				statInc("udp_mux_ctrl_essential_coalesced")
+				s.coalesceEssentialStamps(payload, payloadIDs)
 				s.noteShedWinPayload(payload, payloadIDs)
 				s.syncEssentialWaiting()
 				payload, payloadIDs = nil, nil
@@ -16517,8 +16779,14 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			s.essentialInFlight[f]++
 			// Queued essential state supersedes any retry
 			// entry for the same sid+type+incarnation.
+			// The entry's original shed time transfers to
+			// this packet (and any older copy) at the
+			// earliest stamp held, on every admission:
+			// deleting the entry alone lost the deadline
+			// whenever admission bypassed the retry
+			// flush, as the owed WIN packet does.
 			if len(f.frame) >= 8 {
-				s.deleteEssentialRetry(f.id.key(
+				s.transferEssentialStamp(f.id.key(
 					binary.BigEndian.Uint32([]byte(f.frame[0:4])), f.frame[4]))
 			}
 		}
@@ -16870,6 +17138,60 @@ func (s *udpSession) ctrlFresh(typ byte, counter uint64, record bool) bool {
 	return true
 }
 
+// incomingSeqAtCeiling reports whether an incoming
+// sequence has reached its ceiling: the stream sequence
+// for DATA/FIN/mux-control, the control counter for
+// control and datagram types. The ceiling value is never
+// sent, so a receiver rejects it rather than opening,
+// crediting, or recording it, on the same terms a TCP
+// receiver closes rather than opening a record at the
+// ceiling.
+func incomingSeqAtCeiling(typ byte, seq uint64) bool {
+	switch typ {
+	case udpDATA, udpFIN, udpMuxCtrl:
+		return seq >= seqCeiling
+	case udpACK, udpSTATUS, udpRST, udpCHALLENGE,
+		udpPATHRESP, udpUDPDG:
+		return seq&((1<<56)-1) >= ctrlSeqCeiling
+	}
+	return false
+}
+
+// dataSeqAcceptable reports whether onDataSeq would
+// accept this DATA/FIN sequence for delivery or parking,
+// without mutating receiver state. Amplification credit,
+// liveness, early-data budget, and the piggyback
+// acknowledgement are granted only for accepted
+// datagrams: crediting first let a replayed datagram
+// past the reorder cap, or sequenced after the FIN,
+// re-earn credit and refresh liveness on every replay
+// because it was never parked to deduplicate against.
+func (s *udpSession) dataSeqAcceptable(seq uint64,
+	streamLen int, fin bool) bool {
+	if s.recvFIN && seq > s.recvFINSeq {
+		return false
+	}
+	for finSeq := range s.pendingFIN {
+		if seq > finSeq {
+			return false
+		}
+	}
+	if seq == s.expect {
+		return true
+	}
+	if seq < s.expect {
+		return false
+	}
+	if len(s.pending)+len(s.pendingFIN)+
+		len(s.pendingCtrl) >= 256 {
+		return false
+	}
+	if !fin && s.pendingBytes+streamLen > 512<<10 {
+		return false
+	}
+	return true
+}
+
 func (s *udpSession) handleDatagram(ev udpEvent) {
 	pkt := ev.pkt
 	if len(pkt) < 64 || len(pkt) > udpMaxDatagram {
@@ -16926,6 +17248,30 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			statInc("udp_early_drop")
 			return
 		}
+	}
+	// CHALLENGE is server-to-client and PATHRESP is
+	// meaningful only from a migration candidate: from
+	// the peer both are wrong-direction, earning no
+	// amplification credit, no liveness, and no recorded
+	// counter a later legitimate datagram would then
+	// read as a replay.
+	if typ == udpCHALLENGE || typ == udpPATHRESP {
+		statInc("udp_wrong_direction_drop")
+		return
+	}
+	// Sequence ceilings are never sent. An FS datagram
+	// at or past its ceiling closes the session rather
+	// than being opened, credited, or recorded, as a
+	// TCP receiver closes at the record ceiling. An
+	// early datagram at the ceiling is dropped without
+	// credit: it proves no FS keys, and a captured
+	// copy must not kill the session.
+	if incomingSeqAtCeiling(typ, seq) {
+		statInc("udp_seq_ceiling_drop")
+		if fsDatagram {
+			s.close()
+		}
+		return
 	}
 
 	// Control datagrams carry (type<<56)|counter seqs and must be
@@ -17072,6 +17418,22 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			// data behind them. Drop without credit or charge;
 			// the sender resends under FS keys.
 			statInc("udp_early_drop")
+			return
+		}
+		if !s.dataSeqAcceptable(seq, len(data)-24,
+			typ == udpFIN) {
+			// Past the reorder cap or after the FIN:
+			// never parked, so a replay would re-earn
+			// amplification credit, liveness, early
+			// budget, and piggyback acknowledgement
+			// processing on every copy if credited
+			// before acceptance. Answer with a
+			// rate-limited ACK only.
+			statInc("udp_data_reorder_drop")
+			if time.Since(s.dupAckLast) >= 10*time.Millisecond {
+				s.dupAckLast = time.Now()
+				s.sendACK()
+			}
 			return
 		}
 		credit()
@@ -17227,6 +17589,14 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	}
 	data, ok := parsePtData(pt)
 	if !ok {
+		return
+	}
+	// A sequence at its ceiling is never sent and buys
+	// no candidate, challenge, credit, or migration
+	// from an unproven address. It does not close the
+	// session either: the presenter is not the peer.
+	if incomingSeqAtCeiling(typ, seq) {
+		statInc("udp_seq_ceiling_drop")
 		return
 	}
 	// An expired candidate is cleared, so the same or another address
@@ -17394,7 +17764,12 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.validated = true
 			s.lastSeen = time.Now()
 			s.lastActivity.Store(time.Now().UnixNano())
-			s.bytesRecv.Add(int64(len(ev.pkt)))
+			// Amplification accounting is per-address:
+			// the new peer starts from its own
+			// PATHRESP, not from credit the old
+			// address earned or bytes sent to it.
+			s.bytesRecv.Store(int64(len(ev.pkt)))
+			s.bytesSent.Store(0)
 			s.proveFS()
 			s.sendMigrationACK()
 			statInc("udp_peer_migrated")
@@ -17435,6 +17810,31 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			}
 		}
 		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] || s.pendingCtrl[seq] {
+			return
+		}
+		// The trigger must be acceptable on the peer
+		// path's terms too: a sequence past the
+		// reorder cap or after the FIN is never
+		// parked there, and letting it squat the
+		// candidate slot here would let replays of
+		// a datagram the receiver cannot accept
+		// block a genuine migration.
+		if typ == udpMuxCtrl {
+			if seq != s.expect &&
+				len(s.pending)+len(s.pendingFIN)+
+					len(s.pendingCtrl) >= 256 {
+				return
+			}
+			if s.recvFIN && seq > s.recvFINSeq {
+				return
+			}
+			for finSeq := range s.pendingFIN {
+				if seq > finSeq {
+					return
+				}
+			}
+		} else if !s.dataSeqAcceptable(seq, len(data)-24,
+			typ == udpFIN) {
 			return
 		}
 	case udpACK, udpSTATUS, udpRST, udpUDPDG:
@@ -17503,12 +17903,10 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	s.candidateExpiry = now.Add(10 * time.Second)
 	s.lastChallenge = now
 	s.challengeTries++
-	// Credit only the first challenge for a candidate: the triggering
-	// datagram is authenticated and fresh, but its replays must not
-	// keep inflating the amplification allowance.
-	if s.challengeTries == 1 {
-		s.bytesRecv.Add(int64(len(ev.pkt)))
-	}
+	// No amplification credit is recorded for the
+	// trigger: credit is per-address, and this
+	// datagram's allowance covers only the challenge
+	// sent back to its own address (see sendChallenge).
 	if s.migTriggers == nil {
 		s.migTriggers = map[migTriggerKey]bool{}
 	}
@@ -17524,7 +17922,7 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	if typ == udpACK || typ == udpSTATUS || typ == udpRST || typ == udpUDPDG {
 		s.lastCtrlSeq[typ] = seq & ((1 << 56) - 1)
 	}
-	if s.sendControl(wire, ev.addr) {
+	if s.sendChallenge(wire, ev.addr, len(ev.pkt)) {
 		statInc("udp_challenge_sent")
 	}
 }
@@ -17811,11 +18209,17 @@ func (s *udpSession) run() {
 				s.mux.writer.releaseChunkParked(chunk)
 			}
 			s.trySend()
+			for _, cb := range chunk.onSent {
+				cb()
+			}
 		case chunk := <-s.muxCtrlOut:
 			// Control lane is never feed-gated: queueing it
 			// behind the send buffer is the delay it exists
 			// to avoid.
 			s.queueMuxCtrlChunk(chunk)
+			for _, cb := range chunk.onSent {
+				cb()
+			}
 		case err := <-s.targetDone:
 			if errors.Is(err, io.EOF) {
 				// The read pump queues chunks before signalling EOF,
@@ -17991,6 +18395,18 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		return
 	}
 	targetData = append([]byte{}, targetData...)
+	// Datagram and mux modes have no hello target:
+	// destinations arrive per datagram or per SYN. A
+	// non-empty target is a protocol violation, refused
+	// before any cookie is issued against it or session
+	// state is created, rather than stored unused where
+	// a repeated-hello comparison or a later mode path
+	// could act on it.
+	if (mode == modeUDPDgram || mode == modeUDPMux) &&
+		len(targetData) > 0 {
+		statInc("udp_hello_reject")
+		return
+	}
 
 	// A repeated hello for a live session earns a reply
 	// resend only now, after the whole datagram has

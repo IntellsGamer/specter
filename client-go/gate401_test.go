@@ -156,7 +156,7 @@ func TestSendRSTParkedWhenQueueFull(t *testing.T) {
 	trunk.sendRST(42)
 	trunk.sendRST(42) // duplicate parks once
 	trunk.sendRST(43)
-	frames := trunk.takePendingRSTs()
+	frames := trunk.takePendingRSTs(rstPendingCap)
 	if len(frames) != 2 {
 		t.Fatalf("parked RSTs = %d, want 2", len(frames))
 	}
@@ -171,7 +171,7 @@ func TestSendRSTParkedWhenQueueFull(t *testing.T) {
 	if !seen[42] || !seen[43] {
 		t.Fatalf("parked RST sids %v, want 42 and 43", seen)
 	}
-	if again := trunk.takePendingRSTs(); len(again) != 0 {
+	if again := trunk.takePendingRSTs(rstPendingCap); len(again) != 0 {
 		t.Fatalf("RST backlog not drained: %d frames", len(again))
 	}
 }

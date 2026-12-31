@@ -66,8 +66,12 @@ func TestEssentialRetryDeadlineSurvivesFlushAdmission(t *testing.T) {
 	// unacknowledged: the next flush closes the
 	// session instead of granting a fresh interval
 	// from admission.
-	pkt.essentialFirst = time.Now().
+	past := time.Now().
 		Add(-essentialRetryDeadline - time.Second)
+	pkt.essentialFirst = past
+	for key := range pkt.essentialStamps {
+		pkt.essentialStamps[key] = past
+	}
 	s.flushEssentialRetry()
 	if !s.closedFlag.Load() {
 		t.Fatal("in-flight essential frame past its shed deadline did not close the session")

@@ -3405,6 +3405,12 @@ type muxTrunk struct {
 	control    chan ctrlItem
 	controlMu  sync.Mutex // serializes reserve check + enqueue
 	rstPending map[uint32]ctrlItem
+	// rstPendingOrder is the park order of rstPending,
+	// so the writer takes a bounded prefix in FIFO order
+	// and the rest stay parked under the cap instead of
+	// moving wholesale into writer custody. Guarded by
+	// controlMu.
+	rstPendingOrder []uint32
 	// essentialRetry holds SYN/RST frames shed at the
 	// urgent bound, coalesced per sid, type and
 	// incarnation, in shed order. Guarded by controlMu.
@@ -3568,6 +3574,13 @@ func (t *muxTrunk) sendRSTItem(item ctrlItem) {
 	}
 	sid := binary.BigEndian.Uint32(item.frame[0:4])
 	t.controlMu.Lock()
+	if t.dead.Load() {
+		// The trunk died while the frame was being
+		// queued; parking it now would resurrect a
+		// backlog no writer will drain.
+		t.controlMu.Unlock()
+		return
+	}
 	if t.rstPending == nil {
 		t.rstPending = map[uint32]ctrlItem{}
 	}
@@ -3576,24 +3589,40 @@ func (t *muxTrunk) sendRSTItem(item ctrlItem) {
 		logf(logWarn, "mux RST backlog overflow, killing trunk")
 		t.kill()
 		return
+	} else if !exists {
+		t.rstPendingOrder = append(t.rstPendingOrder, sid)
 	}
 	t.rstPending[sid] = item
 	t.controlMu.Unlock()
 	t.wakeWriter()
 }
 
-// takePendingRSTs drains parked RSTs for the writer loop.
-func (t *muxTrunk) takePendingRSTs() []ctrlItem {
-	t.controlMu.Lock()
-	defer t.controlMu.Unlock()
-	if len(t.rstPending) == 0 {
+// takePendingRSTs takes at most limit parked RSTs, in
+// park order, for the writer loop. The rest stay parked:
+// draining the whole backlog into writer custody would
+// let a fresh backlog refill to the cap behind it, so
+// the held total would exceed the bound and a sid could
+// be held in both places at once.
+func (t *muxTrunk) takePendingRSTs(limit int) []ctrlItem {
+	if limit <= 0 {
 		return nil
 	}
-	frames := make([]ctrlItem, 0, len(t.rstPending))
-	for _, item := range t.rstPending {
+	t.controlMu.Lock()
+	defer t.controlMu.Unlock()
+	var frames []ctrlItem
+	for len(frames) < limit && len(t.rstPendingOrder) > 0 {
+		sid := t.rstPendingOrder[0]
+		t.rstPendingOrder = t.rstPendingOrder[1:]
+		item, ok := t.rstPending[sid]
+		if !ok {
+			continue
+		}
+		delete(t.rstPending, sid)
 		frames = append(frames, item)
 	}
-	t.rstPending = map[uint32]ctrlItem{}
+	if len(t.rstPendingOrder) == 0 {
+		t.rstPendingOrder = nil
+	}
 	return frames
 }
 
@@ -3645,6 +3674,13 @@ func (t *muxTrunk) parkEssentialRetry(items []ctrlItem) {
 	now := time.Now()
 	var evictedSYN []*muxStream
 	t.controlMu.Lock()
+	if t.dead.Load() {
+		// As in sendRSTItem: a shed frame racing trunk
+		// teardown must not resurrect the retry queue
+		// the teardown just cleared.
+		t.controlMu.Unlock()
+		return
+	}
 	if t.essentialRetry == nil {
 		t.essentialRetry = map[essentialRetryKey]ctrlItem{}
 	}
@@ -3707,11 +3743,34 @@ func (t *muxTrunk) parkEssentialRetry(items []ctrlItem) {
 	t.wakeWriter()
 }
 
-// takeEssentialRetry drains the retry queue in shed
-// order for the writer loop, dropping frames whose
-// incarnation has been replaced. expired reports a
-// surviving frame past the retry deadline.
-func (t *muxTrunk) takeEssentialRetry() (
+// retryExpired reports whether any frame held in items
+// has waited past the essential retry deadline. The
+// writer applies it to frames already in its custody
+// as well as to the parked queue: taking a frame into
+// the pending batch must not stop its deadline clock.
+func retryExpired(items []ctrlItem, now time.Time) bool {
+	for _, item := range items {
+		if item.fromRetry && !item.retrySince.IsZero() &&
+			now.Sub(item.retrySince) >
+				essentialRetryDeadline {
+			return true
+		}
+	}
+	return false
+}
+
+// takeEssentialRetry takes at most limit frames from
+// the retry queue in shed order for the writer loop,
+// dropping frames whose incarnation has been replaced.
+// The rest stay parked under the cap and their shed
+// times, instead of moving wholesale into writer
+// custody where a fresh queue could refill behind them
+// and the same frame could be held in both places.
+// expired reports a surviving frame past the retry
+// deadline, including one beyond the take limit: the
+// deadline applies to the whole queue, not only to
+// the prefix the writer had room for.
+func (t *muxTrunk) takeEssentialRetry(limit int) (
 	items []ctrlItem, expired bool) {
 	t.controlMu.Lock()
 	order := t.essentialRetryOrder
@@ -3720,17 +3779,50 @@ func (t *muxTrunk) takeEssentialRetry() (
 	t.essentialRetry = nil
 	t.controlMu.Unlock()
 	now := time.Now()
+	var kept []essentialRetryKey
 	for _, key := range order {
 		item, ok := held[key]
 		if !ok || t.ctrlStale(item) {
+			delete(held, key)
 			continue
 		}
-		if !item.retrySince.IsZero() &&
-			now.Sub(item.retrySince) >
-				essentialRetryDeadline {
+		if retryExpired([]ctrlItem{item}, now) {
 			expired = true
 		}
-		items = append(items, item)
+		if len(items) < limit {
+			items = append(items, item)
+			delete(held, key)
+			continue
+		}
+		kept = append(kept, key)
+	}
+	if len(kept) > 0 && !t.dead.Load() {
+		t.controlMu.Lock()
+		// Frames parked while the take was being
+		// judged stay behind the kept prefix, in
+		// shed order; a kept key re-parked in the
+		// meantime coalesces to the parked copy,
+		// whose shed time is the earlier of the two.
+		for _, key := range kept {
+			if t.essentialRetry == nil {
+				t.essentialRetry = map[essentialRetryKey]ctrlItem{}
+			}
+			if prev, exists := t.essentialRetry[key]; exists {
+				if held[key].retrySince.Before(prev.retrySince) {
+					prev.retrySince = held[key].retrySince
+					t.essentialRetry[key] = prev
+				}
+				continue
+			}
+			t.essentialRetry[key] = held[key]
+		}
+		t.essentialRetryOrder = append(kept,
+			t.essentialRetryOrder...)
+		// The order may now name a coalesced key
+		// twice; the take above skips a key whose
+		// entry was already taken, so the duplicate
+		// is inert.
+		t.controlMu.Unlock()
 	}
 	return items, expired
 }
@@ -3860,6 +3952,7 @@ func (t *muxTrunk) kill() {
 	t.winMu.Unlock()
 	t.controlMu.Lock()
 	t.rstPending = nil
+	t.rstPendingOrder = nil
 	t.essentialRetry = nil
 	t.essentialRetryOrder = nil
 	t.controlMu.Unlock()
@@ -4235,18 +4328,49 @@ func (t *muxTrunk) writerLoop() {
 		// waiting for urgent space. One past the retry
 		// deadline closes the trunk: the peer has not
 		// acknowledged urgent volume for that long.
-		if retry, expired := t.takeEssentialRetry(); expired {
+		// The deadline is judged on frames already in
+		// writer custody too: a retry frame the batch
+		// budget left pending keeps its shed time, and
+		// custody must not stop its clock. Custody
+		// transfers are bounded by the pending room,
+		// so the parked queues keep their caps and
+		// their remaining frames instead of refilling
+		// behind an unbounded writer backlog.
+		custodyExpired := false
+		for _, item := range pendingControl {
+			if retryExpired([]ctrlItem{item}, time.Now()) &&
+				!t.ctrlStale(item) {
+				custodyExpired = true
+				break
+			}
+		}
+		if custodyExpired {
+			logf(logWarn, "mux essential frame could not be queued for %v, killing trunk",
+				essentialRetryDeadline)
+			t.kill()
+			return
+		}
+		room := controlQueueCap - len(pendingControl)
+		if room < 0 {
+			room = 0
+		}
+		if retry, expired := t.takeEssentialRetry(room); expired {
 			logf(logWarn, "mux essential frame could not be queued for %v, killing trunk",
 				essentialRetryDeadline)
 			t.kill()
 			return
 		} else if len(retry) > 0 {
+			room -= len(retry)
 			pendingControl = append(retry, pendingControl...)
 		}
-		// Parked RSTs (control queue was full when they were issued)
-		// go first so resets are not starved by datagram floods.
-		if rsts := t.takePendingRSTs(); len(rsts) > 0 {
-			pendingControl = append(rsts, pendingControl...)
+		// Parked RSTs (control queue was full when they
+		// were issued) go ahead of new control so resets
+		// are not starved by datagram floods, but behind
+		// frames already pending: prepending each fresh
+		// backlog ahead of the pending tail would starve
+		// that tail under a sustained reset flood.
+		if rsts := t.takePendingRSTs(room); len(rsts) > 0 {
+			pendingControl = append(pendingControl, rsts...)
 		}
 		// Drain the control channel, then partition: essential
 		// frames (SYN/RST and other control) ahead of droppable
@@ -6177,6 +6301,12 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 	}
 	// Early acceptance is DATA only, bounded to 16 KiB of stream
 	// bytes (excluding the 24-byte prefix) and 64 datagrams.
+	// The bound is only peeked here, never charged: charging
+	// at open time would let a duplicate, a datagram after
+	// FIN, a wrong-mode datagram or one dropped beyond the
+	// reorder cap burn the budget before dedup judges it.
+	// handleDatagram charges the budget at its acceptance
+	// point, under the session lock.
 	if aead, iv := u.ks.earlySnapshot(false); typ == udpData && aead != nil && time.Now().Before(u.earlyUntil) {
 		defer clear(iv)
 		if data, err = try(aead, iv); err == nil {
@@ -6184,11 +6314,13 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 			if streamBytes < 0 {
 				streamBytes = 0
 			}
-			if u.earlyDgrams >= earlyMaxDgrams || u.earlyBytes+streamBytes > earlyMaxBytes {
+			u.mu.Lock()
+			over := u.earlyDgrams >= earlyMaxDgrams ||
+				u.earlyBytes+streamBytes > earlyMaxBytes
+			u.mu.Unlock()
+			if over {
 				return 0, 0, nil, false, errors.New("early data exceeds receiver cap")
 			}
-			u.earlyDgrams++
-			u.earlyBytes += streamBytes
 			return typ, seq, data, true, nil
 		}
 	}
@@ -8179,6 +8311,23 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 	if err != nil {
 		return true
 	}
+	// Incoming sequence ceilings, as on the TCP record
+	// path: a stream seq at or past the ceiling, or a
+	// control counter at or past its ceiling, is rejected
+	// before freshness, dedup, budget or credit state can
+	// be moved by it. The sender terminates before the
+	// ceiling, so such a datagram is never legitimate
+	// session traffic.
+	switch typ {
+	case udpData, udpFIN, udpMuxCtrl:
+		if seq >= seqCeiling {
+			return true
+		}
+	case udpAck, udpStatus, udpRST, udpChall, udpUDPDG:
+		if seq&((1<<56)-1) >= ctrlSeqCeiling {
+			return true
+		}
+	}
 	// Control freshness: monotonic counter per type, type bits must
 	// match. Replayed control datagrams are dropped.
 	switch typ {
@@ -8231,6 +8380,15 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		if u.mode != modeUDPDgram ||
 			byte(seq>>56) != udpUDPDG ||
 			seq&((1<<56)-1) == 0 {
+			return true
+		}
+		// The address form is judged before dedup and
+		// credit, as on the mux carrier: a malformed
+		// datagram must not burn its counter, refresh
+		// liveness or retire the early keys for a
+		// payload the delivery path would drop anyway.
+		if _, host, port, n, err := parseAddr(data); err != nil ||
+			host == "" || port < 1 || n >= len(data) {
 			return true
 		}
 	default:
@@ -8313,6 +8471,21 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		accepted := !dup && !u.recvFIN &&
 			(seq == u.expect || len(u.pending) < 2048 &&
 				u.pendByt+len(payload) <= udpReadQCap)
+		if accepted && early {
+			// The early budget is charged here, at
+			// acceptance and under the lock, so a
+			// duplicate or dropped early datagram
+			// cannot burn it. The bound is judged
+			// again at the charge: the peek at open
+			// time is not the accounting.
+			if u.earlyDgrams >= earlyMaxDgrams ||
+				u.earlyBytes+len(payload) > earlyMaxBytes {
+				accepted = false
+			} else {
+				u.earlyDgrams++
+				u.earlyBytes += len(payload)
+			}
+		}
 		if accepted {
 			creditLocked()
 			u.lastEchoTs = sendTs
@@ -9916,6 +10089,14 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 		// Over the longest target form the hello total
 		// would leave the accepted range; fail honestly
 		// instead of drawing an over-cap total.
+		return nil
+	}
+	if mode != modeUDPStream && len(target) > 0 {
+		// Only the stream mode dials the hello target.
+		// Mux streams dial by SYN frame and datagram
+		// sessions have no session target, so a target
+		// here would be carried unused in the hello;
+		// refuse it instead of sealing it.
 		return nil
 	}
 	seq := uint64(0)

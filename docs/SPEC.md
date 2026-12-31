@@ -235,8 +235,11 @@ under the same configured name or share a PSK.
 
 Both sides validate the peer ephemeral: an X25519 error or an all-zero
 shared secret aborts the handshake before any target is dialed.
-Ephemeral private keys and the shared secret are zeroized after key
-derivation.
+The retained raw copies of the ephemeral private keys and the
+shared secret are overwritten after key derivation. That
+overwrite covers raw bytes the implementation holds; AEAD
+cipher state derived from the resulting keys is not wiped
+(Section 14).
 
 ### 3.4 Tickets
 
@@ -405,7 +408,9 @@ the ticket key, so cookies do not survive a restart either;
 `clientIP` is the 4- or 16-byte address form with IPv4-mapped IPv6
 addresses unmapped, in both the ticket and cookie formulas. For
 modes with an empty target (udp-dgram and udp-mux), `target` is
-zero bytes, so `SHA256(target)` is the hash
+zero bytes; a non-empty hello target in those modes is refused
+after AEAD validation, before any cookie or session state. So
+`SHA256(target)` is the hash
 of the empty string; the cookie then binds address, port, nonce,
 ephemeral, sid, and mode, but no destination — there is none to
 bind, and per-destination policy still applies at dial/forward time. The client re-sends the HELLO datagram with
@@ -534,16 +539,19 @@ plaintexts. Retransmissions are byte-identical copies of the original
 ciphertext. Re-sealing unacknowledged early data under FS keys after
 the reply uses a different key and is permitted.
 
-Sequence exhaustion: counters never wrap. Before sealing a message
-whose sequence would reuse a value under the same key — the TCP
-per-direction record counter reaching 2^63, the UDP stream sequence
-reaching 2^63, or the UDP control counter reaching 2^55 (the
-reference ceilings, one bit below the type-bit collision at 2^56) —
-the sender MUST terminate
-the session (close the trunk or send RST, as applicable) and
-establish a fresh session with fresh keys if it still needs one.
-Wrapping, masking the counter back into range, or reusing a sequence
-under the same key is a protocol violation. At any achievable send
+Sequence exhaustion: counters never wrap. The ceilings are
+2^63 for the TCP per-direction record counter and the UDP
+stream sequence, and 2^55 for the UDP control counter (one
+bit below the type-bit collision at 2^56). The ceiling value
+itself is never sent: the last usable values are 2^63−1 and
+2^55−1 respectively, and a sender whose next sequence would
+reach its ceiling MUST terminate the session (close the
+trunk or send RST, as applicable) instead of sealing that
+message, establishing a fresh session with fresh keys if it
+still needs one. A TCP receiver likewise closes rather than
+opening a record at the ceiling. Wrapping, masking the
+counter back into range, or reusing a sequence under the
+same key is a protocol violation. At any achievable send
 rate these bounds are unreachable in a session's lifetime; the rule
 exists so the behavior is defined rather than accidental.
 
@@ -744,8 +752,10 @@ when the target was early-accepted). An implementation must send
 *some* FS-sealed message within the 5-second deadline or the server
 terminates the session; an idle trunk is not exempt.
 
-On the first FS message, early and hello keys are zeroized and
-messages sealed under them are rejected, including retransmissions of
+On the first FS message, early and hello keys are retired:
+their retained raw key copies are overwritten, further use
+is barred, and messages sealed under them are rejected,
+including retransmissions of
 early datagrams still in flight; such data is recovered by FS
 retransmission instead. A sender must never seal a new datagram
 under a retired or zeroized early or hello key: retirement and
@@ -2475,7 +2485,11 @@ an unvalidated peer, bulk traffic keeps going to the old address,
 and a CHALLENGE to the candidate is never larger than the datagram
 that triggered it and is bounded by the challenge rate and count
 limits of Section 9.7, until a valid PATHRESP validates the new
-address.
+address. Amplification credit is per peer address: a completed
+migration resets the received/sent accounting to the new address,
+and DATA earns credit only when accepted (within the reorder cap,
+before FIN, not a replay); replays past the cap earn at most a
+rate-limited ACK.
 
 ## 12. UDP ASSOCIATE
 
@@ -2607,9 +2621,11 @@ Other enforced caps, for completeness (reference server unless a
 client bound is named; per-address means per per-address key,
 above): nonce cache 262144 entries / 130 s (Section 5.3); early
 data 16 KiB / 64 datagrams and the earlier of 3 s from the hello
-and 2 s after the reply, per direction (Section 5.4); handshake
-padding receiver bound 1024 bytes, record and datagram zero
-padding at most 512 bytes (Sections 3.1, 6.1, 9.1); mux 256
+and 2 s after the reply, per direction (Section 5.4); hello
+padding receiver framing bound 1024 bytes, reply padding at
+most 590 bytes (16-byte minimum on TCP only), record and
+datagram zero padding at most 512 bytes (Sections 3.1, 3.2,
+6.1, 9.1); mux 256
 streams per trunk, 64 pending streams, 1024 parked chunks per
 pending stream, 256 KiB outbound queue per stream, 4096 chunks
 per queue, 18 MiB queued per trunk / 24 MiB per per-address key /
@@ -2660,10 +2676,14 @@ explicitly.
   Section 5.4. Replay protection rests on the nonce cache plus
   ticket expiry as specified in Section 5.3, with the one bounded
   UDP cookie exception stated there.
-- Zeroization covers raw key material the implementation holds
-  (ephemeral private keys, shared secret, derived key and IV bytes).
-  AEAD cipher state derived from those keys is not wiped and lives
-  until garbage collection.
+- Zeroization covers the retained raw copies of key material
+  the implementation holds (ephemeral private keys, shared
+  secret, and derived key bytes), overwritten when the keys
+  retire. IV copies are not uniformly overwritten, and AEAD
+  cipher state derived from those keys is not wiped; both are
+  dropped and live until garbage collection. Retirement bars
+  further sealing or opening under the retired keys whether
+  or not the cipher state has been collected.
 - Holders of different PSKs cannot decrypt or forge each other's
   traffic, including early data.
 - Handshake sizes and padding shape are drawn from distributions

@@ -50,7 +50,7 @@ func TestParkedRSTStaleAfterReuse(t *testing.T) {
 		trunk.control <- ctrlItem{frame: muxFrame(0, muxUDPDG, 0, []byte{1})}
 	}
 	trunk.sendRSTFor(old)
-	parked := trunk.takePendingRSTs()
+	parked := trunk.takePendingRSTs(rstPendingCap)
 	if len(parked) != 1 || parked[0].stream != old {
 		t.Fatalf("parked RST identity lost: %+v", parked)
 	}
