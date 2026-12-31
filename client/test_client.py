@@ -130,6 +130,69 @@ class HelloTest(unittest.TestCase):
             early = client.verify_reply(PSK, hello_c, b"", reply, tag)[2]
             self.assertEqual(early, want)
 
+    def test_reply_tag_verified_before_version(self):
+        # An unauthenticated reply gets the tag verdict
+        # whatever its version byte claims; the version
+        # is judged only after the tag verifies.
+        hello_c, _ = client.build_hello(
+            PSK, client.TR_TCP, client.MODE_SINGLE,
+            os.urandom(16), os.urandom(32), bytes(24))
+        eph_s = os.urandom(32)
+        masked = 200 ^ int.from_bytes(eph_s[0:2], "big")
+        ticket = struct.pack(">I", int(time.time())) \
+            + bytes(16) + bytes(4)
+        reply = (bytes((client.WIRE_VER + 1,)) + eph_s
+                 + ticket + b"\x00"
+                 + masked.to_bytes(2, "big"))
+        with self.assertRaisesRegex(ValueError, "bad reply tag"):
+            client.verify_reply(
+                PSK, hello_c, b"", reply, bytes(16))
+        tag = hmac.new(
+            PSK, b"specter-v4 server-hello" + hello_c
+            + reply, hashlib.sha256).digest()[:16]
+        with self.assertRaisesRegex(
+                ValueError, "bad reply version"):
+            client.verify_reply(PSK, hello_c, b"", reply, tag)
+
+    def test_early_ticket_clock_skew_not_fatal(self):
+        # Early accepted with a minted ticket dated
+        # outside the local freshness window is clock
+        # disagreement: the reply verifies and early
+        # stands, and the ticket is not saved. A zero
+        # ticket or nonzero reserved bytes still refuse.
+        hello_c, _ = client.build_hello(
+            PSK, client.TR_TCP, client.MODE_SINGLE,
+            os.urandom(16), os.urandom(32), bytes(24))
+
+        def verify(ticket):
+            eph_s = os.urandom(32)
+            masked = 200 ^ int.from_bytes(
+                eph_s[0:2], "big")
+            reply = (bytes((client.WIRE_VER,)) + eph_s
+                     + ticket + b"\x01"
+                     + masked.to_bytes(2, "big"))
+            tag = hmac.new(
+                PSK, b"specter-v4 server-hello" + hello_c
+                + reply, hashlib.sha256).digest()[:16]
+            return client.verify_reply(
+                PSK, hello_c, b"", reply, tag)
+
+        for age in (-3600, 3600):
+            ticket = struct.pack(
+                ">I", int(time.time()) - age) \
+                + b"\x42" * 16 + bytes(4)
+            _eph, got, early, _pad = verify(ticket)
+            self.assertEqual((got, early), (ticket, 1))
+            self.assertFalse(client._ticket_fresh(got))
+        with self.assertRaises(ValueError):
+            verify(bytes(24))
+        reserved = bytearray(
+            struct.pack(">I", int(time.time()))
+            + b"\x42" * 16 + bytes(4))
+        reserved[23] = 1
+        with self.assertRaises(ValueError):
+            verify(bytes(reserved))
+
 
 class UDPHelloTest(unittest.TestCase):
     def _session(self, psk, target):
@@ -215,6 +278,54 @@ class UDPHelloTest(unittest.TestCase):
                             time.monotonic())
             self.assertIsNotNone(s.cookie,
                                  "delta %d rejected" % delta)
+
+    def test_cookie_replacement_after_fair_chance(self):
+        # A different cookie replaces the current one
+        # only after the current cookie has had a fair
+        # chance (NAT rebind), and total acceptance is
+        # bounded so bogus cookies cannot starve the
+        # handshake.
+        total = client.UDP_HELLO_MAX
+        s = client.UDPSession(client.MODE_UDP_STREAM, b"")
+        s.peer = ("127.0.0.1", 43117)
+        s.hello_total = total
+        now = time.monotonic()
+        # No hello is built or sent in this test.
+        s.last_hello_at = now + 100
+
+        def retry(cookie_byte, at):
+            dg = bytearray(b"\xAB" * total)
+            dg[0:16] = s.sid
+            dg[16] = client.DG_RETRY
+            dg[17:25] = bytes(8)
+            struct.pack_into(
+                ">I", dg, 25, int(time.time()) + 60)
+            dg[29:61] = bytes([cookie_byte]) * 32
+            s._handle_retry(bytes(dg), s.peer, 0, at)
+
+        retry(1, now)
+        self.assertEqual(s.cookie[1], bytes([1]) * 32)
+        # Too soon, and too few cookie-hello writes.
+        retry(2, now + 0.1)
+        self.assertEqual(s.cookie[1], bytes([1]) * 32)
+        s.cookie_tries = 2
+        retry(2, now + 0.4)
+        self.assertEqual(s.cookie[1], bytes([1]) * 32)
+        # Fair chance given: the fresh cookie wins and
+        # its fallback deadline restarts.
+        retry(2, now + 0.6)
+        self.assertEqual(s.cookie[1], bytes([2]) * 32)
+        self.assertEqual(s.cookie_deadline, now + 1.6)
+        self.assertEqual(s.cookie_tries, 0)
+        # The same cookie again is not a replacement.
+        s.cookie_tries = 2
+        retry(2, now + 1.2)
+        self.assertEqual(s.cookie_accepted, 2)
+        # Total acceptance is bounded.
+        s.cookie_accepted = 16
+        s.cookie = None
+        retry(3, now + 2.0)
+        self.assertIsNone(s.cookie)
 
 
 class HelloConcurrencyTest(unittest.TestCase):
@@ -935,6 +1046,162 @@ class ConfigMigrationTest(unittest.TestCase):
             "<BBHII", 5, 0, 12 + len(user), 0x1, 0x4) + user
         self.assertTrue(broad(descriptor([object_ace]), me))
 
+    def test_mandatory_label_broad_access(self):
+        # A mandatory label below medium, or without the
+        # no-write-up policy, is broad; the implicit
+        # medium label and explicit medium or higher
+        # labels with the policy pass. Malformed or
+        # unexpected SACL entries fail closed as broad.
+        def sid_bytes(revision, authority, *rids):
+            out = bytes((revision, len(rids))) \
+                + authority.to_bytes(6, "big")
+            for rid in rids:
+                out += rid.to_bytes(4, "little")
+            return out
+
+        user = sid_bytes(1, 5, 21, 1, 2, 3, 1001)
+        me = "S-1-5-21-1-2-3-1001"
+
+        def ace(ace_type, mask, sid, flags=0):
+            body = struct.pack("<I", mask) + sid
+            return struct.pack(
+                "<BBH", ace_type, flags, 4 + len(body)) + body
+
+        def label(mask, rid, flags=0):
+            return ace(17, mask, sid_bytes(1, 16, rid), flags)
+
+        def acl(aces, count=None, size=None):
+            body = b"".join(aces)
+            return struct.pack(
+                "<BBHHH", 2, 0,
+                8 + len(body) if size is None else size,
+                len(aces) if count is None else count, 0) + body
+
+        def descriptor(sacl=None, sacl_offset=None):
+            dacl = acl([ace(0, 0x10000000, user)])
+            control = 0x8004 | (0x0010 if sacl is not None
+                                else 0)
+            if sacl_offset is None:
+                sacl_offset = 20 + len(user) + len(dacl) \
+                    if sacl is not None else 0
+            header = struct.pack(
+                "<BBHIIII", 1, 0, control, 20, 0, sacl_offset,
+                20 + len(user))
+            return header + user + dacl + (sacl or b"")
+
+        no_write_up = client._LABEL_NO_WRITE_UP
+        no_read_up = client._LABEL_NO_READ_UP
+        no_execute_up = client._LABEL_NO_EXECUTE_UP
+        many_rids = bytes((1, 16)) + (16).to_bytes(6, "big") \
+            + (8192).to_bytes(4, "little") + b"\x00" * 60
+        cases = [
+            ("absent", descriptor(), False),
+            ("present empty", descriptor(acl([])), False),
+            ("medium", descriptor(acl([
+                label(no_write_up, 8192)])), False),
+            ("medium no read up", descriptor(acl([
+                label(no_write_up | no_read_up, 8192)])),
+             False),
+            ("medium all policies", descriptor(acl([
+                label(no_write_up | no_read_up
+                      | no_execute_up, 8192)])), False),
+            ("high", descriptor(acl([
+                label(no_write_up, 12288)])), False),
+            ("low", descriptor(acl([
+                label(no_write_up, 4096)])), True),
+            ("just below medium", descriptor(acl([
+                label(no_write_up, 8191)])), True),
+            ("untrusted", descriptor(acl([
+                label(no_write_up, 0)])), True),
+            ("medium no policy", descriptor(acl([
+                label(0, 8192)])), True),
+            ("medium read policy only", descriptor(acl([
+                label(no_read_up, 8192)])), True),
+            ("medium execute policy only", descriptor(acl([
+                label(no_execute_up, 8192)])), True),
+            ("unknown policy bit", descriptor(acl([
+                label(no_write_up | 0x8, 8192)])), True),
+            ("not an integrity sid", descriptor(acl([
+                ace(17, no_write_up,
+                    sid_bytes(1, 5, 18))])), True),
+            ("extra rid", descriptor(acl([
+                ace(17, no_write_up,
+                    sid_bytes(1, 16, 8192, 1))])), True),
+            ("no rid", descriptor(acl([
+                ace(17, no_write_up,
+                    sid_bytes(1, 16))])), True),
+            ("bad revision", descriptor(acl([
+                ace(17, no_write_up,
+                    sid_bytes(2, 16, 8192))])), True),
+            ("too many subauthorities", descriptor(acl([
+                ace(17, no_write_up, many_rids)])), True),
+            ("truncated sid", descriptor(acl([
+                struct.pack("<BBHI", 17, 0, 12, no_write_up)
+                + sid_bytes(1, 16, 8192)[:4]])), True),
+            ("empty label entry", descriptor(acl([
+                struct.pack("<BBHI", 17, 0, 8, no_write_up)])),
+             True),
+            ("non label entry", descriptor(acl([
+                ace(2, 0, user)])), True),
+            ("inherit only non label", descriptor(acl([
+                ace(2, 0, user, flags=0x8)])), True),
+            ("two labels", descriptor(acl([
+                label(no_write_up, 8192),
+                label(no_write_up, 8192)])), True),
+            ("inherit only low", descriptor(acl([
+                label(no_write_up, 4096, flags=0x8)])), False),
+            ("medium plus inherit only low",
+             descriptor(acl([
+                 label(no_write_up, 8192),
+                 label(no_write_up, 4096, flags=0x8)])),
+             False),
+            ("inherit only malformed", descriptor(acl([
+                struct.pack("<BBHI", 17, 0x8, 8,
+                            no_write_up)])), True),
+            ("ace size past acl", descriptor(acl([
+                struct.pack("<BBHI", 17, 0, 100, no_write_up)
+                + sid_bytes(1, 16, 8192)])), True),
+            ("ace count past acl", descriptor(acl(
+                [label(no_write_up, 8192)], count=2)), True),
+            ("acl size past descriptor", descriptor(acl(
+                [label(no_write_up, 8192)], size=999)), True),
+            ("acl size too small", descriptor(acl(
+                [label(no_write_up, 8192)], size=4)), True),
+            ("sacl offset past descriptor", descriptor(
+                acl([label(no_write_up, 8192)]),
+                sacl_offset=9999), True),
+        ]
+        for name, sd, want in cases:
+            with self.subTest(name=name):
+                self.assertEqual(
+                    client._sd_broadly_accessible(sd, me), want)
+        # The handle verdict queries the label alongside
+        # the owner and DACL, so a low label on an
+        # otherwise owner-only file is broad.
+        queries = []
+
+        def sd_bytes(handle, info):
+            queries.append(info)
+            return descriptor(acl([label(no_write_up, 4096)]))
+
+        with mock.patch.object(
+                client, "_win_file_attributes",
+                return_value=mock.Mock(links=1)), \
+                mock.patch.object(
+                    client, "_win_sd_bytes", sd_bytes):
+            self.assertTrue(client._win_handle_broadly_accessible(
+                7, client._ACE_FILE, me))
+        self.assertEqual(queries, [0x1 | 0x4 | 0x10])
+        with mock.patch.object(
+                client, "_win_file_attributes",
+                return_value=mock.Mock(links=1)), \
+                mock.patch.object(
+                    client, "_win_sd_bytes",
+                    return_value=descriptor()):
+            self.assertFalse(
+                client._win_handle_broadly_accessible(
+                    7, client._ACE_FILE, me))
+
     def test_traversal_intermediate_junction_to_pipe(self):
         # An intermediate junction to a UNC pipe share is
         # refused before the pipe path is ever opened.
@@ -1046,6 +1313,26 @@ class ConfigMigrationTest(unittest.TestCase):
                 client._create_dummy_config(path, b"other")
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), b"{}\n")
+
+    @unittest.skipIf(os.name == "nt",
+                     "sticky directory semantics are Unix")
+    def test_dummy_preplanted_sticky_refused(self):
+        # A pre-planted dummy config in a sticky directory
+        # is refused untouched, never overwritten.
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o777 | stat.S_ISVTX)
+            try:
+                path = os.path.join(d, "config.json")
+                with open(path, "wb") as f:
+                    f.write(b"planted")
+                os.chmod(path, 0o666)
+                with self.assertRaises(OSError):
+                    client._create_dummy_config(
+                        path, b"{}\n")
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"planted")
+            finally:
+                os.chmod(d, 0o700)
 
     def test_long_path_literal_identity(self):
         # A long-path component with a trailing dot or
@@ -1526,6 +1813,56 @@ class ConfigMigrationTest(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(
                 stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_sticky_parent_foreign_child_broad(self):
+        # The sticky bit protects only entries owned by
+        # the effective user or root: a foreign entry
+        # squatting the name in a sticky writable
+        # directory can be removed and replaced by its
+        # owner, so the parent verdict is broad for a
+        # dummy creation and for a ticket cache alike,
+        # while a missing entry (about to be created
+        # under the effective user) stays trusted.
+        if os.name == "nt":
+            self.skipTest("Unix sticky semantics")
+        with tempfile.TemporaryDirectory() as base:
+            os.chmod(base, 0o700)
+            sticky = os.path.join(base, "sticky")
+            os.makedirs(sticky)
+            os.chmod(sticky, 0o1777)
+            path = os.path.join(sticky, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("squatted")
+            os.chmod(path, 0o600)
+
+            def foreign_file(st):
+                return stat.S_ISREG(st.st_mode)
+
+            # ACL verdicts are isolated out: this test
+            # judges mode bits and entry ownership only.
+            with mock.patch.object(
+                    client, "_owner_insecure_unix",
+                    foreign_file), \
+                    mock.patch.object(
+                        client, "_unix_acl_broad",
+                        return_value=False):
+                self.assertTrue(
+                    client._parent_chain_broad(path))
+                with self.assertRaisesRegex(
+                        OSError, "parent directory"):
+                    client._create_dummy_config(
+                        path, b"{}\n")
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "squatted")
+            os.unlink(path)
+            with mock.patch.object(
+                    client, "_owner_insecure_unix",
+                    foreign_file), \
+                    mock.patch.object(
+                        client, "_unix_acl_broad",
+                        return_value=False):
+                self.assertFalse(
+                    client._parent_chain_broad(path))
 
     def test_posix_acl_broad_parse(self):
         def acl(entries):
@@ -2925,6 +3262,34 @@ class CondFinZeroizeTest(unittest.TestCase):
         self.assertTrue(woke.is_set())
         self.assertIsNotNone(s2.ack_due_at)
 
+    def test_dup_ack_rwnd_may_grow_not_shrink(self):
+        # A duplicate ACK (no cumulative advance, nothing
+        # newly acked through SACK) may reopen the window
+        # but must not shrink it; an ACK that newly acks
+        # data may move it either way.
+        s = make_udp_session()
+        s.peer_rwnd = 100000
+        s.next_seq = 5
+        s.last_ack_next = 2
+        for seq in (2, 3):
+            s.unacked[seq] = client._Pkt(
+                seq, client.DG_DATA, b"x" * 10)
+        s.unacked_bytes = 2 * (10 + client.DATA_PREFIX)
+        now = time.monotonic()
+        with s.lock:
+            s._process_ack_locked(2, 0, 1000, 0, now)
+            self.assertEqual(s.peer_rwnd, 100000)
+            s._process_ack_locked(2, 0, 200000, 0, now)
+            self.assertEqual(s.peer_rwnd, 200000)
+            # SACK newly acks seq 3: the smaller rwnd is
+            # tied to freed receiver space and applies.
+            s._process_ack_locked(2, 1, 5000, 0, now)
+            self.assertEqual(s.peer_rwnd, 5000)
+            self.assertNotIn(3, s.unacked)
+            # Cumulative advance likewise.
+            s._process_ack_locked(3, 0, 4000, 0, now)
+            self.assertEqual(s.peer_rwnd, 4000)
+
     def test_queue_data_after_fin_sent(self):
         s = make_udp_session()
         s.fin_sent = True
@@ -3387,7 +3752,7 @@ class DarwinAncestorTest(unittest.TestCase):
         seen = {}
 
         def record(fd, st, execute_only=False, path=None,
-                   parent=True):
+                   parent=True, child_owner_insecure=False):
             seen[(st.st_dev, st.st_ino)] = parent
             return False
 
@@ -3517,16 +3882,61 @@ class OwnQAClientTest(unittest.TestCase):
                     client, "_win_handle_identity",
                     return_value=(1, 2, 0, 0)):
             client._win_verify_held_identity(
-                res, "lock", (9, 9, 0, 0), (1, 2))
+                res, "lock", (9, 9, 0, 0), (1, 2, 0, 0))
             with self.assertRaises(OSError):
                 client._win_verify_held_identity(
-                    res, "lock", (9, 9, 0, 0), (3, 4))
+                    res, "lock", (9, 9, 0, 0), (3, 4, 0, 0))
+            # The wide identity words and the form tag
+            # both bind: a legacy-form identity never
+            # matches a FileIdInfo one.
+            with self.assertRaises(OSError):
+                client._win_verify_held_identity(
+                    res, "lock", (9, 9, 0, 0), (1, 2, 0, 1))
+            with self.assertRaises(OSError):
+                client._win_verify_held_identity(
+                    res, "lock", (9, 9, 0, 0), (2, 2, 0, 0))
         with mock.patch.object(
                 client, "_win_verify_identity",
                 side_effect=OSError("changed")):
             with self.assertRaises(OSError):
                 client._win_verify_held_identity(
-                    res, "tmp", (9, 9, 0, 0), (1, 2))
+                    res, "tmp", (9, 9, 0, 0), (1, 2, 0, 0))
+
+    def test_win_reset_dacl(self):
+        # The DACL is taken from the self-relative
+        # descriptor at its recorded offset and set
+        # protected on the handle.
+        raw = bytearray(28)
+        struct.pack_into("<H", raw, 2, 0x8000)
+        struct.pack_into("<I", raw, 16, 20)
+        advapi = mock.Mock()
+        advapi.GetSecurityDescriptorLength.return_value = \
+            len(raw)
+        advapi.SetSecurityInfo.return_value = 0
+        sd = mock.Mock(value=0x1000)
+        with mock.patch.object(
+                client, "_win_dlls",
+                return_value=(None, advapi, None)), \
+                mock.patch("ctypes.string_at",
+                           return_value=bytes(raw)):
+            client._win_reset_dacl(7, sd)
+        args = advapi.SetSecurityInfo.call_args[0]
+        self.assertEqual(args[0].value, 7)
+        self.assertEqual(args[1], 1)
+        self.assertEqual(args[2], 0x4 | 0x80000000)
+        self.assertEqual(args[3:5], (None, None))
+        self.assertEqual(args[5].value, 0x1000 + 20)
+        self.assertIsNone(args[6])
+        # A descriptor without a DACL offset refuses
+        # instead of resetting to a null DACL.
+        struct.pack_into("<I", raw, 16, 0)
+        with mock.patch.object(
+                client, "_win_dlls",
+                return_value=(None, advapi, None)), \
+                mock.patch("ctypes.string_at",
+                           return_value=bytes(raw)):
+            with self.assertRaises(OSError):
+                client._win_reset_dacl(7, sd)
 
 
 class TicketCacheTest(unittest.TestCase):
@@ -3609,7 +4019,12 @@ class TicketCacheTest(unittest.TestCase):
             client.TR_TCP, client.MODE_SINGLE).startswith(
                 "198.51.100.1:%d/" % client.CFG.port))
 
-    def test_hardlinked_cache_not_presented_and_replaced(self):
+    def test_hardlinked_cache_not_presented_or_replaced(self):
+        # A hardlinked cache is not presented and not
+        # replaced: replacement would leave the old
+        # tickets behind at the other name. The save
+        # stays dirty until the extra link is removed
+        # and a save lands.
         old = self._ticket(3)
         client.put_ticket(old, client.TR_UDP,
                           client.MODE_UDP_STREAM)
@@ -3625,14 +4040,35 @@ class TicketCacheTest(unittest.TestCase):
         new = self._ticket(4)
         client.put_ticket(new, client.TR_UDP,
                           client.MODE_UDP_STREAM)
-        self.assertEqual(os.stat(self.cache).st_nlink, 1)
-        with open(other, "rb") as f:
-            self.assertEqual(f.read(), old_bytes)
+        self.assertTrue(client._ticket_dirty)
+        for path in (self.cache, other):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), old_bytes)
+        os.unlink(other)
+        client.put_ticket(self._ticket(5), client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        self.assertFalse(client._ticket_dirty)
         client._tickets.clear()
-        self.assertEqual(
+        self.assertNotEqual(
             client.get_ticket(client.TR_UDP,
                               client.MODE_UDP_STREAM),
-            new)
+            b"\x00" * 24)
+
+    def test_publish_hardlinked_cache_refused(self):
+        if os.name == "nt":
+            self.skipTest("Unix hard link semantics")
+        with open(self.cache, "wb") as f:
+            f.write(b"{}")
+        os.chmod(self.cache, 0o600)
+        other = os.path.join(self.dir, "other.json")
+        os.link(self.cache, other)
+        before_st = os.stat(self.cache)
+        with self.assertRaisesRegex(OSError, "hardlinked"):
+            client._publish_ticket_cache(
+                self.cache, b'{"x": "y"}', b"{}", before_st)
+        for path in (self.cache, other):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"{}")
 
     def test_broad_cache_not_presented(self):
         ticket = self._ticket(5)
@@ -3675,18 +4111,133 @@ class TicketCacheTest(unittest.TestCase):
                               client.MODE_UDP_STREAM),
             ticket)
 
-    def test_corrupt_cache_left_untouched_on_save(self):
-        with open(self.cache, "w", encoding="utf-8") as f:
-            f.write("not json")
-        os.chmod(self.cache, 0o600)
-        with mock.patch.object(client, "log") as log:
-            client.put_ticket(self._ticket(7), client.TR_UDP,
+    def test_unreadable_owned_cache_replaced(self):
+        # A corrupt, oversized or null cache owned by the
+        # current user is replaced with the restricted
+        # cache holding only fresh entries: its entries
+        # are unrecoverable, and leaving it would block
+        # persistence until it is removed by hand.
+        for name, content in (
+                ("corrupt", b"{not json"),
+                ("oversized",
+                 b"x" * (client._TICKET_CACHE_MAX + 1)),
+                ("null", b"null")):
+            with self.subTest(name=name):
+                with open(self.cache, "wb") as f:
+                    f.write(content)
+                os.chmod(self.cache, 0o600)
+                ticket = self._ticket(7)
+                client.put_ticket(
+                    ticket, client.TR_UDP,
+                    client.MODE_UDP_STREAM)
+                self.assertFalse(client._ticket_dirty)
+                if os.name != "nt":
+                    self.assertEqual(
+                        stat.S_IMODE(
+                            os.stat(self.cache).st_mode),
+                        0o600)
+                with open(self.cache,
+                          encoding="utf-8") as f:
+                    stored = json.load(f)
+                self.assertEqual(stored, {
+                    client._ticket_key(
+                        client.TR_UDP,
+                        client.MODE_UDP_STREAM):
+                    base64.b64encode(ticket).decode(
+                        "ascii")})
+
+    @unittest.skipIf(os.name == "nt",
+                     "sticky directory semantics are Unix")
+    def test_sticky_squatting_cache_replaced(self):
+        # A corrupt cache owned by the current user in a
+        # sticky directory is replaced by rename over the
+        # caller's own entry, restricted, even when the
+        # planted bytes sat under a broad mode.
+        os.chmod(self.dir, 0o777 | stat.S_ISVTX)
+        try:
+            with open(self.cache, "wb") as f:
+                f.write(b"planted, not json")
+            os.chmod(self.cache, 0o666)
+            ticket = self._ticket(11)
+            client.put_ticket(ticket, client.TR_UDP,
                               client.MODE_UDP_STREAM)
-        self.assertTrue(any(
-            "could not save ticket cache" in str(call)
-            for call in log.call_args_list))
-        with open(self.cache, encoding="utf-8") as f:
-            self.assertEqual(f.read(), "not json")
+            self.assertFalse(client._ticket_dirty)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(self.cache).st_mode),
+                0o600)
+            with open(self.cache, encoding="utf-8") as f:
+                stored = json.load(f)
+            self.assertEqual(stored, {
+                client._ticket_key(
+                    client.TR_UDP, client.MODE_UDP_STREAM):
+                base64.b64encode(ticket).decode("ascii")})
+            # Oversized owned cache is replaced the same
+            # way in the sticky directory.
+            with open(self.cache, "wb") as f:
+                f.write(b"x" * (70 * 1024))
+            os.chmod(self.cache, 0o600)
+            second = self._ticket(12)
+            client.put_ticket(second, client.TR_TCP,
+                              client.MODE_SINGLE)
+            self.assertFalse(client._ticket_dirty)
+            with open(self.cache, encoding="utf-8") as f:
+                stored = json.load(f)
+            self.assertEqual(
+                stored[client._ticket_key(
+                    client.TR_TCP, client.MODE_SINGLE)],
+                base64.b64encode(second).decode("ascii"))
+        finally:
+            os.chmod(self.dir, 0o700)
+
+    def test_hardlinked_corrupt_cache_refused(self):
+        # A hardlinked corrupt cache names another file as
+        # well; it is refused untouched and the save stays
+        # dirty.
+        with open(self.cache, "wb") as f:
+            f.write(b"corrupt")
+        os.chmod(self.cache, 0o600)
+        other = os.path.join(self.dir, "other.json")
+        try:
+            os.link(self.cache, other)
+        except OSError:
+            self.skipTest("hardlinks unavailable")
+        with mock.patch.object(client, "log"):
+            client.put_ticket(self._ticket(13),
+                              client.TR_UDP,
+                              client.MODE_UDP_STREAM)
+        self.assertTrue(client._ticket_dirty)
+        for path in (self.cache, other):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"corrupt")
+
+    def test_not_owned_corrupt_cache_refused(self):
+        # A corrupt cache that is not the current user's
+        # own single-link regular file is refused
+        # untouched and the save stays dirty.
+        if os.name != "nt":
+            import types
+            st = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600, st_nlink=1,
+                st_uid=os.geteuid() + 1)
+            self.assertFalse(
+                client._owned_ticket_cache(self.cache, st))
+            st.st_uid = os.geteuid()
+            st.st_nlink = 2
+            self.assertFalse(
+                client._owned_ticket_cache(self.cache, st))
+        with open(self.cache, "wb") as f:
+            f.write(b"not json")
+        os.chmod(self.cache, 0o600)
+        with mock.patch.object(
+                client, "_owned_ticket_cache",
+                return_value=False), \
+                mock.patch.object(client, "log"):
+            client.put_ticket(self._ticket(14),
+                              client.TR_UDP,
+                              client.MODE_UDP_STREAM)
+        self.assertTrue(client._ticket_dirty)
+        with open(self.cache, "rb") as f:
+            self.assertEqual(f.read(), b"not json")
 
     def test_zero_ticket_reply_evicts_cached(self):
         old = self._ticket(8)
@@ -3726,6 +4277,91 @@ class TicketCacheTest(unittest.TestCase):
             client.get_ticket(client.TR_UDP,
                               client.MODE_UDP_STREAM),
             fresh)
+
+    def test_ticket_tombstone_expiry(self):
+        # A tombstone removes the evicted ticket from the
+        # cache file while it is live, then expires: a
+        # fresh ticket saved for the key afterwards loads
+        # again instead of being blocked indefinitely.
+        key = client._ticket_key(client.TR_UDP,
+                                 client.MODE_UDP_STREAM)
+        evicted = self._ticket(21)
+        with open(self.cache, "w", encoding="utf-8") as f:
+            json.dump({key: base64.b64encode(
+                evicted).decode("ascii")}, f)
+        os.chmod(self.cache, 0o600)
+        before = time.time()
+        client.forget_ticket(client.TR_UDP,
+                             client.MODE_UDP_STREAM)
+        after = time.time()
+        self.assertGreaterEqual(
+            client._ticket_deleted[key],
+            before + client._TICKET_TOMBSTONE_TTL)
+        self.assertLessEqual(
+            client._ticket_deleted[key],
+            after + client._TICKET_TOMBSTONE_TTL)
+        self.assertEqual(client._TICKET_TOMBSTONE_TTL, 125)
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            b"\x00" * 24)
+        with open(self.cache, encoding="utf-8") as f:
+            self.assertNotIn(key, json.load(f))
+        # Expire the tombstone and plant a fresh ticket
+        # for the key, as another process would after
+        # renewal.
+        client._ticket_deleted[key] = time.time() - 1
+        fresh = self._ticket(22)
+        with open(self.cache, "w", encoding="utf-8") as f:
+            json.dump({key: base64.b64encode(
+                fresh).decode("ascii")}, f)
+        os.chmod(self.cache, 0o600)
+        self.assertEqual(
+            client.get_ticket(client.TR_UDP,
+                              client.MODE_UDP_STREAM),
+            fresh)
+        self.assertNotIn(key, client._ticket_deleted)
+        # Saving prunes expired tombstones for other keys
+        # as well as clearing its own.
+        other = client._ticket_key(client.TR_TCP,
+                                   client.MODE_SINGLE)
+        client._ticket_deleted[other] = time.time() - 1
+        client.put_ticket(self._ticket(23), client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        self.assertNotIn(other, client._ticket_deleted)
+        self.assertNotIn(key, client._ticket_deleted)
+
+    def test_ticket_tombstone_retry_terminates(self):
+        # A live tombstone whose persist cannot succeed
+        # stays dirty and retries; once it expires, the
+        # retry clears instead of holding the dirty flag
+        # and retrying forever.
+        key = client._ticket_key(client.TR_UDP,
+                                 client.MODE_UDP_STREAM)
+        client._ticket_deleted[key] = time.time() + 60
+        client._ticket_dirty = True
+        with mock.patch.object(
+                client, "_write_ticket_file",
+                side_effect=OSError("disk full")) as write, \
+                mock.patch.object(client, "log"):
+            client._persist_tickets()
+            self.assertTrue(client._ticket_dirty)
+            self.assertTrue(client._ticket_retry_scheduled)
+            timer = client._ticket_retry_timer
+            if timer is not None:
+                timer.cancel()
+            client._ticket_retry_timer = None
+            client._ticket_retry_scheduled = False
+            # The tombstone expires before the retry
+            # fires: the retry makes no further write
+            # attempt and schedules nothing.
+            client._ticket_deleted[key] = time.time() - 1
+            calls = write.call_count
+            client._ticket_retry(self.cache)
+            self.assertEqual(write.call_count, calls)
+        self.assertFalse(client._ticket_dirty)
+        self.assertEqual(client._ticket_deleted, {})
+        self.assertFalse(client._ticket_retry_scheduled)
 
     def test_early_accepted_without_fresh_ticket(self):
         hello_c = b"hello"

@@ -935,12 +935,23 @@ func aclEntriesEqual(a, b *windows.ACL) bool {
 // descriptors carry the same owner, group, DACL and
 // SACL (the mandatory label rides in the SACL), including
 // whether each part is present and whether it was
-// defaulted. A broad/not-broad verdict is not enough for
-// migration: a temp file everyone can read and a source
-// one named user can read are both broad, and writing
-// the PSK into the temp would widen access.
+// defaulted, and, for a present DACL or SACL, whether it
+// is protected from inheritance. The protected bits are
+// part of the access the descriptor carries: an
+// unprotected temp file with entries equal to the
+// original at check time still takes inherited entries
+// from a later parent ACL change while it holds the PSK.
+// A broad/not-broad verdict is not enough for migration:
+// a temp file everyone can read and a source one named
+// user can read are both broad, and writing the PSK into
+// the temp would widen access.
 func securityDescriptorsEqual(
 	a, b *windows.SECURITY_DESCRIPTOR) bool {
+	controlA, _, errA := a.Control()
+	controlB, _, errB := b.Control()
+	if (errA == nil) != (errB == nil) {
+		return false
+	}
 	ownerA, defA, errA := a.Owner()
 	ownerB, defB, errB := b.Owner()
 	if (errA == nil) != (errB == nil) || defA != defB ||
@@ -961,10 +972,25 @@ func securityDescriptorsEqual(
 		!aclEntriesEqual(daclA, daclB) {
 		return false
 	}
+	// A protected bit only carries meaning beside a
+	// present ACL: an absent SACL is the implicit label,
+	// and its protected bit is not preserved by the
+	// filesystem, so comparing it would refuse every
+	// migration of a file with no explicit label.
+	if daclA != nil && daclB != nil &&
+		controlA&windows.SE_DACL_PROTECTED !=
+			controlB&windows.SE_DACL_PROTECTED {
+		return false
+	}
 	saclA, defA, errA := a.SACL()
 	saclB, defB, errB := b.SACL()
 	if (errA == nil) != (errB == nil) || defA != defB ||
 		!aclEntriesEqual(saclA, saclB) {
+		return false
+	}
+	if saclA != nil && saclB != nil &&
+		controlA&windows.SE_SACL_PROTECTED !=
+			controlB&windows.SE_SACL_PROTECTED {
 		return false
 	}
 	return true
@@ -1099,10 +1125,15 @@ func createMigratedTemp(target string, before os.FileInfo,
 	// (a FAT volume, for example) must not leave the
 	// temp file under different access than the
 	// original while it holds the PSK. The comparison
-	// is exact, owner, group, DACL and label included:
-	// two different grants can both be broad, and a
-	// null DACL replaced by an inherited one is a
-	// different descriptor, not a preserved one.
+	// is exact, owner, group, DACL and label included,
+	// with the protected bits set on the copied
+	// descriptor above required on the temp file for
+	// each present ACL: two different grants can both
+	// be broad, a null DACL replaced by an inherited
+	// one is a different descriptor, and an
+	// unprotected temp file takes inherited entries
+	// from a later parent ACL change, none of which is
+	// a preserved descriptor.
 	tmpSD, err := windows.GetSecurityInfo(
 		windows.Handle(tmp.file.Fd()),
 		windows.SE_FILE_OBJECT,
@@ -1194,6 +1225,18 @@ func createDummyConfig(path string,
 	if _, err := normalizeWinComponent(path, name); err != nil {
 		return false, err
 	}
+	full := winJoin(dirRes.resolved, name)
+	if present, err := pathPresent(full); err != nil ||
+		present {
+		if err != nil {
+			return false, err
+		}
+		// A pre-planted entry is refused untouched: it
+		// is never overwritten or replaced with the
+		// dummy.
+		return false, fmt.Errorf(
+			"%s already exists; not overwriting it", path)
+	}
 	if broad, err := traversalDirsBroadlyAccessible(
 		dirRes, sid); err != nil || broad {
 		if err != nil {
@@ -1204,7 +1247,6 @@ func createDummyConfig(path string,
 				"or replaceable beyond its owner; " +
 				"restrict it before creating a config there")
 	}
-	full := winJoin(dirRes.resolved, name)
 	// Sharing is full so the scrub handle can be
 	// reopened and the final verification can open the
 	// path while it is held; the owner-only descriptor
@@ -1218,6 +1260,11 @@ func createDummyConfig(path string,
 		sd, windows.CREATE_NEW,
 		windows.FILE_ATTRIBUTE_NORMAL|
 			windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if errors.Is(err, windows.ERROR_FILE_EXISTS) ||
+		errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return false, fmt.Errorf(
+			"%s already exists; not overwriting it", path)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1785,11 +1832,15 @@ func removeTempFileBound(path string, expected os.FileInfo,
 // by h is accessible beyond its owner for the given kind:
 // a null DACL, an owner other than the current user or a
 // privileged principal, an allow entry granting relevant
-// access to anyone else, or, for a file, a hard link
-// count other than one (another name for the same file
-// sits in a directory this walk never judged, and a
-// rewrite by replacement would leave the old bytes
-// behind at that name).
+// access to anyone else, an insecure mandatory integrity
+// label in the SACL (a level below medium, or a policy
+// without no-write-up, lets a lower-integrity process
+// running as the same user reach the object through the
+// owner grant), or, for a file, a hard link count other
+// than one (another name for the same file sits in a
+// directory this walk never judged, and a rewrite by
+// replacement would leave the old bytes behind at that
+// name).
 func handleBroadlyAccessible(h windows.Handle, kind int,
 	currentSID string) (bool, error) {
 	if kind == aceAccessFile {
@@ -1804,7 +1855,8 @@ func handleBroadlyAccessible(h windows.Handle, kind int,
 	sd, err := windows.GetSecurityInfo(h,
 		windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|
-			windows.DACL_SECURITY_INFORMATION)
+			windows.DACL_SECURITY_INFORMATION|
+			windows.LABEL_SECURITY_INFORMATION)
 	if err != nil {
 		return false, err
 	}
@@ -1853,7 +1905,42 @@ func handleBroadlyAccessible(h windows.Handle, kind int,
 			return true, nil
 		}
 	}
-	return false, nil
+	// The mandatory label rides in the SACL the label
+	// query returns. An absent SACL is the implicit
+	// medium label; a present one is judged entry by
+	// entry with the same bounds discipline as the DACL,
+	// and a malformed entry fails closed as broad.
+	sacl, _, err := sd.SACL()
+	if err != nil {
+		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+			return false, nil
+		}
+		return false, err
+	}
+	if sacl == nil {
+		return false, nil
+	}
+	var entries []saclEntry
+	for i := uint16(0); i < sacl.AceCount; i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(sacl, uint32(i),
+			&ace); err != nil {
+			return false, err
+		}
+		size := int(ace.Header.AceSize)
+		if !aceBoundsOK(aclDeclaredSize(sacl),
+			int(uintptr(unsafe.Pointer(ace))-
+				uintptr(unsafe.Pointer(sacl))), size) {
+			return true, nil
+		}
+		aceType, aceFlags, mask, sid, ok := parseACE(
+			unsafe.Slice((*byte)(unsafe.Pointer(ace)), size))
+		entries = append(entries, saclEntry{
+			aceType: aceType, aceFlags: aceFlags,
+			mask: mask, sid: sid, ok: ok,
+		})
+	}
+	return labelSACLInsecure(entries), nil
 }
 
 // traversalDirsBroadlyAccessible establishes the verdict
@@ -1970,6 +2057,48 @@ func handleOwnerSID(h windows.Handle) (string, error) {
 		return "", errors.New("cannot read file owner")
 	}
 	return owner.String(), nil
+}
+
+// ownedRegularFile reports whether path still names the
+// regular file info describes, owned by the current user
+// with a single link, so replacing it by rename removes
+// only the caller's own entry and leaves no old bytes
+// behind at another name. The verdict comes from a
+// handle reached by walking every component.
+func ownedRegularFile(path string, info os.FileInfo) bool {
+	if info == nil || !info.Mode().IsRegular() {
+		return false
+	}
+	res, err := traverseWin(path, winOpenOptions{
+		access: windows.FILE_READ_ATTRIBUTES |
+			windows.READ_CONTROL,
+		share: windows.FILE_SHARE_READ |
+			windows.FILE_SHARE_WRITE |
+			windows.FILE_SHARE_DELETE,
+		disposition: windows.OPEN_EXISTING,
+		followFinal: true,
+	})
+	if err != nil {
+		return false
+	}
+	defer closeWinResult(res, false)
+	h := res.handle.(windows.Handle)
+	if err := validateWinRegular(h, path); err != nil {
+		return false
+	}
+	if err := verifyWinIdentity(res, path, info); err != nil {
+		return false
+	}
+	winInfo, err := winHandleInfo(h)
+	if err != nil || winInfo.NumberOfLinks != 1 {
+		return false
+	}
+	ownerSID, err := handleOwnerSID(h)
+	if err != nil {
+		return false
+	}
+	sid, err := currentUserSID()
+	return err == nil && ownerSID == sid
 }
 
 // acquireFileLock takes an exclusive lock on the lock file

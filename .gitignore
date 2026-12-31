@@ -11,22 +11,20 @@ __pycache__/
 *.pyc
 
 # Config files, wherever they are placed. The checked-in examples
-# (config.example.json, env.example) do not match these patterns.
+# (config.example.json, env.example) are explicitly un-ignored at
+# the end of this file.
 config.json
+server.json
+client.json
 specter-server.json
 specter-client.json
 .env
 .env.*
 .env*
 
-# PSK and key material under its common names.
-psk
-specter-psk
-*.psk
-psk.txt
-*psk.txt
-psk.json
-*psk.json
+# PSK and key material: any file whose name contains "psk" in any
+# letter case, plus key files under their common names.
+*[Pp][Ss][Kk]*
 *.key
 *.pem
 *.p12
@@ -53,6 +51,8 @@ id_dsa*
 config.json.tmp-*
 specter-server.json.tmp-*
 config.json.*
+server.json.*
+client.json.*
 specter-server.json.*
 specter-client.json.*
 *.tmp
@@ -78,3 +78,8 @@ vgcore.*
 *.dmp
 *.mdmp
 *.hprof
+
+# Checked-in examples, with placeholder values only. These
+# negations come last so no pattern above can cover them.
+!config.example.json
+!env.example

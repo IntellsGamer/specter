@@ -498,6 +498,20 @@ func fileBroadlyAccessibleUnix(fi os.FileInfo,
 	return f != nil && aclAccessBeyondOwner(f, 0o7)
 }
 
+// ownedRegularFile reports whether info describes a
+// regular file owned by the effective user with a single
+// link, so replacing it by rename in a sticky directory
+// removes only the caller's own entry and leaves no old
+// bytes behind at another name.
+func ownedRegularFile(path string, info os.FileInfo) bool {
+	if info == nil || !info.Mode().IsRegular() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid() &&
+		st.Nlink == 1
+}
+
 // readRegularFileFull reads at most limit bytes from the
 // file the held-directory walk opened and establishes
 // the broad-access verdict for that same inode and the
@@ -884,6 +898,14 @@ func createDummyConfig(path string,
 		return false, err
 	}
 	defer w.close()
+	if w.entry != nil {
+		// A pre-planted entry, including one squatting
+		// in a sticky directory under another owner,
+		// is refused untouched: it is never overwritten
+		// or replaced with the dummy.
+		return false, fmt.Errorf(
+			"%s already exists; not overwriting it", path)
+	}
 	if broad, err := w.broadlyAccessible(); err != nil ||
 		broad {
 		if err != nil {
@@ -897,6 +919,10 @@ func createDummyConfig(path string,
 	fd, err := unix.Openat(int(w.parent.Fd()), w.name,
 		os.O_WRONLY|os.O_CREATE|os.O_EXCL|
 			syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if errors.Is(err, syscall.EEXIST) {
+		return false, fmt.Errorf(
+			"%s already exists; not overwriting it", path)
+	}
 	if err != nil {
 		return false, err
 	}

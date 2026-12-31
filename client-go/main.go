@@ -1245,12 +1245,31 @@ var ticketMu sync.Mutex
 var ticketMem = map[string][]byte{}
 
 // ticketDeleted holds eviction tombstones: keys whose
-// ticket an authenticated reply refused to renew. The
-// tombstone keeps the merge from resurrecting the
-// evicted ticket from the cache file and keeps
-// loadTicket from presenting it again; a fresh ticket
-// for the key clears it.
-var ticketDeleted = map[string]bool{}
+// ticket an authenticated reply refused to renew, mapped
+// to the time the tombstone expires. The tombstone keeps
+// the merge from resurrecting the evicted ticket from
+// the cache file and keeps loadTicket from presenting it
+// again; a fresh ticket for the key clears it. It
+// expires once the evicted ticket could no longer be
+// fresh (issued at most five seconds in the future,
+// fresh for 120 seconds), so a tombstone whose persist
+// keeps failing does not retry forever, and a fresh
+// ticket another process saved for the key after the
+// eviction is not blocked or merged away indefinitely.
+var ticketDeleted = map[string]time.Time{}
+
+const ticketTombstoneTTL = 125 * time.Second
+
+// pruneTicketTombstonesLocked drops expired tombstones.
+// Caller holds ticketMu.
+func pruneTicketTombstonesLocked(now time.Time) {
+	for k, until := range ticketDeleted {
+		if !now.Before(until) {
+			delete(ticketDeleted, k)
+		}
+	}
+}
+
 var ticketDirty bool
 var ticketRetryScheduled bool
 
@@ -1318,7 +1337,8 @@ func ticketFile() string {
 func loadTicket(transport, mode byte) []byte {
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
-	if ticketDeleted[key] {
+	pruneTicketTombstonesLocked(time.Now())
+	if _, deleted := ticketDeleted[key]; deleted {
 		ticketMu.Unlock()
 		return make([]byte, 24)
 	}
@@ -1352,7 +1372,8 @@ func loadTicket(transport, mode byte) []byte {
 	}
 	ticketMu.Lock()
 	defer ticketMu.Unlock()
-	if ticketDeleted[key] {
+	pruneTicketTombstonesLocked(time.Now())
+	if _, deleted := ticketDeleted[key]; deleted {
 		return make([]byte, 24)
 	}
 	// A save may have landed while the file was being read;
@@ -1371,6 +1392,7 @@ func saveTicket(t []byte, transport, mode byte) {
 	}
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
+	pruneTicketTombstonesLocked(time.Now())
 	ticketMem[key] = append([]byte(nil), t...)
 	delete(ticketDeleted, key)
 	ticketDirty = true
@@ -1388,11 +1410,13 @@ func saveTicket(t []byte, transport, mode byte) {
 func forgetTicket(transport, mode byte) {
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
+	now := time.Now()
+	pruneTicketTombstonesLocked(now)
 	if t, ok := ticketMem[key]; ok {
 		clear(t)
 		delete(ticketMem, key)
 	}
-	ticketDeleted[key] = true
+	ticketDeleted[key] = now.Add(ticketTombstoneTTL)
 	ticketDirty = true
 	ticketMu.Unlock()
 	persistTickets()
@@ -1426,6 +1450,7 @@ func persistTickets() {
 					delete(ticketMem, k)
 				}
 			}
+			pruneTicketTombstonesLocked(time.Now())
 			deleted := make(map[string]bool, len(ticketDeleted))
 			for k := range ticketDeleted {
 				if _, ok := snapshot[k]; !ok {
@@ -1588,10 +1613,15 @@ func ticketTarget() (string, bool) {
 // read-merge-write cycle runs under a lock file beside
 // the cache, so two client processes sharing one cache
 // cannot merge from the same snapshot and lose each
-// other's tickets, and a cache that cannot be read for
-// the merge (corrupt, oversized, not a regular file) is
-// left untouched instead of being overwritten with only
-// this process's entries.
+// other's tickets. A cache that cannot be read for the
+// merge is left untouched instead of being overwritten
+// with only this process's entries, except a corrupt or
+// oversized regular file owned by the current user: its
+// entries are unrecoverable, replacing it by rename
+// removes only the caller's own entry (including in a
+// sticky directory, where a pre-planted file owned by
+// anyone else is refused untouched), and the restricted
+// replacement holds only fresh entries.
 func writeTicketFile(snapshot map[string][]byte,
 	deleted map[string]bool) bool {
 	for attempt := 0; attempt < 3; attempt++ {
@@ -1676,22 +1706,42 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	m := map[string]string{}
 	var before os.FileInfo
 	var beforeData []byte
+	discard := false
 	read, err := readRegularFileFull(target, 64<<10, true)
 	if err == nil {
 		if json.Unmarshal(read.data, &m) != nil || m == nil {
-			return false
+			if !ownedRegularFile(target, read.info) {
+				return false
+			}
+			m = map[string]string{}
+			beforeData = read.data
+			before = read.info
+			discard = true
+		} else {
+			beforeData = read.data
+			before = read.info
+			if read.broad || read.checkErr != nil {
+				// The existing cache was accessible beyond
+				// its owner, so its entries are treated
+				// as exposed and dropped; the restricted
+				// replacement holds only this process's
+				// fresh tickets.
+				m = map[string]string{}
+			}
 		}
+	} else if os.IsNotExist(err) {
+		// No cache yet; the publish verifies the target
+		// is still absent under the held parent.
+	} else if read.info != nil &&
+		read.info.Size() > 64<<10 &&
+		ownedRegularFile(target, read.info) {
+		// Oversized past the read cap: a cache this
+		// client wrote is bounded well under the cap,
+		// so the entries are unrecoverable either way.
 		beforeData = read.data
 		before = read.info
-		if read.broad || read.checkErr != nil {
-			// The existing cache was accessible beyond
-			// its owner, so its entries are treated
-			// as exposed and dropped; the restricted
-			// replacement holds only this process's
-			// fresh tickets.
-			m = map[string]string{}
-		}
-	} else if !os.IsNotExist(err) {
+		discard = true
+	} else {
 		return false
 	}
 	for k, v := range snapshot {
@@ -1755,7 +1805,17 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 	}
 	if before != nil {
 		cur, err := readRegularFileFull(target, 64<<10, true)
-		if err != nil || !bytes.Equal(cur.data, beforeData) ||
+		// A discarded oversized cache fails the re-read
+		// at the cap the same way; identity, size,
+		// modification time and the truncated prefix
+		// still bind the replacement to the file that
+		// was judged owned and unrecoverable.
+		if err != nil && !(discard && cur.info != nil &&
+			cur.info.Size() > 64<<10) {
+			return false
+		}
+		if cur.info == nil ||
+			!bytes.Equal(cur.data, beforeData) ||
 			!os.SameFile(before, cur.info) ||
 			cur.info.Size() != before.Size() ||
 			!cur.info.ModTime().Equal(before.ModTime()) {
@@ -2241,12 +2301,19 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	}
 	// Early acceptance requires a fresh nonce and a
 	// valid presented ticket, and a fresh nonce earns a
-	// fresh ticket in the reply. Early accepted with a
-	// zero or non-fresh ticket is therefore a reply no
-	// correct server sends; the tag verified, so it is
-	// genuine but contradictory and no later reply can
-	// complete this hello.
-	if reply[57] == 1 && !ticketFresh(reply[33:57]) {
+	// newly minted ticket in the reply. Early accepted
+	// with a zero ticket, or one with nonzero reserved
+	// bytes, is a reply no correct server sends; the
+	// tag verified, so it is genuine but contradictory
+	// and no later reply can complete this hello. A
+	// minted ticket outside the local freshness window
+	// is clock disagreement between the endpoints, not
+	// a contradiction: the session proceeds and the
+	// ticket is simply not saved or presented again.
+	if reply[57] == 1 &&
+		(bytes.Equal(reply[33:57], make([]byte, 24)) ||
+			reply[53] != 0 || reply[54] != 0 ||
+			reply[55] != 0 || reply[56] != 0) {
 		h.discard()
 		return false, 0, errors.New("early accepted without a fresh ticket")
 	}
@@ -2269,11 +2336,11 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	if ticketFresh(reply[33:57]) {
 		saveTicket(reply[33:57], h.transport, h.mode)
 	} else {
-		// A zero or non-fresh ticket with early not
-		// accepted is the no-mint outcome: the
-		// session proceeds, and the cached ticket
-		// is evicted instead of replayed on the
-		// next hello.
+		// A zero ticket is the no-mint outcome, and a
+		// minted ticket outside the local freshness
+		// window is not saved either way: the session
+		// proceeds, and the cached ticket is evicted
+		// instead of replayed on the next hello.
 		forgetTicket(h.transport, h.mode)
 	}
 	return reply[57] == 1, padLen, nil
@@ -5566,6 +5633,14 @@ type udpPkt struct {
 	// reserves protect; a PING or PONG send does not serve
 	// the turn a waiting WIN packet is owed.
 	win bool
+	// urgentWire is the on-wire length charged to the
+	// urgent bound for an urgent packet: the sealed
+	// datagram length, not the frame payload, so the
+	// bound holds on the wire. It is fixed at allocation
+	// from the maximum sealed length for the payload,
+	// since sealing happens later and its padding is
+	// drawn then.
+	urgentWire int
 	// sendTs is the wire timestamp of the latest seal, used to tie
 	// an ACK echo to a packet actually sent.
 	sendTs uint32
@@ -5608,7 +5683,7 @@ type udpSession struct {
 	backlogByt  int
 	backlogPkts int
 	inflightByt int // sent, unacked, incl. prefix
-	urgentByt   int // unacked urgent control bytes (bounded)
+	urgentByt   int // unacked urgent wire bytes (bounded)
 	urgentPkts  int
 	maxSentSeq  uint64 // highest seq actually transmitted
 	expect      uint64
@@ -5782,6 +5857,42 @@ type udpSession struct {
 	statusReqSeq uint64
 }
 
+// urgentWireLen is the maximum on-wire length seal
+// produces for an urgent packet carrying payloadLen frame
+// bytes: session id, type and sequence header, the data
+// prefix, the two-byte plaintext length, the AEAD tag and
+// the largest padding padLen can draw for that total,
+// capped at one maximum datagram and floored at the
+// minimum datagram size. Charging the payload alone let
+// unacked urgent volume exceed its bound on the wire by
+// the per-packet overhead.
+func urgentWireLen(payloadLen int) int {
+	total := udpHdrLen + 2 + udpDataPrefix + payloadLen + 16
+	if total >= udpMaxTotal {
+		return total
+	}
+	step := 256
+	if total < 1024 {
+		step = 64
+	} else if total < 4096 {
+		step = 128
+	}
+	// padLen rounds total plus a jitter below step up to
+	// a step multiple, so its padding stays below
+	// 2*step-1.
+	wire := total + 2*step - 2
+	if wire > total+maxPad {
+		wire = total + maxPad
+	}
+	if wire > udpMaxTotal {
+		wire = udpMaxTotal
+	}
+	if wire < 64 {
+		wire = 64
+	}
+	return wire
+}
+
 // allocLocked registers a packet in the unacked set and the ordered
 // seq list, updating backlog/urgent accounting. Caller holds u.mu
 // and has already checked the sequence ceiling.
@@ -5790,7 +5901,12 @@ func (u *udpSession) allocLocked(p *udpPkt) {
 	u.seqOrder = append(u.seqOrder, p.seq)
 	u.unackByt += len(p.data)
 	if p.urgent {
-		u.urgentByt += len(p.data)
+		if len(p.sealed) > 0 {
+			p.urgentWire = len(p.sealed)
+		} else {
+			p.urgentWire = urgentWireLen(len(p.data))
+		}
+		u.urgentByt += p.urgentWire
 		u.urgentPkts++
 	} else if p.sentAt.IsZero() {
 		u.backlogByt += len(p.data)
@@ -7414,7 +7530,14 @@ func (u *udpSession) processAckLocked(ackNext uint64, sack uint64, rwnd uint32, 
 				u.inflightByt = 0
 			}
 			if p.urgent {
-				u.urgentByt -= len(p.data)
+				wire := p.urgentWire
+				if wire <= 0 {
+					wire = urgentWireLen(len(p.data))
+				}
+				u.urgentByt -= wire
+				if u.urgentByt < 0 {
+					u.urgentByt = 0
+				}
 				u.urgentPkts--
 			}
 			if p.retries > 0 {
@@ -9451,7 +9574,8 @@ const (
 // WriteUrgent queues whole mux control frames (length-prefixed) as
 // udpMuxCtrl packets: exempt from pacing and the inflight window,
 // dispatched out of band by the receiver. Unacked urgent volume is
-// bounded, and droppable frames (WIN/PING/PONG) may fill only
+// bounded in on-wire bytes (header, prefix, tag and padding
+// included), and droppable frames (WIN/PING/PONG) may fill only
 // half the bound: credit grants arrive on a short timer per
 // stream, faster than the droppable share refills on a slow
 // link, so an unbounded droppable lane fills every urgent slot
@@ -9485,13 +9609,14 @@ func (u *udpSession) WriteUrgent(p []byte) (int, error) {
 		if u.dead {
 			return errors.New("udp session closed")
 		}
+		wire := urgentWireLen(len(pkt))
 		if essential {
 			if u.urgentPkts >= urgentMaxPkts ||
-				u.urgentByt+len(pkt) > urgentMaxByt {
+				u.urgentByt+wire > urgentMaxByt {
 				return errUrgentFull
 			}
 		} else if u.urgentPkts >= urgentMaxPkts/2 ||
-			u.urgentByt+len(pkt) > urgentMaxByt/2 {
+			u.urgentByt+wire > urgentMaxByt/2 {
 			return errUrgentFull
 		}
 		if u.nextSeq >= seqCeiling {

@@ -110,7 +110,7 @@ app → SOCKS5 127.0.0.1:10867 → [Specter/TCP or /UDP] → server → target
 | `single` | TCP | One session per SOCKS connection | `mux:"off"`, Python client |
 | `udp-mux` | UDP | The mux frame layer over one persistent reliable-UDP session: many streams, no per-connection handshake or slow-start | `transport:"udp"`, `mux:"on"` (Go client) |
 | `udp-stream` | UDP | Reliable ordered byte stream to one TCP target, retransmit + congestion control both directions | `transport:"udp"`, `mux:"off"` |
-| `udp-dgram` | UDP | Unreliable per-packet datagram relay | UDP ASSOCIATE over UDP, `mux:"off"` |
+| `udp-dgram` | UDP | Unreliable per-packet datagram relay | UDP ASSOCIATE with `mux:"off"` over UDP (in `auto`, raced against the single-stream TCP carrier) |
 
 Client `transport` is `tcp`, `udp`, or `auto` (default; races a TCP leg
 against a UDP leg and keeps the first that establishes, tearing the
@@ -276,14 +276,18 @@ Early keys have no forward secrecy, so they are bounded hard:
   turned into the cookie-retry form without the PSK. The session is
   established under forward-secret keys and dialing waits for the
   client to re-send under FS keys. Answering a hello with RETRY
-  records its nonce as issued to the presenting address, so a
-  captured hello replayed from another address cannot combine with
-  a cookie issued to the replaying address to dial early; the cookie
-  retry is fresh only from the address that first presented the
+  records its nonce as issued to the presenting IP address (the
+  cookie itself also binds the port), so a
+  captured hello replayed from another IP cannot combine with
+  a cookie issued to the replaying IP to dial early; the cookie
+  retry is fresh only from the IP that first presented the
   hello. (If a captured hello reaches the server from the replaying
-  address before the original client's does, that first presentation
+  IP before the original client's does, that first presentation
   binds the issuance there, indistinguishable from the client
-  appearing at a new address.) A cold client
+  appearing at a new address.) Clock disagreement between the
+  endpoints can make a ticket unpresentable and lose 0-RTT, but it
+  does not fail the session: a reply ticket outside the client's
+  local validity window is simply not cached or presented. A cold client
   with no ticket pays one extra RTT once, then steady-state 0-RTT.
   Early acceptance covers data only — early ACK/status/datagram/reset/
   FIN/mux-control frames are not acted on, and a FIN waits for
@@ -379,11 +383,22 @@ retry from a bounded queue (768 entries) with incarnation checks at
 emission, so a reused stream id never receives stale state and
 overflow never kills the trunk; an undeliverable SYNACK fails its
 stream honestly instead of leaving a zombie, and WIN credit is held
-until its SYNACK is emitted. The client mirrors this with its own
+until its SYNACK is emitted. A shed essential frame carries a
+30-second deadline from its original shed: coalescing a duplicate
+keeps the earliest shed time, and on the server the deadline is
+preserved through flush admission into an unacknowledged packet
+and through coalescing behind an earlier packet carrying the same
+frame, until the packet is acknowledged; a frame still
+unacknowledged past the deadline closes the session instead of
+leaving stream state half-delivered. The client applies the same
+30-second deadline from the original shed, earliest time kept on
+coalescing, checked as retry entries are flushed; past it the
+trunk is closed. The client mirrors this with its own
 essential set (SYN and RST): its WIN credit must not push
-unacknowledged MUXCTRL volume past the half bound (64 of 128
-datagrams) — at or above it, credit is held and coalesced for
-re-grant, with a single owed WIN first-turn packet allowed to cross
+unacknowledged MUXCTRL volume past the half bound (64 datagrams /
+32 KiB on-wire, of the 128-datagram / 64 KiB bound) — at or above
+either half, credit is held and coalesced for re-grant, with a
+single owed WIN first-turn packet allowed to cross
 once so a gated retransmission can progress — and essential SYN/RST
 frames that cannot be sequenced at once shed to a bounded,
 incarnation-checked retry queue instead of being silently dropped,
@@ -544,7 +559,8 @@ transmissions shed behind it, a WIN first transmission sends
 and serves the turn that releases one gated retransmission
 below the WIN gate (a gated retransmission is never exempt
 from that reserve while WIN can serve; while unacked urgent
-volume sits at its half bound and the WIN first transmission
+volume sits at its half bound (64 datagrams or 32 KiB on-wire)
+and the WIN first transmission
 and essential flush wait for that volume to drain, the
 retransmission does not reserve a gate those lanes cannot use
 at any bucket level — at the slow-rate cap the reserve made a
@@ -581,8 +597,8 @@ it is packed: mixed with essential frames it does not shed
 its WIN frames behind the hold or the essential retry queue,
 queue behind the retry barrier, or coalesce behind a
 duplicate essential frame, and held shed credit owed the
-turn re-grants and crosses half the urgent bound (64
-datagrams) once, with one SYNACK entry blocking that credit
+turn re-grants and crosses half the urgent bound (64 datagrams /
+32 KiB on-wire) once, with one SYNACK entry blocking that credit
 flushing across the half bound ahead of it, since unacked
 volume cannot drain while the gated retransmission waits
 for the WIN send. The full urgent bound and the token and
@@ -744,7 +760,15 @@ SPEC Section 9.4.
 Return routability: a cold client (no valid ticket) first gets a
 RETRY cookie and must echo it before the server allocates session
 state or dials; the issuance records the hello nonce against the
-presenting address, so the echo is fresh only from that address.
+presenting IP, so the echo is fresh only from that IP (the cookie
+itself binds the port as well, so a port rebind needs a new cookie
+for the new port; SPEC Section 3.5). RETRY is unauthenticated, so
+both clients bound cookie acceptance during one handshake: at most
+16 cookies are accepted in total, and a different cookie replaces
+the current one only after the current cookie has had at least two
+cookie-hello writes and more than 500 ms since it was accepted, so
+a stream of spoofed RETRYs cannot keep displacing a cookie that
+has not had a fair chance to answer.
 Until a peer is **validated** — by presenting a valid cookie or by
 proving the forward-secret keys; a ticket alone does not validate —
 total server-to-client bytes to that address and port (reply, data,
@@ -790,7 +814,19 @@ environment variables and defaults alone.
 A config file writable by group or others — by mode bits or by
 an ACL grant to a named user or group — is refused however it
 was named: anyone who can write it could disable private-range
-blocking or swap the PSK. The same refusal applies on a
+blocking or swap the PSK. In the server's POSIX ACL verdict, a
+named-user grant to root, to the file's owner, or to the server's
+effective user is not access beyond the owner — root already holds
+it, and the other two are the owner and the reader itself, as on a
+root-owned file the service account reads only through that entry
+— while group grants count whoever the group is, the root group
+included, owning-group and named-group entries alike, at their
+stored permission bits even when the ACL mask currently suppresses
+them. Trust is judged before the config or PSK file is opened for
+reading: ancestors, symlink components, owner, and mode are
+checked first, an untrusted path is refused without opening
+whatever it currently names, and the file then opened must be the
+inode those checks judged. The same refusal applies on a
 filesystem whose ACLs do not map onto the POSIX mask and
 other mode bits — NFS, CIFS/SMB, FUSE and virtiofs, 9p, ZFS,
 NTFS, overlayfs (whose upper filesystem decides what an ACL
@@ -936,15 +972,15 @@ export SPECTER_TRANSPORT=both                  # tcp | udp | both
 |----------|------------|---------|---------|
 | `SPECTER_PSK` | `psk` | — | 64 hex chars; comma-separated list = per-client PSKs |
 | `SPECTER_PSK_FILE` | `psk_file` | — | Read PSK(s) from this file instead (see below) |
-| `SPECTER_LISTEN` | `listen` | `:43117` | Listen address, TCP+UDP same port |
+| `SPECTER_LISTEN` | `listen` | `:43117` | Listen address, TCP+UDP same port (port 1–65535) |
 | `SPECTER_TRANSPORT` | `transport` | `both` | `tcp`, `udp`, or `both` |
-| `SPECTER_MUX` | `mux` | `on` | `off` refuses mux trunks on both carriers (single-stream / udp-stream only) |
+| `SPECTER_MUX` | `mux` | `on` | `off` refuses mux and udp-mux trunks; single-stream (including ASSOCIATE), udp-stream, and udp-dgram ASSOCIATE still work |
 | `SPECTER_BLOCK_PRIVATE` | `block_private` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
 | `SPECTER_LOG` | `log` | `warn` | `error` \| `warn` \| `info` \| `debug` |
-| `SPECTER_STATS_SEC` | `stats_sec` | `300` | Counters summary interval (5–86400) |
+| `SPECTER_STATS_SEC` | `stats_sec` | `300` | Counters summary interval, seconds (5–86400) |
 | `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (legacy loss-only) |
-| `SPECTER_UDP_MBPS` | `udp_mbps` | `400` | Per-session UDP pacing ceiling, true Mbit/s |
-| `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s |
+| `SPECTER_UDP_MBPS` | `udp_mbps` | `400` | Per-session UDP pacing ceiling, true Mbit/s (1–10000) |
+| `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s (0–100000; `0` disables the global ceiling) |
 
 Those eleven keys are the whole config file schema; any other key
 is fatal. In JSON, `mux` and `block_private` take a boolean (or
@@ -953,7 +989,11 @@ spellings such as `" on "` or `"true"` are fatal when effective,
 never migrated into a clean boolean), `stats_sec` an integer, `udp_mbps` and
 `udp_global_mbps` numbers (numeric keys also accept numeric
 strings in exact JSON number spelling, such as `"250"`; padded
-spellings are invalid), and the rest strings. For example, a
+spellings are invalid), and the rest strings. A missing or `null`
+defaulted key takes its default; an explicit `0` is a present value,
+never a request for the default, and is fatal for every numeric key
+except `udp_global_mbps`, where `0` disables the global ceiling.
+The same ranges apply to the environment variables. For example, a
 `specter-server.json` beside the binary with just
 `{"psk_file": "psk.txt", "listen": ":43117"}` is a complete
 starting point: the first start fills in every other key with its
@@ -1207,7 +1247,16 @@ Users, Authenticated Users, a specific other user, or no DACL
 at all), plus every traversed directory and link, including
 link parents a hop left behind and write-data, delete, or
 re-ACL grants on the links themselves (a write grant on a
-link can retarget it). The verdict is established from the
+link can retarget it); in both clients the mandatory
+integrity label counts as well — a label below medium
+integrity, or one without the no-write-up policy, is
+accessible beyond its owner, since a lower-integrity process
+running as the same user could then reach the object through
+the owner grant, and a malformed label, an unknown label
+policy, or more than one applicable label fails closed,
+while no label at all is the implicit medium label and an
+inherit-only label does not apply to the object itself.
+The verdict is established from the
 same handle the config was read from, with the parent
 directories held during the walk, so a swapped path cannot
 substitute a different file for the check, and a check that
@@ -1258,8 +1307,10 @@ access. On Unix both clients leave the rewritten file
 owner-only, capped from the original mode (group and world
 access and the original inode's ACLs and ownership are not
 carried over). On Windows both clients create the temporary
-file with the original owner, group, DACL (protected from
-inheritance) and mandatory label already applied, carry the
+file with the original owner, group, DACL and mandatory label
+already applied, with the DACL-protected and SACL-protected
+bits set on the copied descriptor so neither ACL takes
+inherited entries the original did not have, carry the
 file attributes over (read-only, hidden, system, archive,
 temporary, not-content-indexed, sparse, and encryption or
 compression where the volume supports them), and publish with
@@ -1273,8 +1324,12 @@ migration — original untouched, warning only — so the
 rewritten file is never readable by directory grantees who
 could not read the original. Preservation is verified exactly
 before any config bytes are written: owner, group, DACL, and
-mandatory label of the temp file must equal the original's,
-presence and defaulted state included, since two different
+mandatory label of the temp file must equal the copied
+descriptor's, presence, defaulted state, and the protected
+bits of a present DACL or SACL included — an unprotected temp
+file with entries equal at check time would still take
+inherited entries from a later parent ACL change while it
+holds the PSK — since two different
 grants can both be broad and a null DACL replaced by an
 inherited one is a different descriptor, not a preserved one.
 Cleanup handles are reopened by walking every component
@@ -1329,28 +1384,50 @@ Expired tickets are never
 presented, persisted or merged forward in either client; a
 cache readable beyond its owner is not presented from, and
 the next save replaces it with a restricted file holding only
-fresh entries; a dangling cache symlink, or a cache that
-cannot be read for the merge, is left untouched rather than
-overwritten. A failed ticket save retries in the background
-while the ticket is still fresh instead of waiting for the
-next save.
+fresh entries; a dangling cache symlink is left untouched
+rather than written through. A cache that cannot be read for
+the merge is likewise left untouched, with one exception in
+both clients: a corrupt, oversized, or `null` cache that is a
+regular file owned by the current user with a single link has
+unrecoverable entries, so the save discards them and replaces
+it by rename over the caller's own entry — including in a
+sticky directory — with a restricted file holding only fresh
+entries. A cache owned by anyone else, or a hardlinked cache
+corrupt or not, is refused untouched instead: replacement
+would leave the old bytes behind at the other name, so the
+save stays dirty and retries in the background while the
+ticket is still fresh instead of waiting for the next save,
+as any failed ticket save does. When an authenticated reply
+refuses to renew a ticket, the eviction is persisted so the
+merge cannot resurrect it from the cache file; in both
+clients that eviction tombstone expires after 125 seconds —
+past the point where the evicted ticket could still be fresh
+— so a persist that keeps failing does not retry forever and
+a fresh ticket another process saved for the same key is not
+blocked indefinitely, and a fresh ticket for the key clears
+the tombstone at once.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `server` | — | Server IP or hostname (IP literal recommended, see below) |
 | `server_ip` | — | Pin the server address, skipping local DNS entirely |
-| `port` | `43117` | Server port |
+| `port` | `43117` | Server port, 1–65535 |
 | `psk` | — | 64 hex chars, must match one of the server's PSKs |
 | `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
-| `mux` | `auto` | Go client: `on` and `auto` = mux trunks (TCP and UDP carriers, no network-selected fallback), `off` = single-stream / udp-stream. Python never muxes: `on` and `auto` run single-stream with a warning, `off` selects single-stream in both, so one file serves either client |
+| `mux` | `auto` | Go client: `on` and `auto` = mux trunks (TCP and UDP carriers, no network-selected fallback); `off` = single-stream / udp-stream for CONNECT, and for UDP ASSOCIATE a single-stream session over TCP or a udp-dgram session over UDP (`auto` races those two carriers). Python never muxes and uses those same non-mux carriers, with a warning for `on`/`auto`, so one file serves either client |
 | `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
 | `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides. Python accepts it but always runs legacy AIMD |
-| `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s (see semantics warning above) |
+| `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s, 1–10000 (see semantics warning above) |
 | `early_reply` | `false` | Optimistic SOCKS success before dial result (see below) |
 | `socks_listen` | `127.0.0.1:10867` | SOCKS5 listen address |
 | `socks_user` / `socks_pass` | — | Require SOCKS5 username/password auth (RFC 1929) |
 | `allow_insecure_bind` | `false` | Allow non-loopback SOCKS bind without auth |
-| `idle_timeout_sec` | `180` | Relay idle timeout |
+| `idle_timeout_sec` | `180` | Relay idle timeout, seconds, 10–86400 |
+
+A missing or `null` defaulted key takes its default; an explicit
+`0` for `port`, `mux_trunks`, `udp_mbps`, or `idle_timeout_sec` is
+outside its range and fatal in both clients, never a request for
+the default. The same ranges apply to the environment variables.
 
 Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_PSK`, `SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_SOCKS_LISTEN`,
@@ -1360,12 +1437,12 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
 PSK. The repo `.gitignore` covers, at any level, `config.json`,
-`specter-server.json`, and `specter-client.json`; the ticket cache
+`server.json`, `client.json`, `specter-server.json`, and
+`specter-client.json`; the ticket cache
 `.specter-tickets.json` with its `.specter-tickets.lock` lock file
-and their temporaries and backups; PSK and key files under their
-common names (`psk`, `specter-psk`, `*.psk`, `*psk.txt`,
-`*psk.json`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.der`,
-`id_rsa*` and friends); migration and editor temporaries and
+and their temporaries and backups; any file whose name contains
+`psk` in any letter case, and key files (`*.key`, `*.pem`, `*.p12`,
+`*.pfx`, `*.der`, `id_rsa*` and friends); migration and editor temporaries and
 backups (`.config-*.tmp`, `.specter-server.json.tmp-*`,
 `.specter-tickets-*.tmp`, `*.tmp`, `*.bak*`, `*.orig`, `*~`,
 `*.swp`); `.env*` files; crash dumps (`core`, `core.*`, `*.core`,
@@ -1396,7 +1473,10 @@ the server unresolved and resolved there.)
   the old optimistic behavior if your app prefers it.
 - **UDP ASSOCIATE** works in both clients. Datagrams ride the mux trunk,
   the single-stream session, or a UDP datagram session depending on
-  transport, so it works even where UDP to the server is blocked. The
+  transport, so it works even where UDP to the server is blocked.
+  With `mux:"off"` (and in the Python client, which never muxes),
+  ASSOCIATE uses a single-stream session over TCP or a udp-dgram
+  session over UDP; `transport:"auto"` races those two carriers. The
   server keeps a per-association NAT table (64 destinations max, counted
   against the global target budget, private ranges blocked like TCP
   targets) and rate-limits each association at the UDP ceiling, so

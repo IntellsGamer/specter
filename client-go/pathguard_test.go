@@ -236,9 +236,13 @@ func TestTicketDanglingSymlinkNotWrittenThrough(t *testing.T) {
 }
 
 // A cache that cannot be read for the merge (corrupt or
-// oversized) is left byte-identical instead of being
-// overwritten with only this process's entries.
-func TestTicketUnreadableCacheNotOverwritten(t *testing.T) {
+// oversized) and is owned by the current user is
+// replaced with the restricted cache holding only fresh
+// entries: its entries are unrecoverable, and leaving it
+// would block persistence until it is removed by hand.
+// A cache owned by anyone else, or hardlinked, is
+// refused untouched instead.
+func TestTicketUnreadableOwnedCacheReplaced(t *testing.T) {
 	for name, content := range map[string][]byte{
 		"corrupt":   []byte("{not json"),
 		"oversized": bytes.Repeat([]byte("x"), 64<<10+1),
@@ -250,13 +254,23 @@ func TestTicketUnreadableCacheNotOverwritten(t *testing.T) {
 				0o600); err != nil {
 				t.Fatal(err)
 			}
-			saveTicket(freshTicket(0x77), 1, 2)
-			data, err := os.ReadFile(ticketFile())
-			if err != nil {
-				t.Fatal(err)
+			mine := freshTicket(0x77)
+			saveTicket(mine, 1, 2)
+			m := readTicketFile(t)
+			if len(m) != 1 ||
+				m[ticketKey(1, 2)] !=
+					base64.StdEncoding.EncodeToString(mine) {
+				t.Fatalf("replaced cache holds %v", m)
 			}
-			if !bytes.Equal(data, content) {
-				t.Fatal("unreadable cache was overwritten")
+			if runtime.GOOS != "windows" {
+				fi, err := os.Stat(ticketFile())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fi.Mode().Perm() != 0o600 {
+					t.Fatalf("replaced cache mode %o, "+
+						"want 600", fi.Mode().Perm())
+				}
 			}
 		})
 	}

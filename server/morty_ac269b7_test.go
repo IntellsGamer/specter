@@ -469,7 +469,20 @@ func TestACLGrantsParser(t *testing.T) {
 // Migration refuses to overwrite a file replaced since it
 // was read, and preserves mode and owner when it does run.
 func TestMigrationTOCTOUAndPreservation(t *testing.T) {
+	// Ancestors above the temp tree may sit on an
+	// unverifiable filesystem, which the trust checks
+	// in loadFileConfig refuse; pin the mapped class
+	// so the test exercises migration, not the host
+	// filesystem.
+	oldFSType := fileFSType
+	t.Cleanup(func() { fileFSType = oldFSType })
+	fileFSType = func(*os.File) (int64, error) {
+		return 0x01021994, nil // tmpfs
+	}
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	p := writeConfig(t, dir, "specter-server.json",
 		`{"psk":"`+testPSKHex+`"}`, 0o640)
 	lc, err := loadFileConfig(p)

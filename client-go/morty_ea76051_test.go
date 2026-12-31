@@ -70,7 +70,7 @@ func setupTicketCache(t *testing.T) {
 	oldDeleted := ticketDeleted
 	oldWarned := ticketPersistWarned
 	ticketMem = map[string][]byte{}
-	ticketDeleted = map[string]bool{}
+	ticketDeleted = map[string]time.Time{}
 	ticketDirty = false
 	ticketPersistWarned = false
 	ticketMu.Unlock()

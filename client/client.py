@@ -931,14 +931,123 @@ def _sid_string(data, offset, limit=None):
     return "-".join(parts)
 
 
+# Mandatory integrity levels carried by a label ACE
+# trustee SID (S-1-16-<rid>) and the label policy bits in
+# its mask. An object with no label ACE carries the
+# implicit medium level with the no-write-up policy, so
+# only a label that weakens that default is insecure: a
+# level below medium lets a lower-integrity process
+# running as the same user reach the object through the
+# owner grant in its DACL, and a policy without
+# no-write-up lets such a process write to it. Unknown
+# policy bits and a trustee that is not a well-formed
+# integrity SID fail closed.
+_INTEGRITY_MEDIUM = 8192
+_LABEL_NO_WRITE_UP = 0x1
+_LABEL_NO_READ_UP = 0x2
+_LABEL_NO_EXECUTE_UP = 0x4
+
+
+def _mandatory_label_insecure(mask, sid):
+    """True when one mandatory label weakens the implicit
+    medium label: an unknown policy bit, no no-write-up
+    policy, a trustee that is not an integrity SID, or a
+    level below medium."""
+    if mask & ~(_LABEL_NO_WRITE_UP | _LABEL_NO_READ_UP
+                | _LABEL_NO_EXECUTE_UP):
+        return True
+    if not mask & _LABEL_NO_WRITE_UP:
+        return True
+    if not sid or not sid.startswith("S-1-16-"):
+        return True
+    rid_text = sid[len("S-1-16-"):]
+    if not rid_text or any(c not in "0123456789"
+                            for c in rid_text):
+        return True
+    rid_text = rid_text.lstrip("0") or "0"
+    if len(rid_text) > 10:
+        return True
+    rid = int(rid_text)
+    if rid > 0xFFFFFFFF:
+        return True
+    return rid < _INTEGRITY_MEDIUM
+
+
+def _sd_label_insecure(sd):
+    """True when the SACL of a self-relative security
+    descriptor carries an insecure mandatory label, as
+    returned by a LABEL_SECURITY_INFORMATION query. No
+    SACL is the implicit medium label and passes. A
+    malformed SACL or entry, an entry that is not a
+    label, or more than one applicable label fails
+    closed as insecure: the query asks for the label
+    alone, so anything else is a descriptor this check
+    cannot bound. An inherit-only label does not apply
+    to the object itself; entries created under it carry
+    the label on their own descriptors, where this check
+    sees it."""
+    if len(sd) < 20:
+        return True
+    control = struct.unpack_from("<H", sd, 2)[0]
+    if not control & 0x8000:  # SE_SELF_RELATIVE
+        return True
+    sacl_offset = struct.unpack_from("<I", sd, 12)[0]
+    if not control & 0x0010 or sacl_offset == 0:
+        return False  # SE_SACL_PRESENT unset: no label
+    if sacl_offset + 8 > len(sd):
+        return True
+    acl_size = struct.unpack_from("<H", sd, sacl_offset + 2)[0]
+    if acl_size < 8 or sacl_offset + acl_size > len(sd):
+        return True
+    ace_count = struct.unpack_from("<H", sd, sacl_offset + 4)[0]
+    offset = sacl_offset + 8
+    labels = 0
+    for _ in range(ace_count):
+        # The entry must lie wholly inside the SACL: its
+        # mask and trustee are read only from its declared
+        # bytes, and a malformed entry fails closed
+        # whatever its mask claims.
+        if offset + 8 > sacl_offset + acl_size:
+            return True
+        ace_type = sd[offset]
+        ace_flags = sd[offset + 1]
+        ace_size = struct.unpack_from("<H", sd, offset + 2)[0]
+        if ace_size < 8 \
+                or offset + ace_size > sacl_offset + acl_size:
+            return True
+        if ace_type != 17:  # SYSTEM_MANDATORY_LABEL_ACE_TYPE
+            return True
+        mask = struct.unpack_from("<I", sd, offset + 4)[0]
+        sid_offset = offset + 8
+        # The trustee SID must fit inside its own entry
+        # and be a well-formed SID: revision 1, at most
+        # 15 subauthorities, none spilling past the entry.
+        if ace_size < 16 or sd[sid_offset] != 1 \
+                or sd[sid_offset + 1] > 15 \
+                or ace_size < 16 + 4 * sd[sid_offset + 1]:
+            return True
+        sid = _sid_string(sd, sid_offset, offset + ace_size)
+        if sid is None:
+            return True
+        if not ace_flags & 0x08:  # INHERIT_ONLY_ACE
+            labels += 1
+            if labels > 1 \
+                    or _mandatory_label_insecure(mask, sid):
+                return True
+        offset += ace_size
+    return False
+
+
 def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
     """True when a self-relative security descriptor shows
     access beyond the owner for the given kind: a null
     DACL, an owner other than the current user or a
-    privileged principal, or an allow entry granting
-    relevant access to anyone else. A descriptor that
-    cannot be parsed raises ValueError so the caller can
-    fail closed instead of assuming narrow access."""
+    privileged principal, an allow entry granting
+    relevant access to anyone else, or an insecure
+    mandatory integrity label in the SACL. A descriptor
+    whose owner or DACL cannot be parsed raises
+    ValueError so the caller can fail closed instead of
+    assuming narrow access; a malformed label is broad."""
     if len(sd) < 20:
         raise ValueError("short security descriptor")
     control = struct.unpack_from("<H", sd, 2)[0]
@@ -1006,7 +1115,7 @@ def _sd_broadly_accessible(sd, current_sid=None, kind=_ACE_FILE):
                 current_sid, kind):
             return True
         offset += ace_size
-    return False
+    return _sd_label_insecure(sd)
 
 
 def _dacl_broadly_readable(sd):
@@ -1244,6 +1353,9 @@ def _win_dlls():
             ctypes.POINTER(u32), vp]
         kernel32.GetFileInformationByHandle.restype = i32
         kernel32.GetFileInformationByHandle.argtypes = [vp, vp]
+        kernel32.GetFileInformationByHandleEx.restype = i32
+        kernel32.GetFileInformationByHandleEx.argtypes = [
+            vp, i32, vp, u32]
         kernel32.GetFileType.restype = u32
         kernel32.GetFileType.argtypes = [vp]
         kernel32.SetFileInformationByHandle.restype = i32
@@ -1266,6 +1378,9 @@ def _win_dlls():
         advapi32.SetSecurityDescriptorControl.restype = i32
         advapi32.SetSecurityDescriptorControl.argtypes = [
             vp, ctypes.c_uint16, ctypes.c_uint16]
+        advapi32.SetSecurityInfo.restype = u32
+        advapi32.SetSecurityInfo.argtypes = [
+            vp, i32, u32, vp, vp, vp, vp]
         advapi32.GetSecurityDescriptorLength.restype = u32
         advapi32.GetSecurityDescriptorLength.argtypes = [vp]
         advapi32.OpenProcessToken.restype = i32
@@ -1385,20 +1500,51 @@ def _win_sd_bytes(handle, info):
 
 def _win_handle_broadly_accessible(handle, kind, current_sid):
     """Broad-access verdict for one open handle, from its
-    owner and DACL. A file with a hard link count other
-    than one is broad: another name for the same file
-    sits in a directory this walk never judged, and a
-    rewrite by replacement would leave the old bytes
-    behind at that name."""
+    owner, DACL and mandatory integrity label. A label
+    below medium, or without the no-write-up policy,
+    lets a lower-integrity process running as the same
+    user reach the object through the owner grant, so it
+    is broad; no label is the implicit medium label. A
+    file with a hard link count other than one is broad:
+    another name for the same file sits in a directory
+    this walk never judged, and a rewrite by replacement
+    would leave the old bytes behind at that name."""
     if kind == _ACE_FILE \
             and _win_file_attributes(handle).links != 1:
         return True
-    # OWNER | DACL
-    data = _win_sd_bytes(handle, 0x1 | 0x4)
+    # OWNER | DACL | LABEL
+    data = _win_sd_bytes(handle, 0x1 | 0x4 | 0x10)
     try:
         return _sd_broadly_accessible(data, current_sid, kind)
     except ValueError as e:
         raise OSError("cannot parse file ACL: %s" % e)
+
+
+def _win_reset_dacl(handle, sd):
+    """Replace the DACL of an open handle with the DACL
+    of a self-relative security descriptor, protected
+    from inheriting directory entries. The handle must
+    carry WRITE_DAC."""
+    import ctypes
+    _kernel32, advapi32, _user32 = _win_dlls()
+    length = advapi32.GetSecurityDescriptorLength(sd)
+    if not length or length > (1 << 20):
+        raise OSError("cannot read file ACL")
+    raw = ctypes.string_at(sd.value, length)
+    if len(raw) < 20:
+        raise OSError("cannot parse file ACL")
+    control = struct.unpack_from("<H", raw, 2)[0]
+    dacl_offset = struct.unpack_from("<I", raw, 16)[0]
+    if not control & 0x8000 or not dacl_offset \
+            or dacl_offset + 8 > len(raw):
+        raise OSError("cannot parse file ACL")
+    # SE_FILE_OBJECT; DACL | PROTECTED_DACL.
+    rc = advapi32.SetSecurityInfo(
+        ctypes.c_void_p(handle), 1, 0x4 | 0x80000000,
+        None, None,
+        ctypes.c_void_p(sd.value + dacl_offset), None)
+    if rc:
+        raise OSError(rc, "cannot reset file ACL")
 
 
 def _win_create_file(path, access, share=0x1 | 0x2 | 0x4,
@@ -1730,7 +1876,7 @@ def _win_create_temp_with_security(directory, prefix,
     try:
         if expected_parent is not None \
                 and _win_handle_identity(
-                    dir_res["handle"])[:2] \
+                    dir_res["handle"]) \
                 != tuple(expected_parent):
             raise OSError(
                 "config parent directory changed since "
@@ -1778,12 +1924,31 @@ def _win_create_temp_with_security(directory, prefix,
 
 
 def _win_handle_identity(handle):
-    """Volume and file index of an open handle, in the
-    same form as the first two fields of its fstat
-    identity, without duplicating the handle."""
+    """Identity of the file or directory an open handle
+    names, as a tagged tuple compared whole. The
+    FileIdInfo form carries a 64-bit volume serial
+    number and a 128-bit file identifier, so two
+    volumes that share the legacy 32-bit serial number,
+    or two files whose legacy 64-bit index collides on
+    a filesystem with wider identifiers, do not compare
+    equal. A filesystem that cannot answer FileIdInfo
+    falls back to the legacy volume serial and file
+    index, tagged so the two forms never compare equal
+    to each other."""
+    import ctypes
+    kernel32, _advapi32, _user32 = _win_dlls()
+    buf = ctypes.create_string_buffer(24)
+    # FileIdInfo: volume serial (8), file id (16).
+    if kernel32.GetFileInformationByHandleEx(
+            ctypes.c_void_p(handle), 18, buf, len(buf)):
+        raw = buf.raw
+        return (1,
+                int.from_bytes(raw[0:8], "little"),
+                int.from_bytes(raw[8:16], "little"),
+                int.from_bytes(raw[16:24], "little"))
     info = _win_file_attributes(handle)
-    return (info.volume,
-            (info.index_high << 32) | info.index_low, 0, 0)
+    return (2, info.volume,
+            (info.index_high << 32) | info.index_low, 0)
 
 
 def _win_reopen_scrub(tmp_path, tmp_ident):
@@ -1810,8 +1975,8 @@ def _win_reopen_scrub(tmp_path, tmp_ident):
         return None
     try:
         _win_validate_regular(res["handle"], tmp_path)
-        if _win_handle_identity(res["handle"])[:2] \
-                != tuple(tmp_ident[:2]):
+        if _win_handle_identity(res["handle"]) \
+                != tuple(tmp_ident):
             raise OSError("temp file changed")
     except OSError:
         _win_close_result(res)
@@ -1851,8 +2016,10 @@ def _win_create_migrated_temp(target, ident,
     carry that owner, and silently changing it is worse
     than leaving the file unmigrated for the caller to
     warn about. Returns (fd, tmp_path, basic_attrs,
-    tmp_ident, scrub_handle); any failure raises OSError
-    and leaves the original untouched."""
+    tmp_ident, scrub_handle, target_ident), where
+    target_ident is the wide identity of the verified
+    config file for the publish check; any failure
+    raises OSError and leaves the original untouched."""
     import ctypes
     import msvcrt
     kernel32, advapi32, _user32 = _win_dlls()
@@ -1866,8 +2033,9 @@ def _win_create_migrated_temp(target, ident,
         if _win_stat_handle(src_handle) != ident:
             raise OSError("config changed since it was read; "
                           "not rewriting")
+        target_ident = _win_handle_identity(src_handle)
         if parent_ident is None \
-                or _win_handle_identity(res["parent"])[:2] \
+                or _win_handle_identity(res["parent"]) \
                 != tuple(parent_ident):
             raise OSError(
                 "config parent directory changed since "
@@ -1952,7 +2120,7 @@ def _win_create_migrated_temp(target, ident,
                     os.O_RDWR | getattr(os, "O_BINARY", 0))
                 handle = None
                 return fd, tmp_path, basic_attrs, tmp_ident, \
-                    scrub
+                    scrub, target_ident
             except BaseException:
                 if scrub is not None:
                     _win_scrub_handle(scrub)
@@ -1971,10 +2139,11 @@ def _win_create_migrated_temp(target, ident,
 
 def _win_verify_identity(res, path, ident):
     _win_validate_regular(res["handle"], path)
-    # Identity without the timestamps: the temp file's
-    # mtime legitimately moves while it is written.
-    current = _win_stat_handle(res["handle"])
-    if ident is None or current[:2] != ident[:2]:
+    # The wide identity alone, without timestamps: the
+    # temp file's mtime legitimately moves while it is
+    # written.
+    if ident is None or _win_handle_identity(
+            res["handle"]) != tuple(ident):
         raise OSError("%s changed since it was checked" % path)
 
 
@@ -2026,12 +2195,12 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
                 raise OSError(
                     "config file access cannot be "
                     "preserved; not rewriting")
-            if _win_handle_identity(tmp_res["parent"])[:2] \
+            if _win_handle_identity(tmp_res["parent"]) \
                     != _win_handle_identity(
-                        target_res["parent"])[:2] \
+                        target_res["parent"]) \
                     or (parent_ident is not None
                         and _win_handle_identity(
-                            target_res["parent"])[:2]
+                            target_res["parent"])
                         != tuple(parent_ident)):
                 raise OSError(
                     "temp file parent changed since it "
@@ -2728,16 +2897,22 @@ def _unix_acl_broad(fd, write_only, st=None, parent=True):
 
 
 def _unix_dir_broad(fd, st, execute_only=False, path=None,
-                    parent=True):
+                    parent=True, child_owner_insecure=False):
     """True when a traversed Unix directory lets someone
     beyond its owner replace entries in it: another
     user's directory, group/other write without the
     sticky bit, or an ACL write grant. The sticky bit
-    protects the owner's entries from deletion by others
-    in a writable directory, parent and ancestor alike;
-    a directory owned by another user is broad whatever
-    the sticky bit says, since its owner can delete any
-    entry in it. An execute-only directory cannot be
+    protects an entry owned by the effective user or
+    root from deletion by others in a writable
+    directory, parent and ancestor alike, so a sticky
+    group- or world-writable directory is safe only
+    when the child entry traversed through it is also
+    owned by the effective user or root: an entry owned
+    by another user can be removed by that user from a
+    sticky directory and replaced at will. A directory
+    owned by another user is broad whatever the sticky
+    bit says, since its owner can delete any entry in
+    it. An execute-only directory cannot be
     opened for reading. On Linux its ACL cannot be read
     from the search-only fd either, so it is judged by
     its mode bits and filesystem class, with a latent
@@ -2749,8 +2924,9 @@ def _unix_dir_broad(fd, st, execute_only=False, path=None,
     Unix whose ACLs cannot be inspected at all."""
     if _owner_insecure_unix(st):
         return True
-    if st.st_mode & 0o022 \
-            and not st.st_mode & statmod.S_ISVTX:
+    if st.st_mode & 0o022 and (
+            not st.st_mode & statmod.S_ISVTX
+            or child_owner_insecure):
         return True
     if execute_only:
         if sys.platform == "darwin":
@@ -2893,13 +3069,18 @@ def _unix_traverse(path, mode):
             if check_err is None:
                 check_err = e
 
-    def record(parent):
+    def record(parent, child_st=None,
+               child_insecure=False):
         nonlocal check_err
         fd, st, execute_only = stack[-1]
         ident = (st.st_dev, st.st_ino)
+        if child_st is not None:
+            child_insecure = child_insecure or \
+                _owner_insecure_unix(child_st)
         held = checks.get(ident)
         if held is not None:
             held[3] = held[3] or parent
+            held[4] = held[4] or child_insecure
             if held[2] and not execute_only:
                 try:
                     dup = os.dup(fd)
@@ -2919,18 +3100,21 @@ def _unix_traverse(path, mode):
             if check_err is None:
                 check_err = e
             dup = None
-        checks[ident] = [dup, st, execute_only, parent]
+        checks[ident] = [dup, st, execute_only, parent,
+                         child_insecure]
 
     def finish(result):
-        for fd, st, execute_only, parent in \
-                list(checks.values()):
+        for fd, st, execute_only, parent, child_insecure \
+                in list(checks.values()):
             if fd is None:
                 continue
             try:
                 evaluate(
                     lambda held, held_st, eo=execute_only,
-                    par=parent: _unix_dir_broad(
-                        held, held_st, eo, parent=par),
+                    par=parent, ci=child_insecure:
+                    _unix_dir_broad(
+                        held, held_st, eo, parent=par,
+                        child_owner_insecure=ci),
                     fd, st)
             finally:
                 os.close(fd)
@@ -2960,7 +3144,26 @@ def _unix_traverse(path, mode):
                 continue
             final = not any(c not in ("", ".") for c in queue)
             if final and mode == "parent":
-                record(True)
+                # The entry about to be created or renamed
+                # over is judged by its current owner when
+                # one is already there: a foreign entry
+                # squatting the name in a sticky writable
+                # directory can be removed and replaced by
+                # its owner at will. A missing entry is
+                # recorded with a trusted child owner, for
+                # a file about to be created there; an
+                # entry that cannot be statted fails
+                # closed the same way.
+                try:
+                    child_st = os.stat(
+                        comp, dir_fd=stack[-1][0],
+                        follow_symlinks=False)
+                except FileNotFoundError:
+                    record(True)
+                except OSError:
+                    record(True, child_insecure=True)
+                else:
+                    record(True, child_st)
                 parent_fd = stack.pop()[0]
                 for held in stack:
                     os.close(held[0])
@@ -2983,7 +3186,7 @@ def _unix_traverse(path, mode):
             # own parent.
             record(final and mode != "dir" and not (
                 statmod.S_ISLNK(st.st_mode)
-                and mode != "parent"))
+                and mode != "parent"), st)
             if statmod.S_ISLNK(st.st_mode):
                 # A link owned by another user can be
                 # deleted by that user even in a sticky
@@ -3126,15 +3329,29 @@ def _unix_traverse_fallback(path, mode):
     if mode != "dir":
         parents.add(os.path.dirname(
             os.path.realpath(path)))
+    # The final entry's owner judges its parent the same
+    # way the held-fd walk judges it; a missing entry is
+    # a trusted child, an unstattable one is not.
+    child_insecure = False
+    if mode != "dir":
+        try:
+            child_insecure = _owner_insecure_unix(
+                os.lstat(path))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            child_insecure = True
     for directory in chains:
         parent = directory in parents
         try:
             fd, execute_only = _unix_open_dir(
                 directory, follow=True)
             try:
-                if _unix_dir_broad(fd, os.fstat(fd),
-                                   execute_only,
-                                   parent=parent):
+                if _unix_dir_broad(
+                        fd, os.fstat(fd), execute_only,
+                        parent=parent,
+                        child_owner_insecure=(
+                            child_insecure and parent)):
                     broad = True
             finally:
                 os.close(fd)
@@ -3147,9 +3364,11 @@ def _unix_traverse_fallback(path, mode):
                 if not statmod.S_ISDIR(st.st_mode):
                     raise OSError(
                         "not a directory: %s" % directory)
-                if _unix_dir_broad(None, st, True,
-                                   path=directory,
-                                   parent=parent):
+                if _unix_dir_broad(
+                        None, st, True, path=directory,
+                        parent=parent,
+                        child_owner_insecure=(
+                            child_insecure and parent)):
                     broad = True
             except OSError as e:
                 if check_err is None:
@@ -3246,7 +3465,7 @@ def _open_regular(path):
                      encoding="utf-8")
 
 
-def _read_config_bytes(path, parent_ident=None):
+def _read_config_bytes(path, parent_ident=None, limit=None):
     """Read the config file through the regular-file opener,
     bounded at the same limit the Go client uses, and
     establish the broad-access verdict from the same
@@ -3259,7 +3478,10 @@ def _read_config_bytes(path, parent_ident=None):
     it (None when it could not be established), so a
     later rewrite can bind to that parent and not only
     to the file inode, which a hard link elsewhere
-    shares."""
+    shares. A caller passing its own limit gets at most
+    limit + 1 bytes back, truncated, with the fstat still
+    naming the whole file, and judges the size itself;
+    without one, a file past the config limit raises."""
     broad = False
     check_err = None
     res = None
@@ -3275,7 +3497,7 @@ def _read_config_bytes(path, parent_ident=None):
                 try:
                     parent_ident.append(
                         _win_handle_identity(
-                            res["parent"])[:2])
+                            res["parent"]))
                 except OSError:
                     parent_ident.append(None)
             fd = msvcrt.open_osfhandle(
@@ -3299,8 +3521,9 @@ def _read_config_bytes(path, parent_ident=None):
         st = os.fstat(fd)
         if not statmod.S_ISREG(st.st_mode):
             raise OSError("not a regular file: %s" % path)
+        cap = _CONFIG_MAX_BYTES if limit is None else limit
         chunks = []
-        remaining = _CONFIG_MAX_BYTES + 1
+        remaining = cap + 1
         while remaining > 0:
             chunk = os.read(fd, min(remaining, 65536))
             if not chunk:
@@ -3308,9 +3531,9 @@ def _read_config_bytes(path, parent_ident=None):
             chunks.append(chunk)
             remaining -= len(chunk)
         data = b"".join(chunks)
-        if len(data) > _CONFIG_MAX_BYTES:
+        if limit is None and len(data) > cap:
             raise OSError("config file %s exceeds %d bytes"
-                          % (path, _CONFIG_MAX_BYTES))
+                          % (path, cap))
         try:
             if os.name == "nt":
                 broad = _win_traversal_broadly_accessible(
@@ -3482,10 +3705,11 @@ def _migrate_config(path, cfg):
     published = []
     scrub_fd = None
     scrub_handle = None
+    target_ident = None
     try:
         if os.name == "nt":
-            fd, tmp, basic_attrs, tmp_ident, scrub_handle = \
-                _win_create_migrated_temp(
+            fd, tmp, basic_attrs, tmp_ident, scrub_handle, \
+                target_ident = _win_create_migrated_temp(
                     target, ident, parent_ident)
         else:
             # The temp file is created and renamed through
@@ -3594,7 +3818,7 @@ def _migrate_config(path, cfg):
                           "not rewriting")
         if os.name == "nt":
             _win_replace_file(
-                tmp, target, tmp_ident, ident,
+                tmp, target, tmp_ident, target_ident,
                 parent_ident=parent_ident,
                 published=published)
             if published:
@@ -3859,11 +4083,6 @@ def _create_dummy_config(target, content):
                     # removes by handle below.
                     ident = _win_handle_identity(handle)
                     _win_validate_regular(handle, target)
-                    if _win_stat_handle(handle)[:2] \
-                            != ident[:2]:
-                        raise OSError(
-                            "dummy config identity could "
-                            "not be verified")
                     if _win_handle_broadly_accessible(
                             handle, _ACE_FILE, sid):
                         raise OSError(
@@ -3879,8 +4098,9 @@ def _create_dummy_config(target, content):
                         os.fsync(fd)
                         st = os.fstat(fd)
                         if not statmod.S_ISREG(st.st_mode) \
-                                or (st.st_dev, st.st_ino) \
-                                != ident[:2] \
+                                or _win_handle_identity(
+                                    msvcrt.get_osfhandle(fd)) \
+                                != ident \
                                 or st.st_size != len(content):
                             raise OSError(
                                 "dummy config identity "
@@ -4752,12 +4972,18 @@ def verify_reply(psk, hello_c, sid, reply, tag_s):
     """reply = ver|ephS|ticket'|earlyAccepted|padLenMasked (60B).
     Returns (ephS, ticket, early, pad_len), where pad_len counts the
     padding bytes that follow the tag on the wire."""
-    if len(reply) != REPLY_BODY or reply[0] != WIRE_VER:
+    if len(reply) != REPLY_BODY:
         raise ValueError("bad reply")
+    # The tag verifies before any reply field is judged,
+    # version included: an unauthenticated reply gets the
+    # same verdict whatever its bytes claim, so a forged
+    # reply cannot probe which fields would be accepted.
     want = hmac.new(psk, b"specter-v4 server-hello" + hello_c + (sid or b"")
                     + reply, hashlib.sha256).digest()[:16]
     if not hmac.compare_digest(want, tag_s):
         raise ValueError("bad reply tag")
+    if reply[0] != WIRE_VER:
+        raise ValueError("bad reply version")
     # The pad length is tagged, but its range is still checked
     # before any pad bytes are consumed: an inflated length
     # would stall or desync the record stream. On UDP the
@@ -4772,10 +4998,16 @@ def verify_reply(psk, hello_c, sid, reply, tag_s):
     early = 1 if reply[57] == 1 else 0
     # Early acceptance requires a fresh nonce and a
     # valid presented ticket, and a fresh nonce earns a
-    # fresh ticket in the reply. Early accepted with a
-    # zero or non-fresh ticket is a reply no correct
-    # server sends and is rejected, not acted on.
-    if early and not _ticket_fresh(reply[33:57]):
+    # newly minted ticket in the reply. Early accepted
+    # with a zero ticket, or one with nonzero reserved
+    # bytes, is a reply no correct server sends and is
+    # rejected, not acted on. A minted ticket outside
+    # the local freshness window is clock disagreement
+    # between the endpoints, not a contradiction: the
+    # session proceeds and the ticket is simply not
+    # saved or presented again.
+    if early and (reply[33:57] == b"\x00" * 24
+                  or reply[53:57] != b"\x00" * 4):
         raise ValueError(
             "early accepted without a fresh ticket")
     return reply[1:33], reply[33:57], early, pad_len
@@ -4869,16 +5101,34 @@ def bucket_pad_len(total, max_total, rng, full=False):
 _ticket_lock = threading.Lock()
 _tickets = {}
 # Eviction tombstones: keys whose ticket an
-# authenticated reply refused to renew. The tombstone
-# keeps the merge from resurrecting the evicted ticket
-# from the cache file and keeps get_ticket from
-# presenting it again; a fresh ticket clears it.
-_ticket_deleted = set()
+# authenticated reply refused to renew, mapped to the
+# time the tombstone expires. The tombstone keeps the
+# merge from resurrecting the evicted ticket from the
+# cache file and keeps get_ticket from presenting it
+# again; a fresh ticket for the key clears it. It
+# expires once the evicted ticket could no longer be
+# fresh (issued at most five seconds in the future,
+# fresh for 120 seconds), so a tombstone whose persist
+# keeps failing does not retry forever, and a fresh
+# ticket another process saved for the key after the
+# eviction is not blocked or merged away indefinitely.
+_ticket_deleted = {}
+_TICKET_TOMBSTONE_TTL = 125
 _ticket_dirty = False
 _ticket_persist_lock = threading.Lock()
 _ticket_retry_scheduled = False
 _ticket_retry_timer = None
 _TICKET_CACHE_MAX = 64 * 1024
+
+
+def _prune_ticket_tombstones_locked(now=None):
+    """Drop expired eviction tombstones. The caller holds
+    _ticket_lock."""
+    if now is None:
+        now = time.time()
+    for key, until in list(_ticket_deleted.items()):
+        if until <= now:
+            del _ticket_deleted[key]
 
 
 def _ticket_key(transport, mode):
@@ -4926,7 +5176,59 @@ def _decode_ticket_entry(value):
     return raw if _ticket_fresh(raw) else None
 
 
-def _read_ticket_cache(path):
+def _owned_ticket_cache(path, st):
+    """True when st describes a regular file owned by the
+    current user with a single link, so replacing it by
+    rename removes only the caller's own entry, including
+    in a sticky directory, and leaves no old bytes behind
+    at another name. Ownership by a privileged principal
+    does not count: the entry must be the caller's own.
+    Any check that cannot be made is False, so the cache
+    is refused untouched."""
+    if st is None or not statmod.S_ISREG(st.st_mode) \
+            or st.st_nlink != 1:
+        return False
+    if os.name != "nt":
+        geteuid = getattr(os, "geteuid", None)
+        return geteuid is not None \
+            and st.st_uid == geteuid()
+    import msvcrt
+    res = None
+    fd = None
+    try:
+        # FILE_READ_ATTRIBUTES | READ_CONTROL, shared for
+        # read, write and delete, reached by walking every
+        # component: the verdict binds to the file the
+        # path still names, not to a swapped entry.
+        res = _win_traverse(path, 0x80 | 0x20000,
+                            share=0x1 | 0x2 | 0x4,
+                            follow_final=True)
+        _win_validate_regular(res["handle"], path)
+        if _win_file_attributes(res["handle"]).links != 1:
+            return False
+        if _sd_owner_sid(_win_sd_bytes(
+                res["handle"], 0x1)) != _win_current_sid():
+            return False
+        fd = msvcrt.open_osfhandle(
+            res["handle"],
+            os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        res["handle"] = None
+        held = os.fstat(fd)
+        return statmod.S_ISREG(held.st_mode) and (
+            held.st_dev, held.st_ino, held.st_size,
+            held.st_mtime_ns) == (
+            st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns)
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if res is not None:
+            _win_close_result(res)
+
+
+def _read_ticket_cache(path, for_merge=False):
     """Read the cache file for a load or a merge. Returns
     (fresh entries, raw bytes, stat, exposed); the last
     three are None/False when no cache exists. A cache
@@ -4934,25 +5236,47 @@ def _read_ticket_cache(path):
     exposed: its entries are dropped rather than
     presented or merged forward. A cache that cannot be
     read or parsed raises OSError and is left untouched
-    by the caller."""
+    by the caller, with one merge-only exception: a
+    corrupt, oversized or null cache that is a regular
+    file owned by the current user with a single link
+    has unrecoverable entries, so the merge discards
+    them and the restricted replacement holds only fresh
+    entries. A cache owned by anyone else, or hardlinked,
+    is refused untouched even then. The raw bytes of an
+    oversized cache are its first bytes past the cap, so
+    the publish recheck binds the replacement to the
+    file that was judged."""
     if not _path_present(path):
         return {}, None, None, False
-    data, st, broad, check_err = _read_config_bytes(path)
-    if len(data) > _TICKET_CACHE_MAX:
-        raise OSError("ticket cache exceeds %d bytes"
-                      % _TICKET_CACHE_MAX)
-    try:
-        obj = json.loads(
-            data.decode("utf-8"),
-            object_pairs_hook=_object_no_duplicates,
-            parse_constant=lambda s: (_ for _ in ()).throw(
-                ValueError(s)))
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        raise OSError("ticket cache is not valid JSON")
-    if not isinstance(obj, dict) or any(
-            not isinstance(v, str) for v in obj.values()):
-        raise OSError("ticket cache is not a JSON object "
-                      "of ticket strings")
+    data, st, broad, check_err = _read_config_bytes(
+        path, limit=_TICKET_CACHE_MAX)
+    unrecoverable = None
+    obj = None
+    if len(data) > _TICKET_CACHE_MAX \
+            or st.st_size > _TICKET_CACHE_MAX:
+        unrecoverable = "ticket cache exceeds %d bytes" \
+            % _TICKET_CACHE_MAX
+    else:
+        try:
+            obj = json.loads(
+                data.decode("utf-8"),
+                object_pairs_hook=_object_no_duplicates,
+                parse_constant=lambda s: (_ for _ in ()).throw(
+                    ValueError(s)))
+        except (ValueError, UnicodeDecodeError,
+                RecursionError):
+            unrecoverable = "ticket cache is not valid JSON"
+        else:
+            if not isinstance(obj, dict) or any(
+                    not isinstance(v, str)
+                    for v in obj.values()):
+                unrecoverable = (
+                    "ticket cache is not a JSON object "
+                    "of ticket strings")
+    if unrecoverable is not None:
+        if for_merge and _owned_ticket_cache(path, st):
+            return {}, data, st, True
+        raise OSError(unrecoverable)
     if broad or check_err is not None:
         return {}, data, st, True
     entries = {k: v for k, v in obj.items()
@@ -4982,6 +5306,7 @@ def _load_ticket_from_file(key):
 def get_ticket(transport, mode):
     key = _ticket_key(transport, mode)
     with _ticket_lock:
+        _prune_ticket_tombstones_locked()
         if key in _ticket_deleted:
             return b"\x00" * 24
         ticket = _tickets.get(key)
@@ -4996,6 +5321,7 @@ def get_ticket(transport, mode):
     if ticket is None:
         return b"\x00" * 24
     with _ticket_lock:
+        _prune_ticket_tombstones_locked()
         if key in _ticket_deleted:
             return b"\x00" * 24
         held = _tickets.get(key)
@@ -5011,8 +5337,9 @@ def put_ticket(ticket, transport, mode):
         return
     key = _ticket_key(transport, mode)
     with _ticket_lock:
+        _prune_ticket_tombstones_locked()
         _tickets[key] = bytes(ticket)
-        _ticket_deleted.discard(key)
+        _ticket_deleted.pop(key, None)
         _ticket_dirty = True
     _persist_tickets()
 
@@ -5027,8 +5354,10 @@ def forget_ticket(transport, mode):
     global _ticket_dirty
     key = _ticket_key(transport, mode)
     with _ticket_lock:
+        now = time.time()
+        _prune_ticket_tombstones_locked(now)
         _tickets.pop(key, None)
-        _ticket_deleted.add(key)
+        _ticket_deleted[key] = now + _TICKET_TOMBSTONE_TTL
         _ticket_dirty = True
     _persist_tickets()
 
@@ -5090,8 +5419,8 @@ def _win_verify_held_identity(res, path, ident,
         raise OSError("%s changed since it was checked"
                       % path)
     if parent_ident is not None \
-            and _win_handle_identity(res["parent"])[:2] \
-            != tuple(parent_ident[:2]):
+            and _win_handle_identity(res["parent"]) \
+            != tuple(parent_ident):
         raise OSError(
             "%s parent directory changed since it was "
             "checked" % path)
@@ -5101,9 +5430,11 @@ def _acquire_ticket_lock(target):
     """Take the cross-process lock beside the cache so
     two clients cannot merge from the same snapshot and
     lose each other's tickets. Returns a release
-    callable; contention past a short wait, a broad or
-    hardlinked lock file, and any check failure raise
-    OSError for the caller to log and retry."""
+    callable; contention past a short wait, a
+    hardlinked lock file, a broad lock file that cannot
+    be tightened under the current user's exact
+    ownership, and any check failure raise OSError for
+    the caller to log and retry."""
     parent = os.path.dirname(target)
     lock_path = os.path.join(
         parent, ".specter-tickets.lock") if parent \
@@ -5134,14 +5465,17 @@ def _acquire_ticket_lock(target):
                     "accessible or replaceable beyond "
                     "its owner")
             parent_ident = _win_handle_identity(
-                dir_res["handle"])[:2]
+                dir_res["handle"])
             resolved = _win_join(dir_res["resolved"], name)
             sd, sid = _win_user_only_sd()
             # GENERIC_READ | GENERIC_WRITE |
-            # READ_CONTROL | FILE_READ_ATTRIBUTES,
-            # shared for read/write but not delete.
+            # READ_CONTROL | WRITE_DAC |
+            # FILE_READ_ATTRIBUTES, shared for read/write
+            # but not delete. WRITE_DAC lets a broad DACL
+            # under the current user's ownership be reset
+            # below instead of refusing the lock forever.
             access = 0x80000000 | 0x40000000 \
-                | 0x20000 | 0x80
+                | 0x20000 | 0x40000 | 0x80
             try:
                 handle = _win_create_file(
                     resolved, access, share=0x1 | 0x2,
@@ -5151,22 +5485,64 @@ def _acquire_ticket_lock(target):
             except OSError as e:
                 if e.errno not in (80, 183):
                     raise
-                handle = _win_create_file(
-                    resolved, access, share=0x1 | 0x2,
-                    disposition=3,
-                    flags=0x00200000 | 0x02000000)
+                try:
+                    handle = _win_create_file(
+                        resolved, access, share=0x1 | 0x2,
+                        disposition=3,
+                        flags=0x00200000 | 0x02000000)
+                except OSError as denied:
+                    if denied.errno != 5:
+                        raise
+                    # A narrow DACL may grant read/write
+                    # without WRITE_DAC. Proceed without
+                    # it; resetting a broad DACL will
+                    # then fail and refuse.
+                    handle = _win_create_file(
+                        resolved, access & ~0x40000,
+                        share=0x1 | 0x2,
+                        disposition=3,
+                        flags=0x00200000 | 0x02000000)
             try:
+                # A newly created lock file is verified
+                # exactly like an existing one: on a
+                # volume that cannot carry the creation
+                # DACL it would otherwise sit broadly
+                # accessible with no check at all.
                 _win_validate_regular(handle, resolved)
+                # A hardlinked lock file is another name
+                # for a different file: resetting its
+                # DACL or locking it would act on that
+                # file, so it is refused before any DACL
+                # reset below.
                 if _win_file_attributes(handle).links != 1:
                     raise OSError(
                         "ticket cache lock is not a "
                         "single regular file")
                 if _win_handle_broadly_accessible(
                         handle, _ACE_FILE, sid):
-                    raise OSError(
-                        "ticket cache lock file is "
-                        "accessible beyond its owner; "
-                        "refusing it untouched")
+                    # Reset a broad DACL only when the
+                    # handle's owner is the current user
+                    # exactly. The broad verdict alone
+                    # does not say whether it came from
+                    # the DACL or the owner, and resetting
+                    # another owner's DACL would modify
+                    # that file before the owner check
+                    # refused it; a privileged owner's
+                    # broad lock file is refused untouched
+                    # the same way.
+                    if _sd_owner_sid(_win_sd_bytes(
+                            handle, 0x1)) != sid:
+                        raise OSError(
+                            "ticket cache lock file is "
+                            "accessible beyond its owner; "
+                            "refusing it untouched")
+                    _win_reset_dacl(handle, sd)
+                    if _win_handle_broadly_accessible(
+                            handle, _ACE_FILE, sid):
+                        raise OSError(
+                            "ticket cache lock file is "
+                            "accessible beyond its owner; "
+                            "refusing it untouched")
                 ident = _win_handle_identity(handle)
                 fd = msvcrt.open_osfhandle(
                     handle, os.O_RDWR
@@ -5245,6 +5621,15 @@ def _acquire_ticket_lock(target):
                 or st.st_nlink != 1:
             raise OSError("ticket cache lock is not a "
                           "single regular file")
+        # A lock file owned by another user is refused
+        # before any mode tightening, because tightening
+        # or locking it would act on that user's file. A
+        # broad mode under the effective user's ownership
+        # is tightened before locking.
+        if _owner_insecure_unix(st):
+            raise OSError(
+                "ticket cache lock file is accessible "
+                "beyond its owner; refusing it untouched")
         if statmod.S_IMODE(st.st_mode) & 0o077:
             os.fchmod(fd, 0o600)
             st = os.fstat(fd)
@@ -5314,8 +5699,17 @@ def _ticket_source_unchanged(target, before, before_st):
                           "it was being saved; not "
                           "overwriting it")
         return
+    # A discarded corrupt or oversized cache re-reads
+    # through the same merge verdict; identity, size,
+    # modification time and the bytes (the truncated
+    # prefix past the cap) still bind the replacement to
+    # the file that was judged owned and unrecoverable.
     _entries, data, st, _exposed = \
-        _read_ticket_cache(target)
+        _read_ticket_cache(target, for_merge=True)
+    if os.name != "nt" and st is not None \
+            and st.st_nlink != 1:
+        raise OSError("ticket cache is hardlinked; "
+                      "not rewriting")
     if data != before or st is None or (
             st.st_dev, st.st_ino, st.st_size,
             st.st_mtime_ns) != (
@@ -5330,10 +5724,16 @@ def _publish_ticket_cache(target, content, before,
     """Publish the merged cache restricted to the owner:
     the temp file is created restricted and verified
     before ticket bytes land in it, then renamed over
-    the target under the held parent, which also breaks
-    a hard link instead of writing new tickets through
-    it. The merge source is rechecked immediately before
-    the rename."""
+    the target under the held parent. A hardlinked
+    cache is refused: replacement would leave the old
+    tickets behind at the other name, in a directory
+    this walk never judged, while the cache name moved
+    on to fresh tickets. The merge source is rechecked
+    immediately before the rename."""
+    if before_st is not None and os.name != "nt" \
+            and before_st.st_nlink != 1:
+        raise OSError("ticket cache is hardlinked; "
+                      "not rewriting")
     if os.name == "nt":
         import msvcrt
         if before is None and not _path_present(target):
@@ -5364,7 +5764,7 @@ def _publish_ticket_cache(target, content, before,
                     "accessible or replaceable beyond "
                     "its owner")
             parent_ident = _win_handle_identity(
-                dir_res["handle"])[:2]
+                dir_res["handle"])
             handle, tmp_path = \
                 _win_create_temp_with_security(
                     directory, ".specter-tickets-",
@@ -5409,7 +5809,7 @@ def _publish_ticket_cache(target, content, before,
                 try:
                     if degraded[0] or \
                             _win_handle_identity(
-                                again_res["handle"])[:2] \
+                                again_res["handle"]) \
                             != parent_ident or \
                             _win_dir_traversal_broadly_accessible(
                                 again_res):
@@ -5419,6 +5819,25 @@ def _publish_ticket_cache(target, content, before,
                             "it was checked")
                     _ticket_source_unchanged(
                         target, before, before_st)
+                    if before is not None:
+                        # A hardlinked cache keeps its
+                        # old tickets at the other name
+                        # after replacement.
+                        target_res = _win_traverse(
+                            target, 0x80 | 0x20000,
+                            follow_final=False)
+                        try:
+                            _win_validate_regular(
+                                target_res["handle"], target)
+                            if _win_file_attributes(
+                                    target_res["handle"]
+                                    ).links != 1:
+                                raise OSError(
+                                    "ticket cache is "
+                                    "hardlinked; not "
+                                    "rewriting")
+                        finally:
+                            _win_close_result(target_res)
                     full = _win_join(
                         dir_res["resolved"], name)
                     kernel32, _advapi32, _user32 = \
@@ -5569,9 +5988,18 @@ def _write_ticket_file(snapshot, deleted=()):
     """Merge the snapshot into the cache file under the
     lock file. A parent chain someone else can replace
     entries in refuses the save before the cache link is
-    followed or a lock or temp file is planted. Raises
-    OSError on any failure; the caller logs it and keeps
-    the dirty flag for a background retry."""
+    followed or a lock or temp file is planted. A cache
+    that cannot be read for the merge is left untouched
+    instead of being overwritten with only this
+    process's entries, except a corrupt, oversized or
+    null regular file owned by the current user with a
+    single link: its entries are unrecoverable, replacing
+    it by rename removes only the caller's own entry
+    (including in a sticky directory, where a cache owned
+    by anyone else is refused untouched), and the
+    restricted replacement holds only fresh entries.
+    Raises OSError on any failure; the caller logs it and
+    keeps the dirty flag for a background retry."""
     cache_path = _ticket_file_path()
     if cache_path is None:
         return
@@ -5596,7 +6024,7 @@ def _write_ticket_file(snapshot, deleted=()):
                     "accessible or replaceable beyond "
                     "its owner")
             entries, before, before_st, _exposed = \
-                _read_ticket_cache(target)
+                _read_ticket_cache(target, for_merge=True)
             merged = dict(entries)
             for key, ticket in snapshot.items():
                 merged[key] = base64.b64encode(
@@ -5648,12 +6076,15 @@ def _ticket_retry(path):
 def _persist_tickets():
     """Write the memory cache merged into the cache file.
     A failed save is logged and retried in the
-    background while the tickets are still fresh, never
-    silently dropped."""
+    background while the tickets are still fresh and
+    the eviction tombstones are still live, never
+    silently dropped; once both have expired there is
+    nothing left to persist and the retry stops."""
     global _ticket_dirty
     path = _ticket_file_path()
     if path is None:
         with _ticket_lock:
+            _prune_ticket_tombstones_locked()
             _ticket_dirty = False
         return
     while True:
@@ -5670,6 +6101,7 @@ def _persist_tickets():
                             snapshot[key] = bytes(ticket)
                         else:
                             del _tickets[key]
+                    _prune_ticket_tombstones_locked()
                     deleted = {key for key in _ticket_deleted
                                if key not in snapshot}
                     _ticket_dirty = False
@@ -6219,7 +6651,10 @@ class UDPSession:
         self.early_retired = False
         self.reply_at = None
         self.cookie = None  # (expiry, cookie bytes)
-        self.cookie_deadline = 0.0  # absolute fallback time, first RETRY
+        self.cookie_deadline = 0.0  # fallback time for the current cookie
+        self.cookie_since = 0.0  # when the current cookie was accepted
+        self.cookie_tries = 0  # cookie-hello writes since acceptance
+        self.cookie_accepted = 0  # total RETRY cookies accepted
         self.last_hello_at = 0.0
         self.hello_started = None
         self.hello_total = None  # drawn hello datagram length
@@ -6403,6 +6838,7 @@ class UDPSession:
             self.last_send_at = self.last_hello_at
             if cookie:
                 self.cookie_presented = True
+                self.cookie_tries += 1
                 if not self.cookie_sent_at:
                     self.cookie_sent_at = self.last_hello_at
 
@@ -6899,15 +7335,20 @@ class UDPSession:
                     with self._hello_lock:
                         if (self.cookie and self.cookie_deadline
                                 and now >= self.cookie_deadline):
-                            # Cookie hello went unanswered by the
-                            # absolute deadline anchored at the
-                            # first RETRY: the cookie may be bogus
-                            # (RETRY is unauthenticated). Drop it
-                            # and restart from a seq-0 hello. Later
-                            # RETRYs never extend this deadline.
+                            # Cookie hello went unanswered by
+                            # its deadline: the cookie may be
+                            # bogus (RETRY is unauthenticated).
+                            # Drop it and restart from a seq-0
+                            # hello, allowing a fresh RETRY to
+                            # be accepted. The accepted-cookie
+                            # total is not reset, so a stream
+                            # of bogus cookies cannot starve
+                            # the handshake past its bound.
                             self.cookie = None
                             self.cookie_sent_at = 0.0
                             self.cookie_deadline = 0.0
+                            self.cookie_since = 0.0
+                            self.cookie_tries = 0
                             self._send_hello()
                         elif now - self.last_hello_at >= 0.15:
                             self._send_hello()
@@ -7047,18 +7488,26 @@ class UDPSession:
         # an older receiver state than the one already applied.
         if ack_next < self.last_ack_next:
             return
-        new_rwnd = min(max(rwnd, 0), UNACKED_MAX_BYTES)
-        if new_rwnd != self.peer_rwnd:
-            self.peer_rwnd = new_rwnd
-            # A window reopening with nothing acked is the
-            # only event that unblocks packetizing; wake
-            # the send loop instead of leaving it to poll.
-            self.cond.notify_all()
-        acked = 0
         sacked = set()
         for i in range(64):
             if sack & (1 << i) and ack_next + 1 + i < self.next_seq:
                 sacked.add(ack_next + 1 + i)
+        # A duplicate ACK (no cumulative advance, nothing
+        # newly acked through SACK) may reopen the window
+        # but must not shrink it: its rwnd reading is not
+        # tied to newly freed receiver space.
+        newly_acked = ack_next > self.last_ack_next or any(
+            seq in self.unacked for seq in sacked)
+        new_rwnd = min(max(rwnd, 0), UNACKED_MAX_BYTES)
+        if newly_acked or new_rwnd > self.peer_rwnd:
+            if new_rwnd != self.peer_rwnd:
+                self.peer_rwnd = new_rwnd
+                # A window reopening with nothing acked is
+                # the only event that unblocks packetizing;
+                # wake the send loop instead of leaving it
+                # to poll.
+                self.cond.notify_all()
+        acked = 0
         for seq in list(self.unacked):
             if seq < ack_next or seq in sacked:
                 pkt = self.unacked.pop(seq)
@@ -7283,15 +7732,28 @@ class UDPSession:
                 # accepted now would seal its hello under
                 # zeroized early keys.
                 return
-            if self.cookie is not None:
-                # First cookie wins. RETRY is unauthenticated, so a
-                # stream of distinct bogus cookies must not replace
-                # the cookie in flight or reset its fallback timer;
-                # that would starve the handshake until it times out.
+            # RETRY is unauthenticated, so acceptance is
+            # bounded in total: a stream of distinct bogus
+            # cookies must not starve the handshake until
+            # it times out. A different cookie may replace
+            # the current one only after it has had a fair
+            # chance (a NAT rebind makes the server answer
+            # the new source address with a fresh RETRY,
+            # and the cookie bound to the old address will
+            # never verify from the new one).
+            if self.cookie_accepted >= 16:
+                return
+            if self.cookie is not None and (
+                    (expiry, cookie) == self.cookie
+                    or self.cookie_tries < 2
+                    or now - self.cookie_since <= 0.5):
                 return
             self.cookie = (expiry, cookie)
             self.cookie_sent_at = 0.0
             self.cookie_deadline = now + 1.0
+            self.cookie_since = now
+            self.cookie_tries = 0
+            self.cookie_accepted += 1
             if now - self.last_hello_at > 0.05:
                 self._send_hello()
 

@@ -340,9 +340,32 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 	}
 	var raw string
 	if file != "" {
+		// Every PSK file source gets the same trust
+		// boundary, explicit paths included, and it is
+		// judged before the file is opened for reading:
+		// owner, symlink components, and ancestors are
+		// checked first, so a file planted by another
+		// account cannot supply the credential to a
+		// process running as a different user, and an
+		// untrusted path is refused without opening
+		// whatever it currently names.
+		checked, err := checkTrustedPath(file, "PSK file")
+		if err != nil {
+			return nil, err
+		}
 		f, fi, err := openRegularFile(file)
 		if err != nil {
 			return nil, fmt.Errorf("read PSK file: %w", err)
+		}
+		// The open must name the inode the trust checks
+		// judged: a path or link swapped after them
+		// would otherwise substitute a different file
+		// than the one validated.
+		if fid, ok := identityOf(fi); !ok ||
+			checked.dev != fid.dev || checked.ino != fid.ino ||
+			checked.uid != fid.uid {
+			f.Close()
+			return nil, fmt.Errorf("PSK file %s changed while it was being opened", file)
 		}
 		// Anyone who can write the PSK file can replace the
 		// credential; that is refused, not warned about.
@@ -363,29 +386,6 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			}
 			log.Printf("warn: %s", problem)
 		}
-		{
-			// Every PSK file source gets the same trust
-			// boundary, explicit paths included: owner,
-			// symlink components, and ancestors are
-			// checked, so a file planted by another
-			// account cannot supply the credential to a
-			// process running as a different user.
-			checked, err := checkTrustedPath(file, "PSK file")
-			if err != nil {
-				f.Close()
-				return nil, err
-			}
-			// The checks must name the inode already open:
-			// a path or link swapped after the open would
-			// otherwise validate a different file than the
-			// one read below.
-			if fid, ok := identityOf(fi); !ok ||
-				checked.dev != fid.dev || checked.ino != fid.ino ||
-				checked.uid != fid.uid {
-				f.Close()
-				return nil, fmt.Errorf("PSK file %s changed while it was being opened", file)
-			}
-		}
 		// Recheck mode and ACL on the opened file right
 		// before and after reading: a chmod or ACL grant
 		// after the checks above, or during the read
@@ -397,6 +397,12 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			fi2, err := f.Stat()
 			if err != nil {
 				return fmt.Errorf("read PSK file: %w", err)
+			}
+			if fid, ok := identityOf(fi2); !ok ||
+				checked.dev != fid.dev ||
+				checked.ino != fid.ino ||
+				checked.uid != fid.uid {
+				return fmt.Errorf("PSK file %s changed while it was being read", file)
 			}
 			if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
 				return errors.New(accessProblem("PSK file",
@@ -721,13 +727,31 @@ func aclGrantsIdentity(path string, id fileIdentity, perm uint16) bool {
 	return aclGrantsFile(f, perm)
 }
 
-// aclGrantsBytes parses one POSIX access ACL record. A
-// malformed record fails closed: a wrong version or
-// length, permission bits outside rwx, an entry type
-// this parser does not model, or a repeated singleton
-// entry (owner, owning group, mask, other) whose second
-// reading could contradict the first.
+// aclGrantsBytes parses one POSIX access ACL record
+// without owner context. A malformed record fails
+// closed: a wrong version or length, permission bits
+// outside rwx, an entry type this parser does not
+// model, or a repeated singleton entry (owner, owning
+// group, mask, other) whose second reading could
+// contradict the first.
 func aclGrantsBytes(buf []byte, perm uint16) bool {
+	return aclGrantsBytesFor(buf, perm, ^uint32(0), ^uint32(0))
+}
+
+// aclGrantsBytesFor is aclGrantsBytes judged for a file
+// owned by ownerUID and read by a process with effective
+// uid euid. A named-user grant to root grants nothing
+// root does not already hold, a grant to the owner is
+// not beyond the owner, and a grant to the effective
+// user is the access this process itself was given, as
+// on a root-owned file the service account may read
+// only through that entry; none of the three widens
+// access to another account. Named-group and
+// owning-group grants still count whoever the group is:
+// a group can hold accounts beyond the owner and this
+// process, the root group included.
+func aclGrantsBytesFor(buf []byte, perm uint16,
+	ownerUID, euid uint32) bool {
 	if buf == nil {
 		// No ACL record at all, as readACLFile reports
 		// an absent ACL; a present empty record below
@@ -738,7 +762,10 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 		binary.LittleEndian.Uint32(buf[0:4]) != 2 {
 		return true
 	}
-	type entry struct{ tag, perm uint16 }
+	type entry struct {
+		tag, perm uint16
+		ident     uint32
+	}
 	var entries []entry
 	seen := map[uint16]bool{}
 	for off := 4; off+8 <= len(buf); off += 8 {
@@ -758,7 +785,8 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 			}
 			seen[tag] = true
 		}
-		entries = append(entries, entry{tag, p})
+		entries = append(entries, entry{tag, p,
+			binary.LittleEndian.Uint32(buf[off+4:])})
 	}
 	// A repeated named entry for one user or group is
 	// a second reading that could contradict the first.
@@ -777,7 +805,15 @@ func aclGrantsBytes(buf []byte, perm uint16) bool {
 	}
 	for _, e := range entries {
 		switch e.tag {
-		case 0x02, 0x04, 0x08, 0x20: // named user, group, named group, other
+		case 0x02: // named user
+			if e.ident == 0 || e.ident == ownerUID ||
+				e.ident == euid {
+				continue
+			}
+			if e.perm&perm != 0 {
+				return true
+			}
+		case 0x04, 0x08, 0x20: // group, named group, other
 			// The mask entry does not clear a grant
 			// here: it only suppresses it until a
 			// group-bits chmod rewrites the mask.
@@ -909,7 +945,22 @@ func aclVerdictFile(f *os.File, perm uint16) aclVerdict {
 		}
 		return aclUnreadable
 	}
-	if aclGrantsBytes(buf, perm) {
+	// The owner comes from the same opened file as the
+	// ACL record: a named-user grant to the owner, to
+	// root, or to this process is not a grant beyond
+	// the owner, and judging it without the owner
+	// refused root-owned files whose only reader is
+	// the service account named in the ACL.
+	fi, err := f.Stat()
+	if err != nil {
+		return aclUnreadable
+	}
+	id, idOK := identityOf(fi)
+	if !idOK {
+		return aclUnreadable
+	}
+	if aclGrantsBytesFor(buf, perm, id.uid,
+		uint32(os.Geteuid())) {
 		// A malformed record also lands here; it is
 		// not a readable grant, and removing or
 		// repairing the ACL is the remedy either way.
@@ -1891,13 +1942,27 @@ func (lc *loadedConfig) migrate() {
 // are filled with defaults in memory; the caller migrates the
 // file on disk once validation succeeds.
 func loadFileConfig(path string) (*loadedConfig, error) {
-	// The opened file itself is checked regular without
-	// blocking on a FIFO or device; no pathname stat
-	// precedes it, so no check names a different inode
-	// than the one read.
+	// Trust is judged before the file is opened for
+	// reading, whoever the caller is: ancestors,
+	// symlink components, owner, and mode first, so an
+	// untrusted path is refused without opening
+	// whatever it currently names. The opened file
+	// must then be the inode those checks judged, and
+	// is itself checked regular without blocking on a
+	// FIFO or device.
+	checked, err := checkTrustedPath(path, "config file")
+	if err != nil {
+		return nil, err
+	}
 	f, fi, err := openRegularFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	if fid, ok := identityOf(fi); !ok ||
+		checked.dev != fid.dev || checked.ino != fid.ino ||
+		checked.uid != fid.uid {
+		f.Close()
+		return nil, fmt.Errorf("config file %s changed while it was being opened", path)
 	}
 	// Anyone who can write the config can set
 	// block_private=false or swap the PSK, so a config
@@ -2015,7 +2080,9 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 		}
 	}
 	if fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" &&
-		(fi.Mode().Perm()&0o077 != 0 || aclGrantsBytes(acl, 0o4)) {
+		(fi.Mode().Perm()&0o077 != 0 ||
+			aclGrantsBytesFor(acl, 0o4, id.uid,
+				uint32(os.Geteuid()))) {
 		if fi.Mode().Perm()&0o077 != 0 {
 			log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it", path, fi.Mode().Perm())
 		} else {
@@ -2371,30 +2438,12 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
 	}
-	// Owner, mode, and ACL are judged on the opened
-	// file, so a pathname swapped after a stat cannot
-	// substitute a clean replacement for the checks.
-	rf, fi, err := openRegularFile(resolved)
-	if err != nil {
-		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
-	}
-	id, idOK := identityOf(fi)
 	euid := os.Geteuid()
-	if !idOK {
-		rf.Close()
-		return fileIdentity{}, fmt.Errorf("%s %s identity unavailable", what, path)
-	}
-	if int(id.uid) != 0 && int(id.uid) != euid {
-		rf.Close()
-		return fileIdentity{}, fmt.Errorf("%s %s is owned by uid %d, not root or uid %d", what, path, id.uid, euid)
-	}
-	if fi.Mode().Perm()&0o022 != 0 || aclGrantsFile(rf, 0o2) {
-		problem := accessProblem(what, path,
-			fi.Mode().Perm(), 0o022, 0o2, rf)
-		rf.Close()
-		return fileIdentity{}, errors.New(problem)
-	}
-	rf.Close()
+	// Ancestors are judged before the file is opened
+	// for reading: a file planted under a replaceable
+	// or foreign-owned directory must be refused on
+	// that ground, without opening whatever the path
+	// currently names.
 	starts := append([]string{lexicalDir(path),
 		lexicalDir(resolved)}, linkParents...)
 	seenDirs := map[string]bool{}
@@ -2433,6 +2482,56 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 				return fileIdentity{}, fmt.Errorf("%s %s sits under group/world-writable directory %s", what, path, dir)
 			}
 		}
+	}
+	// Owner, type, and mode are judged on a path
+	// descriptor, which names the inode without
+	// opening its content: a foreign-owned or
+	// non-regular file is refused before any readable
+	// open. The ACL record needs a readable descriptor,
+	// so that open comes last, after the ancestors,
+	// owner, and mode have passed, and must name the
+	// same inode the path descriptor judged.
+	pfd, err := unix.Open(resolved,
+		unix.O_PATH|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+	}
+	pf := os.NewFile(uintptr(pfd), resolved)
+	pfi, err := pf.Stat()
+	pf.Close()
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+	}
+	if !pfi.Mode().IsRegular() {
+		return fileIdentity{}, fmt.Errorf("%s %s: %s is not a regular file", what, path, resolved)
+	}
+	pid, idOK := identityOf(pfi)
+	if !idOK {
+		return fileIdentity{}, fmt.Errorf("%s %s identity unavailable", what, path)
+	}
+	if int(pid.uid) != 0 && int(pid.uid) != euid {
+		return fileIdentity{}, fmt.Errorf("%s %s is owned by uid %d, not root or uid %d", what, path, pid.uid, euid)
+	}
+	if pfi.Mode().Perm()&0o022 != 0 {
+		// The mode branch of accessProblem needs no
+		// descriptor, so a writable file is refused
+		// without opening it either.
+		return fileIdentity{}, errors.New(accessProblem(
+			what, path, pfi.Mode().Perm(), 0o022, 0o2, nil))
+	}
+	rf, fi, err := openRegularFile(resolved)
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+	}
+	defer rf.Close()
+	id, idOK := identityOf(fi)
+	if !idOK || id.dev != pid.dev || id.ino != pid.ino ||
+		id.uid != pid.uid {
+		return fileIdentity{}, fmt.Errorf("%s %s changed while it was being opened", what, path)
+	}
+	if aclGrantsFile(rf, 0o2) {
+		return fileIdentity{}, errors.New(accessProblem(
+			what, path, fi.Mode().Perm(), 0o022, 0o2, rf))
 	}
 	return id, nil
 }
@@ -9994,8 +10093,14 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 			earlyDial <- dialEarlyTarget(s.clientIP,
 				targetData)
 		}()
+		// The FS proof after early acceptance is a DATA
+		// record, empty or carrying stream bytes. Any
+		// other first FS record type, STATUS included,
+		// is not proof: neither the server STATUS nor
+		// target bytes are released, and the dialed
+		// connection is closed unused.
 		typ, data, err := fsReader.read()
-		if err != nil {
+		if err != nil || typ != recData {
 			statInc("tcp_no_fs_proof")
 			go func() {
 				if r := <-earlyDial; r.target != nil {
@@ -10469,6 +10574,17 @@ type udpPkt struct {
 	// essentialFrames are the exact essential frame bytes in
 	// this packet, removed from the coalesce index on ACK.
 	essentialFrames []essentialInFlightKey
+	// essentialFirst is the earliest shed time of an
+	// essential frame this packet carries out of the
+	// retry queue, zero when it carries none. The retry
+	// deadline runs from that shed, not from the flush
+	// that unpacked the entry into this packet: losing
+	// it at admission let a frame shed near the deadline
+	// ride in flight for a fresh interval, and a
+	// duplicate coalescing behind this packet restarted
+	// the clock again each cycle while the session
+	// otherwise progressed.
+	essentialFirst time.Time
 }
 
 type deliverItem struct {
@@ -15387,19 +15503,54 @@ func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdenti
 	}
 }
 
+// stampEssentialDeadline records first, the original
+// shed time of an essential frame, on every unacked
+// packet carrying that exact frame for that incarnation,
+// keeping the earliest stamp a packet already holds.
+func (s *udpSession) stampEssentialDeadline(frame []byte,
+	id essentialIdentity, first time.Time) {
+	want := essentialInFlightKey{frame: string(frame), id: id}
+	for _, pkt := range s.unacked {
+		for _, f := range pkt.essentialFrames {
+			if f == want &&
+				(pkt.essentialFirst.IsZero() ||
+					first.Before(pkt.essentialFirst)) {
+				pkt.essentialFirst = first
+			}
+		}
+	}
+}
+
 // flushEssentialRetry re-queues shed essential frames once
 // urgent volume drains, and closes the session honestly when
-// an essential frame could not be queued for the deadline:
-// the peer is not acknowledging stream state, and keeping the
-// session half-alive is the zombie this queue exists to avoid.
-// Called from tick.
+// an essential frame could not be queued and acknowledged
+// within the deadline from its original shed, whether it
+// is still held here or already unpacked into an unacked
+// packet: the peer is not acknowledging stream state, and
+// keeping the session half-alive is the zombie this queue
+// exists to avoid. Called from tick.
 func (s *udpSession) flushEssentialRetry() {
+	now := time.Now()
+	// An essential frame flushed into an unacked packet
+	// keeps its original shed deadline on that packet.
+	// Checking only the retry map lost the deadline at
+	// admission, so a frame shed near the deadline and
+	// then held behind an acknowledgement hole rode
+	// for a fresh interval while other traffic
+	// progressed around the hole.
+	for _, pkt := range s.unacked {
+		if !pkt.essentialFirst.IsZero() &&
+			now.Sub(pkt.essentialFirst) > essentialRetryDeadline {
+			statInc("udp_mux_ctrl_essential_retry_timeout")
+			s.close()
+			return
+		}
+	}
 	if len(s.essentialRetry) == 0 {
 		s.syncEssentialWaiting()
 		return
 	}
 	s.syncEssentialWaiting()
-	now := time.Now()
 	// Prune stale incarnations before the deadline check: a
 	// frame for a replaced incarnation is irrelevant state,
 	// and letting its deadline close the whole session punishes
@@ -15640,6 +15791,18 @@ func (s *udpSession) flushEssentialRetry() {
 			re.first = e.first
 			s.essentialRetry[key] = re
 		}
+		// The original shed time follows the frame into
+		// whichever unacked packet now carries it: the
+		// packet this flush just admitted, or an earlier
+		// packet the frame coalesced behind as an exact
+		// duplicate. Without the stamp, admission or
+		// coalescing dropped the deadline and the frame
+		// could stay unacknowledged for a fresh interval
+		// past it, one repack at a time.
+		s.stampEssentialDeadline(e.frame, essentialIdentity{
+			stream: e.stream, pending: e.pending,
+			queue: e.queue, gen: e.gen,
+		}, e.first)
 	}
 	if admitted {
 		// Each admitted flush packet counted its own
@@ -16691,9 +16854,13 @@ func parseHelloPtData(pt []byte) ([]byte, bool) {
 }
 
 // ctrlFresh reports whether a control counter is strictly newer than
-// any seen for its type. Counters may start at 0. With record set, a
-// fresh counter is remembered.
+// any seen for its type. Counter 0 is never sent and never fresh,
+// for any control type. With record set, a fresh counter is
+// remembered.
 func (s *udpSession) ctrlFresh(typ byte, counter uint64, record bool) bool {
+	if counter == 0 {
+		return false
+	}
 	if last, ok := s.lastCtrlSeq[typ]; ok && counter <= last {
 		return false
 	}
@@ -16996,6 +17163,12 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 			return
 		}
 		if seq>>56 != uint64(udpUDPDG) {
+			return
+		}
+		// Duplicate suppression below is window-based, so
+		// this path does not use ctrlFresh; counter 0 is
+		// still never fresh and proves nothing.
+		if seq&((1<<56)-1) == 0 {
 			return
 		}
 		if _, port, consumed, ok := parseAddr(data); !ok ||

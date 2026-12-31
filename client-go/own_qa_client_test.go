@@ -37,34 +37,71 @@ func taggedReply(t *testing.T, h *helloState, sid, ticket []byte,
 	return append(reply, mac.Sum(nil)[:16]...)
 }
 
-// Early accepted with a zero ticket is contradictory:
-// early acceptance requires a fresh nonce and a valid
-// ticket, and a fresh nonce earns a fresh ticket.
-func TestVerifyReplyEarlyWithoutFreshTicket(t *testing.T) {
+// Early accepted with a minted ticket dated outside
+// the local freshness window is clock disagreement:
+// the reply verifies, early acceptance stands, and
+// the ticket is not saved or presented again. A zero
+// ticket, or nonzero reserved bytes, beside early
+// accepted remains contradictory and is rejected.
+func TestVerifyReplyEarlyTicketClockSkew(t *testing.T) {
 	setupTicketCache(t)
 	sid := bytes.Repeat([]byte{7}, 16)
-	h, err := makeHello(transportUDP, modeUDPStream)
-	if err != nil {
-		t.Fatal(err)
+	reject := func(name string, ticket []byte) {
+		t.Helper()
+		h, err := makeHello(transportUDP, modeUDPStream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.discard()
+		if _, _, err := h.verifyReply(
+			taggedReply(t, h, sid, ticket, 1),
+			sid); err == nil {
+			t.Fatalf("early accepted with %s accepted", name)
+		}
 	}
-	defer h.discard()
-	if _, _, err := h.verifyReply(
-		taggedReply(t, h, sid, make([]byte, 24), 1),
-		sid); err == nil {
-		t.Fatal("early accepted with zero ticket accepted")
-	}
-	// An expired ticket is equally contradictory.
-	h2, err := makeHello(transportUDP, modeUDPStream)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h2.discard()
-	expired := freshTicket(0x42)
-	binary.BigEndian.PutUint32(expired[0:4],
-		uint32(time.Now().Unix()-1000))
-	if _, _, err := h2.verifyReply(
-		taggedReply(t, h2, sid, expired, 1), sid); err == nil {
-		t.Fatal("early accepted with expired ticket accepted")
+	reject("zero ticket", make([]byte, 24))
+	reserved := freshTicket(0x42)
+	reserved[23] = 1
+	reject("nonzero reserved bytes", reserved)
+	// Reserved bytes reject even on a ticket that is
+	// also outside the freshness window.
+	binary.BigEndian.PutUint32(reserved[0:4],
+		uint32(time.Now().Unix()-3600))
+	reject("nonzero reserved bytes on an old ticket", reserved)
+
+	for _, offset := range []int64{-3600, 3600} {
+		// Seed a cached ticket so the outcome shows
+		// in what a later hello would present.
+		saveTicket(freshTicket(0x11),
+			transportUDP, modeUDPStream)
+		skewed := freshTicket(0x42)
+		binary.BigEndian.PutUint32(skewed[0:4],
+			uint32(time.Now().Unix()+offset))
+		if ticketFresh(skewed) {
+			t.Fatalf("offset %d ticket unexpectedly fresh", offset)
+		}
+		h, err := makeHello(transportUDP, modeUDPStream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted, _, err := h.verifyReply(
+			taggedReply(t, h, sid, skewed, 1), sid)
+		h.discard()
+		if err != nil || !accepted {
+			t.Fatalf("offset %d: err=%v accepted=%v",
+				offset, err, accepted)
+		}
+		if got := loadTicket(transportUDP,
+			modeUDPStream); !bytes.Equal(got,
+			make([]byte, 24)) {
+			t.Fatalf("offset %d: ticket presented after "+
+				"clock-skew reply: %x", offset, got)
+		}
+		if _, ok := readTicketFile(t)[ticketKey(
+			transportUDP, modeUDPStream)]; ok {
+			t.Fatalf("offset %d: ticket saved after "+
+				"clock-skew reply", offset)
+		}
 	}
 }
 

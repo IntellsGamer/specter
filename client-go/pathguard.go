@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -381,7 +382,7 @@ func parseACE(buf []byte) (aceType, aceFlags byte,
 	mask = binary.LittleEndian.Uint32(buf[4:8])
 	sidOffset := 8
 	switch aceType {
-	case 0, 9: // allow, allow callback
+	case 0, 9, 17: // allow, allow callback, mandatory label
 	case 5, 11: // allow object, allow callback object
 		if len(buf) < sidOffset+4 {
 			return 0, 0, 0, "", false
@@ -529,6 +530,83 @@ func aceGrantsInsecureAccess(aceType, aceFlags byte,
 		return true
 	}
 	return sid == "" || !trustedSID(sid, currentSID)
+}
+
+// Mandatory integrity levels carried by a label ACE
+// trustee SID (S-1-16-<rid>) and the label policy bits in
+// its mask. An object with no label ACE carries the
+// implicit medium level with the no-write-up policy, so
+// only a label that weakens that default is insecure: a
+// level below medium lets a lower-integrity process
+// running as the same user reach the object through the
+// owner grant in its DACL, and a policy without
+// no-write-up lets such a process write to it. Unknown
+// policy bits and a trustee that is not a well-formed
+// integrity SID fail closed.
+const (
+	integrityMedium = 8192
+
+	labelNoWriteUp   = 0x1
+	labelNoReadUp    = 0x2
+	labelNoExecuteUp = 0x4
+)
+
+func mandatoryLabelInsecure(mask uint32, sid string) bool {
+	if mask&^(labelNoWriteUp|labelNoReadUp|
+		labelNoExecuteUp) != 0 {
+		return true
+	}
+	if mask&labelNoWriteUp == 0 {
+		return true
+	}
+	ridText, ok := strings.CutPrefix(sid, "S-1-16-")
+	if !ok {
+		return true
+	}
+	rid, err := strconv.ParseUint(ridText, 10, 32)
+	if err != nil {
+		return true
+	}
+	return rid < integrityMedium
+}
+
+// saclEntry is one parsed entry of the SACL a label
+// query returns, abstracted so the verdict is testable
+// on any platform.
+type saclEntry struct {
+	aceType  byte
+	aceFlags byte
+	mask     uint32
+	sid      string
+	ok       bool
+}
+
+// labelSACLInsecure reports whether the SACL returned by
+// a label query carries an insecure mandatory label. No
+// entries is the implicit medium label and passes. A
+// malformed entry, an entry that is not a label, or more
+// than one applicable label fails closed: the query asks
+// for the label alone, so anything else is a descriptor
+// this check cannot bound. An inherit-only label does
+// not apply to the object itself; entries created under
+// it carry the label on their own descriptors, where
+// this check sees it.
+func labelSACLInsecure(entries []saclEntry) bool {
+	labels := 0
+	for _, entry := range entries {
+		if !entry.ok || entry.aceType != 17 {
+			return true
+		}
+		if entry.aceFlags&0x08 != 0 { // INHERIT_ONLY_ACE
+			continue
+		}
+		labels++
+		if labels > 1 ||
+			mandatoryLabelInsecure(entry.mask, entry.sid) {
+			return true
+		}
+	}
+	return false
 }
 
 // Windows file attribute bits used by the migration plan.
