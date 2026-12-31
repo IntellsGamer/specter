@@ -73,7 +73,8 @@ func TestAdmissionReservationsAllBudgets(t *testing.T) {
 }
 
 // HIGH: greedy idle streams cannot block admission; idle
-// windows reclaim to the minimum, active streams keep theirs.
+// windows reclaim earned-but-ungranted credit to the minimum,
+// active streams keep theirs, promised credit is never revoked.
 func TestGreedyIdleWindowReclaim(t *testing.T) {
 	trunk, w := regateWriter(t, 0)
 	trunk.streams = map[uint32]*muxStream{}
@@ -91,6 +92,10 @@ func TestGreedyIdleWindowReclaim(t *testing.T) {
 			targetWin: muxInitWindow, outReserved: out, winCounted: true,
 		}
 		s.outQ.capBytes = int(out)
+		// Earned but not yet granted: the only inbound
+		// credit reclaim may take. The remaining minimum
+		// is already promised to the sender.
+		s.grantPending = muxInitWindow - minInitialWin
 		s.lastActivity.Store(old.UnixNano())
 		trunk.streams[sid] = s
 		w.register(sid, s.outQ)
@@ -102,8 +107,10 @@ func TestGreedyIdleWindowReclaim(t *testing.T) {
 			s.outQ.drain()
 		}
 	}()
-	// One active stream keeps its window.
+	// One active stream keeps its window. One idle stream
+	// has no ungranted credit: its whole window is promised.
 	streams[0].touch()
+	streams[2].grantPending = 0
 	// Budget is full: a new minimum reservation fails, then
 	// reclaim frees idle windows and it fits.
 	if trunk.reserveAdmission(minInitialWin, minOutReserve) {
@@ -118,6 +125,13 @@ func TestGreedyIdleWindowReclaim(t *testing.T) {
 	}
 	if streams[1].targetWin != minInitialWin {
 		t.Fatalf("idle stream window=%d, want minimum", streams[1].targetWin)
+	}
+	if streams[1].grantPending != 0 {
+		t.Fatalf("grantPending=%d, want exactly the reclaimed amount removed",
+			streams[1].grantPending)
+	}
+	if streams[2].targetWin != muxInitWindow {
+		t.Fatal("reclaim revoked promised credit")
 	}
 	if !trunk.reserveAdmission(minInitialWin, minOutReserve) {
 		t.Fatal("admission still blocked after idle reclaim")

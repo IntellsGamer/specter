@@ -3812,6 +3812,14 @@ const (
 	ccPaceDrain    = 0.9
 	ccFloorBytes   = 4 << 10
 	ccMinWindow    = 4 * (udpMaxChunk + udpDataPrefix)
+	// ccProbeWindow bounds cwnd and ssthresh after idle aging:
+	// regrowth starts from a bounded probe, not the stale window.
+	ccProbeWindow = 64 << 10
+	// ccSeedMaxRate caps the first delivery-rate estimate. A
+	// compressed ACK burst can make the first interval look far
+	// faster than the bottleneck; later samples may still double
+	// the estimate per interval, so a fast link is found quickly.
+	ccSeedMaxRate = 8 << 20
 )
 
 // ccMinRTTLocked is the effective propagation baseline.
@@ -3867,39 +3875,51 @@ func (u *udpSession) ccBwEstLocked() float64 {
 	return bw
 }
 
-// ccSampleLocked folds one RTT sample (0 when none, e.g. Karn) and
-// the bytes acked since the last call into the delay-based state.
-// Called with u.mu held.
 // ageCCLocked drops congestion state proven stale by a long gap
 // with no RTT sample: route and bottleneck may both have changed
 // while idle, and pacing/caps from the old estimate would dump a
 // stale-rate burst into the new path before the first ACK corrects
-// it. The estimate re-seeds from fresh delivery; cwnd restarts
-// from a bounded probe window.
-func (u *udpSession) ageCCLocked(now time.Time) {
+// it. The estimate re-seeds from fresh delivery; cwnd and ssthresh
+// restart from a bounded probe window, and the RTT baseline
+// (srtt, rttvar, minRTT) is cleared so no stale propagation delay
+// steers pacing, queueing detection, or the RTO. Reports whether
+// aging happened, so a fresh sample in the same call can re-seed
+// srtt from itself instead of blending with the stale value.
+func (u *udpSession) ageCCLocked(now time.Time) bool {
 	if u.lastRTTAt.IsZero() || now.Sub(u.lastRTTAt) <= ccMinRTTWindow {
-		return
+		return false
 	}
 	u.bwEst = 0
 	u.bwEstAt = time.Time{}
 	u.rateBytes = 0
 	u.rateSince = time.Time{}
-	if u.cwnd > 64<<10 {
-		u.cwnd = 64 << 10
+	if u.cwnd > ccProbeWindow {
+		u.cwnd = ccProbeWindow
 	}
-	if u.ssthresh < u.cwnd {
-		u.ssthresh = u.cwnd
-	}
+	u.ssthresh = ccProbeWindow
+	u.srtt = 0
+	u.rttvar = 0
+	u.minRTT = 0
+	u.minRTTPrev = 0
+	u.minRTTAt = time.Time{}
 	u.lastRTTAt = now
+	return true
 }
 
+// ccSampleLocked folds one RTT sample (0 when none, e.g. Karn) and
+// the bytes acked since the last call into the delay-based state.
+// Called with u.mu held.
 func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.Time) {
 	if !udpCCDelay() {
 		return
 	}
-	u.ageCCLocked(now)
+	aged := u.ageCCLocked(now)
 	if rtt > 0 {
 		u.lastRTTAt = now
+		if aged {
+			u.srtt = rtt
+			u.rttvar = rtt / 2
+		}
 		if u.minRTTAt.IsZero() || now.Sub(u.minRTTAt) > 2*ccMinRTTWindow {
 			// First sample, or the baseline went stale over an
 			// idle gap: re-seed from this sample alone.
@@ -3951,6 +3971,38 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 			}
 			if u.bwEst > 0 && inst > 2*u.bwEst {
 				inst = 2 * u.bwEst
+			}
+			if u.bwEst == 0 {
+				// Seed sanity: sustained delivery cannot exceed
+				// roughly the window clocked by the RTT, so a
+				// compressed first ACK burst must not seed the
+				// estimate far above cwnd/srtt (with headroom
+				// for slow-start growth during the interval),
+				// nor above an absolute seed cap when the RTT
+				// is tiny. The doubling bound above then lets
+				// a genuinely fast link raise the estimate
+				// within a few intervals.
+				effRTT := u.srtt
+				if rtt > effRTT {
+					effRTT = rtt
+				}
+				if effRTT <= 0 {
+					effRTT = u.ccMinRTTAtLocked(now)
+				}
+				if effRTT <= 0 {
+					effRTT = 100 * time.Millisecond
+				}
+				window := u.cwnd
+				if window < ccMinWindow {
+					window = ccMinWindow
+				}
+				seedCap := 2 * window / effRTT.Seconds()
+				if seedCap > ccSeedMaxRate {
+					seedCap = ccSeedMaxRate
+				}
+				if inst > seedCap {
+					inst = seedCap
+				}
 			}
 			switch {
 			case iv > 4*u.srtt && iv > 500*time.Millisecond:
@@ -4129,11 +4181,16 @@ func (u *udpSession) ccInflightCapLocked() int {
 func (u *udpSession) paceRateLocked() float64 {
 	rate := u.ceiling
 	if !udpCCDelay() {
-		// Legacy AIMD pacing: cwnd over smoothed RTT.
-		if u.srtt > 0 {
-			if r := u.cwnd / u.srtt.Seconds(); r < rate {
-				rate = r
-			}
+		// Legacy AIMD pacing: cwnd over smoothed RTT. With no
+		// RTT baseline (startup, or aged out over an idle gap)
+		// pace from the window over an assumed 100ms RTT rather
+		// than at the ceiling.
+		effRTT := u.srtt
+		if effRTT <= 0 {
+			effRTT = 100 * time.Millisecond
+		}
+		if r := u.cwnd / effRTT.Seconds(); r < rate {
+			rate = r
 		}
 	} else if bw := u.ccBwEstLocked(); bw > 0 {
 		gain := ccPaceProbe
@@ -4156,8 +4213,15 @@ func (u *udpSession) paceRateLocked() float64 {
 			rate = r
 		}
 	}
-	if rate < 8<<10 {
-		rate = 8 << 10
+	// Progress floor: one packet per second. A larger fixed
+	// floor would itself exceed a slow link's rate and stand as
+	// queue; one packet per second still clocks ACKs that let
+	// the estimate recover if it has collapsed.
+	if floor := float64(udpMaxChunk + udpDataPrefix); rate < floor {
+		rate = floor
+		if u.ceiling > 0 && rate > u.ceiling {
+			rate = u.ceiling
+		}
 	}
 	return rate
 }
@@ -4176,6 +4240,54 @@ func paceBurst(rate float64) float64 {
 		burst = floor
 	}
 	return burst
+}
+
+// ccBudgetRate is the refill rate for the droppable-urgent and
+// retransmit token buckets: the pacing rate itself, floored at
+// one packet per second so recovery and credit return always
+// progress. A fixed floor far above a slow link's pacing rate
+// would let exempt traffic dump multiples of the bottleneck
+// rate into its queue.
+func ccBudgetRate(rate float64) float64 {
+	if floor := float64(udpMaxChunk + udpDataPrefix); rate < floor {
+		return floor
+	}
+	return rate
+}
+
+// ccRetxBurst is the retransmit token-bucket burst: ~50ms of the
+// pacing rate, bounded to [2 packets, 256KiB] and to half the
+// window when that is smaller. Scaling with the rate keeps a
+// mass-loss burst from standing as a large fixed queue on a
+// slow link; refill at ccBudgetRate still clocks recovery at
+// the pacing rate after the initial packets.
+func ccRetxBurst(rate, cwnd float64) float64 {
+	burst := rate * 0.05
+	if burst > 256<<10 {
+		burst = 256 << 10
+	}
+	if floor := float64(2 * (udpMaxChunk + udpDataPrefix)); burst < floor {
+		burst = floor
+	}
+	if half := cwnd / 2; half >= float64(udpMaxChunk+udpDataPrefix) && burst > half {
+		burst = half
+	}
+	return burst
+}
+
+// ccDebtFloor bounds pacer debt forgiven for exempt packets:
+// ~50ms of the pacing rate, between one packet and 64KiB, so a
+// slow link's new data is not starved refilling a fixed debt
+// many times its rate.
+func ccDebtFloor(rate float64) float64 {
+	debt := rate * 0.05
+	if debt < float64(udpMaxChunk+udpDataPrefix) {
+		debt = float64(udpMaxChunk + udpDataPrefix)
+	}
+	if debt > 64<<10 {
+		debt = 64 << 10
+	}
+	return -debt
 }
 
 // contiguousAckCapLocked is the highest ackNext the sender state
@@ -4853,16 +4965,11 @@ func (u *udpSession) sendLoop() {
 		}
 		u.lastPace = now
 		// Droppable urgent control refills over time at the pacing
-		// rate (floored, so credit return never stalls outright),
-		// with a small burst. Essential SYN/RST bypass it.
-		urgentRate := rate
-		if urgentRate < 32<<10 {
-			urgentRate = 32 << 10
-		}
+		// rate (floored at one packet per second, so credit
+		// return never stalls outright), with a pacing-sized
+		// burst. Essential SYN/RST bypass it.
+		urgentRate := ccBudgetRate(rate)
 		urgentBurst := paceBurst(rate)
-		if urgentBurst < 4<<10 {
-			urgentBurst = 4 << 10
-		}
 		if u.urgentLast.IsZero() {
 			u.urgentTokens = urgentBurst
 		} else {
@@ -4872,21 +4979,13 @@ func (u *udpSession) sendLoop() {
 			}
 		}
 		u.urgentLast = now
-		// Retransmits refill at the pacing rate (floored) with a
-		// burst bounded by the window: mass loss must not dump
-		// every unacked packet into the bottleneck at once, and
-		// the debt it creates must not starve new data.
-		retxRate := rate
-		if retxRate < 32<<10 {
-			retxRate = 32 << 10
-		}
-		retxBurst := u.cwnd / 2
-		if retxBurst < 16<<10 {
-			retxBurst = 16 << 10
-		}
-		if retxBurst > 256<<10 {
-			retxBurst = 256 << 10
-		}
+		// Retransmits refill at the pacing rate (floored at one
+		// packet per second) with a burst scaled to the rate and
+		// bounded by the window: mass loss must not dump every
+		// unacked packet into the bottleneck at once, and the
+		// debt it creates must not starve new data.
+		retxRate := ccBudgetRate(rate)
+		retxBurst := ccRetxBurst(rate, u.cwnd)
 		if u.retxLast.IsZero() {
 			u.retxTokens = retxBurst
 		} else {
@@ -4977,13 +5076,7 @@ func (u *udpSession) sendLoop() {
 		// debt beyond the floor is forgiven instead of deducted,
 		// so retransmit/urgent bursts cannot starve new data
 		// for seconds while tokens refill from deep negative.
-		debtFloor := -rate * 0.05
-		if debtFloor > -4<<10 {
-			debtFloor = -4 << 10
-		}
-		if debtFloor < -64<<10 {
-			debtFloor = -64 << 10
-		}
+		debtFloor := ccDebtFloor(rate)
 		spaceFreed := false
 		for _, p := range toSend {
 			if p.urgent && p.sentAt.IsZero() && !p.essential &&

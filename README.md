@@ -215,7 +215,11 @@ data`, with SYN/SYNACK/SYNFAIL/DATA/FIN/RST/WIN/PING/PONG/UDPDG types.
 Flow control is credit-based from byte zero (1 MiB initial window per
 stream per direction — the server may admit a smaller one under
 aggregate pressure, advertised in SYNACK — exact-byte grants, and
-autotuning: up to 16 MiB client-side, budget-limited server-side).
+autotuning: up to 16 MiB client-side, fair-share budget-limited
+server-side across trunk, client address, and global demand, so a
+first stream cannot take the whole budget while others are pending;
+reclaim under pressure takes only ungranted credit, never credit
+already promised to a sender).
 Writer batches are small and rate-sized (16 KiB on TCP trunks, about
 50 ms of estimated rate on UDP trunks) with bounded control/WIN
 shares and deficit-round-robin stream scheduling, and TCP trunk
@@ -245,7 +249,10 @@ the same reliable sequence space — ACK, SACK and retransmission apply
 unchanged — but are dispatched immediately instead of queueing behind
 a data hole or bulk backlog, and are exempt from data pacing on
 bounded debt, so credit return cannot be starved by the congestion
-controller it feeds. MUXCTRL is FS-keys only; before FS proof, control
+controller it feeds. Essential SYNACK/SYNFAIL/RST shed under pressure
+retry from a bounded queue (768 entries) with incarnation checks, so
+a reused stream id never receives stale state and overflow never
+kills the trunk; shed WIN credit re-grants only after its SYNACK. MUXCTRL is FS-keys only; before FS proof, control
 frames ride the byte stream within the early-data bounds. One warm
 session carries every stream, so opening a connection costs a SYN
 frame instead of a handshake plus slow-start. The hello target is
@@ -267,7 +274,11 @@ queue at 400 kb/s), paces at the estimated rate (probing gain while no
 queue stands, at or below the estimate while one does, so the queue
 drains), and cuts window and estimate when RTT inflates past the
 baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
-slow start on that signal. Loss still halves the window. This is all
+slow start on that signal. Loss still halves the window. The first
+rate seed is bounded against ACK compression, post-idle congestion
+state ages to a small probe window with fresh RTT baselines, and
+retransmit/urgent budgets scale with the pacing rate down to one
+datagram per second, so fixed floors never flood a slow link. This is all
 per session: N udp-mux trunks run N independent controllers, so on a
 very slow link use few trunks (`mux_trunks: 1` or `2`).
 `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy

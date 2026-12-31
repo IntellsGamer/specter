@@ -714,9 +714,22 @@ upward from the initial window, at most doubling per growth step,
 when the receiver has drained at least half the current
 target window since the last growth and (server side) global queued
 bytes are below half the global cap. The reference client ceiling is
-16 MiB; the reference server additionally reserves growth against a
-per-trunk outstanding-window budget (16 MiB inbound), so a server window can
-stop well below 16 MiB when many streams share a trunk. Growth is granted as
+16 MiB; the reference server additionally reserves growth against
+outstanding-window budgets (16 MiB inbound / 2 MiB outbound per trunk,
+16 MiB / 8 MiB per client address, 48 MiB / 16 MiB global), so a server
+window can stop well below 16 MiB when many streams share a trunk, an
+address, or the server. Initial windows are the minimum of the 1 MiB
+initial window and fair shares of those budgets across trunk, address,
+and global demand (divisor floors 16 / 16 / 48 inbound, 8 / 32 / 64
+outbound), and autotune growth is capped at the current fair share, so
+a stream that starts first cannot take the whole budget while others
+are pending. Under admission pressure the server reclaims only
+earned-but-ungranted credit and outbound queue space above queued
+bytes, across trunks for the same address and globally; credit already
+granted to a sender is never revoked, and outbound caps regrow with
+activity. Address migration moves reservations, queued-byte charges,
+and demand atomically under the admission lock, or not at all when the
+destination address is over budget. Growth is granted as
 extra WIN credit on top of exact-consumed grants. Autotune is a
 receiver-local choice within those bounds — a sender must simply
 honor whatever credit it is granted and must not assume growth.
@@ -1061,12 +1074,20 @@ Sender rules:
   - Pacing: estimated rate times a gain — server 2.89 while no
     queueing is observed (startup probing), 1.25 normally, 1.0 while
     queueing stands; client 1.25 probing, 0.9 while queueing — so
-    the bottleneck queue drains, ceiling-capped, with an
-    8 KiB/s floor so a collapsed estimate can still clock ACKs.
+    the bottleneck queue drains, ceiling-capped, with a
+    one-datagram-per-second floor so a collapsed estimate can still
+    clock ACKs without a fixed-rate floor flooding a slow link.
     Burst is about 5 ms of rate (server) or 10 ms (client), clamped
-    to [2 datagrams, 256 KiB].
-    Retransmissions bypass the pacer on bounded token debt so
-    recovery is never starved by a collapsed estimate.
+    to [2 datagrams, 256 KiB]. The first rate-estimate seed is bounded
+    against ACK compression (reference client: at most twice the
+    current window per effective RTT, and at most 8 MiB/s), then grows
+    by the usual per-interval bound. After an idle gap the reference
+    client ages congestion state: cwnd and ssthresh reset to a 64 KiB
+    probe window and srtt/rttvar/minRTT re-seed from fresh samples.
+    Retransmission and urgent-control token budgets refill at the
+    pacing rate (floored at one datagram per second) with bursts of
+    about 50 ms of rate bounded to [2 datagrams, 256 KiB], so recovery
+    progresses on slow links without fixed floors overrunning them.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
     and inflight exceeds the estimated BDP, `cwnd` and the rate
     estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
@@ -1220,9 +1241,17 @@ the sender switches to MUXCTRL once FS proof lands. Senders exempt
 MUXCTRL from pacing and the inflight window on bounded token debt,
 with unacknowledged MUXCTRL volume bounded (reference: 128
 datagrams / 64 KiB; at the bound, droppable frames such as WIN and
-PONG are shed or coalesced and essential frames shed or fail the
-trunk rather than queueing without limit), and
-retransmit due MUXCTRL ahead of due data. A sender does not
+PONG are shed or coalesced, WIN credit is held for re-grant, and
+essential SYNACK/SYNFAIL/RST frames shed to a bounded retry queue
+(reference: 768 entries, three per stream slot, oldest RST then
+SYNFAIL then SYNACK evicted, an evicted SYNACK killing its stream
+honestly) rather than failing the trunk or queueing without limit;
+retry entries carry their stream incarnation and are dropped, never
+delivered, if the stream id has been reused, and shed WIN credit is
+re-granted only after any held SYNACK for that stream), and
+retransmit due MUXCTRL ahead of due data. In the reference server,
+essential stream state bypasses the writer's control-gather spacing
+behind pending data; WIN/PONG gathers remain spaced and share-bounded. A sender does not
 sequence MUXCTRL after its FIN: the peer's cumulative ACK stops at
 the FIN, so such a packet could never be acknowledged.
 
