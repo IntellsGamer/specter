@@ -150,17 +150,21 @@ func TestExemptRefillShareAndSlowFloors(t *testing.T) {
 		t.Fatalf("fast exempt cap = %v, want %v", got, want)
 	}
 
-	// Slow-rate ACK charges are nonzero from a full
-	// bucket and pin at the floor, never below it.
+	// Slow-rate ACK charges are the full wire length
+	// from a full bucket and stop at the floor, never
+	// below it: below the gate the datagram is deferred
+	// instead of charged in part.
 	s.estRate = 1000
 	s.urgentTokens = s.urgentTokenCap()
 	s.urgentLast = time.Now()
-	s.chargeExemptCapped(128)
+	if ok, _ := s.chargeExemptGate(128); !ok {
+		t.Fatal("ACK gate closed at a full slow bucket")
+	}
 	if s.urgentTokens > 4224-100 {
 		t.Fatalf("slow ACK charge forgiven: tokens %v", s.urgentTokens)
 	}
 	for i := 0; i < 100; i++ {
-		s.chargeExemptCapped(128)
+		s.chargeExemptGate(128)
 	}
 	if s.urgentTokens < ackExemptFloor()-1 {
 		t.Fatalf("ACK charges pushed bucket below floor: %v", s.urgentTokens)
@@ -699,7 +703,7 @@ func TestEssentialChurnLeavesWinAndRetxProgress(t *testing.T) {
 	if s.urgentTokens < ackExemptFloor()+128-1 {
 		t.Fatalf("WIN spent the essential gate: %v", s.urgentTokens)
 	}
-	if !s.essentialRetryFairServed {
+	if !s.essentialFairServedWin {
 		t.Fatal("WIN progress did not serve the retry flush turn")
 	}
 	before = len(s.unacked)

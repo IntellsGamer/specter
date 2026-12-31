@@ -151,12 +151,15 @@ func TestEssentialBarrierHoldsLaterData(t *testing.T) {
 	u.lastRTTAt = now
 	u.lastPace = now
 	u.tokens = 1 << 20
-	// Aggregate bucket deep in essential debt: the SYN packet
-	// is deferred until refill repays it.
-	u.exemptTokens = -100000
+	// Aggregate bucket at the essential debt bound: a maximum
+	// essential packet is deferred until refill repays the
+	// debt. Debt beyond the bound is clamped to it, so the
+	// deferral is the bound's refill time, not an arbitrary
+	// deep-debt refill.
+	u.exemptTokens = -1224
 	u.exemptLast = now
 	u.mu.Lock()
-	syn := &udpPkt{seq: 1, data: appendMuxFrame(nil, muxFrame(7, muxSYN, 0, []byte{1})),
+	syn := &udpPkt{seq: 1, data: make([]byte, udpMaxChunk),
 		urgent: true, essential: true}
 	data := &udpPkt{seq: 2, data: make([]byte, 100)}
 	win := &udpPkt{seq: 3, data: appendMuxFrame(nil, muxFrame(7, muxWIN, 0, []byte{0, 0, 0, 1})),

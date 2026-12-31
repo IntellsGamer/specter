@@ -182,11 +182,12 @@ func refillControlBucket() {
 }
 
 // A sustained ACK stream cannot pin the shared exempt
-// bucket below the reserve floor: the capped charge
-// leaves the floor intact for WIN credit return and
-// retransmits, and rises while essential frames wait so
-// they reach their gate. STATUS and RST are counted in
-// the same bucket.
+// bucket below the reserve floor or escape the aggregate
+// refill: ACKs gate on the tokens above the floor and
+// charge in full, leaving the floor intact for WIN
+// credit return and retransmits, and the floor rises
+// while essential frames wait so they reach their gate.
+// STATUS and RST gate on the same bucket.
 func TestAckFloodDoesNotPinExemptBucket(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -204,9 +205,22 @@ func TestAckFloodDoesNotPinExemptBucket(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		s.sendACK()
 	}
-	if s.urgentTokens < udpMaxDatagram {
+	if s.urgentTokens < ackExemptFloor() {
 		t.Fatalf("ACK flood pinned exempt bucket at %v", s.urgentTokens)
 	}
+	// The flood ends with an ACK deferred at the gate:
+	// retransmissions leave that gate affordable instead
+	// of skimming the refill, the ACK sends from the
+	// refill, and retransmission progress resumes.
+	if !s.ackWaiting {
+		t.Fatal("ACK flood did not defer at the aggregate gate")
+	}
+	if s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("retransmit skimmed the waiting ACK gate")
+	}
+	s.urgentLast = time.Now().Add(-10 * time.Millisecond)
+	s.sendACK()
+	s.ackWaiting = false // a successful wire send clears the hold
 	if !s.retxAllow(time.Now(), udpMaxDatagram) {
 		t.Fatal("retransmit starved after ACK flood")
 	}
@@ -214,6 +228,8 @@ func TestAckFloodDoesNotPinExemptBucket(t *testing.T) {
 	// the ACK charge floor rises while it waits, so the
 	// ACK stream cannot consume the refill increments it
 	// needs to reach its gate.
+	s.urgentTokens = ackExemptFloor()
+	s.urgentLast = time.Now()
 	q := newOutQueue()
 	trunk.writer.register(3, q)
 	defer q.drain()
@@ -230,14 +246,15 @@ func TestAckFloodDoesNotPinExemptBucket(t *testing.T) {
 		t.Fatalf("ACK stream pinned bucket below essential gate: %v",
 			s.urgentTokens)
 	}
+	s.ackWaiting = false // a successful wire send clears the hold
 	s.flushEssentialRetry()
 	if len(s.unacked) != 1 {
 		t.Fatal("essential control starved after ACK flood")
 	}
 
-	// STATUS and RST count against the same bucket, capped
-	// at the same floor. The slow-rate cap stays above the
-	// floor so the charge is visible.
+	// STATUS and RST are gated on and charged in full to
+	// the same bucket above the same floor. The slow-rate
+	// cap stays above the floor so the charge is visible.
 	s.estRate = 1000
 	s.urgentTokens = s.urgentTokenCap()
 	s.urgentLast = time.Now()

@@ -206,10 +206,10 @@ func TestSackDeliveryUpdatesEstimate(t *testing.T) {
 }
 
 // A sustained ACK stream cannot pin the exempt bucket
-// below the droppable WIN gate: the charge floor leaves
-// the retransmit reserve plus a maximum droppable packet,
-// so WIN credit return and retransmissions stay affordable
-// between ACKs.
+// below the droppable WIN gate or escape the aggregate
+// refill: ACKs defer at the gate, WIN credit is held
+// behind the deferred ACK instead of skimming its refill,
+// and both progress in turn from the refill.
 func TestAckFloodLeavesWinGate(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -237,9 +237,23 @@ func TestAckFloodLeavesWinGate(t *testing.T) {
 	win := chunkOf(
 		[][]byte{muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0})},
 		[]essentialIdentity{{queue: q, gen: q.gen}})
+	// WIN credit is held behind the deferred ACK instead
+	// of skimming its refill, then progresses once the
+	// ACK sends from that refill: the lanes alternate
+	// instead of skimming each other's gates.
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != 0 || s.shedWin[3].credit == 0 {
+		t.Fatalf("WIN skimmed waiting ACK: unacked=%d credit=%d",
+			len(s.unacked), s.shedWin[3].credit)
+	}
+	s.urgentLast = time.Now().Add(-10 * time.Millisecond)
+	s.sendACK()
+	s.ackWaiting = false // a successful wire send clears the hold
+	s.droppableTokens = s.droppableBurst()
+	s.droppableLast = time.Now()
 	s.queueMuxCtrlChunk(win)
 	if len(s.unacked) != 1 {
-		t.Fatal("WIN shed after ACK flood; credit return stalled")
+		t.Fatal("WIN shed after ACK served; credit return stalled")
 	}
 	if s.urgentTokens < udpMaxDatagram {
 		t.Fatalf("retransmit reserve spent by WIN: tokens %v",

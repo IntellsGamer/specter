@@ -55,23 +55,28 @@ func TestAckChargeAndWinGateWhileEssentialWaiting(t *testing.T) {
 	}
 
 	// ACK and STATUS charges from a full bucket are the
-	// real wire lengths, and a flood pins at the waiting
-	// floor, never below it.
+	// real wire lengths, and a flood stops at the waiting
+	// floor, never below it: below the gate the datagram
+	// is deferred instead of charged in part.
 	s.urgentTokens = capTokens
 	s.urgentLast = time.Now()
-	s.chargeExemptCapped(128)
+	if ok, _ := s.chargeExemptGate(128); !ok {
+		t.Fatal("ACK gate closed at a full bucket while essential waits")
+	}
 	if s.urgentTokens > capTokens-127 {
 		t.Fatalf("ACK charge while essential waits forgiven: %v",
 			s.urgentTokens)
 	}
 	before := s.urgentTokens
-	s.chargeExemptCapped(64)
+	if ok, _ := s.chargeExemptGate(64); !ok {
+		t.Fatal("STATUS gate closed above the waiting floor")
+	}
 	if s.urgentTokens > before-63 {
 		t.Fatalf("STATUS charge while essential waits forgiven: %v -> %v",
 			before, s.urgentTokens)
 	}
 	for i := 0; i < 100; i++ {
-		s.chargeExemptCapped(128)
+		s.chargeExemptGate(128)
 	}
 	if s.urgentTokens < ackExemptFloorWaiting()-1 {
 		t.Fatalf("ACK flood pinned below waiting floor: %v",
@@ -93,7 +98,7 @@ func TestAckChargeAndWinGateWhileEssentialWaiting(t *testing.T) {
 	if len(s.unacked) != 1 {
 		t.Fatal("packed WIN shed at the waiting ACK floor")
 	}
-	if !s.essentialRetryFairServed {
+	if !s.essentialFairServedWin {
 		t.Fatal("packed WIN progress did not serve the retry turn")
 	}
 
@@ -239,9 +244,9 @@ func TestEssentialRetryTickShareLeavesCompetingProgress(t *testing.T) {
 	s.queueMuxCtrlChunk(chunkOf(
 		[][]byte{muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0})},
 		[]essentialIdentity{{queue: q, gen: q.gen}}))
-	if len(s.unacked) != 3 || !s.essentialRetryFairServed {
+	if len(s.unacked) != 3 || !s.essentialFairServedWin {
 		t.Fatalf("WIN after flush: unacked=%d served=%v",
-			len(s.unacked), s.essentialRetryFairServed)
+			len(s.unacked), s.essentialFairServedWin)
 	}
 	s.flushEssentialRetry()
 	if flushed := len(s.unacked) - 3; flushed <= 2 || flushed > 11 {

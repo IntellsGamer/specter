@@ -268,48 +268,81 @@ the refill ahead of data or starve retransmissions. On the
 server, essential control needs its wire length plus 2560
 bytes in the bucket and never drives it negative; while
 essential frames wait in retry, WIN/PING/PONG need wire length
-plus 2688 bytes, retransmissions wire length plus 2560 bytes,
-and ungated ACK (128 bytes) and STATUS/RST (64 bytes) charges
-are capped above a 3968-byte floor instead of the usual 2560
-bytes, with the excess forgiven and the global and aggregate
-control buckets bounding their total rate. The server bucket
-cap floor is 4224 bytes, above that raised charge floor and
-the highest waiting gate (3968 bytes for a maximum-size
-droppable packet), so the charge from a full bucket is real
-in either state and every maximum-size gate stays reachable.
-New essential frames queue behind the retry queue, whose
-per-tick flush takes at most a third of the bucket cap and,
-while a retransmission or droppable lane waits unserved,
-leaves that 3968-byte gate affordable, so the lanes alternate
-instead of the flush skimming every refill increment; a packet
-carrying WIN/PING/PONG, mixed with essential frames or not,
-charges its whole wire length to the droppable share. On the client, every retransmission leaves the droppable
+plus 2688 bytes and retransmissions wire length plus 2560
+bytes. Standalone ACK (128 bytes) and STATUS/RST (64 bytes)
+datagrams gate on their wire length above a 2560-byte floor,
+raised to 3968 bytes while essential frames wait, and charge
+in full, so their sustained rate is bounded by the aggregate
+refill together with every other exempt lane: below the gate
+an ACK is deferred and coalesced for the refill time of the
+actual deficit, and STATUS/RST are dropped (the peer
+re-requests STATUS). While an ACK waits, retransmissions,
+essential and droppable control, and the essential retry
+flush leave the ACK gate (2688 bytes, or 4096 while essential
+frames wait) affordable instead of skimming its refill, and
+progress resumes behind the ACK once it sends. The server
+bucket cap floor is 4224 bytes,
+above that raised charge floor and the highest waiting gate
+(3968 bytes for a maximum-size droppable packet), so a full
+bucket admits an ACK in either state and every maximum-size
+gate stays reachable. New essential frames queue behind the
+retry queue, whose per-tick flush takes at most a third of
+the bucket cap and leaves each waiting lane's gate affordable
+until that lane is served — 3968 bytes for waiting WIN
+credit, 3840 for a waiting retransmission (gated fast and
+persist attempts included), 4096 for a waiting ACK — so the
+lanes alternate instead of the flush skimming every refill
+increment. Only a WIN packet attempted on the wire serves
+the WIN turn and only a retransmission serves the
+retransmission turn; a PING/PONG or data send, and a packet
+shed or dropped before the wire, serve nothing. A gated
+droppable retransmission holds priority across ticks until
+it is served or acknowledged: droppable first transmissions
+shed behind it, other retransmissions and essential control
+leave its gate affordable (2560 bytes, or 3840 while
+essential frames wait), and a keepalive-only packet sheds
+behind waiting WIN credit. A packet carrying WIN/PING/PONG,
+mixed with essential frames or not, charges its whole wire
+length to the droppable share. On the client, every retransmission leaves the droppable
 floor (essential plus retransmit reserves plus one maximum
-datagram, 3116 bytes at the floor rate) behind while a
-share-affordable droppable packet waits, and a droppable send
-then lets the next
-retransmission spend past it once; droppable first transmissions
-send in allocation order and a droppable retransmission waits
-behind a queued droppable first transmission, so small
-PING/PONG packets cannot skim both buckets ahead of a packed
-WIN packet. Essential control may
-overdraw to at most its reserve below empty (reserve floored at
-1224 bytes), but only after every waiting droppable,
-retransmission, and data lane has had a send of its own — a
-data or PING send does not serve a waiting WIN packet — and
-packets held behind an essential packet's ordering barrier do
-not reserve against it, so a maximum essential packet and the
-WIN packet behind it both progress at the floor rate. The
-client ACK (128 bytes) is charged in full to both the pacing
-and exempt buckets, into debt down to each bucket's debt
-floor; an ACK whose charge would spend a bucket below a
-waiting lane's own gate (essential retransmissions included)
-or below a debt floor is deferred and coalesced, bounded by
-the true refill time for the actual deficit and by one ACK
-per half the exempt refill rate, so an ACK stream cannot
-escape the aggregate budget or pin a waiting WIN packet,
-while a charge that leaves every waiting gate affordable is
-not contention and sends at once. Stream-id
+datagram, 3116 bytes at the floor rate) behind while a queued
+droppable first transmission or a share-affordable droppable
+retransmission waits, and a droppable first send then lets the
+next retransmission spend past it once while further droppable
+first transmissions wait for that retransmission turn;
+droppable and essential first transmissions both send in
+allocation order and a droppable retransmission waits behind a
+queued droppable first transmission, so small PING/PONG or RST
+packets cannot skim both buckets ahead of a packed WIN packet
+or a maximum essential barrier packet. Essential control gets
+one turn against the oldest queued droppable packet and then
+waits until it sends, and may overdraw to at most its reserve
+below empty (reserve floored at 1224 bytes), but only after
+every waiting droppable, retransmission, and data lane has
+had a send of its own — a data or PING send does not serve a
+waiting WIN packet — and packets held behind an essential
+packet's ordering barrier do not reserve against it, so a
+maximum essential packet and the WIN packet behind it both
+progress at the floor rate. Lane turns are credited only to
+packets that reach the wire; a failed write rolls them back
+with the packet. Bucket debt is clamped to the floors for
+the current rate, so debt sized for a higher estimate does
+not stall the lanes after the estimate collapses. The client
+ACK (128 bytes) is charged in full to both the pacing and
+exempt buckets, into debt down to each bucket's debt floor;
+an ACK whose charge would spend a bucket below a waiting
+lane's own gate (essential retransmissions included) or below
+a debt floor is deferred and coalesced, bounded by the true
+refill time for the actual deficit, by one ACK per half the
+exempt refill rate, and by five such share intervals from
+when the ACK first became due (about 1.57 s at the floor
+rate), with the ready time recomputed on every attempt so a
+stale bound expires instead of holding the ACK. An ACK stream
+therefore cannot escape the aggregate budget, pin a waiting
+WIN packet, or be silenced by a collapsed rate estimate,
+while a charge that leaves every waiting gate affordable, and
+data the send window cannot admit yet, are not contention and
+the ACK sends at once. Stream-id
 reuse is generation-checked with bounded tombstones, so a stale
 tail stays stale even after the reusing incarnation exits; a
 generation is never evicted while live, pending, queued, or

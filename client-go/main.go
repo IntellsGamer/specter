@@ -3651,6 +3651,20 @@ type udpSession struct {
 	essentialDroppableDone bool
 	essentialRetxDone      bool
 	essentialDataDone      bool
+	// essentialTurnFor is the protected droppable packet
+	// (the oldest queued droppable packet, first
+	// transmission or due retransmission) against which
+	// essential control
+	// has already spent its one turn. Further essential
+	// first transmissions wait until that packet sends, so
+	// a stream of small essential packets cannot skim every
+	// refill increment above the reserve while a maximum
+	// droppable packet waits for a full bucket and a full
+	// share bucket. The turn resets when the protected
+	// packet changes, so each droppable packet alternates
+	// with one essential send instead of starving behind
+	// essential churn or starving it in return.
+	essentialTurnFor uint64
 
 	// Delay-based congestion state (see ccSampleLocked).
 	minRTT      time.Duration // min RTT in the current window
@@ -5418,6 +5432,29 @@ func (u *udpSession) ackDataLocked() []byte {
 // padding to the next 64-byte bucket.
 const ackDatagramBytes = 128
 
+// dataWindowLocked is the new-data window the sender loop
+// selects against: min(cwnd, rwnd, inflight cap), with the
+// minimum-window floor while rwnd allows it, and whether a
+// persist probe is due while the window is closed. ACK
+// contention mirrors the same selection, so data the
+// window cannot admit yet does not defer an ACK.
+func (u *udpSession) dataWindowLocked(now time.Time) (int, bool) {
+	window := clampCapBytes(u.cwnd)
+	if int(u.rwndRemote) < window {
+		window = int(u.rwndRemote)
+	}
+	if cap := u.ccInflightCapLocked(); cap > 0 && cap < window {
+		window = cap
+	}
+	if window > 0 && window < ccMinWindow &&
+		int(u.rwndRemote) >= ccMinWindow {
+		window = ccMinWindow
+	}
+	persist := window == 0 && u.inflightByt == 0 &&
+		now.Sub(u.lastPersist) > u.rtoLocked()
+	return window, persist
+}
+
 // ackCompetingLocked reports the bucket levels waiting
 // lanes need an ACK charge to leave behind: exemptNeed is
 // the exempt-bucket level the most demanding waiting
@@ -5430,18 +5467,33 @@ const ackDatagramBytes = 128
 // retransmit. First transmissions behind an unsent
 // essential packet are held by that packet, not by the
 // buckets, so they do not compete with the ACK; the
-// essential packet itself does.
+// essential packet itself does. Only the oldest droppable
+// first transmission and the oldest essential first
+// transmission compete, since both lanes send in
+// allocation order, and data competes only while the
+// send window would admit it: data held by a closed
+// rwnd or a full window is not bucket contention, and
+// deferring the ACK for it would stall the credit return
+// that reopens the window.
 func (u *udpSession) ackCompetingLocked(now time.Time,
 	burst, reserve float64) (exemptNeed, dataNeed float64,
 	exempt, data bool) {
-	var barrierSeq uint64
+	var barrierSeq, droppableFirstSeq uint64
 	for _, seq := range u.seqOrder[u.orderHead:] {
-		if p := u.unacked[seq]; p != nil && p.urgent &&
-			p.essential && p.sentAt.IsZero() {
+		p := u.unacked[seq]
+		if p == nil || !p.sentAt.IsZero() || !p.urgent {
+			continue
+		}
+		if p.essential && barrierSeq == 0 {
 			barrierSeq = seq
-			break
+		}
+		if !p.essential && droppableFirstSeq == 0 &&
+			(barrierSeq == 0 || seq < barrierSeq) {
+			droppableFirstSeq = seq
 		}
 	}
+	window, persist := u.dataWindowLocked(now)
+	inflight := u.inflightByt
 	droppableNeed := func(p *udpPkt) float64 {
 		// A droppable packet sends from a full bucket
 		// or leaving both reserves behind, whichever
@@ -5460,11 +5512,15 @@ func (u *udpSession) ackCompetingLocked(now time.Time,
 			continue
 		}
 		if p.sentAt.IsZero() {
-			if barrierSeq != 0 && seq > barrierSeq {
+			if barrierSeq != 0 && seq > barrierSeq &&
+				!p.essential {
 				continue
 			}
 			switch {
 			case p.urgent && p.essential:
+				if seq != barrierSeq {
+					continue
+				}
 				// Essential control may overdraw by
 				// the reserve; it stays affordable
 				// while the bucket holds its wire
@@ -5474,11 +5530,20 @@ func (u *udpSession) ackCompetingLocked(now time.Time,
 					exemptNeed = need
 				}
 			case p.urgent:
+				if seq != droppableFirstSeq {
+					continue
+				}
 				exempt = true
 				if need := droppableNeed(p); need > exemptNeed {
 					exemptNeed = need
 				}
 			default:
+				if inflight+len(p.data)+udpDataPrefix > window &&
+					!(inflight == 0 && window > 0) && !persist {
+					continue
+				}
+				inflight += len(p.data) + udpDataPrefix
+				persist = false
 				data = true
 				if need := p.wireEstimate(); need > dataNeed {
 					dataNeed = need
@@ -5505,24 +5570,44 @@ func (u *udpSession) ackCompetingLocked(now time.Time,
 }
 
 // ackDeferCapLocked bounds how long a pending ACK is
-// deferred: at least one ACK datagram per half the exempt
-// refill rate, so a deferred ACK stream spends at most
-// half the refill and the buckets keep growing toward the
-// waiting lanes' gates, and at least the time the buckets
-// need to refill to those gates at their refill rates.
-// The bound is the true refill time for the actual
-// deficit, not a fixed interval: a lane that needs a full
-// bucket from empty waits that refill, and a lane already
-// near its gate does not throttle ACKs to a fixed slow
-// rate. Past the cap the ACK sends anyway, so credit
-// return always progresses and a continuous competing
-// stream cannot silence ACKs.
+// deferred, measured from when it first became due: at
+// least one ACK datagram per half the exempt refill rate,
+// so a deferred ACK stream spends at most half the refill
+// and the buckets keep growing toward the waiting lanes'
+// gates, and at least the time the buckets need to refill
+// to those gates at their refill rates, so a lane that
+// needs a full bucket is not pinned below its gate by ACK
+// charges. The bound is capped at five share intervals,
+// the time the exempt refill needs to replace one maximum
+// datagram: past that the ACK sends anyway, so credit
+// return always progresses, a continuous competing stream
+// cannot silence ACKs, and a deficit left by a collapsed
+// rate estimate cannot defer an ACK for the whole refill
+// of a bucket sized for the old rate. The buckets still
+// net-refill at at least nine tenths of the exempt refill
+// across a capped deferral, so waiting gates are reached
+// in bounded cycles instead of never.
 func (u *udpSession) ackDeferCapLocked(exemptNeed, dataNeed float64,
 	exemptCompeting, dataCompeting bool) time.Duration {
 	share, gate := u.ackDeferPartsLocked(exemptNeed, dataNeed,
 		exemptCompeting, dataCompeting)
 	if gate > share {
-		return gate
+		share = gate
+	}
+	if cap := 5 * u.ackShareIntervalLocked(); share > cap {
+		share = cap
+	}
+	return share
+}
+
+// ackShareIntervalLocked is one ACK datagram per half the
+// exempt refill rate, floored at 5ms.
+func (u *udpSession) ackShareIntervalLocked() time.Duration {
+	budget := ccBudgetRate(u.paceRateLocked())
+	share := time.Duration(float64(ackDatagramBytes) /
+		(budget / 2) * float64(time.Second))
+	if share < 5*time.Millisecond {
+		share = 5 * time.Millisecond
 	}
 	return share
 }
@@ -5530,20 +5615,16 @@ func (u *udpSession) ackDeferCapLocked(exemptNeed, dataNeed float64,
 // ackDeferPartsLocked splits the deferral bound into the
 // share interval, measured from when the ACK first became
 // due, and the gate refill time, measured from now. The
-// sender keeps the later ready time across attempts: a
-// bound recomputed from the shrinking deficit on every
-// attempt expires halfway through the refill and lets
-// the ACK charge the bucket back down before the waiting
-// gate is reached.
+// ready time is recomputed on every attempt and anchored
+// at the first-due time plus the cap, so a deferral
+// computed for a deficit that has since shrunk or cleared
+// expires instead of holding the ACK for the stale bound,
+// while repeated attempts cannot push the cap forward.
 func (u *udpSession) ackDeferPartsLocked(exemptNeed, dataNeed float64,
 	exemptCompeting, dataCompeting bool) (share, gate time.Duration) {
 	rate := u.paceRateLocked()
 	budget := ccBudgetRate(rate)
-	share = time.Duration(float64(ackDatagramBytes) /
-		(budget / 2) * float64(time.Second))
-	if share < 5*time.Millisecond {
-		share = 5 * time.Millisecond
-	}
+	share = u.ackShareIntervalLocked()
 	raise := func(deficit, refill float64) {
 		if deficit <= 0 || refill <= 0 {
 			return
@@ -5564,6 +5645,28 @@ func (u *udpSession) ackDeferPartsLocked(exemptNeed, dataNeed float64,
 	raise(-reserve+ackDatagramBytes-u.exemptTokens, budget)
 	raise(ccDebtFloor(rate)+ackDatagramBytes-u.tokens, rate)
 	return share, gate
+}
+
+// clampBucketDebtLocked bounds bucket debt at the floors
+// for the current pacing rate. Debt incurred while the
+// rate estimate was high is sized for that rate; if the
+// estimate collapses, repaying it at the collapsed refill
+// stalls every exempt lane and the ACK stream for tens of
+// seconds and deepens the collapse. Clamping to the
+// current floors bounds the stall to the current bucket
+// scale, and sustained spending stays within the current
+// refill rates from there.
+func (u *udpSession) clampBucketDebtLocked(rate float64) {
+	if floor := ccDebtFloor(rate); u.tokens < floor {
+		u.tokens = floor
+	}
+	reserve := ccEssentialReserve(ccExemptBurst(rate, u.cwnd))
+	if u.exemptTokens < -reserve {
+		u.exemptTokens = -reserve
+	}
+	if burst := ccDroppableBurst(rate); u.droppableTokens < -burst {
+		u.droppableTokens = -burst
+	}
 }
 
 func (u *udpSession) sendAck() { u.sendAckMode(false) }
@@ -5595,11 +5698,14 @@ func (u *udpSession) sendAckMode(force bool) {
 		// aggregate budget must count. A charge
 		// that leaves every waiting gate affordable
 		// is not contention and sends at once. The
-		// deferral is capped at the true refill
-		// time, so the ACK still sends if the
-		// competing lane cannot progress.
+		// deferral is bounded from when the ACK first
+		// became due, so the ACK still sends if the
+		// competing lane cannot progress, and a ready
+		// time computed for a larger deficit does not
+		// hold it after that deficit shrinks.
 		now := time.Now()
 		rate := u.paceRateLocked()
+		u.clampBucketDebtLocked(rate)
 		burst := ccExemptBurst(rate, u.cwnd)
 		reserve := ccEssentialReserve(burst)
 		exemptNeed, dataNeed, exemptCompeting, dataCompeting :=
@@ -5619,9 +5725,10 @@ func (u *udpSession) sendAckMode(force bool) {
 			if g := now.Add(gate); g.After(until) {
 				until = g
 			}
-			if until.After(u.ackDeferUntil) {
-				u.ackDeferUntil = until
+			if capUntil := u.ackFirstDue.Add(5 * share); until.After(capUntil) {
+				until = capUntil
 			}
+			u.ackDeferUntil = until
 			if now.Before(u.ackDeferUntil) {
 				u.ackPending = true
 				u.ackDue = now.Add(5 * time.Millisecond)
@@ -6161,6 +6268,81 @@ func (p *udpPkt) droppableShareCharge(sealedLen int) float64 {
 		float64(len(p.data))
 }
 
+// laneTurns is the alternation state between the exempt
+// lanes, snapshotted before a sender pass so a failed
+// write can roll back the turns its packet tentatively
+// served or consumed.
+type laneTurns struct {
+	droppableReserveServed bool
+	essentialDroppableDone bool
+	essentialRetxDone      bool
+	essentialDataDone      bool
+	essentialTurnFor       uint64
+}
+
+func (u *udpSession) laneTurnsLocked() laneTurns {
+	return laneTurns{
+		droppableReserveServed: u.droppableReserveServed,
+		essentialDroppableDone: u.essentialDroppableDone,
+		essentialRetxDone:      u.essentialRetxDone,
+		essentialDataDone:      u.essentialDataDone,
+		essentialTurnFor:       u.essentialTurnFor,
+	}
+}
+
+func (u *udpSession) setLaneTurnsLocked(t laneTurns) {
+	u.droppableReserveServed = t.droppableReserveServed
+	u.essentialDroppableDone = t.essentialDroppableDone
+	u.essentialRetxDone = t.essentialRetxDone
+	u.essentialDataDone = t.essentialDataDone
+	u.essentialTurnFor = t.essentialTurnFor
+}
+
+// sendTransition is one selected packet's effect on the
+// lane alternation state. Selection applies it tentatively
+// so later packets in the same pass gate against it; if
+// the write fails, the pass restores the snapshot and
+// replays only the transitions of packets that reached
+// the wire, so a served turn is never credited to a
+// packet that was not sent.
+type sendTransition struct {
+	serveDroppable    bool
+	retxSend          bool
+	essentialLane     int // 1 droppable, 2 retransmit, 3 data
+	essentialFirst    bool
+	essentialTurnFor  uint64
+	fastRetx          bool
+	persistProbe      bool
+	tailProbe         bool
+	prevLastPersist   time.Time
+	prevLastTailProbe time.Time
+}
+
+func (u *udpSession) applySendTransitionLocked(tr sendTransition) {
+	if tr.serveDroppable {
+		u.droppableReserveServed = true
+	}
+	if tr.retxSend {
+		u.droppableReserveServed = false
+	}
+	switch tr.essentialLane {
+	case 1:
+		u.essentialDroppableDone = true
+	case 2:
+		u.essentialRetxDone = true
+	case 3:
+		u.essentialDataDone = true
+	}
+	if tr.essentialFirst {
+		u.essentialDroppableDone = false
+		u.essentialRetxDone = false
+		u.essentialDataDone = false
+		if tr.essentialTurnFor != 0 {
+			u.essentialTurnFor = tr.essentialTurnFor
+		}
+	}
+}
+
 func (u *udpSession) sendLoop() {
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
@@ -6260,29 +6442,14 @@ func (u *udpSession) sendLoop() {
 			}
 		}
 		u.droppableLast = now
+		u.clampBucketDebtLocked(rate)
 		// Pick packets in priority order: fast retransmits,
 		// urgent control, RTO retransmits, then new data within
 		// min(cwnd, rwnd, inflight cap). Iteration follows the
 		// allocation-ordered seq list; no per-tick sort.
 		inflight := u.inflightByt
-		window := clampCapBytes(u.cwnd)
-		if int(u.rwndRemote) < window {
-			window = int(u.rwndRemote)
-		}
-		if cap := u.ccInflightCapLocked(); cap > 0 && cap < window {
-			window = cap
-		}
-		// Minimum window so loss recovery always makes progress
-		// even if the rate estimate has collapsed; rwnd is still
-		// respected.
-		if window > 0 && window < ccMinWindow && int(u.rwndRemote) >= ccMinWindow {
-			window = ccMinWindow
-		}
+		window, persistProbe := u.dataWindowLocked(now)
 		rto := u.rtoLocked()
-		// rwnd=0 is respected; a single persist probe per RTO
-		// checks for window reopening when nothing is in flight.
-		persistProbe := window == 0 && inflight == 0 &&
-			now.Sub(u.lastPersist) > rto
 		var fastRetx, urgentDue, rtoRetx, newData []*udpPkt
 		var persistPkt *udpPkt
 		for _, seq := range u.seqOrder[u.orderHead:] {
@@ -6337,6 +6504,7 @@ func (u *udpSession) sendLoop() {
 			exempt     bool
 			droppable  float64 // droppable share charge, for rollback
 			prevSentAt time.Time
+			transition sendTransition
 		}
 		var dgrams []sendItem
 		pacerBlocked := false
@@ -6365,14 +6533,16 @@ func (u *udpSession) sendLoop() {
 		}
 		// Waiting lanes in this pass reserve room in the
 		// aggregate bucket against the lanes picked ahead
-		// of them. A share-affordable droppable packet
-		// reserves the droppable floor against every
-		// retransmit, fast and RTO alike: retransmits
-		// would otherwise skim every refill increment
-		// down to the essential reserve, so the bucket
-		// never reaches the level a droppable WIN packet
-		// needs and credit return starves behind loss
-		// recovery, whichever retransmit timer fired.
+		// of them. A queued droppable first transmission,
+		// share-affordable or not, and a share-affordable
+		// droppable retransmission reserve the droppable
+		// floor against every retransmit, fast and RTO
+		// alike: retransmits would otherwise skim every
+		// refill increment down to the essential reserve
+		// while the share bucket refills, so the aggregate
+		// bucket never reaches the level a droppable WIN
+		// packet needs and credit return starves behind
+		// loss recovery, whichever retransmit timer fired.
 		// Droppable, retransmit, and data packets reserve
 		// against essential control the same way, so a
 		// continuous essential stream cannot overdraw
@@ -6393,24 +6563,33 @@ func (u *udpSession) sendLoop() {
 		// packet normally. Alternation state clears
 		// when a lane it protects is no longer
 		// waiting, so a served turn cannot be spent
-		// by a later, unrelated queue.
+		// by a later, unrelated queue. The protected
+		// droppable packet is the oldest queued
+		// droppable first transmission, or the oldest
+		// due droppable retransmission when no first
+		// transmission waits: essential control gets
+		// one turn against it, and droppable first
+		// transmissions get one turn against a waiting
+		// retransmission, regardless of packet sizes,
+		// so small packets in either lane cannot skim
+		// the refill increments a maximum packet in
+		// the other lane needs to become affordable.
 		droppableWaiting, retxWaiting := false, false
 		droppableQueued, droppableRetxWaiting := false, false
 		essentialWaiting, dataWaiting := false, false
 		winFirstWaiting := false
-		var droppableFirstSeq uint64
+		var droppableFirstSeq, droppableRetxSeq uint64
 		for _, p := range toSend {
 			barrierHeld := barrierSeq != 0 &&
 				p.seq > barrierSeq && p.sentAt.IsZero()
 			switch {
 			case p.urgent && !p.essential:
-				// Essential control reserves against a
-				// queued droppable packet even before
-				// its share bucket affords it, so the
-				// aggregate bucket is not in debt when
-				// the share refill arrives. Retransmits
-				// reserve the floor only once the
-				// droppable packet is share-affordable.
+				// Essential control and retransmits
+				// reserve against a queued droppable
+				// packet even before its share bucket
+				// affords it, so neither bucket is
+				// skimmed back down while the share
+				// refill arrives.
 				if barrierHeld {
 					continue
 				}
@@ -6425,6 +6604,10 @@ func (u *udpSession) sendLoop() {
 					}
 				} else {
 					droppableRetxWaiting = true
+					if droppableRetxSeq == 0 ||
+						p.seq < droppableRetxSeq {
+						droppableRetxSeq = p.seq
+					}
 				}
 				if u.droppableTokens >=
 					p.droppableWireEstimate() {
@@ -6443,7 +6626,19 @@ func (u *udpSession) sendLoop() {
 			}
 		}
 		anyRetxWaiting := retxWaiting || droppableRetxWaiting
-		if !droppableWaiting || !anyRetxWaiting {
+		// The protected packet is the oldest queued
+		// droppable packet, first transmission or
+		// retransmission: a turn spent while both wait
+		// counts against both, so the turn does not
+		// reset when the first transmission sends and
+		// the retransmission is still waiting.
+		protectedDroppableSeq := droppableFirstSeq
+		if droppableRetxSeq != 0 &&
+			(protectedDroppableSeq == 0 ||
+				droppableRetxSeq < protectedDroppableSeq) {
+			protectedDroppableSeq = droppableRetxSeq
+		}
+		if !anyRetxWaiting {
 			u.droppableReserveServed = false
 		}
 		if !essentialWaiting || !droppableQueued {
@@ -6455,6 +6650,7 @@ func (u *udpSession) sendLoop() {
 		if !essentialWaiting || !dataWaiting {
 			u.essentialDataDone = false
 		}
+		turnsBefore := u.laneTurnsLocked()
 		// essentialAllowed is the aggregate gate for a
 		// first essential transmission of about wire
 		// bytes. The charge may overdraw the bucket by
@@ -6504,6 +6700,30 @@ func (u *udpSession) sendLoop() {
 				p.sentAt.IsZero() && !essentialFirst {
 				continue
 			}
+			if essentialFirst && p.seq != barrierSeq {
+				// Essential first transmissions send
+				// in allocation order: a small RST
+				// packet behind a maximum essential
+				// barrier packet, spending each
+				// refill increment the barrier packet
+				// needs to reach its gate, would hold
+				// the barrier, and every first
+				// transmission behind it, indefinitely
+				// under essential churn.
+				continue
+			}
+			if essentialFirst && protectedDroppableSeq != 0 &&
+				u.essentialTurnFor == protectedDroppableSeq {
+				// Essential control has had its turn
+				// against the protected droppable
+				// packet; further essential packets
+				// wait until it sends, so small
+				// essential packets cannot skim the
+				// refill above the reserve while a
+				// maximum droppable packet waits for
+				// both buckets to fill.
+				continue
+			}
 			if droppableOnly {
 				// Droppable first transmissions send in
 				// allocation order, and a droppable
@@ -6521,8 +6741,20 @@ func (u *udpSession) sendLoop() {
 				// and the retransmit then proceeds in
 				// turn instead of starving behind an
 				// endless first-transmission queue.
+				// Once the reserve is served, further
+				// droppable first transmissions wait
+				// for that retransmit turn: a stream
+				// of small PING/PONG first
+				// transmissions, each affordable long
+				// before a maximum WIN retransmission
+				// reaches both its gates, would
+				// otherwise skim the share bucket on
+				// every cycle and the retransmission
+				// would never become affordable.
 				if p.sentAt.IsZero() &&
-					p.seq != droppableFirstSeq {
+					(p.seq != droppableFirstSeq ||
+						(u.droppableReserveServed &&
+							anyRetxWaiting)) {
 					continue
 				}
 				if !p.sentAt.IsZero() &&
@@ -6554,7 +6786,7 @@ func (u *udpSession) sendLoop() {
 				// gated by the droppable share.
 				dropWire := p.droppableWireEstimate()
 				if !essentialAllowed(p.wireEstimate()) ||
-					u.droppableTokens <= -droppableBurst ||
+					u.droppableTokens-dropWire < -droppableBurst ||
 					u.exemptTokens-dropWire < -essentialReserve {
 					continue
 				}
@@ -6569,7 +6801,8 @@ func (u *udpSession) sendLoop() {
 				continue
 			}
 			if !droppableOnly && !essentialFirst &&
-				!p.sentAt.IsZero() && droppableWaiting &&
+				!p.sentAt.IsZero() &&
+				(droppableWaiting || droppableFirstSeq != 0) &&
 				!u.droppableReserveServed {
 				// Every retransmit, fast, RTO, tail
 				// probe, and essential alike, leaves
@@ -6640,6 +6873,13 @@ func (u *udpSession) sendLoop() {
 			// is charged the whole packet in every case.
 			dropCharge := p.droppableShareCharge(len(p.sealed))
 			u.droppableTokens -= dropCharge
+			transition := sendTransition{
+				fastRetx:          u.retxNow[p.seq],
+				persistProbe:      p == persistPkt,
+				tailProbe:         p == tailProbe,
+				prevLastPersist:   u.lastPersist,
+				prevLastTailProbe: u.lastTailProbe,
+			}
 			delete(u.retxNow, p.seq)
 			if p == persistPkt {
 				u.lastPersist = now
@@ -6660,35 +6900,38 @@ func (u *udpSession) sendLoop() {
 			// waits behind it. Each lane waiting
 			// against essential control is served
 			// only by a send in that lane, and the
-			// essential send consumes every turn.
-			// Each lane therefore progresses in turn
-			// against a continuous stream in another
-			// lane instead of starving or skimming
-			// indefinitely.
+			// essential send consumes every turn and
+			// spends its one turn against the
+			// protected droppable packet. Each lane
+			// therefore progresses in turn against a
+			// continuous stream in another lane
+			// instead of starving or skimming
+			// indefinitely. The transition is
+			// recorded on the item so a failed write
+			// rolls the turn back with the packet.
 			if droppableOnly && item.first && anyRetxWaiting &&
 				(p.win || !winFirstWaiting) {
-				u.droppableReserveServed = true
+				transition.serveDroppable = true
 			}
-			if !item.first {
-				u.droppableReserveServed = false
-			}
+			transition.retxSend = !item.first
 			if essentialWaiting {
 				switch {
 				case droppableOnly:
 					if p.win || !winFirstWaiting {
-						u.essentialDroppableDone = true
+						transition.essentialLane = 1
 					}
 				case !item.first:
-					u.essentialRetxDone = true
+					transition.essentialLane = 2
 				case !p.urgent:
-					u.essentialDataDone = true
+					transition.essentialLane = 3
 				}
 			}
 			if essentialFirst {
-				u.essentialDroppableDone = false
-				u.essentialRetxDone = false
-				u.essentialDataDone = false
+				transition.essentialFirst = true
+				transition.essentialTurnFor = protectedDroppableSeq
 			}
+			item.transition = transition
+			u.applySendTransitionLocked(transition)
 			if !p.sentAt.IsZero() {
 				p.retries++
 			} else {
@@ -6718,18 +6961,28 @@ func (u *udpSession) sendLoop() {
 		// above can batch; a failed write must roll that back,
 		// or the packet counts as inflight, burns pacer tokens,
 		// and only retransmits after RTO despite never reaching
-		// the wire.
+		// the wire. Lane turns roll back the same way: the
+		// alternation state returns to the pass snapshot and
+		// only the transitions of packets that reached the
+		// wire replay, so a failed droppable send does not
+		// serve a retransmit turn and a failed essential send
+		// does not consume one.
 		sentAny := false
-		var failed []sendItem
+		var failed, succeeded []sendItem
 		for _, item := range dgrams {
 			if _, err := u.conn.Write(item.dg); err != nil {
 				failed = append(failed, item)
 			} else {
 				sentAny = true
+				succeeded = append(succeeded, item)
 			}
 		}
 		if len(failed) > 0 {
 			u.mu.Lock()
+			u.setLaneTurnsLocked(turnsBefore)
+			for _, item := range succeeded {
+				u.applySendTransitionLocked(item.transition)
+			}
 			for _, item := range failed {
 				p := item.p
 				if u.unacked[p.seq] != p {
@@ -6740,6 +6993,15 @@ func (u *udpSession) sendLoop() {
 					u.exemptTokens += float64(len(item.dg))
 				}
 				u.droppableTokens += item.droppable
+				if item.transition.fastRetx {
+					u.retxNow[p.seq] = true
+				}
+				if item.transition.persistProbe {
+					u.lastPersist = item.transition.prevLastPersist
+				}
+				if item.transition.tailProbe {
+					u.lastTailProbe = item.transition.prevLastTailProbe
+				}
 				if item.first {
 					p.sentAt = time.Time{}
 					p.firstSent = time.Time{}

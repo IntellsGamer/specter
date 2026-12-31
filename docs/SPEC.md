@@ -1054,12 +1054,12 @@ Sender rules:
 - Retransmissions are byte-identical (Section 5.1). Pacing-exempt
   traffic (retransmissions, out-of-band control, standalone
   ACKs, and server STATUS/RST datagrams) draws from one
-  aggregate token bucket, so the gated exempt lanes together
-  cannot exceed its refill; ungated ACK/STATUS/RST charges
-  are capped above a reserve floor with the excess forgiven,
-  and the global and aggregate control buckets bound their
-  total rate. Reference-server numbers: the bucket refills
-  at two thirds of the effective rate estimate, floored at
+  aggregate token bucket, gated on and charged in full to
+  it, so the exempt lanes together cannot exceed its
+  refill; the global and aggregate control buckets bound
+  their total rate as well. Reference-server numbers: the
+  bucket refills at two thirds of the effective rate
+  estimate, floored at
   853 B/s (two thirds of one maximum datagram per second),
   leaving at least a third of the effective rate to
   accumulate for new data, with a rate-scaled burst cap of
@@ -1070,10 +1070,17 @@ Sender rules:
   new essential first transmission queues behind them
   instead of bypassing the retry flush. The per-tick retry
   flush takes at most a third of the bucket cap in wire
-  bytes and, while a retransmission or droppable lane waits
-  without a served turn since the last flush, only the
-  tokens above 3968 bytes, leaving the highest competing
-  gate affordable so those lanes progress in turn. While
+  bytes and only the tokens above each waiting lane's gate
+  until that lane is served: 3968 bytes for waiting WIN
+  credit, 3840 bytes for a waiting retransmission (a gated
+  fast, persist, or tail-probe attempt counts, RTO-due or
+  not), and 4096 bytes for a waiting ACK, so those lanes
+  progress in turn. Only a WIN packet attempted on the wire
+  serves the WIN turn and only a retransmission serves the
+  retransmission turn; a PING/PONG or data send, and a
+  packet shed or dropped before the wire, serve nothing,
+  and a flush whose packets all shed or drop before the
+  wire spends no served turn. While
   essential frames wait in retry, droppable control
   (WIN/PING/PONG) is admitted only when tokens cover its
   wire length plus 2688 bytes (2560 plus the 128-byte
@@ -1091,28 +1098,43 @@ Sender rules:
   frames, droppable-only or mixed with essential frames,
   first transmission or retransmission, is charged its
   whole wire length to that share bucket, and a gated
-  droppable retransmission holds priority over droppable
-  first transmissions. On a first transmission that fails
+  droppable retransmission holds priority across ticks
+  until it is served or acknowledged: droppable first
+  transmissions shed behind it, other retransmissions and
+  essential control leave its gate affordable (2560 bytes,
+  or 3840 bytes while essential frames wait), and the tick
+  retransmit pass attempts it again as soon as refill
+  affords it. A keepalive-only packet likewise sheds
+  behind waiting WIN credit instead of skimming the share
+  bucket ahead of it. On a first transmission that fails
   the droppable bounds (or while a droppable retransmission
   or shed essential frame waits) the WIN/PING/PONG frames
   are shed, WIN credit held for re-grant, and the essential
   frames proceed alone; a mixed retransmission waits for
-  the bounded refill rather than shedding. Ungated ACK
+  the bounded refill rather than shedding. Standalone ACK
   (128 bytes on the wire) and STATUS/RST (64 bytes)
-  datagrams are charged only the tokens above a 2560-byte
-  floor (3968 bytes while essential frames wait), with the
-  excess forgiven, so their volume cannot pin the bucket
-  below the gated lanes. The pacer budgets full wire length
+  datagrams gate on their wire length above a 2560-byte
+  floor (3968 bytes while essential frames wait) and
+  charge in full, so their sustained rate is bounded by
+  the aggregate refill and their volume cannot pin the
+  bucket below the gated lanes. Below the gate an ACK is
+  deferred and coalesced for the refill time of the actual
+  deficit, and STATUS/RST are dropped, the peer
+  re-requesting STATUS. While an ACK waits,
+  retransmissions, essential and droppable control, and
+  the essential retry flush leave the ACK gate affordable
+  (2688 bytes, or 4096 bytes while essential frames wait),
+  and progress resumes behind the ACK once it sends. The
+  pacer budgets full wire length
   including header, tag, and padding. Before any rate
   estimate exists, the server exempt budget is 16 KiB and
   refills at two thirds of the probe rate: two thirds of
   the 16 KiB initial window over the 1 s initial RTO, about
   10.7 KiB/s. The burst cap floor of 4224 bytes keeps two
-  smallest packets above the raised charge floor, so
-  ACK/STATUS/RST charges from a full bucket are the real
-  wire length in either state, never identically zero at
-  slow rates, and the 3968-byte maximum-size droppable gate
-  stays reachable within the cap. Implied
+  smallest packets above the raised charge floor, so a
+  full bucket admits an ACK in either state and the
+  3968-byte maximum-size droppable gate stays reachable
+  within the cap. Implied
   `cwnd / srtt` rates floor `srtt` at 10 ms, so a millisecond
   timestamp sample cannot inflate pacing or exempt-bucket
   scaling on a slow path.
@@ -1297,15 +1319,17 @@ Sender rules:
     (16 KiB before any estimate), so recovery progresses
     on slow links without fixed floors overrunning them,
     at least a third of the effective rate accumulates for
-    new data, and the gated exempt lanes cannot sum past
-    the bound. The server gates and charge floors are as
-    above: essential wire length plus 2560 bytes and never
-    negative; while essential frames wait in retry,
-    droppable wire length plus 2688 bytes, retransmit wire
-    length plus 2560 bytes, and the ACK (128 bytes) /
-    STATUS/RST (64 bytes) charge capped above a 3968-byte
-    floor instead of 2560 bytes, with the retry flush
-    share-bounded per tick as above. Droppable transmissions at both endpoints,
+    new data, and the exempt lanes, ACK/STATUS/RST
+    included, cannot sum past the bound. The server gates
+    and charge floors are as above: essential wire length
+    plus 2560 bytes and never negative; while essential
+    frames wait in retry, droppable wire length plus 2688
+    bytes, retransmit wire length plus 2560 bytes, and the
+    ACK (128 bytes) / STATUS/RST (64 bytes) gate at wire
+    length above a 3968-byte floor instead of 2560 bytes,
+    charged in full, with the retry flush share-bounded
+    per tick and per-lane reserves as above. Droppable
+    transmissions at both endpoints,
     first transmissions and retransmissions alike, additionally
     spend from a share bucket (burst clamped to
     [1280 B, 32 KiB]) refilling at half the rate — half the
@@ -1323,25 +1347,38 @@ Sender rules:
     for essential control and retransmits. Droppable control
     leaves the essential reserve plus a retransmit reserve
     (up to one maximum datagram, scaled to the bucket) behind,
-    unless the bucket is full. While a share-affordable
-    droppable packet waits, every retransmission — fast, RTO,
+    unless the bucket is full. While a queued droppable first
+    transmission or a share-affordable droppable
+    retransmission waits, every retransmission — fast, RTO,
     tail-probe, and essential alike — leaves the droppable
     floor behind: the essential reserve plus the retransmit
     reserve plus one maximum datagram, 3116 bytes at the floor
-    rate (1224 + 612 + 1280); a droppable send then serves
-    that reserve, and the next retransmission may spend past
-    the floor once, so the lanes alternate instead of one
-    starving behind the other (at the floor rate the floor
-    exceeds the whole bucket, so the droppable packet sends
-    from a full bucket first). Droppable first transmissions
-    send in allocation order and a droppable retransmission
-    waits behind a queued droppable first transmission until
-    that send serves the reserve, so small PING/PONG packets,
-    first or retransmitted, cannot skim the share and
-    aggregate buckets ahead of a packed WIN packet. A first
-    essential transmission may overdraw the bucket to at most
-    the essential reserve below empty (tokens minus wire
-    length at least `-reserve`; the reserve is half the burst
+    rate (1224 + 612 + 1280); a droppable first send then
+    serves that reserve, the next retransmission may spend
+    past the floor once, and further droppable first
+    transmissions wait for that retransmission turn, so the
+    lanes alternate instead of one starving behind the other
+    (at the floor rate the floor exceeds the whole bucket, so
+    the droppable packet sends from a full bucket first).
+    Droppable and essential first transmissions both send in
+    allocation order and a droppable retransmission waits
+    behind a queued droppable first transmission until that
+    send serves the reserve, so small PING/PONG or RST
+    packets, first or retransmitted, cannot skim the share
+    and aggregate buckets ahead of a packed WIN packet or a
+    maximum essential barrier packet. Essential control gets
+    one turn against the oldest queued droppable packet,
+    first transmission or due retransmission, and then waits
+    until that packet sends, regardless of essential packet
+    size, so small essential packets cannot skim every refill
+    increment above the reserve while a maximum droppable
+    packet waits for both buckets to fill; a mixed
+    essential-plus-droppable packet spends the same turn and
+    is admitted only while its droppable share charge stays
+    within one droppable burst below empty. A first essential
+    transmission may overdraw the bucket to at most the
+    essential reserve below empty (tokens minus wire length
+    at least `-reserve`; the reserve is half the burst
     clamped to [1224 bytes, 32 KiB]), but while a droppable,
     retransmission, or data lane waits unserved it must
     instead leave that lane's gate affordable — the droppable
@@ -1350,34 +1387,50 @@ Sender rules:
     served only by a send in that lane, and a PING/PONG send
     does not serve a waiting WIN packet, so alternating data
     or PING sends with essential sends cannot pin credit
-    return below its gate. Packets held behind an essential
-    packet's ordering barrier do not reserve against it: at
-    the floor rate a maximum essential packet leaving the
-    reserve behind needs 2504 bytes from a 2448-byte burst
-    cap, and the barrier-held WIN packet cannot serve a turn,
-    so reserving for it would deadlock both; once the
-    essential packet sends, the WIN packet reserves against
-    the next essential packet normally. The client standalone
+    return below its gate. Lane turns are credited only to
+    packets that reach the wire: a failed write rolls the
+    alternation state back to the pass snapshot and replays
+    only the successful packets' transitions. Bucket debt is
+    clamped to the floors for the current pacing rate, so
+    debt sized for a higher rate estimate does not stall the
+    lanes for the old bucket's refill time after the estimate
+    collapses. Packets held behind an essential packet's
+    ordering barrier do not reserve against it: at the floor
+    rate a maximum essential packet leaving the reserve
+    behind needs 2504 bytes from a 2448-byte burst cap, and
+    the barrier-held WIN packet cannot serve a turn, so
+    reserving for it would deadlock both; once the essential
+    packet sends, the WIN packet reserves against the next
+    essential packet normally. The client standalone
     ACK is 128 bytes on the wire and is charged in full to
     both the pacing bucket and the exempt bucket, into debt
     down to each bucket's debt floor (the pacing debt floor
     and the essential reserve below empty respectively), so
     an ACK stream cannot escape the aggregate budget past the
     first bucketful. An ACK whose charge would spend a bucket
-    below a waiting lane's own gate — a droppable packet's
-    full-bucket or reserves level, a retransmission's reserve
-    level with essential retransmissions included, an
-    essential packet's overdraw level, or a data packet's
-    wire size — or below either debt floor is deferred and
-    coalesced. The deferral bound is the true refill time for
-    the actual deficit at the bucket refill rates and at
-    least one ACK datagram per half the exempt refill rate
-    (about 314 ms at the floor rate, 5 ms at a 102400 B/s
-    pacing rate), kept as a ready time across attempts so it
-    does not shrink as the bucket refills; past the bound the
-    ACK sends anyway, so credit return always progresses. A
-    charge that leaves every waiting gate affordable is not
-    contention and sends at once.
+    below a waiting lane's own gate — the oldest droppable
+    first transmission's full-bucket or reserves level, a
+    retransmission's reserve level with essential
+    retransmissions included, the oldest essential packet's
+    overdraw level, or a window-admissible data packet's wire
+    size — or below either debt floor is deferred and
+    coalesced. Data the send window cannot admit yet, such as
+    data held by a closed rwnd, is not contention. The
+    deferral bound is the true refill time for the actual
+    deficit at the bucket refill rates and at least one ACK
+    datagram per half the exempt refill rate (about 314 ms at
+    the floor rate, 5 ms at a 102400 B/s pacing rate), capped
+    at five such share intervals from when the ACK first
+    became due (about 1.57 s at the floor rate, the time the
+    exempt refill needs to replace one maximum datagram). The
+    ready time is recomputed on every attempt and anchored at
+    the first-due time plus the cap, so a bound computed for a
+    deficit that has since shrunk expires instead of holding
+    the ACK, and repeated attempts cannot push the cap
+    forward; past the bound the ACK sends anyway, so credit
+    return always progresses and a collapsed rate estimate
+    cannot silence ACKs. A charge that leaves every waiting
+    gate affordable is not contention and sends at once.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
     and inflight exceeds the estimated BDP, `cwnd` and the rate
     estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
