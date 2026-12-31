@@ -130,6 +130,37 @@ func fsACLClass(typ int64) int {
 	return fsACLUnverifiable
 }
 
+// pathOnlyMappedDirBroad is the verdict for an
+// execute-only directory on a mapped filesystem, whose
+// ACL cannot be read through the search-only handle.
+// Mode bits bound a named grant's current effect
+// through the mask, which is the group bits, but not a
+// latent grant the mask holds at zero. When the
+// directory is the caller's own, unmasking it is an
+// ordinary chmod on it, so the unreadable ACL fails
+// closed. The same holds for a sticky immediate parent
+// with the group write bit set (mode 1730, 1733 and
+// kin), whoever owns it: that bit is the mask a named
+// write grant would be effective through, and a named
+// grantee there can plant entries beside the final
+// component, which the sticky bit does not bound. A
+// sticky ancestor holding a trusted child is exempt:
+// no grant there can replace that child. Any other
+// execute-only directory held by another owner passes
+// on its mode, since unmasking takes that owner's
+// chmod and the owner can already replace entries.
+func pathOnlyMappedDirBroad(parent, stickyProtected bool,
+	mode os.FileMode, ownerSelfOrUnknown bool) bool {
+	if stickyProtected {
+		return false
+	}
+	if ownerSelfOrUnknown {
+		return true
+	}
+	return parent && mode&os.ModeSticky != 0 &&
+		mode.Perm()&0o020 != 0
+}
+
 // ACL xattr read outcomes, abstracted from the errno so
 // the policy is testable on any platform.
 const (

@@ -215,7 +215,7 @@ func TestNATEmptyReplyNoCharge(t *testing.T) {
 	// Idle for a minute but not expired: an hour-old
 	// destination is past its 120 s expiry and the pump
 	// removes it before any reply can arrive.
-	oldUse := time.Now().Add(-time.Minute).Unix()
+	oldUse := time.Now().Add(-time.Minute).UnixNano()
 	d.lastUse.Store(oldUse)
 	nt.dests["k"] = d
 	globalTargets.Add(1)

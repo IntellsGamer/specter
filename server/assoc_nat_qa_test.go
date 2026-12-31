@@ -113,7 +113,7 @@ func TestNATExpiryDeadline(t *testing.T) {
 		ip:   netip.MustParseAddr("192.0.2.1"), port: 53,
 		done: make(chan struct{}),
 	}
-	d.lastUse.Store(time.Now().Unix() - 119)
+	d.lastUse.Store(time.Now().Add(-119 * time.Second).UnixNano())
 	nt.dests["k"] = d
 	globalTargets.Add(1)
 	go nt.pumpDest("k", d)
@@ -146,12 +146,12 @@ func TestNATExpiryDeadline(t *testing.T) {
 		ip:   netip.MustParseAddr("192.0.2.1"), port: 53,
 		done: make(chan struct{}),
 	}
-	d2.lastUse.Store(time.Now().Unix() - 118)
+	d2.lastUse.Store(time.Now().Add(-118 * time.Second).UnixNano())
 	nt.dests["k2"] = d2
 	globalTargets.Add(1)
 	go nt.pumpDest("k2", d2)
 	time.Sleep(300 * time.Millisecond)
-	d2.lastUse.Store(time.Now().Unix())
+	d2.lastUse.Store(time.Now().UnixNano())
 	time.Sleep(2200 * time.Millisecond)
 	nt.mu.Lock()
 	_, present := nt.dests["k2"]
@@ -450,7 +450,7 @@ func TestNATRefreshOnlySent(t *testing.T) {
 	addr := encodeAddr(netip.MustParseAddr("192.0.2.1"),
 		53)
 	data := append(append([]byte{}, addr...), 'x')
-	old := time.Now().Unix() - 100
+	old := time.Now().Add(-100 * time.Second).UnixNano()
 	newTable := func(bucket *tokenBucket) *natTable {
 		return &natTable{
 			dests:    map[string]*natDest{},

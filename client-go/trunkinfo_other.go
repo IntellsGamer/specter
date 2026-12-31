@@ -4,9 +4,12 @@ package main
 
 import "net"
 
-// trunkTCPInfo has no platform query on this system;
-// the tuner falls back to the trunk's PING/PONG RTT
-// samples and byte-rate windows.
+// trunkTCPInfo has no platform query on this system.
+// The tuner still gets PING/PONG RTT samples for its
+// baseline, but with no wire byte counters no window
+// can prove growth, so the buffer level stays at the
+// floor on this platform: kernel fill alone must not
+// count as path capacity.
 func trunkTCPInfo(c net.Conn) trunkInfoSample {
 	return trunkInfoSample{}
 }

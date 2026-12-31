@@ -195,7 +195,7 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[sS][wW][oO]
 *.[sS][wW][xX]
 .#*
-#*#
+\#*#
 .[dD][sS]_[sS][tT][oO][rR][eE]
 [tT][hH][uU][mM][bB][sS].[dD][bB]
 [dD][eE][sS][kK][tT][oO][pP].[iI][nN][iI]
@@ -323,6 +323,18 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[tT][rR][aA][cC][eE][._0-9-]*
 *.[eE][tT][lL][._0-9-]*
 *.[Ee][Nn][Vv][_-]*
+*.[tT][eE][sS][tT][._0-9-]*
+*.[oO][._0-9-]*
+*.[aA][._0-9-]*
+*.[oO][bB][jJ][._0-9-]*
+*.[lL][iI][bB][._0-9-]*
+*.[pP][dD][bB][._0-9-]*
+*.[oO][uU][tT][._0-9-]*
+*.[pP][rR][oO][fF][._0-9-]*
+*.[pP][pP][rR][oO][fF][._0-9-]*
+*.[pP][yY][cC][._0-9-]*
+*.[dD][sS][yY][mM][._0-9-]*
+*.[zZ][._0-9-]*
 
 # Trailing-dot, trailing-space and alternate-data-stream
 # copies of the names above: a component ending in a dot
@@ -334,7 +346,15 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # not all reach. The dot forms of most extensions are
 # already covered by the suffix-copy patterns; the space
 # and colon forms are listed here, with the exact names
-# that carry no extension.
+# that carry no extension. A bracket class followed by a
+# star is one character from the class and then any
+# suffix: [ :]* is a space- or colon-led suffix (a
+# stream name, trailing spaces, a space-led copy), and
+# for an exact name the dot-led forms are spelled with
+# a first dot and then [ .]*, so any run of trailing
+# dots and spaces, and a stream after one, stays out
+# while a real dot suffix such as
+# specter-server.service stays trackable.
 *.[yY][aA][mM][lL][ :]*
 *.[yY][mM][lL][ :]*
 *.[tT][oO][mM][lL][ :]*
@@ -398,6 +418,16 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[dD][yY][lL][iI][bB][ :]*
 *.[tT][eE][sS][tT][ :]*
 *.[oO][uU][tT][ :]*
+*.[oO][ :]*
+*.[aA][ :]*
+*.[oO][bB][jJ][ :]*
+*.[lL][iI][bB][ :]*
+*.[pP][dD][bB][ :]*
+*.[pP][rR][oO][fF][ :]*
+*.[pP][pP][rR][oO][fF][ :]*
+*.[pP][yY][cC][ :]*
+*.[dD][sS][yY][mM][ :]*
+*.[zZ][ :]*
 *.[lL][oO][gG][ :]*
 *.[pP][cC][aA][pP][ :]*
 *.[pP][cC][aA][pP][nN][gG][ :]*
@@ -425,38 +455,60 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [kK][eE][yY][ :]*
 [Ee][Nn][Vv][ :]*
 [cC][oO][rR][eE][ :]*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR][ ]*
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].
-[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]..
-[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]\ 
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[ .]*
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]:*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].:*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT][ ]*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].
-[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]..
-[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]\ 
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[ .]*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]:*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].:*
+/[sS][pP][eE][cC][tT][eE][rR][ ]*
 /[sS][pP][eE][cC][tT][eE][rR].
-/[sS][pP][eE][cC][tT][eE][rR]\ 
+/[sS][pP][eE][cC][tT][eE][rR].[ .]*
 /[sS][pP][eE][cC][tT][eE][rR]:*
+/[sS][pP][eE][cC][tT][eE][rR].:*
+/[mM][aA][iI][nN][ ]*
 /[mM][aA][iI][nN].
-/[mM][aA][iI][nN]\ 
+/[mM][aA][iI][nN].[ .]*
 /[mM][aA][iI][nN]:*
+/[mM][aA][iI][nN].:*
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR][ ]*
 /[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR].
-/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR]\ 
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR].[ .]*
 /[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR]:*
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR].:*
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN][ ]*
 /[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN].
-/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN]\ 
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN].[ .]*
 /[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN]:*
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN].:*
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO][ ]*
 /[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO].
-/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO]\ 
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO].[ .]*
 /[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO]:*
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO].:*
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN][ ]*
 /[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN].
-/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN]\ 
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN].[ .]*
 /[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN]:*
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN].:*
+[aA].[oO][uU][tT][ ]*
 [aA].[oO][uU][tT].
-[aA].[oO][uU][tT]\ 
+[aA].[oO][uU][tT].[ .]*
 [aA].[oO][uU][tT]:*
+[aA].[oO][uU][tT].:*
 [dD][eE][sS][kK][tT][oO][pP].[iI][nN][iI][ :]*
 [tT][hH][uU][mM][bB][sS].[dD][bB][ :]*
+[tT][hH][uU][mM][bB][sS].[dD][bB].
+[tT][hH][uU][mM][bB][sS].[dD][bB].[ .]*
+[tT][hH][uU][mM][bB][sS].[dD][bB].:*
 .[dD][sS]_[sS][tT][oO][rR][eE][ :]*
+.[dD][sS]_[sS][tT][oO][rR][eE].
+.[dD][sS]_[sS][tT][oO][rR][eE].[ .]*
+.[dD][sS]_[sS][tT][oO][rR][eE].:*
 
 # A Go test source file whose name carries a log
 # segment is source, not a rotated log.
@@ -480,23 +532,19 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # do not re-ignore them.
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]-*
-[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_[lL][iI][nN][uU][xX]*
-[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_[dD][aA][rR][wW][iI][nN]*
-[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_[wW][iI][nN][dD][oO][wW][sS]*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]-*
-[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_[lL][iI][nN][uU][xX]*
-[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_[dD][aA][rR][wW][iI][nN]*
-[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_[wW][iI][nN][dD][oO][wW][sS]*
-[sS][pP][eE][cC][tT][eE][rR]-[lL][iI][nN][uU][xX]-*
-[sS][pP][eE][cC][tT][eE][rR]-[dD][aA][rR][wW][iI][nN]-*
-[sS][pP][eE][cC][tT][eE][rR]-[wW][iI][nN][dD][oO][wW][sS]-*
-[sS][pP][eE][cC][tT][eE][rR]-[fF][rR][eE][eE][bB][sS][dD]-*
-[sS][pP][eE][cC][tT][eE][rR]-[oO][pP][eE][nN][bB][sS][dD]-*
-[sS][pP][eE][cC][tT][eE][rR]-[nN][eE][tT][bB][sS][dD]-*
-[sS][pP][eE][cC][tT][eE][rR]_[lL][iI][nN][uU][xX]-*
-[sS][pP][eE][cC][tT][eE][rR]_[dD][aA][rR][wW][iI][nN]-*
-[sS][pP][eE][cC][tT][eE][rR]_[wW][iI][nN][dD][oO][wW][sS]-*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_*
+[sS][pP][eE][cC][tT][eE][rR]-[lL][iI][nN][uU][xX]*
+[sS][pP][eE][cC][tT][eE][rR]-[dD][aA][rR][wW][iI][nN]*
+[sS][pP][eE][cC][tT][eE][rR]-[wW][iI][nN][dD][oO][wW][sS]*
+[sS][pP][eE][cC][tT][eE][rR]-[fF][rR][eE][eE][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]-[oO][pP][eE][nN][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]-[nN][eE][tT][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]_[lL][iI][nN][uU][xX]*
+[sS][pP][eE][cC][tT][eE][rR]_[dD][aA][rR][wW][iI][nN]*
+[sS][pP][eE][cC][tT][eE][rR]_[wW][iI][nN][dD][oO][wW][sS]*
 *.[eE][xX][eE][._: -]*
 *.[dD][lL][lL][._: -]*
 *.[sS][oO][._: -]*
@@ -522,7 +570,7 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS][._: -]*
 *.[xX][mM][lL][._: -]*
 .[Ee][Nn][Vv]*
-[Ee][Nn][Vv].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[Ee][Nn][Vv].*
 [Ee][Nn][Vv][ :]*
 *.[Ee][Nn][Vv][._: -]*
 [Ee][Nn][Vv][Rr][Cc]*
@@ -597,12 +645,52 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[hH][pP][rR][oO][fF][._: -]*
 *.[lL][oO][gG][.: -]*
 *.[lL][oO][gG][0-9]*
+*.[lL][oO][gG]_[0-9.: -]*
 *.[pP][cC][aA][pP][._: -]*
 *.[pP][cC][aA][pP][nN][gG][._: -]*
 *.[cC][aA][pP][._: -]*
 *.[hH][aA][rR][._: -]*
 *.[tT][rR][aA][cC][eE][._: -]*
 *.[eE][tT][lL][._: -]*
+# The anchored bare-build names, the remaining exact
+# names, editor temporaries, and digit-suffix copies of
+# the temporary, dump and env extensions, in the same
+# log-test form: specter.log_test.go and
+# server/server.log_test.go are binary copies, not test
+# source, and session.log_2.log_test.go is a rotated
+# log under that suffix, where session.log_test.go
+# itself stays trackable.
+/[sS][pP][eE][cC][tT][eE][rR].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+/[mM][aA][iI][nN].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[pP][yY][cC].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[zZ].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[dD][sS][yY][mM].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[tT][hH][uU][mM][bB][sS].[dD][bB].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+.[dD][sS]_[sS][tT][oO][rR][eE].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*~.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+.#*.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+\#*#.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[tT][mM][pP][0-9]*
+*.[tT][eE][mM][pP][0-9]*
+*.[oO][rR][iI][gG][0-9]*
+*.[oO][lL][dD][0-9]*
+*.[sS][aA][vV][eE][0-9]*
+*.[bB][aA][cC][kK][uU][pP][0-9]*
+*.[bB][kK][pP][0-9]*
+*.[rR][eE][jJ][0-9]*
+*.[sS][wW][pP][0-9]*
+*.[sS][wW][oO][0-9]*
+*.[sS][wW][xX][0-9]*
+*.[dD][mM][pP][0-9]*
+*.[mM][dD][mM][pP][0-9]*
+*.[hH][pP][rR][oO][fF][0-9]*
+*.[cC][oO][rR][eE][0-9]*
+[vV][gG][cC][oO][rR][eE][0-9]*
+*.[Ee][Nn][Vv][0-9]*
 
 # Checked-in examples, with placeholder values only. These
 # negations name the checked-in paths only: an example-named

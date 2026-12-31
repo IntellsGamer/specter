@@ -349,12 +349,15 @@ func TestMuxDGNoteDestUnregisteredSink(t *testing.T) {
 	}
 }
 
-// Rolling back an admission that evicted the sink's
-// oldest entry at the cap restores that entry, so a
-// datagram that then fails to send does not strand
-// the evicted destination's replies; an entry another
-// association claimed meanwhile is not overwritten.
-func TestMuxDGEvictionUndo(t *testing.T) {
+// At the destination cap a new destination is refused
+// while the standing entries are live: evicting the
+// oldest live entry would free its destination for
+// another association to claim while the server
+// destination behind it is still live, and the first
+// association's replies would deliver to the claimant.
+// Only an expired entry frees a slot. Refreshing a
+// standing destination at the cap still admits.
+func TestMuxDGCapRefusesLiveEntries(t *testing.T) {
 	a, b := &recordingDGSink{}, &recordingDGSink{}
 	trunk := newDGTrunk(t, a, b)
 	now := time.Now()
@@ -374,47 +377,58 @@ func TestMuxDGEvictionUndo(t *testing.T) {
 				time.Duration(i)*50*time.Millisecond),
 		}
 	}
-	admitted, undo := trunk.noteDest(a,
-		dgIPv4Addr("192.0.2.1", 60000))
-	if !admitted {
-		t.Fatal("destination at the cap refused")
+	if admitted, _ := trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 60000)); admitted {
+		t.Fatal("new destination at the cap admitted " +
+			"over live entries")
 	}
-	if _, present := trunk.dgByDest[oldestKey]; present {
-		t.Fatal("oldest entry not evicted at the cap")
+	if len(trunk.dgByDest) != dgDestCap {
+		t.Fatalf("cap refusal changed entry count to %d",
+			len(trunk.dgByDest))
 	}
-	undo()
 	if entry, present := trunk.dgByDest[oldestKey]; !present ||
 		entry.sink != a {
-		t.Fatal("evicted entry not restored by undo")
+		t.Fatal("oldest live entry evicted at the cap")
 	}
 	newKey, _, _, _ := canonicalDGDest(
 		dgIPv4Addr("192.0.2.1", 60000))
 	if _, present := trunk.dgByDest[newKey]; present {
-		t.Fatal("rolled-back destination still recorded")
+		t.Fatal("refused destination recorded")
 	}
-
-	// Evict again, let the other association claim the
-	// evicted destination, then roll back: its entry
-	// stands.
-	admitted, undo = trunk.noteDest(a,
-		dgIPv4Addr("192.0.2.1", 60000))
-	if !admitted {
-		t.Fatal("destination at the cap refused again")
-	}
-	// Free one cap slot so the claim itself is admitted.
-	otherKey, _, _, _ := canonicalDGDest(
-		dgIPv4Addr("192.0.2.1", 1001))
-	delete(trunk.dgByDest, otherKey)
+	// The oldest destination stays claimed: the other
+	// association cannot take it, and its reply
+	// reaches the owner, not the claimant.
 	if admitted, _ := trunk.noteDest(b,
-		dgIPv4Addr("192.0.2.1", 1000)); !admitted {
-		t.Fatal("evicted destination not claimable")
+		dgIPv4Addr("192.0.2.1", 1000)); admitted {
+		t.Fatal("live destination claimed by another " +
+			"association")
 	}
-	undo()
-	if entry := trunk.dgByDest[oldestKey]; entry.sink != b {
-		t.Fatal("undo overwrote a claimed destination")
+	trunk.deliverDG(append(dgIPv4Addr("192.0.2.1", 1000),
+		'x'))
+	if len(a.got) != 1 || len(b.got) != 0 {
+		t.Fatalf("reply delivered a=%d b=%d, want a=1 b=0",
+			len(a.got), len(b.got))
 	}
-	if _, present := trunk.dgByDest[newKey]; present {
-		t.Fatal("rolled-back destination still recorded")
+	// A standing destination refreshes at the cap.
+	if admitted, _ := trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 1001)); !admitted {
+		t.Fatal("standing destination refused at the cap")
+	}
+	// An expired entry frees its slot for a new
+	// destination.
+	entry := trunk.dgByDest[oldestKey]
+	entry.seen = time.Now().Add(-dgDestExpiry - time.Second)
+	trunk.dgByDest[oldestKey] = entry
+	if admitted, _ := trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 60000)); !admitted {
+		t.Fatal("new destination refused after an " +
+			"entry expired")
+	}
+	if _, present := trunk.dgByDest[oldestKey]; present {
+		t.Fatal("expired entry not pruned")
+	}
+	if _, present := trunk.dgByDest[newKey]; !present {
+		t.Fatal("admitted destination not recorded")
 	}
 }
 
@@ -668,6 +682,152 @@ func TestTicketSameSecondDistinctIdentity(t *testing.T) {
 	if got := loadTicket(1, 2); !bytes.Equal(got,
 		make([]byte, 24)) {
 		t.Fatalf("evicted identity resurrected: %x", got)
+	}
+}
+
+// The merge keeps a distinct same-second ticket
+// whichever side of the identity order the evicted
+// ticket sits on: a stored evicted ticket ordering
+// after the distinct snapshot ticket must not displace
+// it and then be deleted itself, leaving neither, and
+// an evicted snapshot ticket must not displace a
+// distinct stored one the same way.
+func TestTicketMergeDistinctSameSecondBothOrders(
+	t *testing.T) {
+	a := freshTicket(0x91)
+	b := freshTicket(0x92)
+	if ticketIssuedAt(a) != ticketIssuedAt(b) {
+		t.Fatal("test tickets not same-second")
+	}
+	winner, loser := a, b
+	if ticketOrderCompare(b, a) > 0 {
+		winner, loser = b, a
+	}
+	key := "key"
+	encode := base64.StdEncoding.EncodeToString
+	for _, c := range []struct {
+		name     string
+		stored   []byte
+		snapshot []byte
+		evicted  []byte
+		want     []byte
+	}{
+		{"stored evicted orders after", winner,
+			loser, winner, loser},
+		{"stored evicted orders before", loser,
+			winner, loser, winner},
+		{"snapshot evicted orders after", loser,
+			winner, winner, loser},
+		{"snapshot evicted orders before", winner,
+			loser, loser, winner},
+		{"both evicted", winner, loser, winner, nil},
+	} {
+		m := map[string]string{key: encode(c.stored)}
+		deleted := map[string]ticketTombstoneInfo{
+			key: {
+				bound: ticketIssuedAt(c.evicted),
+				hashes: map[[32]byte]struct{}{
+					ticketIdentityHash(c.evicted): {},
+				},
+			},
+		}
+		if c.want == nil {
+			deleted[key].hashes[ticketIdentityHash(
+				c.snapshot)] = struct{}{}
+		}
+		mergeTicketCacheEntries(m,
+			map[string][]byte{key: c.snapshot},
+			deleted)
+		got, present := m[key]
+		if c.want == nil {
+			if present {
+				t.Errorf("%s: merged cache holds %q, "+
+					"want no entry", c.name, got)
+			}
+			continue
+		}
+		if !present || got != encode(c.want) {
+			t.Errorf("%s: merged cache holds %q, "+
+				"want the distinct ticket",
+				c.name, got)
+		}
+	}
+}
+
+// A load that finds expired residue, in the cache file
+// or in memory, marks the prune pending and dirty so
+// a write is scheduled to remove it, instead of
+// leaving dead tickets on disk until a later save
+// happens to write. The scheduled write prunes the
+// file and clears both flags.
+func TestTicketLoadExpiredResiduePrunePending(
+	t *testing.T) {
+	setupTicketCache(t)
+	resetTicketPruneState(t)
+	persistable := true
+	if broad, err := parentChainBroadlyAccessible(
+		ticketFile()); err != nil || broad {
+		persistable = false
+	}
+	key := ticketKey(1, 2)
+	expired := freshTicket(0x93)
+	binary.BigEndian.PutUint32(expired[0:4],
+		uint32(time.Now().Add(-time.Hour).Unix()))
+	seed, _ := json.Marshal(map[string]string{
+		key: base64.StdEncoding.EncodeToString(expired),
+	})
+	if err := os.WriteFile(ticketFile(), seed,
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadTicket(1, 2); !bytes.Equal(got,
+		make([]byte, 24)) {
+		t.Fatalf("expired ticket presented: %x", got)
+	}
+	ticketMu.Lock()
+	dirty, pending := ticketDirty, ticketPrunePending
+	ticketMu.Unlock()
+	if !dirty || !pending {
+		t.Fatalf("expired file residue: dirty=%v "+
+			"prunePending=%v, want both set",
+			dirty, pending)
+	}
+	if persistable {
+		persistTickets()
+		if m := readTicketFile(t); len(m) != 0 {
+			t.Fatalf("cache file holds %v after prune, "+
+				"want empty", m)
+		}
+		ticketMu.Lock()
+		dirty, pending = ticketDirty, ticketPrunePending
+		ticketMu.Unlock()
+		if dirty || pending {
+			t.Fatalf("after prune write: dirty=%v "+
+				"prunePending=%v, want both clear",
+				dirty, pending)
+		}
+	}
+
+	// Expired memory residue beside an absent file
+	// entry marks the same pending prune.
+	ticketMu.Lock()
+	ticketMem[key] = append([]byte(nil), expired...)
+	ticketMu.Unlock()
+	if got := loadTicket(1, 2); !bytes.Equal(got,
+		make([]byte, 24)) {
+		t.Fatalf("expired memory ticket presented: %x",
+			got)
+	}
+	ticketMu.Lock()
+	dirty, pending = ticketDirty, ticketPrunePending
+	ticketMu.Unlock()
+	if !dirty || !pending {
+		t.Fatalf("expired memory residue: dirty=%v "+
+			"prunePending=%v, want both set",
+			dirty, pending)
+	}
+	if persistable {
+		persistTickets()
 	}
 }
 

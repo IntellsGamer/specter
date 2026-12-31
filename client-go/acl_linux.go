@@ -136,9 +136,15 @@ func aclBeyondOwner(f *os.File, perm uint16,
 // fails closed on a filesystem that can carry one.
 // When another owner holds it, unmasking takes that
 // owner's chmod, and the owner can already replace
-// entries, so the mode verdict stands. A mapped
-// filesystem that can also carry an NFSv4 ACL the
-// POSIX record does not describe — CephFS, Lustre —
+// entries, so the mode verdict stands, with one
+// exception: a sticky immediate parent with the group
+// write bit set (mode 1730, 1733 and kin) fails closed
+// whoever owns it, since that bit is the mask a named
+// write grant would be effective through and a named
+// grantee there can plant entries beside the final
+// component, which the sticky bit does not bound. A
+// mapped filesystem that can also carry an NFSv4 ACL
+// the POSIX record does not describe — CephFS, Lustre —
 // cannot be cleared this way either, since the NFSv4
 // presence check needs a readable handle, and neither
 // can a filesystem whose ACLs mode bits cannot bound
@@ -168,8 +174,12 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 			if err != nil {
 				return true
 			}
-			if stat, ok := fi.Sys().(*syscall.Stat_t); !ok ||
-				int(stat.Uid) == os.Geteuid() {
+			stat, ok := fi.Sys().(*syscall.Stat_t)
+			ownerSelfOrUnknown := !ok ||
+				int(stat.Uid) == os.Geteuid()
+			if pathOnlyMappedDirBroad(parent,
+				stickyProtected, fi.Mode(),
+				ownerSelfOrUnknown) {
 				return true
 			}
 		}

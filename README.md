@@ -317,20 +317,28 @@ Early keys have no forward secrecy, so they are bounded hard:
   has room by then, never fresh. A cookie presentation whose
   nonce reads consumed, with no valid ticket, establishes
   nothing; one whose issuance tombstone names another address
-  reads seen and consumes the nonce for the first address too.
+  establishes unvalidated with no early dial and consumes the
+  nonce for the first address too where the consumption can
+  be recorded. A cookie lifts the amplification cap only
+  when its presentation consumes it exactly once — a fresh
+  nonce, or an unknown nonce whose consumption was recorded.
   Tombstones are probabilistic and adds per generation are capped
   at the exact-cache size, bounding saturation: past the cap a
   presentation leaves no tombstone and reads unknown, as a full
-  cache did without tombstones. A false positive never grants
+  cache did without tombstones, and a cookie presentation in
+  that state establishes unvalidated on every repeat, so the
+  amplification cap holds. A false positive never grants
   freshness or an early dial; it can only withhold early
   acceptance, or make a cookie-only presentation read consumed
   and establish nothing, at a bounded rate (about a tenth of a
   percent per generation at the add cap). A tombstone is
   committed only for a presentation whose response actually
   reaches the wire or is otherwise admitted: a RETRY or reply
-  that fails before any byte is sent does not burn the nonce,
-  and a racing presentation that already observed the record
-  prevents rollback from making it fresh again. No path makes a
+  that fails before any byte is sent does not burn the nonce.
+  Presenters racing one staged issuance share the staged
+  record, which commits when any presenter's RETRY reaches
+  the wire and drops when every write has failed; merely
+  observing it commits nothing. No path makes a
   recorded or tombstoned nonce fresh again or authorizes a
   second early dial.
   A captured hello carrying the all-zero absent ticket is no
@@ -463,11 +471,11 @@ it — acknowledged bytes for writes, received bytes for reads —
 never by kernel-buffer movement alone; the bound applies on
 every window, with a wire anchor younger than the RTT bounding
 by its delta over a full RTT, so fill a growth just opened
-cannot prove the next growth on a long path; at a path RTT of
-800 ms or more that young-anchor bound gates growth only, and
-shrink waits for a mature anchor, since four windows close on a
-young anchor before one closes mature there and the bound
-understates a steady rate by the anchor age over the RTT. The
+cannot prove the next growth on a long path; that young-anchor
+bound gates growth only, and shrink waits for a mature anchor
+at any RTT, since windows close on a young anchor before one
+closes mature on a long path and the bound understates a
+steady rate by the anchor age over the RTT. The
 write level is sized so the effective buffer holds about the
 bandwidth-delay product plus 50 ms of queue, and the read level
 so the clamped usable window itself holds that much — sizing
@@ -477,20 +485,29 @@ and collapse the level in closed loop (rate × minimum RTT from
 platform TCP info; the Go client also falls back to its trunk
 PING/PONG samples), to at most 1 MiB requested. A
 buffer-limited direction may jump, and a long path may probe
-at most one level past the standing level, only with
-saturation evidence (the measured BDP nearing the usable
-window), and jump and probe combined grow the level at most
-fourfold per window; a shrink suppresses re-probing at about
-the same rate for a cooldown that only its deadline clears, so
-a constant demand-limited rate does not cycle the level and a
-transient rate spike does not cancel the suppression. An idle
+at most one doubling past the standing level, only with
+saturation evidence: a measured BDP past 92% of the usable
+window is the strong mark, past 75% on three consecutive
+mature windows the weak mark, and past 60% (with the want
+under the level, or at the floor) on ten mature windows the
+deep mark for a rate depressed further under the window cap,
+whose probe steps one finer level instead of doubling. Jump
+and probe combined grow the level at most fourfold per
+window. A shrink suppresses re-probing for 30 seconds, or
+five minutes when it returns a probe the next windows did
+not prove; suppression is keyed to the level shrunk from as
+well as about the shrink rate, so demand oscillating past
+the rate bypass does not re-probe on every swing, while
+BDP-want growth is never suppressed. Only its deadline, an
+idle gap, or a baseline expiry clears it. An idle
 gap neither dilutes the next burst nor counts as a low window
 and discards low windows counted before it; a short gap keeps
-the level, while a long one decays it one level per 30 seconds
+the level, while a long one decays it by halving per 30 seconds
 of idle, buffer, window clamp, and writer batch together, so
 the first resumed burst does not queue behind a level proven
 before the gap. Shrink otherwise requires four consecutive
-proven low windows and moves one level at a time. Resizes are
+proven low windows (two for a probe the next windows do not
+prove) and moves one level at a time. Resizes are
 verified by reading the effective buffer back, so a kernel
 clamp on growth is recorded as a ceiling instead of being
 believed as the requested level; the ceiling expires and is
@@ -509,14 +526,31 @@ the effective size, reports a lifetime minimum and a recent RTT
 through SIO_TCP_INFO, and its acknowledged count is an estimate
 that can dip when a burst queues; macOS honors the request,
 reports only current and smoothed RTT, and its acknowledged
-count is likewise an estimate. A lifetime-minimum baseline is
+count is likewise an estimate; a platform reporting no wire
+byte counters at all cannot prove growth, so its level stays
+at the floor rather than counting kernel fill as capacity.
+A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed on a mature
 unloaded window — never on a warmup window, and never to a
 stale minimum from an earlier transient — so a route change
 to a longer path does not pin sizing
 to the old delay, while queueing delay the buffer itself holds
-under load does not ratchet the baseline up. A
+under load does not ratchet the baseline up. A recent sample
+more than twice the baseline and over 100 ms above it on
+unloaded windows is a lengthened route and expires the
+baseline within a few windows, with low windows held while
+the excess stands, instead of collapsing the level against
+the stale baseline; sustained recent samples far below the
+baseline expire it downward to the recent sample, learning
+a route shortened above the lifetime minimum. Server tuner
+counters in the stats summary are per direction
+(`mux_trunk_buf_grow_read`, `mux_trunk_buf_probe_write`,
+`mux_trunk_buf_level_read_<bytes>`, and likewise shrink,
+apply_fail, baseline_expiry, reseed_blocked, wire_dip,
+wire_missing, and probe_weak_sat); a probe counts only when
+its resize lands, and a kernel-clamped growth records a
+ceiling, not an apply failure. A
 long-RTT path is therefore not capped near the starting buffer
 per RTT, while a bulk stream cannot starve interactive ones or
 a new stream behind seconds of kernel queue, and a slow target
@@ -554,7 +588,15 @@ re-challenge re-sending the same nonce under a fresh counter;
 the candidate expires 10 s after the first challenge, and
 re-challenges do not extend that expiry. A different address
 cannot replace a live candidate, and after expiry a new
-candidacy starts fresh (SPEC Section 9.7).
+candidacy starts fresh (SPEC Section 9.7). A PATHRESP that
+answers the standing challenge from any address other than
+the candidate is rejected and consumes its counter, so the
+same datagram relayed in from the candidate address reads
+as a replay. Session datagrams are shape-checked and
+rate-bounded per source before queue admission, and
+datagrams from a non-peer address are rate-bounded per
+session and source before they take an inbox slot, so a
+plaintext session id alone cannot flood session work.
 
 `udp-mux` runs that same reliable session as a trunk: DATA/FIN/UDPDG
 mux frames ride the byte stream length-prefixed (`len u16 | frame`),
@@ -1554,7 +1596,16 @@ client on Linux a sticky ancestor holding a trusted child is
 exempt from that unreadable-ACL failure, since a latent or
 effective POSIX grant there cannot replace that child, while
 the Python client applies no sticky exemption and fails closed
-on the caller's own execute-only directory, sticky or not), and
+on the caller's own execute-only directory, sticky or not; the
+immediate parent is stricter in the Go client on Linux, as at
+the server: a sticky execute-only parent with the group write
+bit set, such as mode 1730 or 1733, counts as accessible
+beyond its owner whoever owns it, since that bit is the ACL
+mask a named write grant would be effective through and a
+named grantee there can plant entries beside the file, which
+the sticky bit does not bound, while a sticky execute-only
+parent without the group write bit, such as mode 1711, and a
+sticky execute-only ancestor pass on their mode), and
 an ACL that cannot be read or an unsupported ACL interface
 outside a filesystem with no ACL mechanism at all fail
 closed). Overlayfs is
@@ -1869,15 +1920,23 @@ client, which can therefore prune it up to about a second
 before that last fresh instant at the boundary. Either way a
 fresh ticket another process saved for the same key is not
 blocked indefinitely, and a fresh ticket for the key clears
-the tombstone at once. The merge itself is issued-at aware
-in the Go client: a stored entry issued after the saving
-process's ticket for the same key is kept rather than
-overwritten by the older one, and a tombstone deletes only
-a stored entry issued at or before its bound (the evicted
-ticket's issued-at, or the latest issued-at a ticket fresh
-at the eviction could carry), so a fresher ticket another
-process saved after the eviction survives both the merge
-and presentation. The Python client's merge is not
+the tombstone at once. The merge itself is order aware
+in the Go client: tickets order by issued-at, then by
+identity hash, so distinct same-second tickets converge
+on the same one across saves and merges, a stored entry
+ordering after the saving process's ticket for the same
+key is kept rather than overwritten by the older one, and
+a tombstone deletes only the exact evicted ticket when
+its identity was recorded — a distinct ticket, even one
+minted in the same second, survives the merge and
+presentation beside the tombstone, and an evicted ticket
+never displaces it by ordering after it and then being
+deleted itself; a tombstone recorded with no identity
+deletes a stored entry issued at or before its bound
+(the evicted ticket's issued-at, or the latest issued-at
+a ticket fresh at the eviction could carry), so a fresher
+ticket another process saved after the eviction survives
+both the merge and presentation. The Python client's merge is not
 issued-at aware: its snapshot overwrites the stored entry
 and its tombstone deletes the key whatever the stored
 entry's issued-at, until the tombstone expires. A failed
@@ -1892,7 +1951,10 @@ succeeds — while the Python client retries on a fixed
 2-second interval until its tickets and tombstones expire.
 Neither client runs a periodic prune timer: expired entries are
 pruned when a save or a retry writes, not on a schedule of
-their own. Every save that writes prunes before it bounds:
+their own, and in the Go client a load that finds expired,
+malformed, exposed or unverifiable residue marks the prune
+pending and schedules that write instead of leaving the
+residue until a later save. Every save that writes prunes before it bounds:
 expired and malformed entries read from the file, expired
 entries and tombstones held in memory, and evicted keys are
 dropped rather than merged forward. A Go persist whose whole
@@ -2050,7 +2112,11 @@ checked-in examples (`client/config.example.json` and
 verified with `git check-ignore`, which reports neither as
 ignored, while a copy of either is ignored, and an
 example-named file at any other path stays ignored, since a
-filled-in copy carries a real PSK.
+filled-in copy carries a real PSK. A check-ignore matrix
+test in the Go client covers these families in their plain,
+suffix-copy, trailing-dot, trailing-space,
+alternate-data-stream and log-test spellings, with the
+examples and ordinary source as must-track cases.
 Still check before committing a config or PSK file placed under a
 name none of them cover.
 
@@ -2109,14 +2175,21 @@ the server unresolved and resolved there.)
   session over UDP; `transport:"auto"` races those two carriers. The
   server keeps a per-association NAT table (64 destinations max, counted
   against the global target budget, private ranges blocked like TCP
-  targets) and rate-limits each association at the UDP ceiling, so
-  datagram floods cannot bypass flow control; only datagrams
-  actually forwarded or queued as replies are charged to that
+  targets; a blocked address literal or invalid hostname is
+  refused before the dial rate charge, while a name that
+  resolves only to blocked addresses keeps its charge for
+  the resolution work) and rate-limits each association at
+  the UDP ceiling, so
+  datagram floods cannot bypass flow control; only a datagram
+  that reaches the wire — forwarded toward the destination or
+  sent as a reply toward the client — stays charged to that
   allowance, so empty, oversize, blocked, or over-cap drops burn
-  nothing, and a datagram charged while its destination was
+  nothing, a datagram charged while its destination was
   being set up is refunded if setup fails, a pending or write
   queue drops it, the table closes, or the destination write
-  fails. The client's own ASSOCIATE pacing bucket follows the
+  fails, and a reply dropped after queueing — aged past five
+  seconds at emission, shed, or lost with its carrier — is
+  refunded exactly once and refreshes no destination. The client's own ASSOCIATE pacing bucket follows the
   same rule: tokens for a datagram then dropped — oversize, a
   full droppable queue, no pinned client — are refunded, so
   dropped traffic cannot pace out datagrams that would have
@@ -2160,8 +2233,14 @@ the server unresolved and resolved there.)
   association owns its session and NAT table. Server-side, spelling
   aliases of one destination share one NAT entry and one global
   target charge, and a destination expires 120 s after its last
-  queued traffic in either direction — a dropped datagram does
-  not refresh it.
+  wire traffic in either direction — a dropped or merely queued
+  datagram does not refresh it. The client's routing table
+  matches the server cap at 64 destinations: a new destination
+  at the cap is refused locally while the standing entries are
+  live (only an expired entry frees a slot), since evicting a
+  live entry would let another association claim that
+  destination into the still-live server NAT entry and take
+  the first association's replies.
 - **Auth and bind.** With `socks_user` set, only username/password auth is
   accepted; setting `socks_pass` without `socks_user` (or an empty
   password) is a fatal config error, never silently unauthenticated.

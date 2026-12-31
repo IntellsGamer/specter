@@ -8,10 +8,10 @@ import (
 )
 
 // A staged overflow issuance is not a tombstone until the
-// RETRY reaches the wire: rollback of an untouched staged
-// issuance leaves the nonce unburned, commit burns it, and
-// a presentation that observed the staged record prevents
-// rollback from making it fresh again.
+// RETRY reaches the wire: rollback of a staged issuance
+// leaves the nonce unburned, commit burns it, and a
+// presentation that merely observed the staged record
+// does not turn a failed write into a commit.
 func TestStagedBloomIssuanceCommitRollback(t *testing.T) {
 	ip := netip.MustParseAddr("127.0.0.1")
 	nc := fullNonceCache()
@@ -42,8 +42,10 @@ func TestStagedBloomIssuanceCommitRollback(t *testing.T) {
 	if !issuedHas() || !bound {
 		t.Fatal("committed staged issuance missing tombstone")
 	}
-	// Touched path: a cookie presentation observing the
-	// staged record makes rollback commit instead.
+	// Observed path: a cookie presentation observing
+	// the staged record records its own consumption,
+	// but the issuance tombstone still commits only
+	// on a written RETRY, so rollback drops it.
 	nonce2 := []byte{0x52}
 	key = nonceKey(nonce2, id)
 	_, staged = nc.recordRetryIssuedStaged(nonce2, id, ip)
@@ -52,8 +54,8 @@ func TestStagedBloomIssuanceCommitRollback(t *testing.T) {
 	}
 	_ = nc.checkAndRecordCookieState(nonce2, id, ip)
 	nc.rollbackStagedIssuance(staged)
-	if !issuedHas() {
-		t.Fatal("touched staged issuance rolled back to fresh")
+	if issuedHas() {
+		t.Fatal("observed staged issuance burned on rollback")
 	}
 }
 
@@ -448,8 +450,9 @@ func regressCharge(t *testing.T, b *tokenBucket, n int) *natCharge {
 }
 
 // NAT charge custody settles exactly once across mux
-// droppable eviction and writer close, and a gathered
-// frame's charge is committed, not refunded afterwards.
+// droppable eviction and writer close, and gathering a
+// frame settles nothing: its charge travels with the
+// batch and a later drop still refunds it.
 func TestNATChargeCustodyMux(t *testing.T) {
 	bucket := regressBucket()
 	before := regressBalance(bucket)
@@ -472,7 +475,7 @@ func TestNATChargeCustodyMux(t *testing.T) {
 	// charge refunds exactly once.
 	w := newWriter()
 	c1 := regressCharge(t, bucket, 100)
-	if !w.enqueueControlCustody(frame, c1.refund, c1.commit) {
+	if !w.enqueueControlCustody(frame, c1) {
 		t.Fatal("droppable enqueue failed")
 	}
 	w.mu.Lock()
@@ -493,7 +496,7 @@ func TestNATChargeCustodyMux(t *testing.T) {
 	// Writer close refunds a still-queued NAT frame once.
 	w2 := newWriter()
 	c2 := regressCharge(t, bucket, 100)
-	if !w2.enqueueControlCustody(frame, c2.refund, c2.commit) {
+	if !w2.enqueueControlCustody(frame, c2) {
 		t.Fatal("enqueue failed")
 	}
 	w2.close()
@@ -502,18 +505,27 @@ func TestNATChargeCustodyMux(t *testing.T) {
 		t.Fatalf("close refund balance = %v, want %v", got, before)
 	}
 
-	// Gather commits: a later refund is a no-op.
+	// Gather settles nothing: the charge rides the
+	// gathered item unsettled, so a post-gather drop
+	// refunds it exactly once.
 	w3 := newWriter()
 	c3 := regressCharge(t, bucket, 100)
-	if !w3.enqueueControlCustody(frame, c3.refund, c3.commit) {
+	if !w3.enqueueControlCustody(frame, c3) {
 		t.Fatal("enqueue failed")
 	}
-	if items := w3.gather(); len(items) != 1 {
-		t.Fatalf("gathered %d items, want 1", len(items))
+	items := w3.gather()
+	if len(items) != 1 || items[0].charge != c3 {
+		t.Fatalf("gathered %d items, want 1 carrying "+
+			"the charge", len(items))
 	}
-	c3.refund()
 	if got := regressBalance(bucket); got != before-100 {
-		t.Fatalf("gathered charge refunded: balance %v", got)
+		t.Fatalf("gather settled the charge: balance %v", got)
+	}
+	items[0].charge.refund()
+	c3.refund()
+	if got := regressBalance(bucket); got != before {
+		t.Fatalf("post-gather refund balance = %v, want %v",
+			got, before)
 	}
 }
 

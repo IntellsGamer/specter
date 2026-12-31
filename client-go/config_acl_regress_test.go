@@ -97,6 +97,60 @@ func TestStickyParentACLMatrix(t *testing.T) {
 	}
 }
 
+// An execute-only directory on a mapped filesystem
+// whose ACL cannot be read fails closed when it is the
+// caller's own, and when it is a sticky immediate
+// parent with the group write bit set, whoever owns
+// it: that bit is the mask a named write grant would
+// be effective through, and a named grantee there can
+// plant entries beside the final component. A sticky
+// parent without the group write bit, the same
+// directory as an ancestor, and a sticky ancestor
+// holding a trusted child pass on their mode.
+func TestPathOnlyMappedDirBroadMatrix(t *testing.T) {
+	cases := []struct {
+		name            string
+		parent          bool
+		stickyProtected bool
+		mode            os.FileMode
+		ownerSelf       bool
+		want            bool
+	}{
+		{"1730 parent other owner", true, false,
+			os.ModeSticky | 0o730, false, true},
+		{"1733 parent other owner", true, false,
+			os.ModeSticky | 0o733, false, true},
+		{"1730 parent own", true, false,
+			os.ModeSticky | 0o730, true, true},
+		{"1711 parent other owner", true, false,
+			os.ModeSticky | 0o711, false, false},
+		{"1713 parent other owner", true, false,
+			os.ModeSticky | 0o713, false, false},
+		{"1730 ancestor other owner", false, false,
+			os.ModeSticky | 0o730, false, false},
+		{"1733 sticky ancestor trusted child",
+			false, true, os.ModeSticky | 0o733,
+			false, false},
+		{"0730 parent other owner no sticky",
+			true, false, 0o730, false, false},
+		{"0711 parent own", true, false,
+			0o711, true, true},
+		{"0711 ancestor own", false, false,
+			0o711, true, true},
+		{"1730 ancestor own trusted child",
+			false, true, os.ModeSticky | 0o730,
+			true, false},
+	}
+	for _, c := range cases {
+		if got := pathOnlyMappedDirBroad(c.parent,
+			c.stickyProtected, c.mode,
+			c.ownerSelf); got != c.want {
+			t.Errorf("%s: broad = %v, want %v",
+				c.name, got, c.want)
+		}
+	}
+}
+
 // The placeholder address copied into server_ip is
 // refused as a value and does not complete a placeholder
 // server; other documentation-range addresses remain
