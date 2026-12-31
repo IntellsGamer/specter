@@ -210,30 +210,35 @@ func TestDatagramCreditOnlyAccepted(t *testing.T) {
 	noCredit("replayed ACK", ack)
 }
 
-// Malformed mux-control datagrams earn no credit; a
-// valid one credits once and its duplicate does not.
+// Malformed mux-control datagrams earn no credit and
+// close the session; a valid one credits once and its
+// duplicate does not.
 func TestMuxCtrlCreditOnlyAccepted(t *testing.T) {
-	u := testUDPSession(t, modeUDPMux)
-	u.setMuxCtrlHandler(func([][]byte) {})
 	old := time.Now().Add(-time.Hour)
-	u.lastRecv = old
 	// SYN is client-to-server only, never in mux control.
 	bad := make([]byte, udpDataPrefix)
 	bad = append(bad, appendMuxFrame(nil,
 		muxFrame(3, muxSYN, 0, []byte{1, 127, 0, 0, 1, 0, 80}))...)
-	u.handleDatagram(serverDatagram(u, udpMuxCtrl, 1, bad, false))
-	if !u.lastRecv.Equal(old) || !u.ks.hasEarlyS2C() {
-		t.Fatal("SYN in mux control earned credit")
-	}
 	// Inner length mismatch.
 	frame := muxFrame(3, muxWIN, 0, []byte{0, 1, 0, 0})
 	frame[7] = 3
 	bad2 := append(make([]byte, udpDataPrefix),
 		appendMuxFrame(nil, frame)...)
-	u.handleDatagram(serverDatagram(u, udpMuxCtrl, 1, bad2, false))
-	if !u.lastRecv.Equal(old) || !u.ks.hasEarlyS2C() {
-		t.Fatal("length-mismatched mux control earned credit")
+	for _, payload := range [][]byte{bad, bad2} {
+		u := testUDPSession(t, modeUDPMux)
+		u.setMuxCtrlHandler(func([][]byte) {})
+		u.lastRecv = old
+		if u.handleDatagram(serverDatagram(u,
+			udpMuxCtrl, 1, payload, false)) {
+			t.Fatal("malformed mux control kept session alive")
+		}
+		if !u.lastRecv.Equal(old) {
+			t.Fatal("malformed mux control earned credit")
+		}
 	}
+	u := testUDPSession(t, modeUDPMux)
+	u.setMuxCtrlHandler(func([][]byte) {})
+	u.lastRecv = old
 	good := make([]byte, udpDataPrefix)
 	good = append(good, appendMuxFrame(nil,
 		muxFrame(3, muxWIN, 0, []byte{0, 1, 0, 0}))...)

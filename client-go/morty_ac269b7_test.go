@@ -196,7 +196,10 @@ func TestHelloPaddingIndependentOfPSK(t *testing.T) {
 			t.Fatal(err)
 		}
 		need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 + len(target)
-		dg := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+		dg, err := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(dg) < max(udpHelloMin, need) || len(dg) > udpHelloMax {
 			t.Fatalf("udp hello total %d outside [%d,%d]",
 				len(dg), max(udpHelloMin, need), udpHelloMax)

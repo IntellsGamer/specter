@@ -1749,7 +1749,10 @@ func fileValueValid(key string, fc *fileConfig) bool {
 		if fc.Listen == nil {
 			return false
 		}
-		_, _, ok := parseListenAddr(strings.TrimSpace(*fc.Listen))
+		// Exact spelling, padding included: a padded
+		// value is invalid, never trimmed into a
+		// different address than the one written.
+		_, _, ok := parseListenAddr(*fc.Listen)
 		return ok
 	case "transport":
 		if fc.Transport == nil {
@@ -2287,11 +2290,30 @@ func resolvedExeDir(exe string) string {
 }
 
 func defaultConfigSearchDirs() []string {
-	var dirs []string
-	if exe, err := os.Executable(); err == nil {
-		dirs = append(dirs, resolvedExeDir(exe))
+	dirs, err := defaultConfigSearchDirsFrom(os.Executable())
+	if err != nil {
+		log.Fatal(err)
 	}
 	return dirs
+}
+
+// defaultConfigSearchDirsFrom is the beside-the-binary
+// search directory for an executable lookup result. A
+// failed lookup is an error, never a silent skip of the
+// beside-the-binary config and never a fall back to the
+// working directory.
+func defaultConfigSearchDirsFrom(exe string,
+	exeErr error) ([]string, error) {
+	if exeErr != nil {
+		return nil, fmt.Errorf(
+			"cannot locate the executable for the default config: %w",
+			exeErr)
+	}
+	if exe == "" {
+		return nil, errors.New(
+			"cannot locate the executable for the default config")
+	}
+	return []string{resolvedExeDir(exe)}, nil
 }
 
 // parseMbps parses a Mbit/s rate, rejecting NaN and infinities so
@@ -2796,8 +2818,21 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		return def, nil
 	}
 
+	// The listen address is taken exactly as written,
+	// padding included: trimming it here would bind an
+	// address spelled differently from the one the
+	// operator configured, and a padded value must fail
+	// instead. An empty environment value already failed
+	// above; an invalid file value already failed unless
+	// the environment overrides it.
 	var listenLabel string
-	c.listen, listenLabel = pickString("SPECTER_LISTEN", "listen", fileString(fc, func(f *fileConfig) *string { return f.Listen }), ":43117")
+	if v, ok := getenv("SPECTER_LISTEN"); ok {
+		c.listen, listenLabel = v, "SPECTER_LISTEN"
+	} else if fc != nil && fc.Listen != nil {
+		c.listen, listenLabel = *fc.Listen, "config listen"
+	} else {
+		c.listen, listenLabel = ":43117", "config listen"
+	}
 	hostAddr, port, listenOK := parseListenAddr(c.listen)
 	if !listenOK {
 		return c, fmt.Errorf("%s %q must be an IP literal or empty host with a decimal port 1-65535", listenLabel, c.listen)
@@ -4403,15 +4438,31 @@ func openWith(sk *sessionKeys, d *dirKeys, dir, typ byte, seq uint64, ct []byte)
 	return d.aead.Open(nil, nonceFor(d, seq), ct, sk.ad(dir, typ, seq))
 }
 
-func genEphemeral() (priv, pub []byte) {
+// randRead is the randomness source for handshake and
+// padding draws. A failure is returned to the caller,
+// which fails that connection or datagram: panicking in
+// a connection goroutine would take down every session
+// the process serves.
+var randRead = rand.Read
+
+func genEphemeralErr() (priv, pub []byte, err error) {
 	priv = make([]byte, 32)
-	if _, err := rand.Read(priv); err != nil {
-		panic(err)
+	if _, err := randRead(priv); err != nil {
+		clear(priv)
+		return nil, nil, err
 	}
-	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
+	pub, err = curve25519.X25519(priv, curve25519.Basepoint)
 	if err != nil {
-		panic(err)
+		clear(priv)
+		return nil, nil, err
 	}
+	return priv, pub, nil
+}
+
+// genEphemeral is genEphemeralErr for callers that treat
+// a nil pair as failure.
+func genEphemeral() (priv, pub []byte) {
+	priv, pub, _ = genEphemeralErr()
 	return priv, pub
 }
 
@@ -4511,19 +4562,20 @@ func validCookie(psk []byte, clientIP netip.Addr, clientPort int, nonce, ephC, s
 	return subtle.ConstantTimeCompare(expect, cookie) == 1
 }
 
-// randIntn returns a uniform value in [0, n). n must be positive.
-func randIntn(n int) int {
+// randIntnErr returns a uniform value in [0, n). n must
+// be positive.
+func randIntnErr(n int) (int, error) {
 	if n <= 1 {
-		return 0
+		return 0, nil
 	}
 	limit := uint32(1<<32-1) - uint32(1<<32-1)%uint32(n)
 	var b [4]byte
 	for {
-		if _, err := rand.Read(b[:]); err != nil {
-			panic(err)
+		if _, err := randRead(b[:]); err != nil {
+			return 0, err
 		}
 		if v := binary.BigEndian.Uint32(b[:]); v < limit {
-			return int(v % uint32(n))
+			return int(v % uint32(n)), nil
 		}
 	}
 }
@@ -4542,34 +4594,53 @@ const (
 	commonHelloMax = 1214
 )
 
-// commonPadLen draws a reply padding length from the common
-// range.
+// commonPadLenErr draws a reply padding length from the
+// common range.
+func commonPadLenErr() (int, error) {
+	n, err := randIntnErr(commonPadMax - commonPadMin + 1)
+	if err != nil {
+		return 0, err
+	}
+	return commonPadMin + n, nil
+}
+
 func commonPadLen() int {
-	return commonPadMin + randIntn(commonPadMax-commonPadMin+1)
+	n, _ := commonPadLenErr()
+	return n
 }
 
-// serverPadOnes draws the one-bit ratio for one server pad
-// from the full 400-600 permille band, independently per
-// connection. A fixed per-PSK ratio is estimable from a
-// handful of pads; a uniform draw over the band is not.
+// serverPadOnesErr draws the one-bit ratio for one server
+// pad from the full 400-600 permille band, independently
+// per connection. A fixed per-PSK ratio is estimable from
+// a handful of pads; a uniform draw over the band is not.
+func serverPadOnesErr() (int, error) {
+	n, err := randIntnErr(201)
+	if err != nil {
+		return 0, err
+	}
+	return 400 + n, nil
+}
+
 func serverPadOnes() int {
-	return 400 + randIntn(201)
+	n, _ := serverPadOnesErr()
+	return n
 }
 
-// shapedPad returns n random bytes whose one-bit ratio sits within
-// about two percent of onesPermille/1000. The padding is never a
-// run of zero bytes. Bit selection uses a splitmix generator
-// seeded from the pad bytes themselves: one batched random read
-// per pad, never a random read per flipped bit, so a replayed
-// hello cannot amplify into hundreds of thousands of random
-// reads per second.
-func shapedPad(n, onesPermille int) []byte {
+// shapedPadErr returns n random bytes whose one-bit ratio
+// sits within about two percent of onesPermille/1000. The
+// padding is never a run of zero bytes. Bit selection uses
+// a splitmix generator seeded from the pad bytes
+// themselves: one batched random read per pad, never a
+// random read per flipped bit, so a replayed hello cannot
+// amplify into hundreds of thousands of random reads per
+// second.
+func shapedPadErr(n, onesPermille int) ([]byte, error) {
 	if n <= 0 {
-		return nil
+		return nil, nil
 	}
 	pad := make([]byte, n)
-	if _, err := rand.Read(pad); err != nil {
-		panic(err)
+	if _, err := randRead(pad); err != nil {
+		return nil, err
 	}
 	rng := splitmix{state: uint64(n) ^ 0x9e3779b97f4a7c15}
 	for i := 0; i < n && i < 8; i++ {
@@ -4664,6 +4735,13 @@ func shapedPad(n, onesPermille int) []byte {
 	if ones == 0 {
 		pad[fastIntn(n)] = 1 << uint(fastIntn(8))
 	}
+	return pad, nil
+}
+
+// shapedPad is shapedPadErr for callers that treat a nil
+// pad for a positive length as failure.
+func shapedPad(n, onesPermille int) []byte {
+	pad, _ := shapedPadErr(n, onesPermille)
 	return pad
 }
 
@@ -4747,10 +4825,27 @@ func parseHello(hello []byte) (*helloInfo, bool) {
 // would renew a ticket for a presenter who proved nothing
 // beyond holding a captured hello. A replay earns the zero
 // ticket, which no later hello can present as valid.
-func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted, mintTicket bool, padLen int) []byte {
+func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted, mintTicket bool, padLen int) ([]byte, error) {
 	if padLen < 0 {
 		padLen = 0
 	}
+	ones, err := serverPadOnesErr()
+	if err != nil {
+		return nil, err
+	}
+	pad, err := shapedPadErr(padLen, ones)
+	if err != nil {
+		return nil, err
+	}
+	return buildReplyWithPad(psk, helloC, sid, ephS, clientIP,
+		earlyAccepted, mintTicket, pad), nil
+}
+
+// buildReplyWithPad assembles the reply around padding
+// drawn earlier, for a caller that must draw before
+// recording admission state a failed draw would burn.
+func buildReplyWithPad(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepted, mintTicket bool, pad []byte) []byte {
+	padLen := len(pad)
 	reply := make([]byte, 0, replyFixedLen+padLen)
 	reply = append(reply, wireVer)
 	reply = append(reply, ephS...)
@@ -4770,21 +4865,21 @@ func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepte
 	reply = append(reply, mb[:]...)
 	tag := hmacSHA256(psk, []byte("specter-v4 server-hello"), helloC, sid, reply)[:16]
 	reply = append(reply, tag...)
-	reply = append(reply, shapedPad(padLen, serverPadOnes())...)
+	reply = append(reply, pad...)
 	return reply
 }
 
-// replyPadLenForUDP draws a reply padding length from the
-// common range, capped so the whole reply datagram (sid plus
-// reply) stays within three times the hello datagram. The
-// draw is uniform over the truncated range: clamping a draw
-// to the cap would pile all probability mass above it onto
-// exactly the cap. The distribution is identical for every
-// PSK at a given hello length.
-func replyPadLenForUDP(helloLen int) int {
+// replyPadLenForUDPErr draws a reply padding length from
+// the common range, capped so the whole reply datagram
+// (sid plus reply) stays within three times the hello
+// datagram. The draw is uniform over the truncated range:
+// clamping a draw to the cap would pile all probability
+// mass above it onto exactly the cap. The distribution is
+// identical for every PSK at a given hello length.
+func replyPadLenForUDPErr(helloLen int) (int, error) {
 	capPad := 3*helloLen - 16 - replyFixedLen
 	if capPad < 0 {
-		return 0
+		return 0, nil
 	}
 	lo := commonPadMin
 	if capPad < lo {
@@ -4794,16 +4889,25 @@ func replyPadLenForUDP(helloLen int) int {
 	if hi > capPad {
 		hi = capPad
 	}
-	return lo + randIntn(hi-lo+1)
+	n, err := randIntnErr(hi - lo + 1)
+	if err != nil {
+		return 0, err
+	}
+	return lo + n, nil
 }
 
-// retryTotalLen draws a RETRY datagram length uniformly from
-// the common UDP hello range truncated at the hello length,
-// so a RETRY never amplifies and no probability mass piles
-// onto exactly the hello length. The floor is 128 bytes when
-// the hello allows it. As with the reply pad, the draw is
-// PSK-independent.
-func retryTotalLen(helloLen int) int {
+func replyPadLenForUDP(helloLen int) int {
+	n, _ := replyPadLenForUDPErr(helloLen)
+	return n
+}
+
+// retryTotalLenErr draws a RETRY datagram length uniformly
+// from the common UDP hello range truncated at the hello
+// length, so a RETRY never amplifies and no probability
+// mass piles onto exactly the hello length. The floor is
+// 128 bytes when the hello allows it. As with the reply
+// pad, the draw is PSK-independent.
+func retryTotalLenErr(helloLen int) (int, error) {
 	lo := commonHelloMin
 	if lo > helloLen {
 		lo = helloLen
@@ -4818,7 +4922,16 @@ func retryTotalLen(helloLen int) int {
 	if hi < lo {
 		hi = lo
 	}
-	return lo + randIntn(hi-lo+1)
+	n, err := randIntnErr(hi - lo + 1)
+	if err != nil {
+		return 0, err
+	}
+	return lo + n, nil
+}
+
+func retryTotalLen(helloLen int) int {
+	n, _ := retryTotalLenErr(helloLen)
+	return n
 }
 
 // ---- TCP record layer ----
@@ -4887,12 +5000,19 @@ type recordWriter struct {
 	exhausted bool
 }
 
-func newRecordWriter(sk *sessionKeys, keys *dirKeys, maxData int) *recordWriter {
+func newRecordWriterErr(sk *sessionKeys, keys *dirKeys, maxData int) (*recordWriter, error) {
 	var seed [8]byte
-	if _, err := rand.Read(seed[:]); err != nil {
-		panic(err)
+	if _, err := randRead(seed[:]); err != nil {
+		return nil, err
 	}
-	return &recordWriter{sk: sk, keys: keys, maxData: maxData, rng: splitmix{state: binary.BigEndian.Uint64(seed[:])}}
+	return &recordWriter{sk: sk, keys: keys, maxData: maxData, rng: splitmix{state: binary.BigEndian.Uint64(seed[:])}}, nil
+}
+
+// newRecordWriter is newRecordWriterErr for callers that
+// treat a nil writer as failure.
+func newRecordWriter(sk *sessionKeys, keys *dirKeys, maxData int) *recordWriter {
+	w, _ := newRecordWriterErr(sk, keys, maxData)
+	return w
 }
 
 // appendRecord seals one record onto dst.
@@ -5136,18 +5256,24 @@ func (d *natDest) stop() {
 }
 
 type natTable struct {
-	mu         sync.Mutex
-	dests      map[string]*natDest
-	closed     bool
-	send       func(addrEncoded, payload []byte) bool
-	clientIP   netip.Addr
-	maxPayload int
+	mu       sync.Mutex
+	dests    map[string]*natDest
+	closed   bool
+	send     func(addrEncoded, payload []byte) bool
+	clientIP netip.Addr
+	// maxData is the carrier data cap: address encoding
+	// plus payload together. A shorter address encoding
+	// leaves the saved bytes to the payload, and a
+	// longer one (a domain name) takes them from it, so
+	// the payload cap follows the address actually
+	// carried instead of the longest IP form.
+	maxData int
 	// One bucket shared by both directions: the association ceiling
 	// applies to in+out combined, not per direction.
 	bucket *tokenBucket
 }
 
-func newNATTable(clientIP netip.Addr, maxPayload int, send func([]byte, []byte) bool) *natTable {
+func newNATTable(clientIP netip.Addr, maxData int, send func([]byte, []byte) bool) *natTable {
 	rate := cfg.udpMbps * 1e6 / 8
 	burst := rate * 0.010
 	if burst > 64<<10 {
@@ -5158,8 +5284,8 @@ func newNATTable(clientIP netip.Addr, maxPayload int, send func([]byte, []byte) 
 	}
 	return &natTable{
 		dests: map[string]*natDest{}, send: send, clientIP: clientIP,
-		maxPayload: maxPayload,
-		bucket:     &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst},
+		maxData: maxData,
+		bucket:  &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst},
 	}
 }
 
@@ -5177,7 +5303,7 @@ func (nt *natTable) handle(data []byte) {
 		return
 	}
 	payload := data[consumed:]
-	if len(payload) == 0 || len(payload) > nt.maxPayload {
+	if len(payload) == 0 || len(data) > nt.maxData {
 		statInc("assoc_oversize_drop")
 		return
 	}
@@ -5353,7 +5479,8 @@ func (nt *natTable) pumpDest(key string, d *natDest) {
 			continue
 		}
 		d.lastUse.Store(time.Now().Unix())
-		if len(payload) > nt.maxPayload {
+		addrEncoded := encodeAddr(d.ip, d.port)
+		if len(addrEncoded)+len(payload) > nt.maxData {
 			statInc("assoc_oversize_drop")
 			continue
 		}
@@ -5361,7 +5488,6 @@ func (nt *natTable) pumpDest(key string, d *natDest) {
 		// only for a reply actually queued: a queued-amplification
 		// flood must pay for the queue it occupies ahead of
 		// interactive traffic, and a dropped reply burns nothing.
-		addrEncoded := encodeAddr(d.ip, d.port)
 		charge := len(addrEncoded) + len(payload) + 43
 		if !nt.bucket.tryTake(charge) {
 			statInc("assoc_pacing_drop")
@@ -10175,6 +10301,12 @@ func (s *singleSession) targetPump() {
 }
 
 func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.Addr, earlyAccepted bool, helloTime, replyTime, handshakeDeadline time.Time, releaseNonce, consumeNonce, releaseUnauth func()) {
+	wrec, err := newRecordWriterErr(sk, &sk.s2c, 16384)
+	if err != nil {
+		releaseNonce()
+		c.Close()
+		return
+	}
 	if !reserveCounter(&globalStreams, globalStreamCap) {
 		releaseNonce()
 		c.Close()
@@ -10182,10 +10314,10 @@ func handleSingle(c net.Conn, br *bufio.Reader, sk *sessionKeys, clientIP netip.
 	}
 	s := &singleSession{
 		conn: c, br: br, sk: sk, clientIP: clientIP,
-		wrec: newRecordWriter(sk, &sk.s2c, 16384),
+		wrec: wrec,
 		done: make(chan struct{}),
 	}
-	s.nat = newNATTable(clientIP, 16384-19, func(addrEncoded, payload []byte) bool {
+	s.nat = newNATTable(clientIP, 16384, func(addrEncoded, payload []byte) bool {
 		data := append(append([]byte{}, addrEncoded...), payload...)
 		return s.sendRecord(recUDPDG, data)
 	})
@@ -10577,7 +10709,12 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	// releasing the slot here let such replays hold
 	// connections past the unauthenticated budget until
 	// the FS deadline.
-	priv, ephS := genEphemeral()
+	priv, ephS, err := genEphemeralErr()
+	if err != nil {
+		statInc("tcp_hs_reject")
+		c.Close()
+		return
+	}
 	shared, ok := x25519Shared(priv, hi.ephC)
 	clear(priv)
 	if !ok {
@@ -10616,8 +10753,22 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	helloTime := time.Now()
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, nil, shared)
 	clear(shared)
-	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted,
-		freshNonce, commonPadLen())
+	padLen, padErr := commonPadLenErr()
+	var reply []byte
+	if padErr == nil {
+		reply, padErr = buildReply(hi.psk, hi.helloC, nil, ephS,
+			clientIP, earlyAccepted, freshNonce, padLen)
+	}
+	if padErr != nil {
+		releaseNonce()
+		sk.c2s.zeroize()
+		sk.s2c.zeroize()
+		sk.earlyC2S.zeroize()
+		sk.earlyS2C.zeroize()
+		sk.hello.zeroize()
+		c.Close()
+		return
+	}
 	// The handshake deadline is absolute from acceptance:
 	// the reply write and the FS proof share the same
 	// bound the hello read started under, instead of
@@ -10644,6 +10795,17 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	replyTime := time.Now()
 	statInc("tcp_hs_ok")
 	if hi.helloC[2] == modeMux {
+		rec, recErr := newRecordWriterErr(sk, &sk.s2c,
+			muxRecordMaxData)
+		if recErr != nil {
+			sk.c2s.zeroize()
+			sk.s2c.zeroize()
+			sk.earlyC2S.zeroize()
+			sk.earlyS2C.zeroize()
+			sk.hello.zeroize()
+			c.Close()
+			return
+		}
 		tuneTrunkTCP(c)
 		trunk := &muxTrunk{
 			conn: c, br: br, sk: sk, clientIP: clientIP, helloTime: helloTime,
@@ -10660,9 +10822,9 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 			trunk: trunk, winPending: map[uint32]uint32{},
 			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
 			deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
-			rec: newRecordWriter(sk, &sk.s2c, muxRecordMaxData),
+			rec: rec,
 		}
-		trunk.nat = newNATTable(clientIP, muxFrameMaxData-19, func(addrEncoded, payload []byte) bool {
+		trunk.nat = newNATTable(clientIP, muxFrameMaxData, func(addrEncoded, payload []byte) bool {
 			data := append(append([]byte{}, addrEncoded...), payload...)
 			return trunk.writer.enqueueControl(muxEncode(0, muxUDPDG, 0, data), true)
 		})
@@ -11252,6 +11414,33 @@ type udpSession struct {
 	migTriggerOrder []migTriggerKey
 }
 
+// reserveAmp atomically charges n bytes against the
+// amplification allowance before the write, so concurrent
+// senders cannot each pass a check against the same
+// uncharged total and together exceed the cap. A failed
+// write refunds the reservation: it must not burn
+// allowance. Validated peers charge unconditionally, as
+// the accounting still bounds a later unvalidated phase.
+func (s *udpSession) reserveAmp(n int, validated bool) bool {
+	if validated {
+		s.bytesSent.Add(int64(n))
+		return true
+	}
+	for {
+		sent := s.bytesSent.Load()
+		if sent+int64(n) > 3*s.bytesRecv.Load() {
+			return false
+		}
+		if s.bytesSent.CompareAndSwap(sent, sent+int64(n)) {
+			return true
+		}
+	}
+}
+
+func (s *udpSession) refundAmp(n int) {
+	s.bytesSent.Add(-int64(n))
+}
+
 // sendRaw writes one datagram, enforcing the amplification cap until
 // the peer is validated (FS proof or valid cookie): total bytes sent
 // never exceed 3x authenticated bytes received. Every send type goes
@@ -11263,16 +11452,14 @@ func (s *udpSession) sendRaw(wire []byte, addr *net.UDPAddr) bool {
 	if addr == nil {
 		addr = s.peer
 	}
-	if !s.validated && s.bytesSent.Load()+int64(len(wire)) > 3*s.bytesRecv.Load() {
+	if !s.reserveAmp(len(wire), s.validated) {
 		statInc("udp_amplification_drop")
 		return false
 	}
 	if _, err := s.conn.WriteToUDP(wire, addr); err != nil {
+		s.refundAmp(len(wire))
 		return false
 	}
-	// Charged only on a successful write: a failed send must not
-	// burn amplification allowance.
-	s.bytesSent.Add(int64(len(wire)))
 	return true
 }
 
@@ -16592,12 +16779,15 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// essential remainder whose WIN frames did not
 		// survive with it: shed at a gate, or dropped
 		// as a superseded incarnation at revalidation.
-		// The packet entered those checks carrying the
-		// owed WIN exemptions, and a remainder sending
-		// on them laundered essential frames past the
-		// barrier on every repeat while the owed turn
-		// itself never sent. While the owed turn still
-		// waits, the remainder queues behind it.
+		// The packet entered those checks as a WIN
+		// packet, owed or not: the owed exemptions, the
+		// plain standalone reserves, and the skipped
+		// WIN-gate reserve all belong to the WIN frame,
+		// and a remainder sending on them laundered
+		// essential frames past the barrier and the
+		// reserves on every repeat while no WIN credit
+		// ever sent. While an owed turn still waits,
+		// the remainder queues behind it.
 		essentialRemainderStopped := func() bool {
 			if !hasEssentialCtrl(payload) {
 				return false
@@ -16997,7 +17187,7 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// again) and before the packet is queued: gather-time
 		// validation cannot see a sid reused while the chunk
 		// waited for the actor.
-		owedBeforeRevalidate := owedWin
+		winBeforeRevalidate := payloadHasWin(payload)
 		payload, payloadIDs = s.revalidateCtrlPayload(payload, payloadIDs)
 		if len(payload) == 0 {
 			s.syncEssentialWaiting()
@@ -17014,7 +17204,11 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// WIN/PING/PONG frames, credit held, and let any
 		// surviving essential frames proceed alone.
 		owedWin = s.owedWinPacket(payload)
-		if owedBeforeRevalidate && !owedWin &&
+		// A WIN frame dropped here as stale takes the
+		// WIN packet's gate terms with it, owed or not:
+		// the essential remainder is rechecked on its
+		// own terms before it may spend.
+		if winBeforeRevalidate && !payloadHasWin(payload) &&
 			essentialRemainderStopped() {
 			return true
 		}
@@ -17839,7 +18033,7 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		if _, port, consumed, ok := parseAddr(data); !ok ||
 			port < 1 || port > 65535 ||
 			consumed >= len(data) ||
-			len(data)-consumed > s.nat.maxPayload {
+			len(data) > s.nat.maxData {
 			return
 		}
 		if s.dgramSeen[seq] || (s.dgramMaxSeq > 1024 && seq <= s.dgramMaxSeq-1024) {
@@ -18191,7 +18385,7 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			if _, port, consumed, ok := parseAddr(data); !ok ||
 				port < 1 || port > 65535 ||
 				consumed >= len(data) ||
-				len(data)-consumed > s.nat.maxPayload {
+				len(data) > s.nat.maxData {
 				return
 			}
 		}
@@ -18379,6 +18573,11 @@ func (s *udpSession) tick() {
 		seqs = append(seqs, seq)
 	}
 	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	// attempted records the packets this tick already
+	// retransmitted or gated, so the persist probe below
+	// does not retransmit the oldest a second time in
+	// the same tick.
+	attempted := map[uint64]bool{}
 	if len(seqs) > 0 {
 		oldest := s.unacked[seqs[0]]
 		// Retry budget is measured from first transmission;
@@ -18433,6 +18632,7 @@ func (s *udpSession) tick() {
 					}
 					break
 				}
+				attempted[seq] = true
 				if s.retransmit(pkt) {
 					sentAny = true
 					burstBytes += len(pkt.wire)
@@ -18444,12 +18644,16 @@ func (s *udpSession) tick() {
 		} else if s.srtt > 0 && now.Sub(oldest.sentAt) > 2*s.srtt && oldest.retries == 0 &&
 			len(s.unacked) == 1 {
 			// Tail-loss probe.
+			attempted[seqs[0]] = true
 			s.retransmit(oldest)
 		}
 	}
 	// Persist probe: with rwnd=0 and data queued, probe once per RTO
 	// (retransmit the oldest unacked, or arm a 1-byte send) so a lost
-	// window update cannot deadlock the stream.
+	// window update cannot deadlock the stream. A retransmission
+	// attempt of that packet earlier in this same tick is the
+	// probe: attempting it again here sent it twice per tick,
+	// charging both buckets and the retry count twice.
 	if s.peerRwnd == 0 && (len(s.sendBuf) > 0 || (s.finQueued && !s.finSent)) &&
 		now.Sub(s.lastPersist) >= s.rto {
 		s.lastPersist = now
@@ -18463,7 +18667,9 @@ func (s *udpSession) tick() {
 					oldestSeq = seq
 				}
 			}
-			s.retransmit(s.unacked[oldestSeq])
+			if !attempted[oldestSeq] {
+				s.retransmit(s.unacked[oldestSeq])
+			}
 		} else {
 			s.persistProbe = true
 		}
@@ -18801,18 +19007,25 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			validated := samePeer &&
 				(existing.fsProvenAtom.Load() ||
 					existing.cookieValid)
-			ampOK := validated || (samePeer &&
-				existing.bytesSent.Load()+replyLen <=
-					3*existing.bytesRecv.Load())
-			if ampOK && existing.resendCnt < 10 && time.Since(existing.lastResend) >= 100*time.Millisecond &&
-				resendBuckets.allow(ipKey(clientIP)) && udpGlobalBucket.tryTake(int(replyLen)) {
-				if _, err := conn.WriteToUDP(existing.replyDgram, addr); err == nil {
-					existing.resendCnt++
-					existing.lastResend = time.Now()
-					existing.bytesSent.Add(replyLen)
-					statInc("udp_hello_resend")
+			// The allowance is reserved atomically
+			// before the write: a session send racing
+			// this resend must not spend the same
+			// uncharged total.
+			if samePeer && existing.resendCnt < 10 &&
+				time.Since(existing.lastResend) >= 100*time.Millisecond &&
+				existing.reserveAmp(int(replyLen), validated) {
+				if resendBuckets.allow(ipKey(clientIP)) &&
+					udpGlobalBucket.tryTake(int(replyLen)) {
+					if _, err := conn.WriteToUDP(existing.replyDgram, addr); err == nil {
+						existing.resendCnt++
+						existing.lastResend = time.Now()
+						statInc("udp_hello_resend")
+					} else {
+						udpGlobalBucket.refund(int(replyLen))
+						existing.refundAmp(int(replyLen))
+					}
 				} else {
-					udpGlobalBucket.refund(int(replyLen))
+					existing.refundAmp(int(replyLen))
 				}
 			}
 			existing.helloMu.Unlock()
@@ -18827,7 +19040,11 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	// can never complete the handshake, and issuing a
 	// cookie first burned the nonce issuance binding on
 	// a hello that was bound to fail at session setup.
-	priv, ephS := genEphemeral()
+	priv, ephS, ephErr := genEphemeralErr()
+	if ephErr != nil {
+		statInc("udp_hello_reject")
+		return
+	}
 	shared, sharedOK := x25519Shared(priv, hi.ephC)
 	clear(priv)
 	if !sharedOK {
@@ -18868,15 +19085,31 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		// the hello length; shaped padding fills past
 		// the cookie.
 		identity := pskFingerprint(hi.psk)
+		// Draw the padding before reserving the issuance
+		// binding, so a failed draw burns nothing.
+		retryLen, drawErr := retryTotalLenErr(len(pkt))
+		var retryPad []byte
+		if drawErr == nil {
+			var ones int
+			ones, drawErr = serverPadOnesErr()
+			if drawErr == nil {
+				retryPad, drawErr = shapedPadErr(
+					retryLen-61, ones)
+			}
+		}
+		if drawErr != nil {
+			statInc("udp_hello_reject")
+			return
+		}
 		reserved := nonceCache.recordRetryIssued(hi.nonce,
 			identity, clientIP)
 		expiry, cookie := makeCookie(hi.psk, clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
-		retry := make([]byte, retryTotalLen(len(pkt)))
+		retry := make([]byte, retryLen)
 		copy(retry[0:16], sid)
 		retry[16] = udpRETRY
 		binary.BigEndian.PutUint32(retry[25:29], expiry)
 		copy(retry[29:61], cookie)
-		copy(retry[61:], shapedPad(len(retry)-61, serverPadOnes()))
+		copy(retry[61:], retryPad)
 		sent := false
 		if udpGlobalBucket.tryTake(len(retry)) {
 			if _, err := conn.WriteToUDP(retry, addr); err == nil {
@@ -18890,6 +19123,22 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			nonceCache.unrecordRetryIssued(hi.nonce,
 				identity, clientIP)
 		}
+		return
+	}
+
+	// Draw the reply padding before admission records
+	// the nonce, so a failed draw burns nothing.
+	replyPadLen, drawErr := replyPadLenForUDPErr(len(pkt))
+	var replyPad []byte
+	if drawErr == nil {
+		var ones int
+		ones, drawErr = serverPadOnesErr()
+		if drawErr == nil {
+			replyPad, drawErr = shapedPadErr(replyPadLen, ones)
+		}
+	}
+	if drawErr != nil {
+		statInc("udp_hello_reject")
 		return
 	}
 
@@ -18955,8 +19204,8 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	earlyAccepted := ticketValid && freshNonce
 	canDialEarly := freshNonce && (ticketValid || cookieValid)
 
-	reply := buildReply(hi.psk, hi.helloC, sid, ephS, clientIP, earlyAccepted,
-		freshNonce, replyPadLenForUDP(len(pkt)))
+	reply := buildReplyWithPad(hi.psk, hi.helloC, sid, ephS,
+		clientIP, earlyAccepted, freshNonce, replyPad)
 	// Reply datagram is sid || reply, where the reply carries its
 	// own shaped padding within the amplification cap.
 	replyDgram := make([]byte, 0, 16+len(reply))
@@ -19010,7 +19259,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	}
 	s.bytesRecv.Store(int64(len(pkt)))
 	s.lastActivity.Store(time.Now().UnixNano())
-	s.nat = newNATTable(clientIP, udpMaxDatagram-25-16-2-19, func(addrEncoded, payload []byte) bool {
+	s.nat = newNATTable(clientIP, udpMaxDatagram-25-16-2, func(addrEncoded, payload []byte) bool {
 		data := append(append([]byte{}, addrEncoded...), payload...)
 		select {
 		case s.natReplies <- data:
@@ -19041,7 +19290,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			queues: map[uint32]*outQueue{}, wake: make(chan struct{}, 1),
 			deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
 		}
-		trunk.nat = newNATTable(clientIP, muxFrameMaxData-19, func(addrEncoded, payload []byte) bool {
+		trunk.nat = newNATTable(clientIP, muxFrameMaxData, func(addrEncoded, payload []byte) bool {
 			data := append(append([]byte{}, addrEncoded...), payload...)
 			return trunk.writer.enqueueControl(muxEncode(0, muxUDPDG, 0, data), true)
 		})
@@ -19052,11 +19301,14 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	udpMu.Unlock()
 
 	s.replyTime = time.Now()
-	if udpGlobalBucket.tryTake(len(replyDgram)) {
-		if _, err := conn.WriteToUDP(replyDgram, addr); err == nil {
-			s.bytesSent.Add(int64(len(replyDgram)))
+	if s.reserveAmp(len(replyDgram), cookieValid) {
+		if udpGlobalBucket.tryTake(len(replyDgram)) {
+			if _, err := conn.WriteToUDP(replyDgram, addr); err != nil {
+				udpGlobalBucket.refund(len(replyDgram))
+				s.refundAmp(len(replyDgram))
+			}
 		} else {
-			udpGlobalBucket.refund(len(replyDgram))
+			s.refundAmp(len(replyDgram))
 		}
 	}
 	statInc("udp_hello_ok")

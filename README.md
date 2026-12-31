@@ -975,14 +975,22 @@ supports it the temporary file is created unnamed and linked
 into the directory only once it holds its final owner, ACL,
 mode, and content, so no grantee of an inherited ACL can open
 it by name before that ACL is stripped and keep the descriptor
-for the content written afterwards. On the named fallback the
-inherited NFSv4 and POSIX ACLs are stripped immediately at
-creation, before owner or content; the temporary file then
-takes its final owner and ACL before its mode is widened to
-the final mode — widening first would unmask an inherited
-default ACL's named entries — so the content never sits under
-wider access than the file it replaces. An inherited NFSv4 ACL
-that cannot be stripped refuses the rewrite. If preserving the owner or ACL fails, the rewrite is
+for the content written afterwards. On the named fallback —
+filesystems without unnamed creation — the temporary file is
+reachable by name from the moment it exists, so it is not
+stripped and used: if it is not owner-only, or carries any
+inherited ACL grant beyond the owner, masked grants included,
+the rewrite is refused before any content is written and the
+still-empty temporary file is removed, because a grantee who
+opened it in that window would keep the descriptor and
+stripping the ACL afterwards would not revoke it. A named
+temporary file that passes that check then takes its final
+owner and ACL before its mode is widened to the final mode —
+widening first would unmask an inherited default ACL's named
+entries — so the content never sits under wider access than
+the file it replaces. An inherited NFSv4 ACL that cannot be
+stripped from an unnamed temporary file likewise refuses the
+rewrite. If preserving the owner or ACL fails, the rewrite is
 aborted and startup warns and continues with in-memory defaults
 (group preservation is best-effort when the process is not a
 member of the file's group). A complete file is left untouched,
@@ -1078,11 +1086,21 @@ or a canonical IP literal — hostnames, zone suffixes, and
 IPv4-in-IPv6 forms are refused, never resolved or normalized
 — and the port is a plain decimal integer with no sign and
 no leading zeros (service names are not accepted either).
-Padding around the effective value is a startup error even
-though a padded file value passes its validity check. An
-unrecognized `SPECTER_*` variable is warned about by name
-and ignored, as in both clients; recognized client variables
-are not warned about.
+Padding around the value is never trimmed away: a padded
+environment value is a startup error, and a padded file value
+is an invalid value like any other — fatal when effective,
+preserved verbatim with a warning when an environment
+override makes it inert for that start. An unrecognized
+`SPECTER_*` variable is warned about by name and ignored, as
+in both clients; recognized client variables are not warned
+about, and a name that could forge a log line is omitted or
+quoted rather than echoed raw, so a crafted environment
+cannot inject log lines through the warning. Because the
+recognized names include the client variables, one
+environment shared by the server and a client applies the
+shared names to both (see the client configuration section
+for the collisions that follow); give each component its own
+environment unless that sharing is intended.
 
 PSK sources: exactly one environment source may be set —
 `SPECTER_PSK`, `SPECTER_PSK_FILE`, or the systemd credential
@@ -1537,15 +1555,39 @@ An unrecognized `SPECTER_*` variable is warned about by name
 and ignored by the server and both clients, so a typo
 cannot silently leave the intended setting at its default.
 Names of the other component's variables are recognized and
-not warned about.
+not warned about, and a name that could forge a log line is
+omitted or quoted rather than echoed raw. That recognition
+is what lets one environment serve both components, but the
+shared names then apply to both, and several do not mean the
+same thing on each side: `SPECTER_TRANSPORT=both` is fatal
+to a client and `auto` is fatal to the server, so only `tcp`
+or `udp` starts both; `SPECTER_MUX=auto` is fatal to the
+server, which takes only `on` or `off`; a comma-separated
+`SPECTER_PSK` list is fatal to a client, which takes exactly
+one PSK, while a single shared PSK overrides every client's
+file PSK; `SPECTER_UDP_MBPS` sets the server's per-session
+egress ceiling and the client's pacing ceiling at once;
+`SPECTER_UDP_CC` and `SPECTER_LOG` set both sides (the
+Python client still runs legacy AIMD, and the log defaults
+differ). The unshared names do not cross over either:
+`SPECTER_PSK_FILE`, `SPECTER_LISTEN`, `SPECTER_BLOCK_PRIVATE`,
+`SPECTER_STATS_SEC`, and `SPECTER_UDP_GLOBAL_MBPS` do nothing
+for a client, and `SPECTER_SERVER`, `SPECTER_PORT`,
+`SPECTER_SOCKS_*`, and `SPECTER_STRICT_CONFIG` do nothing for
+the server — in particular `SPECTER_PORT` does not move the
+server's listen port and `SPECTER_LISTEN` does not move the
+client's. Give the server and each client separate
+environments unless every one of those collisions is
+intended.
 Note
 `SPECTER_UDP_MBPS` here is the client pacing ceiling in true Mbit/s —
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
 PSK. The repo `.gitignore` covers, at any level and in any
-letter-case spelling of each name, `config.json` and any other
-`*config*.json` copy, `server.json`, `client.json`, `specter.json`,
-`specter-server.json`, and `specter-client.json`; any file whose
+letter-case spelling, every JSON file under any name — a
+config passed by explicit path may be named arbitrarily, so
+`config.json`, any other `*config*.json` copy, and a
+`prod.json` alike stay out, suffix copies included; any file whose
 name contains `specter-tickets`, which covers the ticket cache
 `.specter-tickets.json`, its `.specter-tickets.lock` lock file,
 their temporaries, and every backup or copy of them under any

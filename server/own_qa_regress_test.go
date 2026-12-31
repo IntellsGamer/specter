@@ -195,9 +195,9 @@ func TestNATEmptyReplyNoCharge(t *testing.T) {
 
 	got := make(chan []byte, 4)
 	nt := &natTable{
-		dests:      map[string]*natDest{},
-		clientIP:   netip.MustParseAddr("127.0.0.1"),
-		maxPayload: 1218,
+		dests:    map[string]*natDest{},
+		clientIP: netip.MustParseAddr("127.0.0.1"),
+		maxData:  1218,
 		bucket: &tokenBucket{tokens: 10000, last: time.Now(),
 			rate: 1, burst: 10000},
 		send: func(addrEncoded, payload []byte) bool {
@@ -418,8 +418,11 @@ func TestTicketZeroAndReplaySemantics(t *testing.T) {
 	helloC := make([]byte, 79)
 	helloC[0], helloC[1], helloC[2] = wireVer, transportUDP, modeUDPStream
 	_, ephS := genEphemeral()
-	reply := buildReply(psk, helloC, make([]byte, 16), ephS,
+	reply, err := buildReply(psk, helloC, make([]byte, 16), ephS,
 		ip, false, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if validTicket(reply[33:57], psk, ip, modeUDPStream) {
 		t.Fatal("zero ticket from an unminted reply accepted")
 	}

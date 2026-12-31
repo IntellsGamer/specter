@@ -1252,9 +1252,11 @@ quarter respectively in the reference server) so that stream data
 cannot be starved indefinitely, and stream data is scheduled by
 deficit round-robin (4 KiB quantum) with bounded priority for new
 and small-queue streams. TCP trunk socket buffers start at 16 KiB
-requested in each direction and grow only when the measured trunk
-rate proves the link fast, so kernel queues cannot hold seconds of
-bulk data ahead of a new stream on a slow link.
+requested in each direction and grow in proportion to the measured
+trunk rate in that direction (about 250 ms of rate requested,
+clamped to [16 KiB, 256 KiB]), so a long-RTT path is not capped at
+the starting buffer divided by the RTT, while kernel queues cannot
+hold seconds of bulk data ahead of a new stream on a slow link.
 
 ### 7.4 Half-close and teardown
 
@@ -1960,9 +1962,13 @@ Sender rules:
   timestamp sample cannot inflate pacing or exempt-bucket
   scaling on a slow path.
 - RTT estimation: the receiver echoes the latest `sendTs` it has
-  seen in `echoTs`. A sample is taken only when an ACK newly advances
-  `ackNext` and the highest newly acknowledged datagram was never
-  retransmitted (Karn's rule). The first sample sets
+  accepted in `echoTs`. A sample is taken only when an ACK newly
+  advances `ackNext`, the echoed `sendTs` identifies a datagram
+  that ACK newly acknowledges, and none of the datagrams that ACK
+  newly acknowledges was retransmitted (Karn's rule): an echo
+  naming no newly acknowledged datagram, or any retransmission
+  among them, takes no sample, so a free-floating or ambiguous
+  echo cannot fabricate one. The first sample sets
   `srtt = sample`, `rttvar = sample / 2`; later samples update
   `rttvar = 3/4 rttvar + 1/4 |srtt - sample|` and
   `srtt = 7/8 srtt + 1/8 sample`. `RTO = srtt + 4 rttvar`, clamped

@@ -10,41 +10,51 @@ import (
 	"testing"
 )
 
-// A component ending in a dot or space is refused before
-// it is opened, in long-path and plain form alike, so a
-// literal long-path component can never be opened as its
-// stripped sibling. A link target carrying such a
-// component is refused the same way.
+// A component ending in a dot or space opens the entry
+// its form names: stripped for an ordinary component,
+// literal under a long-path prefix for a long-path or
+// stored component, never the stripped sibling of a
+// literal name.
 func TestTraversalTrailingDotSpaceRefused(t *testing.T) {
 	cases := []struct {
-		path  string
-		links map[string]string
+		path     string
+		links    map[string]string
+		resolved string
 	}{
-		{`\\?\C:\dir.\config.json`, nil},
-		{`\\?\C:\dir\config.json `, nil},
-		{`C:\dir.\config.json`, nil},
-		{`C:\dir \config.json`, nil},
-		{`\\?\UNC\server\share.\config.json`, nil},
-		{`\\server\share\dir.\config.json`, nil},
+		{`\\?\C:\dir.\config.json`, nil,
+			`\\?\C:\dir.\config.json`},
+		{`\\?\C:\dir\config.json `, nil,
+			`\\?\C:\dir\config.json `},
+		{`C:\dir.\config.json`, nil, `C:\dir\config.json`},
+		{`C:\dir \config.json`, nil, `C:\dir\config.json`},
+		{`\\?\UNC\server\share.\config.json`, nil,
+			`\\?\UNC\server\share.\config.json`},
+		{`\\server\share\dir.\config.json`, nil,
+			`\\server\share\dir\config.json`},
 		{`C:\link\config.json`, map[string]string{
 			`C:\link`: `D:\real.`,
-		}},
+		}, `\\?\D:\real.\config.json`},
 		{`\\?\C:\link\dir.\config.json`, map[string]string{
-			`C:\link`: `D:\real`,
-		}},
+			`\\?\C:\link`: `D:\real`,
+		}, `\\?\D:\real\dir.\config.json`},
 	}
 	for _, c := range cases {
 		fs := &fakeWinFS{dirs: map[string]bool{},
 			links: c.links}
-		if _, err := traverseWindowsPath(c.path, `C:\`,
-			true, fs.ops()); err == nil {
-			t.Errorf("traversal of %s passed, want refusal",
-				c.path)
+		res, err := traverseWindowsPath(c.path, `C:\`,
+			true, fs.ops())
+		if err != nil {
+			t.Errorf("traversal of %s: %v", c.path, err)
+			continue
+		}
+		if res.resolved != c.resolved {
+			t.Errorf("traversal of %s resolved %q, want %q",
+				c.path, res.resolved, c.resolved)
 		}
 		for _, opened := range fs.opened {
-			if strings.HasSuffix(opened, `dir\config.json`) ||
-				strings.Contains(opened, "real.") {
-				t.Errorf("walk opened sibling %q for %s",
+			if strings.Contains(opened, `dir.\`) &&
+				!strings.HasPrefix(opened, `\\?\`) {
+				t.Errorf("walk opened literal %q in ordinary form for %s",
 					opened, c.path)
 			}
 		}
@@ -60,7 +70,7 @@ func TestTraversalLowercaseVolumeAndUNC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.resolved != `c:\dir\config.json` {
+	if res.resolved != `\\?\C:\dir\config.json` {
 		t.Fatalf("resolved %q", res.resolved)
 	}
 	fs = &fakeWinFS{dirs: map[string]bool{}}
@@ -70,7 +80,7 @@ func TestTraversalLowercaseVolumeAndUNC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.resolved != `\\server\share\config.json` {
+	if res.resolved != `\\?\UNC\server\share\config.json` {
 		t.Fatalf("resolved %q", res.resolved)
 	}
 	if dir, name := winParentDir(`C:\link\..\config.json`); dir != `C:\link\..` || name != "config.json" {

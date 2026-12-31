@@ -16,8 +16,8 @@ func TestHelloDatagramOvercapTarget(t *testing.T) {
 	}
 	defer h.discard()
 	sid := make([]byte, 16)
-	if dg := buildHelloDatagram(h, sid, modeUDPStream,
-		make([]byte, maxHelloTarget+1), nil); dg != nil {
+	if dg, err := buildHelloDatagram(h, sid, modeUDPStream,
+		make([]byte, maxHelloTarget+1), nil); err == nil || dg != nil {
 		t.Fatalf("overcap target built %d-byte hello", len(dg))
 	}
 }

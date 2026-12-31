@@ -1368,6 +1368,28 @@ class ConfigMigrationTest(unittest.TestCase):
             r"\\?\UNC\server\share\dir \config.json")
         opened, res = walk(r"C:\dir.\config.json.")
         self.assertEqual(opened, [r"C:\dir", r"C:\dir\config.json"])
+        # An ordinary UNC server name normalizes like
+        # the share and the components: a trailing dot
+        # or space there does not switch the root to
+        # long-path form. The long-path form keeps both
+        # names literal.
+        opened, res = walk(r"\\server.\share.\config.json")
+        self.assertEqual(
+            opened, [r"\\server\share\config.json"])
+        self.assertEqual(res["resolved"],
+                         r"\\server\share\config.json")
+        opened, res = walk(r"\\server \share\config.json")
+        self.assertEqual(opened, [r"\\server\share\config.json"])
+        opened, res = walk(
+            r"\\?\UNC\server.\share.\config.json")
+        self.assertEqual(
+            opened, [r"\\?\UNC\server.\share.\config.json"])
+        self.assertEqual(
+            res["resolved"],
+            r"\\?\UNC\server.\share.\config.json")
+        with self.assertRaises(OSError):
+            client._parse_windows_path(
+                r"\\?\UNC\...\share\config.json")
         # A lowercase drive letter is the same volume.
         opened, res = walk(r"c:\dir\config.json")
         self.assertEqual(opened[-1], r"C:\dir\config.json")
@@ -3274,6 +3296,245 @@ class CondFinZeroizeTest(unittest.TestCase):
         self.assertEqual(s.next_seq, 1)
         self.assertEqual(s.unacked, {})
 
+    def _sender_session(self, now):
+        self._cfg(udp_mbps=1)
+        s = make_udp_session()
+        s.keys = self._keys()
+        s.sock = _FakeSock()
+        s.peer = ("127.0.0.1", 43117)
+        s.hello_started = now
+        s.cwnd = float(client.UNACKED_MAX_BYTES)
+        s.peer_rwnd = client.UNACKED_MAX_BYTES
+        s.last_token_at = now
+        return s
+
+    def test_retransmit_before_packetize_reserve(self):
+        # A due retransmission spends the bucket ahead of
+        # new data, and while it is token-blocked new
+        # data leaves its full cost in reserve instead of
+        # skimming the refill with a smaller packet.
+        now = time.monotonic()
+        s = self._sender_session(now)
+        pkt = client._Pkt(1, client.DG_DATA, b"x" * 1200)
+        pkt.wire = b"w" * 1280
+        pkt.first_sent = pkt.sent_at = now - 1
+        pkt.deadline = now
+        s.unacked = {1: pkt}
+        s.unacked_bytes = 1200 + client.DATA_PREFIX
+        s.next_seq = 2
+        s.out_buf = bytearray(b"y" * 1200)
+        s.tokens = 1280.0
+        with s.cond:
+            _wait, reserve, exhausted = \
+                s._retransmit_due_locked(now)
+            self.assertFalse(exhausted)
+            self.assertEqual(reserve, 0)
+            self.assertEqual(s.sock.sent, [pkt.wire])
+            self.assertEqual(s.tokens, 0.0)
+            s._packetize_locked(now, reserve=reserve)
+        self.assertEqual(len(s.out_buf), 1200)
+        self.assertEqual(s.next_seq, 2)
+        # Blocked retransmission: the reserve holds the
+        # refill even against a small new packet, and
+        # packetizing resumes above the reserve.
+        s.sock.sent = []
+        pkt.deadline = now
+        s.out_buf = bytearray(b"y" * 10)
+        s.tokens = 1000.0
+        with s.cond:
+            _wait, reserve, _exhausted = \
+                s._retransmit_due_locked(now)
+            self.assertEqual(reserve, 1280)
+            self.assertEqual(s.sock.sent, [])
+            s._packetize_locked(now, reserve=reserve)
+            self.assertEqual(bytes(s.out_buf), b"y" * 10)
+            self.assertEqual(s.tokens, 1000.0)
+            s.tokens = 1280.0 + 77
+            s._packetize_locked(now, reserve=reserve)
+        self.assertEqual(bytes(s.out_buf), b"")
+        self.assertGreaterEqual(s.tokens, 1280.0)
+
+    def test_rtt_echo_tied_to_acked_packet_karn(self):
+        now = time.monotonic()
+
+        def session(specs):
+            s = make_udp_session()
+            s.next_seq = max(seq for seq, _ts, _r, _age
+                             in specs) + 1
+            for seq, send_ts, retries, age in specs:
+                pkt = client._Pkt(seq, client.DG_DATA,
+                                  b"x" * 10)
+                pkt.wire = b"w" * 128
+                pkt.send_ts = send_ts
+                pkt.retries = retries
+                pkt.first_sent = pkt.sent_at = now - age
+                s.unacked[seq] = pkt
+            s.unacked_bytes = len(specs) * (
+                10 + client.DATA_PREFIX)
+            return s
+
+        # Tied echo on a cumulative advance samples the
+        # acknowledged packet's local age.
+        s = session([(1, 111, 0, 0.2)])
+        with s.lock:
+            s._process_ack_locked(2, 0, 100000, 111, now)
+        self.assertAlmostEqual(s.srtt, 0.2)
+        # A free-floating echo samples nothing.
+        s = session([(1, 111, 0, 0.2)])
+        with s.lock:
+            s._process_ack_locked(2, 0, 100000, 999, now)
+        self.assertIsNone(s.srtt)
+        # SACK-only progress samples nothing.
+        s = session([(2, 222, 0, 0.2), (3, 333, 0, 0.2)])
+        s.last_ack_next = 2
+        with s.lock:
+            s._process_ack_locked(2, 1, 100000, 333, now)
+        self.assertIsNone(s.srtt)
+        self.assertIn(2, s.unacked)
+        # Any retransmitted packet in the acknowledged
+        # span suppresses the sample (Karn).
+        s = session([(1, 111, 1, 0.2), (2, 222, 0, 0.2)])
+        with s.lock:
+            s._process_ack_locked(3, 0, 100000, 222, now)
+        self.assertIsNone(s.srtt)
+        # An age outside the bound samples nothing.
+        s = session([(1, 111, 0, 11.0)])
+        with s.lock:
+            s._process_ack_locked(2, 0, 100000, 111, now)
+        self.assertIsNone(s.srtt)
+
+    def test_ack_charged_and_deferred(self):
+        now = time.monotonic()
+        s = self._sender_session(now)
+        s.tokens = 1000.0
+        s.last_token_at = time.monotonic()
+        with s.lock:
+            self.assertTrue(s._send_ack_locked())
+        self.assertEqual(len(s.sock.sent), 1)
+        self.assertAlmostEqual(
+            s.tokens, 1000.0 - len(s.sock.sent[0]), delta=5)
+        # Below the gate the ACK defers coalesced, then
+        # sends past the bound charging into debt.
+        s.sock.sent = []
+        s.tokens = 0.0
+        s.last_token_at = time.monotonic()
+        s.ack_count = 2
+        with s.lock:
+            self.assertFalse(s._send_ack_locked())
+        self.assertEqual(s.sock.sent, [])
+        self.assertIsNotNone(s.ack_due_at)
+        self.assertIsNotNone(s.ack_deferred_since)
+        s.ack_deferred_since -= 0.2
+        s.tokens = 0.0
+        s.last_token_at = time.monotonic()
+        with s.lock:
+            self.assertTrue(s._send_ack_locked())
+        self.assertEqual(len(s.sock.sent), 1)
+        self.assertAlmostEqual(
+            s.tokens, -len(s.sock.sent[0]), delta=5)
+        self.assertIsNone(s.ack_due_at)
+        self.assertIsNone(s.ack_deferred_since)
+        # A forced ACK (the handshake proof) sends at
+        # once below the gate, still charged.
+        s.sock.sent = []
+        s.tokens = 0.0
+        s.last_token_at = time.monotonic()
+        with s.lock:
+            self.assertTrue(s._send_ack_locked(force=True))
+        self.assertEqual(len(s.sock.sent), 1)
+        self.assertLess(s.tokens, 0)
+
+    def test_persist_probe_one_byte_per_rto(self):
+        now = time.monotonic()
+        s = self._sender_session(now)
+        s.peer_rwnd = 0
+        s.rto = 0.5
+        s.out_buf = bytearray(b"x" * 5000)
+        s.tokens = 65536.0
+        # Inside one RTO of the last probe: nothing.
+        s.last_persist_at = now - 0.25
+        with s.cond:
+            s._packetize_locked(now)
+        self.assertEqual(s.sock.sent, [])
+        self.assertEqual(len(s.out_buf), 5000)
+        # Due: exactly one byte of new data, however
+        # much is queued behind the closed window.
+        s.last_persist_at = now - 0.5
+        with s.cond:
+            s._packetize_locked(now)
+        self.assertEqual(len(s.sock.sent), 1)
+        self.assertEqual(len(s.unacked[1].data), 1)
+        self.assertEqual(len(s.out_buf), 4999)
+        self.assertEqual(s.last_persist_at, now)
+        # With the probe in flight the next probe is a
+        # retransmission of it, once per RTO, and is not
+        # a loss event.
+        pkt = s.unacked[1]
+        pkt.deadline = now + 10
+        cwnd = s.cwnd
+        with s.cond:
+            s._retransmit_due_locked(now + 0.25)
+            self.assertEqual(len(s.sock.sent), 1)
+            s._retransmit_due_locked(now + 0.5)
+        self.assertEqual(len(s.sock.sent), 2)
+        self.assertEqual(s.sock.sent[0], s.sock.sent[1])
+        self.assertEqual(pkt.retries, 1)
+        self.assertEqual(s.cwnd, cwnd)
+        self.assertEqual(s.last_persist_at, now + 0.5)
+
+    def test_pre_reply_buffer_status_priority(self):
+        s = make_udp_session()
+        s.peer = ("127.0.0.1", 43117)
+        s.sock = _FakeSock()
+        s.hello_started = time.monotonic()
+
+        def dg(typ, seq):
+            return (s.sid + bytes((typ,))
+                    + struct.pack(">Q", seq)
+                    + bytes([seq & 0xFF]) * 39)
+
+        with s.lock:
+            for seq in range(1, client.PRE_REPLY_MAX_PKTS + 1):
+                s._buffer_pre_reply_locked(
+                    dg(client.DG_DATA, seq), s.peer,
+                    client.DG_DATA)
+            # A duplicate takes no second slot, and a
+            # further non-STATUS datagram is dropped at
+            # the cap.
+            s._buffer_pre_reply_locked(
+                dg(client.DG_DATA, 1), s.peer, client.DG_DATA)
+            s._buffer_pre_reply_locked(
+                dg(client.DG_DATA, 999), s.peer,
+                client.DG_DATA)
+            self.assertEqual(
+                len(s.pre_reply), client.PRE_REPLY_MAX_PKTS)
+            # STATUS evicts the oldest non-STATUS entry.
+            status = dg(client.DG_STATUS, 7)
+            s._buffer_pre_reply_locked(
+                status, s.peer, client.DG_STATUS)
+        self.assertEqual(
+            len(s.pre_reply), client.PRE_REPLY_MAX_PKTS)
+        held = [held for held, _addr in s.pre_reply]
+        self.assertIn(status, held)
+        self.assertNotIn(dg(client.DG_DATA, 1), held)
+        self.assertEqual(
+            s.pre_reply_bytes,
+            sum(len(held) for held in held))
+        # The same datagram arriving twice before the
+        # reply is buffered once through the full path.
+        s2 = make_udp_session()
+        s2.peer = ("127.0.0.1", 43117)
+        s2.sock = _FakeSock()
+        s2.hello_started = time.monotonic()
+        raw = (s2.sid + bytes((client.DG_DATA,))
+               + struct.pack(">Q", 1) + b"\x00" * 39)
+        now = time.monotonic()
+        self.assertEqual(
+            s2._handle_datagram(raw, s2.peer, now), [])
+        self.assertEqual(
+            s2._handle_datagram(raw, s2.peer, now), [])
+        self.assertEqual(len(s2.pre_reply), 1)
+
     def _waiter(self, sess):
         woke = threading.Event()
 
@@ -4802,6 +5063,12 @@ class ParityAndTraceTest(unittest.TestCase):
                "SPECTER_LISTEN": ":43117",
                "SPECTER_BOGUS": "secret-value",
                "SPECTER_ALSO_BOGUS": "x",
+               # Names that could inject log lines or
+               # terminal escapes are not echoed at all.
+               "SPECTER_FOO\nBAR": "x",
+               "SPECTER_\x1b[31mRED": "x",
+               "SPECTER_": "x",
+               "SPECTER_FOO-BAR": "x",
                "OTHER": "y"}
         with mock.patch.object(client, "log") as log:
             client._warn_unknown_specter_env(env)

@@ -19,16 +19,26 @@ func TestHelloDatagramRetransmitByteIdentical(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.discard()
-	first := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+	first, err := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 4; i++ {
-		if again := buildHelloDatagram(h, sid, modeUDPStream, target, nil); !bytes.Equal(again, first) {
+		again, err := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+		if err != nil || !bytes.Equal(again, first) {
 			t.Fatal("seq-0 hello retransmit is not byte-identical")
 		}
 	}
 	cookieA := append([]byte{0, 0, 0, 1}, bytes.Repeat([]byte{1}, 32)...)
 	cookieB := append([]byte{0, 0, 0, 2}, bytes.Repeat([]byte{2}, 32)...)
-	retryA := buildHelloDatagram(h, sid, modeUDPStream, target, cookieA)
-	retryB := buildHelloDatagram(h, sid, modeUDPStream, target, cookieB)
+	retryA, err := buildHelloDatagram(h, sid, modeUDPStream, target, cookieA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryB, err := buildHelloDatagram(h, sid, modeUDPStream, target, cookieB)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(retryA[:len(retryA)-36], retryB[:len(retryB)-36]) {
 		t.Fatal("cookie hello sealed part changed across RETRYs")
 	}
@@ -36,7 +46,8 @@ func TestHelloDatagramRetransmitByteIdentical(t *testing.T) {
 		t.Fatal("cookie hello does not carry the latest cookie")
 	}
 	// Fallback to the seq-0 form is also byte-identical.
-	if again := buildHelloDatagram(h, sid, modeUDPStream, target, nil); !bytes.Equal(again, first) {
+	again, err := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+	if err != nil || !bytes.Equal(again, first) {
 		t.Fatal("seq-0 fallback hello is not byte-identical")
 	}
 }

@@ -1207,20 +1207,24 @@ func createDummyConfig(path string,
 		return false, err
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
-	dir, name := winParentDir(path)
-	if name == "" || name == "." || name == ".." {
-		return false, fmt.Errorf(
-			"%s is not a regular file", path)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return false, err
+	}
+	dir, name, err := winDummyParentName(path, cwd)
+	if err != nil {
+		return false, err
 	}
 	dirRes, err := traverseWinDir(dir)
 	if err != nil {
 		return false, err
 	}
 	defer closeWinResult(dirRes, false)
-	if _, err := normalizeWinComponent(path, name); err != nil {
-		return false, err
-	}
-	full := winJoin(dirRes.resolved, name)
+	// A literal final name under a parent that resolved
+	// to ordinary form (a link hop changed the root
+	// form) is created in long-path form, never as its
+	// sibling.
+	full := winLiteralSafeForm(winJoin(dirRes.resolved, name))
 	if present, err := pathPresent(full); err != nil ||
 		present {
 		if err != nil {
@@ -1659,23 +1663,22 @@ func publishTicketTempWin(t *heldTemp, target string,
 		// directory than the one the merge read
 		// resolved to. A target in a drive or share
 		// root keeps that root as its parent.
-		parentDir, name := winParentDir(target)
-		targetName = name
-		if targetName == "" || targetName == "." ||
-			targetName == ".." {
-			return fmt.Errorf(
-				"%s is not a regular file", target)
+		cwd, cwdErr := os.Getwd()
+		if cwdErr != nil {
+			return cwdErr
 		}
+		parentDir, name, nameErr := winDummyParentName(
+			target, cwd)
+		if nameErr != nil {
+			return nameErr
+		}
+		targetName = name
 		parentRes, err = traverseWinDir(parentDir)
 		if err != nil {
 			return err
 		}
 		defer closeWinResult(parentRes, false)
 		destParent = parentRes.handle
-		if _, err := normalizeWinComponent(
-			target, targetName); err != nil {
-			return err
-		}
 		// The temp file must have been created in
 		// this same held directory; a parent link
 		// repointed since creation must not redirect
@@ -1690,7 +1693,8 @@ func publishTicketTempWin(t *heldTemp, target string,
 		// The cache must still be absent under the held
 		// parent; a file planted since the merge read is
 		// not silently replaced.
-		full := winJoin(parentRes.resolved, targetName)
+		full := winLiteralSafeForm(
+			winJoin(parentRes.resolved, targetName))
 		h, err := winCreateFile(full,
 			windows.FILE_READ_ATTRIBUTES,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|
@@ -2132,17 +2136,20 @@ func acquireFileLock(path string) (func(), bool) {
 		return nil, false
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
-	dir, name := winParentDir(path)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, false
+	}
+	dir, name, err := winDummyParentName(path, cwd)
+	if err != nil {
+		return nil, false
+	}
 	dirRes, err := traverseWinDir(dir)
 	if err != nil {
 		return nil, false
 	}
 	releaseDirs := func() { closeWinResult(dirRes, false) }
-	if _, err := normalizeWinComponent(path, name); err != nil {
-		releaseDirs()
-		return nil, false
-	}
-	full := winJoin(dirRes.resolved, name)
+	full := winLiteralSafeForm(winJoin(dirRes.resolved, name))
 	access := uint32(windows.FILE_GENERIC_READ |
 		windows.FILE_GENERIC_WRITE | windows.READ_CONTROL |
 		windows.WRITE_DAC)

@@ -426,7 +426,10 @@ func TestCookieHelloSeq(t *testing.T) {
 	target := []byte{1, 127, 0, 0, 1, 0, 80}
 	helloLen := len(h.helloC) + helloTagLen
 	need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 + len(target)
-	first := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+	first, err := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(first) < max(udpHelloMin, need) || len(first) > udpHelloMax {
 		t.Fatalf("hello len %d outside accepted range [%d,%d]",
 			len(first), max(udpHelloMin, need), udpHelloMax)
@@ -436,7 +439,10 @@ func TestCookieHelloSeq(t *testing.T) {
 		t.Fatalf("first hello seq %d", seq)
 	}
 	cookie := make([]byte, 36)
-	retry := buildHelloDatagram(h, sid, modeUDPStream, target, cookie)
+	retry, err := buildHelloDatagram(h, sid, modeUDPStream, target, cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(retry) != len(first) {
 		t.Fatalf("retry hello len %d, want same total %d", len(retry), len(first))
 	}

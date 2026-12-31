@@ -140,24 +140,30 @@ func clampStatus(code byte) byte {
 	return code
 }
 
-func randSeed() uint64 {
+// randRead is the randomness source for handshake,
+// padding, and seed draws. A failure is returned to the
+// caller, which fails that connection or trunk: panicking
+// in a connection goroutine would take down every session
+// the process serves, and a predictable fallback would
+// silently weaken the draw.
+var randRead = rand.Read
+
+func randSeed() (uint64, error) {
 	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
+	if _, err := randRead(b[:]); err != nil {
+		return 0, err
 	}
-	return binary.BigEndian.Uint64(b[:])
+	return binary.BigEndian.Uint64(b[:]), nil
 }
 
-// randOddID draws the random odd stream-id counter start for
-// a trunk. A randomness failure is fatal, as in randSeed:
-// falling back to a predictable start would silently weaken
-// the draw.
-func randOddID() uint32 {
+// randOddID draws the random odd stream-id counter start
+// for a trunk.
+func randOddID() (uint32, error) {
 	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
+	if _, err := randRead(b[:]); err != nil {
+		return 0, err
 	}
-	return binary.BigEndian.Uint32(b[:]) | 1
+	return binary.BigEndian.Uint32(b[:]) | 1, nil
 }
 
 const (
@@ -255,15 +261,39 @@ func parseClientArgs(args []string) (string, bool, error) {
 }
 
 func configFilePath() (string, bool) {
-	path, explicit, err := parseClientArgs(os.Args[1:])
+	exe, exeErr := os.Executable()
+	path, explicit, err := resolveConfigPath(
+		os.Args[1:], exe, exeErr)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if explicit {
-		return path, true
+	return path, explicit
+}
+
+// resolveConfigPath picks the explicit config path, or
+// the default beside the executable. A failed executable
+// lookup is an error, never a fall back to a config in
+// the working directory: whatever directory the client
+// happens to start in must not supply its configuration.
+func resolveConfigPath(args []string, exe string,
+	exeErr error) (string, bool, error) {
+	path, explicit, err := parseClientArgs(args)
+	if err != nil {
+		return "", false, err
 	}
-	exe, _ := os.Executable()
-	return defaultConfigPath(exe), false
+	if explicit {
+		return path, true, nil
+	}
+	if exeErr != nil {
+		return "", false, fmt.Errorf(
+			"cannot locate the executable for the default config: %w",
+			exeErr)
+	}
+	if exe == "" {
+		return "", false, errors.New(
+			"cannot locate the executable for the default config")
+	}
+	return defaultConfigPath(exe), false, nil
 }
 
 // defaultConfigPath is config.json beside the resolved
@@ -273,15 +303,19 @@ func configFilePath() (string, bool) {
 // it. The invoked path is never consulted, so a link
 // planted in a writable directory cannot redirect the
 // default config (or the dummy created there) into that
-// directory.
+// directory. The executable directory is a stored name:
+// on Windows a trailing-dot component in it is that
+// directory, never its stripped sibling, so the result
+// is put in literal-safe form.
 func defaultConfigPath(exe string) string {
 	if exe == "" {
-		return "config.json"
+		return ""
 	}
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
-	return filepath.Join(filepath.Dir(exe), "config.json")
+	return winLiteralSafeForm(
+		filepath.Join(filepath.Dir(exe), "config.json"))
 }
 
 // configDefaults are the built-in defaults for every config key
@@ -2188,50 +2222,56 @@ const (
 	padOnesMax  = 600
 )
 
-// randIntn returns a uniform value in [0, n). n must be positive.
-func randIntn(n int) int {
+// randIntn returns a uniform value in [0, n). n must be
+// positive.
+func randIntn(n int) (int, error) {
 	if n <= 1 {
-		return 0
+		return 0, nil
 	}
 	limit := uint32(1<<32-1) - uint32(1<<32-1)%uint32(n)
 	var b [4]byte
 	for {
-		if _, err := rand.Read(b[:]); err != nil {
-			panic(err)
+		if _, err := randRead(b[:]); err != nil {
+			return 0, err
 		}
 		if v := binary.BigEndian.Uint32(b[:]); v < limit {
-			return int(v % uint32(n))
+			return int(v % uint32(n)), nil
 		}
 	}
 }
 
 // drawInRange returns a uniform value in [lo, hi].
-func drawInRange(lo, hi int) int {
-	return lo + randIntn(hi-lo+1)
+func drawInRange(lo, hi int) (int, error) {
+	n, err := randIntn(hi - lo + 1)
+	if err != nil {
+		return 0, err
+	}
+	return lo + n, nil
 }
 
-func helloPadLen() int {
+func helloPadLen() (int, error) {
 	return drawInRange(helloPadMin, helloPadMax)
 }
 
-// padOnes draws the one-bit ratio for one pad. A fixed ratio
-// would be measurable from a single hello's padding.
-func padOnes() int {
+// padOnes draws the one-bit ratio for one pad. A fixed
+// ratio would be measurable from a single hello's padding.
+func padOnes() (int, error) {
 	return drawInRange(padOnesMin, padOnesMax)
 }
 
-// shapedPad returns n random bytes whose one-bit ratio sits within
-// about two percent of onesPermille/1000. The padding is never a
-// run of zero bytes. Bit selection uses a splitmix generator
-// seeded from the pad bytes themselves: one batched random read
-// per pad, never a random read per flipped bit.
-func shapedPad(n, onesPermille int) []byte {
+// shapedPad returns n random bytes whose one-bit ratio
+// sits within about two percent of onesPermille/1000. The
+// padding is never a run of zero bytes. Bit selection uses
+// a splitmix generator seeded from the pad bytes
+// themselves: one batched random read per pad, never a
+// random read per flipped bit.
+func shapedPad(n, onesPermille int) ([]byte, error) {
 	if n <= 0 {
-		return nil
+		return nil, nil
 	}
 	pad := make([]byte, n)
-	if _, err := rand.Read(pad); err != nil {
-		panic(err)
+	if _, err := randRead(pad); err != nil {
+		return nil, err
 	}
 	rngState := uint64(n) ^ 0x9e3779b97f4a7c15
 	for i := 0; i < n && i < 8; i++ {
@@ -2323,7 +2363,7 @@ func shapedPad(n, onesPermille int) []byte {
 		}
 		i = j
 	}
-	return pad
+	return pad, nil
 }
 
 func popcount8(b byte) int {
@@ -2364,7 +2404,7 @@ type helloState struct {
 
 func makeHello(transport, mode byte) (*helloState, error) {
 	priv := make([]byte, 32)
-	if _, err := rand.Read(priv); err != nil {
+	if _, err := randRead(priv); err != nil {
 		clear(priv)
 		return nil, err
 	}
@@ -2379,9 +2419,13 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	// sid, header, AEAD tag, a longest-form target and the
 	// appended expiry|cookie, so no cap is needed:
 	// 79+590+16+16+9+16+36+2+259 = 1023 <= 1214.
-	helloPad := helloPadLen()
+	helloPad, err := helloPadLen()
+	if err != nil {
+		clear(priv)
+		return nil, err
+	}
 	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
+	if _, err := randRead(nonce); err != nil {
 		clear(priv)
 		return nil, err
 	}
@@ -2396,7 +2440,7 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	binary.BigEndian.PutUint16(mb[:], masked)
 	helloC = append(helloC, mb[:]...)
 	rnd := make([]byte, 2)
-	if _, err := rand.Read(rnd); err != nil {
+	if _, err := randRead(rnd); err != nil {
 		clear(priv)
 		return nil, err
 	}
@@ -2406,7 +2450,17 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	ticket := loadTicket(transport, mode)
 	presentedTicket := !bytes.Equal(ticket, make([]byte, 24))
 	helloC = append(helloC, ticket...)
-	helloC = append(helloC, shapedPad(helloPad, padOnes())...)
+	ones, err := padOnes()
+	if err != nil {
+		clear(priv)
+		return nil, err
+	}
+	pad, err := shapedPad(helloPad, ones)
+	if err != nil {
+		clear(priv)
+		return nil, err
+	}
+	helloC = append(helloC, pad...)
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 client-hello"))
 	mac.Write(helloC)
@@ -3163,8 +3217,13 @@ func establishSingle(target []byte) (*singleConn, error) {
 		return nil, err
 	}
 	defer h.discard()
+	seed, err := randSeed()
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
 	s := &singleConn{conn: c, br: bufio.NewReaderSize(c, 64<<10), ks: h.ks,
-		rng: randSeed()}
+		rng: seed}
 	s.touch()
 	// Hello + early target record in one write (0-RTT dial when ticket valid).
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
@@ -4465,20 +4524,34 @@ func tuneTrunkTCP(c net.Conn) {
 	}
 }
 
+// trunkBufWant sizes the socket buffer request to ~250ms of the
+// measured rate, clamped. Comparing the rate against what the
+// current buffer can clock at an assumed RTT self-caps on long
+// paths: the starting buffer clocks ~110KB/s at 185ms RTT, below
+// any growth threshold derived from a shorter assumed RTT, and
+// no RTT sample exists while bulk is flowing (PING is idle-only),
+// so the buffer never grew and throughput stayed at buffer/RTT.
+// Rate-proportional sizing always can grow: the effective buffer
+// (Linux doubles the request) holds ~500ms of rate, above the
+// BDP of any path under 500ms RTT, so each level proves the
+// next. A 400kbit/s link measures 50KB/s and stays at the floor.
+func trunkBufWant(rate float64) int {
+	want := int(rate * 0.25)
+	for _, level := range []int{16 << 10, 32 << 10, 64 << 10, 128 << 10, 256 << 10} {
+		if want <= level {
+			return level
+		}
+	}
+	return trunkBufMax
+}
+
 // trunkBufTuner adapts one direction's trunk socket buffer. Slow
 // links keep a small kernel queue so new streams are not stuck
-// behind seconds of bulk; fast links grow for throughput. Three
-// failure modes shape the logic:
-//
-//   - Self-cap: sizing from measured rate alone never grows past
-//     buffer/RTT, because the buffer itself caps the measurement.
-//     Growth therefore probes: when the measured rate approaches
-//     what the current buffer can clock at the trunk RTT, double.
-//   - Direction coupling: the read buffer is sized by read rate
-//     and the write buffer by write rate, never both from one.
-//   - Idle shrink: a window spanning an idle gap measures demand,
-//     not capacity, so it resets without shrinking. Shrinking
-//     needs several consecutive genuinely-low windows.
+// behind seconds of bulk; fast links grow for throughput. The
+// read buffer is sized by read rate and the write buffer by
+// write rate, never both from one. A window spanning an idle
+// gap measures demand, not capacity, so it resets without
+// shrinking; shrinking needs several consecutive low windows.
 type trunkBufTuner struct {
 	write      bool
 	start      time.Time
@@ -4486,7 +4559,6 @@ type trunkBufTuner struct {
 	bytes      int64
 	level      int
 	lowWindows int
-	blocked    bool // a move waited on the kernel buffer this window
 }
 
 const (
@@ -4504,60 +4576,40 @@ func (b *trunkBufTuner) apply(c net.Conn) {
 	}
 }
 
-// observe folds n bytes moved in this direction into the tuner.
-// rtt is the trunk RTT estimate (0 = unknown, assume 100ms).
-// blocked reports the move waited on a full/empty kernel buffer,
-// which is direct evidence the buffer is the bottleneck.
-func (b *trunkBufTuner) observe(c net.Conn, n int, rtt time.Duration, blocked bool) {
+// observe folds n bytes moved in this direction into the tuner
+// and resizes the buffer toward trunkBufWant of the measured
+// rate. Growth is immediate on proof; shrink requires four
+// consecutive low windows.
+func (b *trunkBufTuner) observe(c net.Conn, n int) {
 	now := time.Now()
 	if b.level == 0 {
 		b.level = trunkBufMin
 	}
 	if !b.last.IsZero() && now.Sub(b.last) > 2*time.Second {
 		// Idle gap: restart the window, keep the level.
-		b.start, b.bytes, b.lowWindows, b.blocked = now, 0, 0, false
+		b.start, b.bytes, b.lowWindows = now, 0, 0
 	}
 	b.last = now
 	if b.start.IsZero() {
 		b.start = now
 	}
 	b.bytes += int64(n)
-	if blocked {
-		// A blocked move alone proves nothing about link speed:
-		// on a slow link every bulk write blocks while the kernel
-		// queue drains, and doubling on each one builds seconds
-		// of standing queue. It only counts together with a
-		// measured rate near what the buffer can clock.
-		b.blocked = true
-	}
 	elapsed := now.Sub(b.start)
 	if elapsed < 500*time.Millisecond {
 		return
 	}
 	rate := float64(b.bytes) / elapsed.Seconds()
-	wasBlocked := b.blocked
-	b.start, b.bytes, b.blocked = now, 0, false
-	if rtt <= 0 {
-		rtt = 100 * time.Millisecond
-	}
-	// Linux doubles the requested buffer; effective window is
-	// roughly 2*level, clocking at most 2*level/rtt.
-	capRate := float64(2*b.level) / rtt.Seconds()
+	b.start, b.bytes = now, 0
+	want := trunkBufWant(rate)
 	switch {
-	case (rate > 0.7*capRate || (wasBlocked && rate > 0.5*capRate)) && b.level < trunkBufMax:
-		b.level *= 2
-		if b.level > trunkBufMax {
-			b.level = trunkBufMax
-		}
+	case want > b.level:
+		b.level = want
 		b.lowWindows = 0
 		b.apply(c)
-	case rate < 0.25*capRate && b.level > trunkBufMin:
+	case want < b.level:
 		b.lowWindows++
 		if b.lowWindows >= 4 {
-			b.level /= 2
-			if b.level < trunkBufMin {
-				b.level = trunkBufMin
-			}
+			b.level = want
 			b.lowWindows = 0
 			b.apply(c)
 		}
@@ -5336,13 +5388,12 @@ func (t *muxTrunk) writerLoop() {
 				t.sendSeq++
 			}
 			_ = t.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			writeStart := time.Now()
 			if _, err := t.conn.Write(wire); err != nil {
 				logf(logWarn, "mux trunk write failed (last RTT %v): %v", t.lastRTT(), err)
 				t.kill()
 				return
 			}
-			tuner.observe(t.conn, len(wire), t.lastRTT(), time.Since(writeStart) > 50*time.Millisecond)
+			tuner.observe(t.conn, len(wire))
 		}
 		for _, s := range finStreams {
 			s.mu.Lock()
@@ -5512,7 +5563,7 @@ func (t *muxTrunk) readLoop() {
 			return
 		}
 		t.recvSeq++
-		readTuner.observe(t.conn, ln+2, t.lastRTT(), false)
+		readTuner.observe(t.conn, ln+2)
 		if typ != recData || len(frame) < muxFrameHdr {
 			logf(logWarn, "mux trunk bad record type %d", typ)
 			return
@@ -5860,16 +5911,26 @@ func createTrunk() (*muxTrunk, error) {
 		return nil, fmt.Errorf("mux handshake reply padding: %w", err)
 	}
 	h.ks.retireEarly()
+	nextID, err := randOddID()
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	seed, err := randSeed()
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
 	t := &muxTrunk{
 		conn: c, br: br, ks: h.ks,
 		streams:    map[uint32]*muxStream{},
-		nextID:     randOddID(),
+		nextID:     nextID,
 		control:    make(chan ctrlItem, controlQueueCap),
 		wake:       make(chan struct{}, 1),
 		winPending: map[uint32]winEntry{},
 		dgSinks:    map[dgSink]bool{},
 		dgByDest:   map[string]dgDestEntry{},
-		rng:        randSeed(),
+		rng:        seed,
 	}
 	t.lastMeaningful.Store(time.Now().UnixNano())
 	t.lastActivity.Store(time.Now().UnixNano())
@@ -5896,16 +5957,26 @@ func createUDPTrunk() (*muxTrunk, error) {
 	if err != nil {
 		return nil, err
 	}
+	nextID, err := randOddID()
+	if err != nil {
+		u.kill(err)
+		return nil, err
+	}
+	seed, err := randSeed()
+	if err != nil {
+		u.kill(err)
+		return nil, err
+	}
 	t := &muxTrunk{
 		udp:        u,
 		streams:    map[uint32]*muxStream{},
-		nextID:     randOddID(),
+		nextID:     nextID,
 		control:    make(chan ctrlItem, controlQueueCap),
 		wake:       make(chan struct{}, 1),
 		winPending: map[uint32]winEntry{},
 		dgSinks:    map[dgSink]bool{},
 		dgByDest:   map[string]dgDestEntry{},
-		rng:        randSeed(),
+		rng:        seed,
 	}
 	t.lastMeaningful.Store(time.Now().UnixNano())
 	t.lastActivity.Store(time.Now().UnixNano())
@@ -8901,8 +8972,14 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		// SYNACK / RST in the byte-stream pending queue.
 		frames, ok := parseMuxCtrlFrames(data[udpDataPrefix:], true)
 		if !ok {
+			// A frame type not legal on this lane, or a
+			// malformed length prefix, is a protocol
+			// violation: nothing from the datagram is
+			// dispatched and the session closes, on the
+			// same terms the server applies.
 			u.mu.Unlock()
-			return true
+			u.kill(errors.New("malformed mux control datagram"))
+			return false
 		}
 		sendTs := binary.BigEndian.Uint32(data[0:4])
 		ackNext := binary.BigEndian.Uint64(data[4:12])
@@ -10578,20 +10655,20 @@ func (u *udpSession) sendDG(data []byte) error {
 // cookie appended, shorter plaintext) seals at seq 1 so two
 // different plaintexts never share a key+seq, and reuses the total
 // drawn for the first hello.
-func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []byte) []byte {
+func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []byte) ([]byte, error) {
 	// Once the early keys are retired (reply proof, close),
 	// neither a fresh seal nor a cached datagram may go
 	// out again.
 	helloAEAD, helloIV := h.ks.helloSnapshot()
 	defer clear(helloIV)
 	if helloAEAD == nil {
-		return nil
+		return nil, errors.New("hello keys retired")
 	}
 	if len(target) > maxHelloTarget {
 		// Over the longest target form the hello total
 		// would leave the accepted range; fail honestly
 		// instead of drawing an over-cap total.
-		return nil
+		return nil, errors.New("hello target too long")
 	}
 	if mode != modeUDPStream && len(target) > 0 {
 		// Only the stream mode dials the hello target.
@@ -10599,16 +10676,16 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 		// sessions have no session target, so a target
 		// here would be carried unused in the hello;
 		// refuse it instead of sealing it.
-		return nil
+		return nil, errors.New("hello target not allowed in this mode")
 	}
 	seq := uint64(0)
 	if cookie != nil {
 		seq = 1
 		if h.helloDG1 != nil {
-			return append(append([]byte(nil), h.helloDG1...), cookie...)
+			return append(append([]byte(nil), h.helloDG1...), cookie...), nil
 		}
 	} else if h.helloDG0 != nil {
-		return append([]byte(nil), h.helloDG0...)
+		return append([]byte(nil), h.helloDG0...), nil
 	}
 	if h.udpHelloTotal == 0 {
 		// Draw from the part of the accepted range that
@@ -10628,7 +10705,11 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 			max(maxHelloTarget, len(target))
 		lo := max(udpHelloMin, need)
 		hi := udpHelloMax
-		h.udpHelloTotal = drawInRange(lo, hi)
+		total, err := drawInRange(lo, hi)
+		if err != nil {
+			return nil, err
+		}
+		h.udpHelloTotal = total
 	}
 	// The total stays the same with or without the appended
 	// expiry|cookie; the plaintext padding absorbs the difference.
@@ -10636,7 +10717,15 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	pt := make([]byte, 0, ptLen)
 	pt = append(pt, byte(len(target)>>8), byte(len(target)))
 	pt = append(pt, target...)
-	pt = append(pt, shapedPad(ptLen-len(pt), padOnes())...)
+	ones, err := padOnes()
+	if err != nil {
+		return nil, err
+	}
+	pad, err := shapedPad(ptLen-len(pt), ones)
+	if err != nil {
+		return nil, err
+	}
+	pt = append(pt, pad...)
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
 	out = append(out, sid...)
 	out = append(out, udpHello)
@@ -10651,7 +10740,7 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	} else {
 		h.helloDG0 = append([]byte(nil), out...)
 	}
-	return out
+	return out, nil
 }
 
 // parseRetryForHello validates a RETRY datagram for a hello of
@@ -10779,7 +10868,12 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 	}
 	defer h.discard()
 	sid := make([]byte, 16)
-	if _, err := rand.Read(sid); err != nil {
+	if _, err := randRead(sid); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	seed, err := randSeed()
+	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -10794,12 +10888,12 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 		statusCh: make(chan byte, 1), wake: make(chan struct{}, 1),
 		earlyUntil: time.Now().Add(3 * time.Second),
 		lastRecv:   time.Now(), lastSend: time.Now(),
-		rng: randSeed(),
+		rng: seed,
 	}
-	hello := buildHelloDatagram(h, sid, mode, target, nil)
-	if hello == nil {
+	hello, err := buildHelloDatagram(h, sid, mode, target, nil)
+	if err != nil {
 		_ = conn.Close()
-		return nil, errors.New("target too long for UDP hello")
+		return nil, err
 	}
 	deadline := time.Now().Add(statusTimeout)
 	var cookie []byte
@@ -10813,6 +10907,10 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 	// Datagrams that arrive before the reply (STATUS, early DATA)
 	// cannot be opened until FS keys exist; buffer and replay them.
 	var preReply [][]byte
+	// A failed cookie-hello rebuild aborts the handshake
+	// with that error instead of pacing retransmissions
+	// of a hello that can no longer be built.
+	var helloErr error
 	buf := make([]byte, 2048)
 	// process handles one handshake datagram, reporting whether it was
 	// the verified reply. RETRY handling is deliberately cheap and
@@ -10832,10 +10930,13 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 				(!bytes.Equal(c, cookie) && cookieTries >= 2 &&
 					time.Since(cookieSince) > 500*time.Millisecond))
 			if accept {
-				if dg := buildHelloDatagram(h, sid, mode,
-					target, c); dg != nil {
-					hello = dg
+				dg, err := buildHelloDatagram(h, sid, mode,
+					target, c)
+				if err != nil {
+					helloErr = err
+					return false
 				}
+				hello = dg
 				cookie = c
 				cookieSince = time.Now()
 				cookieTries = 0
@@ -10895,10 +10996,13 @@ handshake:
 					// to be accepted.
 					cookie = nil
 					cookieTries = 0
-					if dg := buildHelloDatagram(h, sid,
-						mode, target, nil); dg != nil {
-						hello = dg
+					dg, err := buildHelloDatagram(h, sid,
+						mode, target, nil)
+					if err != nil {
+						_ = conn.Close()
+						return nil, err
 					}
+					hello = dg
 				}
 			}
 		}
@@ -10927,6 +11031,10 @@ handshake:
 		if process(buf[:n]) {
 			break handshake
 		}
+		if helloErr != nil {
+			_ = conn.Close()
+			return nil, helloErr
+		}
 		// Drain whatever else is already queued (bounded burst) so
 		// spoofed RETRYs ahead of the reply cannot meter it out one
 		// pacing interval at a time. The bound keeps a continuous
@@ -10944,6 +11052,10 @@ handshake:
 			}
 			if process(buf[:n]) {
 				break handshake
+			}
+			if helloErr != nil {
+				_ = conn.Close()
+				return nil, helloErr
 			}
 		}
 	}

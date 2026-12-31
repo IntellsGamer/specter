@@ -115,54 +115,56 @@ func TestUrgentBound(t *testing.T) {
 // shrinks only after sustained low windows, directions separate.
 func TestTrunkBufTuner(t *testing.T) {
 	now := time.Now()
-	// Self-cap: 16KiB requested (~32KiB effective) at 300ms RTT
-	// caps near 109KB/s; measuring near that must grow.
+	// Long-RTT self-cap regression: the starting buffer clocks
+	// ~110KB/s at 185ms RTT and no RTT sample exists while bulk
+	// flows, so growth must come from the measured rate alone.
+	// Each level then proves the next until the cap.
 	tn := trunkBufTuner{write: true, level: trunkBufMin}
-	tn.observe(nil, 0, 300*time.Millisecond, false)
-	tn.start = now.Add(-600 * time.Millisecond)
-	tn.bytes = 60000 // ~100KB/s, near the buffer cap rate
-	tn.observe(nil, 0, 300*time.Millisecond, false)
-	if tn.level <= trunkBufMin {
-		t.Fatalf("tuner did not grow out of self-cap: level %d", tn.level)
+	tn.observe(nil, 0)
+	for _, rate := range []int64{110_000, 220_000, 440_000, 880_000, 1_760_000} {
+		tn.start = time.Now().Add(-600 * time.Millisecond)
+		tn.bytes = rate * 6 / 10
+		tn.observe(nil, 0)
+	}
+	if tn.level != trunkBufMax {
+		t.Fatalf("tuner did not grow out of long-RTT self-cap: level %d", tn.level)
 	}
 	// Idle gap keeps level.
 	lvl := tn.level
 	tn.last = time.Now().Add(-10 * time.Second)
-	tn.observe(nil, 100, 300*time.Millisecond, false)
+	tn.observe(nil, 100)
 	if tn.level != lvl {
 		t.Fatalf("idle gap shrank tuner: %d -> %d", lvl, tn.level)
 	}
-	// Blocked write alone does not grow: on a slow link every
-	// bulk write blocks, and doubling builds standing queue.
-	// Growth needs a measured rate near the buffer clock rate.
+	// A slow link stays at the floor: 400kbit/s measures
+	// 50KB/s, whose rate-proportional size is below the floor.
 	tn2 := trunkBufTuner{write: false, level: trunkBufMin}
-	tn2.observe(nil, 100, 100*time.Millisecond, true)
+	tn2.start = now.Add(-600 * time.Millisecond)
+	tn2.bytes = 30000 // 50KB/s
+	tn2.observe(nil, 0)
 	if tn2.level != trunkBufMin {
-		t.Fatalf("blocked observe without rate grew: %d", tn2.level)
-	}
-	tn2.start = time.Now().Add(-600 * time.Millisecond)
-	tn2.bytes = 120000 // ~200KB/s at 100ms RTT, near 32KiB/100ms cap
-	tn2.observe(nil, 0, 100*time.Millisecond, true)
-	if tn2.level != 2*trunkBufMin {
-		t.Fatalf("blocked observe with rate did not grow: %d", tn2.level)
+		t.Fatalf("slow link grew past floor: %d", tn2.level)
 	}
 	if tn2.write {
 		t.Fatal("read tuner marked write")
 	}
-	// Sustained low rate shrinks gradually, not in one window.
+	if got := trunkBufWant(110_000); got != 32<<10 {
+		t.Fatalf("trunkBufWant(110KB/s) = %d, want 32KiB", got)
+	}
+	// Sustained low rate shrinks, not in one window.
 	tn3 := trunkBufTuner{write: true, level: trunkBufMax}
 	for i := 0; i < 3; i++ {
 		tn3.start = time.Now().Add(-600 * time.Millisecond)
 		tn3.bytes = 100
-		tn3.observe(nil, 0, 100*time.Millisecond, false)
+		tn3.observe(nil, 0)
 	}
 	if tn3.level != trunkBufMax {
 		t.Fatalf("shrank before sustained low windows: %d", tn3.level)
 	}
 	tn3.start = time.Now().Add(-600 * time.Millisecond)
 	tn3.bytes = 100
-	tn3.observe(nil, 0, 100*time.Millisecond, false)
-	if tn3.level != trunkBufMax/2 {
+	tn3.observe(nil, 0)
+	if tn3.level != trunkBufMin {
 		t.Fatalf("did not shrink after sustained low: %d", tn3.level)
 	}
 }

@@ -87,14 +87,20 @@ func TestHelloDatagramTotalInRange(t *testing.T) {
 				helloPadMin, helloPadMax)
 		}
 		need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 + len(target)
-		first := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+		first, err := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(first) < max(udpHelloMin, need) || len(first) > udpHelloMax {
 			t.Fatalf("hello datagram total %d outside [%d,%d]",
 				len(first), max(udpHelloMin, need), udpHelloMax)
 		}
 		lo = min(lo, len(first))
 		hi = max(hi, len(first))
-		retry := buildHelloDatagram(h, sid, modeUDPStream, target, make([]byte, 36))
+		retry, err := buildHelloDatagram(h, sid, modeUDPStream, target, make([]byte, 36))
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(retry) != len(first) {
 			t.Fatalf("cookie hello total %d, want %d", len(retry), len(first))
 		}

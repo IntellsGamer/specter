@@ -63,18 +63,11 @@ func winParentDir(path string) (dir, name string) {
 	return ".", path
 }
 
-// winLongPathForm returns the long-path form of an
-// absolute drive or UNC path long enough to approach the
-// legacy path length limit, so opening it does not fail
-// on length alone. Shorter paths and relative forms are
-// returned unchanged. Callers pass paths whose components
-// have already been validated, so the literal component
-// semantics of the long-path form cannot reach a sibling
-// the plain form would have normalized away.
-func winLongPathForm(path string) string {
-	if len(utf16.Encode([]rune(path))) < 240 {
-		return path
-	}
+// winToLongForm returns the long-path form of an
+// absolute drive or UNC path, unconditionally.
+// Already-long, device and relative forms are returned
+// unchanged.
+func winToLongForm(path string) string {
 	lower := strings.ToLower(path)
 	if strings.HasPrefix(lower, `\\?\`) ||
 		strings.HasPrefix(lower, `\\.\`) {
@@ -90,6 +83,94 @@ func winLongPathForm(path string) string {
 	return path
 }
 
+// winHasLiteralSuffix reports whether a component of
+// path ends in a dot or space that is part of a stored
+// name rather than a dot component: opening such a path
+// in ordinary form would strip the suffix and reach a
+// sibling entry.
+func winHasLiteralSuffix(path string) bool {
+	p := strings.ReplaceAll(path, "/", `\`)
+	for _, comp := range strings.Split(p, `\`) {
+		if comp != "" && comp != "." && comp != ".." &&
+			(strings.HasSuffix(comp, ".") ||
+				strings.HasSuffix(comp, " ")) {
+			return true
+		}
+	}
+	return false
+}
+
+// winLiteralSafeForm returns path in a form that opens
+// the entries it names: an absolute path carrying a
+// trailing-dot or trailing-space component is put in
+// long-path form, where the component is literal,
+// however the path was assembled. A literal component
+// can reach an ordinary prefix when a link hop changes
+// the root form, when a stored name is joined under a
+// resolved parent, or when a filesystem-derived
+// directory (the working directory, the executable
+// directory) is spelled in ordinary form.
+func winLiteralSafeForm(path string) string {
+	if winHasLiteralSuffix(path) {
+		return winToLongForm(path)
+	}
+	return path
+}
+
+// winLongPathForm returns the form to open an absolute
+// drive or UNC path in: long-path form when it
+// approaches the legacy path length limit, so opening
+// it does not fail on length alone, and whenever a
+// component ends in a dot or space, so the literal
+// entry is opened instead of its stripped sibling.
+// Shorter paths without such a component and relative
+// forms are returned unchanged. Callers pass paths
+// whose components have already been validated; an
+// ordinary component was normalized when it was parsed,
+// so a trailing suffix here came from a literal source
+// and must be preserved.
+func winLongPathForm(path string) string {
+	if len(utf16.Encode([]rune(path))) >= 240 ||
+		winHasLiteralSuffix(path) {
+		return winToLongForm(path)
+	}
+	return path
+}
+
+// winDummyParentName splits a dummy-config target into
+// the parent directory to walk and the final name to
+// create, without cleaning: a trailing-dot directory in
+// a long-path target stays literal, a name with a
+// trailing dot or space stays literal only in that
+// form, and a bare name is created in the working
+// directory as stored, trailing-dot component included,
+// never in its stripped sibling.
+func winDummyParentName(target, cwd string) (string, string, error) {
+	p := strings.ReplaceAll(target, "/", `\`)
+	var directory, name string
+	if i := strings.LastIndex(p, `\`); i >= 0 {
+		directory, name = p[:i], p[i+1:]
+		if strings.HasSuffix(directory, ":") {
+			directory += `\`
+		}
+		if directory == "" {
+			directory = `\`
+		}
+	} else {
+		directory, name = winLiteralSafeForm(cwd), p
+	}
+	long := strings.HasPrefix(strings.ToLower(p), `\\?\`)
+	name, err := normalizeWinComponent(target, name, long)
+	if err != nil {
+		return "", "", err
+	}
+	if name == "" || name == "." || name == ".." {
+		return "", "", fmt.Errorf(
+			"%s is not a regular file", target)
+	}
+	return directory, name, nil
+}
+
 // splitWinComps splits a path remainder into components,
 // dropping empty pieces from repeated separators.
 func splitWinComps(s string) []string {
@@ -102,10 +183,20 @@ func splitWinComps(s string) []string {
 	return out
 }
 
-func checkWinServerShare(path, server, share string) error {
+// checkWinServerShare validates a UNC server/share pair
+// and returns the pair to open: both names normalized
+// for an ordinary path, both literal for a long path.
+// Normalizing the share alone would leave an ordinary
+// server name carrying a trailing dot or space to be
+// opened in long-path form, naming a different root
+// than the ordinary spelling denotes.
+func checkWinServerShare(path, server, share string,
+	long bool) (string, string, error) {
 	if server == "" || server == "." || server == ".." ||
-		share == "" || share == "." || share == ".." {
-		return fmt.Errorf("%s is not a regular file", path)
+		share == "" || share == "." || share == ".." ||
+		strings.TrimRight(server, ". ") == "" {
+		return "", "", fmt.Errorf(
+			"%s is not a regular file", path)
 	}
 	shareStem := strings.TrimRight(share, ". ")
 	if i := strings.Index(shareStem, "."); i >= 0 {
@@ -113,18 +204,42 @@ func checkWinServerShare(path, server, share string) error {
 	}
 	switch strings.ToUpper(shareStem) {
 	case "PIPE", "PIPE$", "IPC$":
-		return fmt.Errorf("%s is not a regular file", path)
+		return "", "", fmt.Errorf(
+			"%s is not a regular file", path)
 	}
-	return checkPathComponents(path, []string{server, share})
+	if err := checkPathComponents(path,
+		[]string{server, share}); err != nil {
+		return "", "", err
+	}
+	server, err := normalizeWinComponent(path, server, long)
+	if err != nil {
+		return "", "", err
+	}
+	share, err = normalizeWinComponent(path, share, long)
+	if err != nil {
+		return "", "", err
+	}
+	return server, share, nil
 }
 
-// parseWindowsPath classifies a Windows path without
-// opening anything. Device-namespace, named-pipe and
-// drive-relative forms are refused here; component checks
-// run again as each component is reached, because a reparse
-// target can introduce components the original path did not
-// contain.
 func parseWindowsPath(path string) (winPathParts, error) {
+	return parseWindowsPathLiteral(path, false)
+}
+
+// parseWindowsPathLiteral classifies a Windows path
+// without opening anything. Device-namespace, named-pipe
+// and drive-relative forms are refused here. Components
+// are returned in the literal form to open, normalized
+// according to the form of the path they came from, and
+// a long path keeps its prefix in the root so every
+// candidate built from it is opened literally.
+// literalComponents is for a path read back from the
+// filesystem (a reparse target), whose components name
+// entries as stored: a trailing dot or space there is
+// part of the name in every form, not Win32 spelling to
+// normalize away.
+func parseWindowsPathLiteral(path string,
+	literalComponents bool) (winPathParts, error) {
 	var parts winPathParts
 	if path == "" || strings.ContainsRune(path, 0) {
 		return parts, fmt.Errorf("%s is not a regular file", path)
@@ -135,25 +250,40 @@ func parseWindowsPath(path string) (winPathParts, error) {
 		strings.HasPrefix(lower, `\??\`) {
 		return parts, fmt.Errorf("%s is not a regular file", path)
 	}
+	normalized := func(comps []string,
+		long bool) ([]string, error) {
+		out := make([]string, 0, len(comps))
+		for _, c := range comps {
+			n, err := normalizeWinComponent(path, c, long)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, n)
+		}
+		return out, nil
+	}
 	if strings.HasPrefix(lower, `\\?\`) {
 		parts.long = true
 		comps := splitWinComps(p[4:])
 		if len(comps) >= 1 && len(comps[0]) == 2 &&
 			comps[0][1] == ':' && isDriveLetter(comps[0][0]) {
-			parts.root = comps[0] + `\`
-			parts.comps = comps[1:]
-			return parts, nil
+			parts.root = `\\?\` +
+				strings.ToUpper(comps[0][:1]) + `:\`
+			var err error
+			parts.comps, err = normalized(comps[1:], true)
+			return parts, err
 		}
 		if len(comps) >= 3 && strings.EqualFold(comps[0], "UNC") {
-			parts.server, parts.share = comps[1], comps[2]
-			if err := checkWinServerShare(path,
-				parts.server, parts.share); err != nil {
+			server, share, err := checkWinServerShare(
+				path, comps[1], comps[2], true)
+			if err != nil {
 				return parts, err
 			}
-			parts.root = `\\` + parts.server + `\` +
-				parts.share + `\`
-			parts.comps = comps[3:]
-			return parts, nil
+			parts.server, parts.share = server, share
+			parts.root = `\\?\UNC\` + server + `\` +
+				share + `\`
+			parts.comps, err = normalized(comps[3:], true)
+			return parts, err
 		}
 		return parts, fmt.Errorf("%s is not a regular file", path)
 	}
@@ -163,52 +293,66 @@ func parseWindowsPath(path string) (winPathParts, error) {
 			return parts, fmt.Errorf(
 				"%s is not a regular file", path)
 		}
-		parts.server, parts.share = comps[0], comps[1]
-		if err := checkWinServerShare(path,
-			parts.server, parts.share); err != nil {
+		server, share, err := checkWinServerShare(
+			path, comps[0], comps[1], literalComponents)
+		if err != nil {
 			return parts, err
 		}
-		parts.root = `\\` + parts.server + `\` + parts.share + `\`
-		parts.comps = comps[2:]
-		return parts, nil
+		parts.server, parts.share = server, share
+		parts.root = winLiteralSafeForm(
+			`\\` + server + `\` + share + `\`)
+		parts.comps, err = normalized(
+			comps[2:], literalComponents)
+		return parts, err
 	}
 	if len(p) >= 2 && p[1] == ':' && isDriveLetter(p[0]) {
 		if len(p) < 3 || p[2] != '\\' {
 			return parts, fmt.Errorf(
 				"%s is not a regular file", path)
 		}
-		parts.root = p[:2] + `\`
-		parts.comps = splitWinComps(p[3:])
-		return parts, nil
+		parts.root = strings.ToUpper(p[:1]) + `:\`
+		var err error
+		parts.comps, err = normalized(
+			splitWinComps(p[3:]), literalComponents)
+		return parts, err
 	}
 	if strings.HasPrefix(p, `\`) {
 		parts.rooted = true
-		parts.comps = splitWinComps(p[1:])
-		return parts, nil
+		var err error
+		parts.comps, err = normalized(
+			splitWinComps(p[1:]), literalComponents)
+		return parts, err
 	}
 	parts.relative = true
-	parts.comps = splitWinComps(p)
-	return parts, nil
+	var err error
+	parts.comps, err = normalized(
+		splitWinComps(p), literalComponents)
+	return parts, err
 }
 
-// normalizeWinComponent validates one component before it
-// is opened. A component ending in a dot or space is
-// refused in every path form: under a long-path prefix it
-// names a literal component, but the walk opens components
-// under a plain prefix where Win32 strips the suffix, so
-// opening it would silently reach a sibling directory or
-// file instead of the one named. Refusing keeps the
-// component that was checked identical to the component
-// that is opened.
-func normalizeWinComponent(path, comp string) (string, error) {
+// normalizeWinComponent returns the literal name to open
+// for one component. A long-path component is literal: a
+// trailing dot or space is part of the name and must
+// survive to the open, or a sibling entry would be
+// opened instead. An ordinary component is normalized
+// the way Win32 normalizes it, by stripping trailing
+// dots and spaces, so the name checked is the name
+// opened.
+func normalizeWinComponent(path, comp string,
+	long bool) (string, error) {
 	if comp == "." || comp == ".." {
 		return comp, nil
 	}
 	if strings.Contains(comp, ":") ||
-		strings.HasSuffix(comp, ".") ||
-		strings.HasSuffix(comp, " ") ||
 		reservedDeviceStem(comp) {
 		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if !long {
+		comp = strings.TrimRight(comp, ". ")
+		if comp == "" {
+			return "", fmt.Errorf(
+				"%s is not a regular file", path)
+		}
 	}
 	return comp, nil
 }
@@ -276,10 +420,13 @@ type winStackEntry struct {
 // path the next hop can open. The declared reparse data
 // length bounds every field after the 8-byte header:
 // bytes past it are not part of the target however long
-// the buffer the caller read is. An NT-namespace UNC
-// target returns in plain UNC form and a drive target
-// in drive form, with the prefix matched
-// case-insensitively as the namespace itself is, so a
+// the buffer the caller read is. An NT-namespace or
+// long-path target is literal: a trailing dot or space
+// in a component is part of the name, so it returns in
+// long form with its identity intact instead of ordinary
+// form, where Win32 normalization would strip the suffix
+// and open a sibling entry. The prefix is matched
+// case-insensitively, as the namespace itself is, so a
 // stored \??\unc\server\share target is judged by the
 // same share check as its uppercase spelling instead of
 // refused as a device path. A target in the rest of the
@@ -326,17 +473,33 @@ func parseReparseTarget(data []byte, linkPath string) (string, error) {
 	lower := strings.ToLower(target)
 	switch {
 	case strings.HasPrefix(lower, `\??\unc\`):
-		return `\\` + target[len(`\??\UNC\`):], nil
+		return `\\?\UNC\` + target[len(`\??\UNC\`):], nil
 	case strings.HasPrefix(lower, `\??\`):
 		rest := target[len(`\??\`):]
 		if len(rest) >= 3 && isDriveLetter(rest[0]) &&
 			rest[1] == ':' && rest[2] == '\\' {
-			return rest, nil
+			return `\\?\` + rest, nil
 		}
 		return target, nil
-	case strings.HasPrefix(lower, `\\?\unc\`):
-		return `\\` + target[len(`\\?\UNC\`):], nil
+	case strings.HasPrefix(lower, `\\?\`):
+		return target, nil
+	case strings.HasPrefix(target, `\\`) ||
+		(len(target) >= 3 && isDriveLetter(target[0]) &&
+			target[1] == ':' && target[2] == '\\'):
+		// A stored absolute target names entries as
+		// stored, in ordinary spelling included: a
+		// trailing-dot component is preserved in
+		// long-path form instead of stripped to a
+		// sibling.
+		return winLiteralSafeForm(target), nil
+	case len(target) >= 2 && target[1] == ':':
+		return "", fmt.Errorf(
+			"%s is not a regular file", linkPath)
 	default:
+		// Rooted and relative targets are returned as
+		// written; the traversal splices them onto the
+		// verified prefix and parses their components
+		// literally, as stored.
 		return target, nil
 	}
 }
@@ -358,7 +521,12 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 	root := parts.root
 	server, share := parts.server, parts.share
 	if parts.relative || parts.rooted {
-		cwdParts, err := parseWindowsPath(cwd)
+		// The working directory is a stored name, not
+		// spelling: a trailing-dot component in it is
+		// the directory itself, never its stripped
+		// sibling.
+		cwdParts, err := parseWindowsPath(
+			winLiteralSafeForm(cwd))
 		if err != nil || cwdParts.relative || cwdParts.rooted {
 			return nil, fmt.Errorf(
 				"%s is not a regular file", path)
@@ -404,11 +572,14 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 		if aboveShare {
 			return `\\` + server + `\`
 		}
+		// A literal component under an ordinary root
+		// (a link hop changed the root form) is opened
+		// in long-path form, never as its sibling.
 		p := root
 		for _, e := range stack {
 			p += e.name + `\`
 		}
-		return p
+		return winLiteralSafeForm(p)
 	}
 	parentHandle := func() any {
 		if len(stack) > 0 {
@@ -418,13 +589,18 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 	}
 	result := func(handle any, resolved string,
 		inDirs, finalDir bool) *winTraversalResult {
+		// Resolved and directory paths are handed back
+		// for later opens (temp creation, publish,
+		// cleanup), so they keep a form that names the
+		// same entries when reopened.
 		dirs := []any{rootHandle}
-		dirPaths := []string{root}
+		dirPaths := []string{winLiteralSafeForm(root)}
 		p := root
 		for _, e := range stack {
 			p += e.name + `\`
 			dirs = append(dirs, e.handle)
-			dirPaths = append(dirPaths, p)
+			dirPaths = append(dirPaths,
+				winLiteralSafeForm(p))
 		}
 		// The directory entries will be planted beside
 		// the final component, or inside the final
@@ -449,8 +625,9 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				handle, aceAccessParent, resolved})
 		}
 		return &winTraversalResult{
-			handle: handle, resolved: resolved,
-			dirs: dirs, dirPaths: dirPaths,
+			handle:   handle,
+			resolved: winLiteralSafeForm(resolved),
+			dirs:     dirs, dirPaths: dirPaths,
 			parent: parentHandle(), checkDirs: checks,
 			handleInDirs: inDirs,
 		}
@@ -500,19 +677,27 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			}
 			continue
 		}
-		comp, err = normalizeWinComponent(path, comp)
-		if err != nil {
-			cleanup()
-			return nil, err
-		}
 		if aboveShare {
-			if err := checkWinServerShare(path,
-				server, comp); err != nil {
+			// A share component carrying a literal
+			// suffix keeps it, and the root is rebuilt
+			// in long-path form so the share opened is
+			// the share named, not its sibling.
+			literal := strings.HasPrefix(
+				strings.ToLower(root), `\\?\`) ||
+				winHasLiteralSuffix(comp)
+			var err error
+			server, share, err = checkWinServerShare(
+				path, server, comp, literal)
+			if err != nil {
 				cleanup()
 				return nil, err
 			}
-			share = comp
-			root = `\\` + server + `\` + share + `\`
+			if literal {
+				root = `\\?\UNC\` + server + `\` +
+					share + `\`
+			} else {
+				root = `\\` + server + `\` + share + `\`
+			}
 			rootHandle, err = ops.openRoot(root)
 			if err != nil {
 				cleanup()
@@ -523,8 +708,12 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			continue
 		}
 		final := len(queue) == 0
+		pfx := prefix()
+		if winHasLiteralSuffix(comp) {
+			pfx = winToLongForm(pfx)
+		}
 		res, err := ops.openComponent(parentHandle(),
-			prefix(), comp, final)
+			pfx, comp, final)
 		if err != nil {
 			cleanup()
 			return nil, err
@@ -546,7 +735,8 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				return nil, fmt.Errorf(
 					"%s: too many symbolic links", path)
 			}
-			target, err := parseWindowsPath(res.target)
+			target, err := parseWindowsPathLiteral(
+				res.target, true)
 			if err != nil {
 				cleanup()
 				return nil, err

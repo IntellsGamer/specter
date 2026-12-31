@@ -284,20 +284,25 @@ func reparseBuffer(tag uint32, target string) []byte {
 }
 
 // A stored UNC reparse target in any prefix case returns
-// in plain UNC form for the share check, a pipe share is
-// then refused by path parsing, and the declared length
+// in long UNC form for the share check, preserving any
+// literal trailing-dot component, a pipe share is then
+// refused by path parsing, and the declared length
 // bounds the target.
 func TestParseReparseTargetUNCShare(t *testing.T) {
-	for _, target := range []string{
-		`\??\UNC\server\share\dir`,
-		`\??\unc\server\share\dir`,
-		`\\?\UNC\server\share\dir`,
-		`\\?\unc\server\share\dir`,
+	for _, tc := range []struct{ target, want string }{
+		{`\??\UNC\server\share\dir`,
+			`\\?\UNC\server\share\dir`},
+		{`\??\unc\server\share\dir`,
+			`\\?\UNC\server\share\dir`},
+		{`\\?\UNC\server\share\dir`,
+			`\\?\UNC\server\share\dir`},
+		{`\\?\unc\server\share\dir`,
+			`\\?\unc\server\share\dir`},
 	} {
 		got, err := parseReparseTarget(
-			reparseBuffer(0xA0000003, target), `C:\link`)
-		if err != nil || got != `\\server\share\dir` {
-			t.Fatalf("target %q = %q, %v", target, got, err)
+			reparseBuffer(0xA0000003, tc.target), `C:\link`)
+		if err != nil || got != tc.want {
+			t.Fatalf("target %q = %q, %v", tc.target, got, err)
 		}
 	}
 	got, err := parseReparseTarget(
@@ -311,7 +316,7 @@ func TestParseReparseTargetUNCShare(t *testing.T) {
 	}
 	if got, err := parseReparseTarget(
 		reparseBuffer(0xA000000C, `\??\c:\real\dir`),
-		`C:\link`); err != nil || got != `c:\real\dir` {
+		`C:\link`); err != nil || got != `\\?\c:\real\dir` {
 		t.Fatalf("drive target = %q, %v", got, err)
 	}
 	// Bytes past the declared length are not part of

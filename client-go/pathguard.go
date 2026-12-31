@@ -182,15 +182,15 @@ func reservedDeviceStem(component string) bool {
 }
 
 // checkPathComponents refuses a component that carries an
-// alternate data stream (a colon), names a reserved
-// device, or ends in a dot or space. A trailing dot or
-// space is refused in every path form: a long-path form
-// names the literal component, while opening the same
-// component without the long-path prefix lets Win32 strip
-// the suffix and open a sibling instead, so the literal
-// identity cannot be preserved by the component walk. A
-// drive component such as "C:" is handled by the caller
-// and never reaches this check.
+// alternate data stream (a colon) or names a reserved
+// device. A trailing dot or space is not refused here:
+// an ordinary component is normalized by stripping it,
+// the way Win32 does, and a long-path or stored component
+// keeps it as part of the literal name. The traversal
+// applies that distinction per component and opens the
+// result in a form that names the same entry. A drive
+// component such as "C:" is handled by the caller and
+// never reaches this check.
 func checkPathComponents(path string, components []string) error {
 	for _, component := range components {
 		if component == "" || component == "." ||
@@ -198,8 +198,6 @@ func checkPathComponents(path string, components []string) error {
 			continue
 		}
 		if strings.Contains(component, ":") ||
-			strings.HasSuffix(component, ".") ||
-			strings.HasSuffix(component, " ") ||
 			reservedDeviceStem(component) {
 			return fmt.Errorf("%s is not a regular file", path)
 		}

@@ -158,7 +158,10 @@ func TestBuildReplyFormat(t *testing.T) {
 	defer func() { ticketKey = oldTicketKey }()
 
 	for _, padLen := range []int{0, 37, commonPadMax} {
-		reply := buildReply(psk, helloC, nil, ephS, ip, true, true, padLen)
+		reply, err := buildReply(psk, helloC, nil, ephS, ip, true, true, padLen)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(reply) != replyFixedLen+padLen {
 			t.Fatalf("reply len %d want %d", len(reply), replyFixedLen+padLen)
 		}

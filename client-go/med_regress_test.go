@@ -257,8 +257,8 @@ func TestDefaultConfigPathSymlinkedExe(t *testing.T) {
 		filepath.Join(resolvedDir, "config.json"); got != want {
 		t.Fatalf("real exe config %q, want %q", got, want)
 	}
-	if got := defaultConfigPath(""); got != "config.json" {
-		t.Fatalf("empty exe config %q, want config.json", got)
+	if got := defaultConfigPath(""); got != "" {
+		t.Fatalf("empty exe config %q, want empty", got)
 	}
 }
 

@@ -387,17 +387,17 @@ func TestHelloDatagramAfterRetireRefused(t *testing.T) {
 	}
 	sid := bytes.Repeat([]byte{0x01}, 16)
 	target := []byte{3, 3, 'a', '.', 'b', 0, 80}
-	if dg := buildHelloDatagram(h, sid, modeUDPStream,
-		target, nil); dg == nil {
+	if dg, err := buildHelloDatagram(h, sid, modeUDPStream,
+		target, nil); err != nil || dg == nil {
 		t.Fatal("first hello datagram was refused")
 	}
 	h.ks.retireEarly()
-	if dg := buildHelloDatagram(h, sid, modeUDPStream,
-		target, nil); dg != nil {
+	if dg, err := buildHelloDatagram(h, sid, modeUDPStream,
+		target, nil); err == nil || dg != nil {
 		t.Fatal("cached hello handed out after retirement")
 	}
-	if dg := buildHelloDatagram(h, sid, modeUDPStream,
-		target, make([]byte, 36)); dg != nil {
+	if dg, err := buildHelloDatagram(h, sid, modeUDPStream,
+		target, make([]byte, 36)); err == nil || dg != nil {
 		t.Fatal("cookie hello sealed after retirement")
 	}
 }

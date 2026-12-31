@@ -187,8 +187,8 @@ func TestHelloTargetModeGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if dg := buildHelloDatagram(h, sid, mode,
-			target, nil); dg != nil {
+		if dg, err := buildHelloDatagram(h, sid, mode,
+			target, nil); err == nil || dg != nil {
 			t.Fatalf("mode %d hello with target built", mode)
 		}
 	}
@@ -196,8 +196,8 @@ func TestHelloTargetModeGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dg := buildHelloDatagram(h, sid, modeUDPStream,
-		target, nil); dg == nil {
+	if dg, err := buildHelloDatagram(h, sid, modeUDPStream,
+		target, nil); err != nil || dg == nil {
 		t.Fatal("stream hello with target refused")
 	}
 }

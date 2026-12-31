@@ -97,6 +97,9 @@ APP_QUEUE_MAX_BYTES = 2 * 1024 * 1024
 APP_QUEUE_MAX_CHUNKS = 4096
 PRE_REPLY_MAX_PKTS = 64
 PRE_REPLY_MAX_BYTES = 128 * 1024
+# Worst-case sealed ACK length: the 67-byte datagram
+# bucket-pads to 128 or 192 bytes, never in between.
+ACK_WIRE_MAX = 192
 DG_DEST_MAX = 64
 DG_DEST_TTL = 120.0
 
@@ -198,16 +201,20 @@ _KNOWN_SPECTER_ENV = frozenset((
 def _warn_unknown_specter_env(environ):
     """Warn about SPECTER_* variables no component
     reads, by name only: a value may be a credential.
-    A name carrying control or non-ASCII bytes is
-    quoted, so it cannot forge a log line."""
+    A name whose suffix is not a plain setting name is
+    not echoed at all, so a crafted environment cannot
+    inject log lines or terminal escapes through it."""
     for name in sorted(environ):
         if not name.startswith("SPECTER_") \
                 or name in _KNOWN_SPECTER_ENV:
             continue
-        shown = name if all(
-            33 <= ord(c) <= 126 for c in name) else repr(name)
+        suffix = name[len("SPECTER_"):]
+        if not suffix or not all(
+                c == "_" or c.isascii() and c.isalnum()
+                for c in suffix):
+            continue
         log("warn", "unknown environment variable %s "
-                    "ignored" % shown)
+                    "ignored" % name)
 
 
 def _object_no_duplicates(pairs):
@@ -465,15 +472,21 @@ def _normalize_win_component(path, comp, long):
 
 def _check_win_server_share(path, server, share, long=False):
     """Validate a UNC server/share pair and return the
-    share name to open: normalized for an ordinary path,
-    literal for a long path."""
-    if server in ("", ".", "..") or share in ("", ".", ".."):
+    pair to open: both names normalized for an ordinary
+    path, both literal for a long path. Normalizing the
+    share alone left an ordinary server name carrying a
+    trailing dot or space to be opened in long-path
+    form, naming a different root than the ordinary
+    spelling denotes."""
+    if server in ("", ".", "..") or share in ("", ".", "..") \
+            or not server.rstrip(". "):
         raise OSError("not a regular file: %s" % path)
     stem = share.rstrip(". ").split(".", 1)[0].rstrip(". ")
     if stem.upper() in ("PIPE", "PIPE$", "IPC$"):
         raise OSError("not a regular file: %s" % path)
     _check_windows_components(path, [server, share])
-    return _normalize_win_component(path, share, long)
+    return (_normalize_win_component(path, server, long),
+            _normalize_win_component(path, share, long))
 
 
 def _parse_windows_path(path, literal_components=False):
@@ -512,9 +525,9 @@ def _parse_windows_path(path, literal_components=False):
             parts["comps"] = normalized(comps[1:], True)
             return parts
         if len(comps) >= 3 and comps[0].upper() == "UNC":
-            parts["server"] = comps[1]
-            parts["share"] = _check_win_server_share(
-                path, comps[1], comps[2], True)
+            parts["server"], parts["share"] = \
+                _check_win_server_share(
+                    path, comps[1], comps[2], True)
             parts["root"] = "\\\\?\\UNC\\%s\\%s\\" % (
                 parts["server"], parts["share"])
             parts["comps"] = normalized(comps[3:], True)
@@ -524,9 +537,9 @@ def _parse_windows_path(path, literal_components=False):
         comps = _split_win_comps(p[2:])
         if len(comps) < 2:
             raise OSError("not a regular file: %s" % path)
-        parts["server"] = comps[0]
-        parts["share"] = _check_win_server_share(
-            path, comps[0], comps[1], literal_components)
+        parts["server"], parts["share"] = \
+            _check_win_server_share(
+                path, comps[0], comps[1], literal_components)
         parts["root"] = _win_literal_safe_form(
             "\\\\%s\\%s\\" % (parts["server"], parts["share"]))
         parts["comps"] = normalized(
@@ -741,7 +754,7 @@ def _traverse_windows_path(path, cwd, follow_final, ops):
                 # the share named, not its sibling.
                 literal = root.lower().startswith(
                     "\\\\?\\") or _win_has_literal_suffix(comp)
-                share = _check_win_server_share(
+                server, share = _check_win_server_share(
                     path, server, comp, literal)
                 if literal:
                     root = "\\\\?\\UNC\\%s\\%s\\" % (
@@ -7035,7 +7048,7 @@ class UDPSession:
         self.pre_reply_bytes = 0
         self.app_queued = None  # callable -> bytes queued toward the app
         self.last_activity = time.monotonic()
-        self.retx_ts = set()  # send timestamps of retransmitted packets
+        self.ack_deferred_since = None
         self.assoc_tokens = 65536.0
         self.assoc_token_at = time.monotonic()
         # congestion / RTT
@@ -7052,7 +7065,6 @@ class UDPSession:
         self.dup_acks = 0
         self.fast_retx_for = 0
         self.last_ack_next = 1
-        self.last_echo = None
         self.tokens = 65536.0
         self.last_token_at = time.monotonic()
         self.last_send_at = time.monotonic()
@@ -7364,25 +7376,62 @@ class UDPSession:
         except OSError:
             return False
 
-    def _send_ack_locked(self):
+    def _send_ack_locked(self, force=False):
         # ACKs are FS-only: early acceptance is DATA-only, and an early
         # ACK proves nothing. Before the reply there is nothing to send.
+        # force sends without the pacing gate, for the
+        # handshake proof after the reply; the charge
+        # still applies.
         if not self.keys:
             self.ack_due_at = None
             self.ack_count = 0
-            return
+            self.ack_deferred_since = None
+            return False
+        # An ACK is egress like any other datagram: it
+        # gates on the pacing bucket at its worst-case
+        # sealed length and charges the actual length, so
+        # a stream of duplicate or clocking ACKs cannot
+        # spend past the pacing ceiling uncounted. Below
+        # the gate the ACK is deferred and coalesced to
+        # the refill time, bounded so credit return still
+        # progresses when the bucket stays empty: past
+        # the bound one ACK sends and charges into debt,
+        # which the refill then repays before new data.
+        now = time.monotonic()
+        self._refill_tokens(now)
+        if not force and self.tokens < ACK_WIRE_MAX:
+            if self.ack_deferred_since is None:
+                self.ack_deferred_since = now
+            if now - self.ack_deferred_since < 0.1:
+                self.ack_due_at = min(
+                    now + self._token_wait(ACK_WIRE_MAX, now),
+                    self.ack_deferred_since + 0.1)
+                self.cond.notify_all()
+                return False
         if self.mode != MODE_UDP_STREAM:
             # keepalive / FS proof for datagram sessions
             data = struct.pack(">QQII", 1, 0, PENDING_MAX_BYTES, 0)
-            seq = self._next_ctrl_seq_locked(DG_ACK)
-            self._send_raw(self._seal(DG_ACK, seq, data))
-            return
-        ack_next, sack, rwnd = self._ack_fields()
-        data = struct.pack(">QQII", ack_next, sack, rwnd, self.echo_ts)
+        else:
+            ack_next, sack, rwnd = self._ack_fields()
+            data = struct.pack(
+                ">QQII", ack_next, sack, rwnd, self.echo_ts)
         seq = self._next_ctrl_seq_locked(DG_ACK)
-        self._send_raw(self._seal(DG_ACK, seq, data))
+        dg = self._seal(DG_ACK, seq, data)
+        if dg is not None:
+            self.tokens -= len(dg)
+            # Bound the debt one ACK stream can leave:
+            # past the floor the deferral above, not a
+            # deeper hole, bounds the sustained rate.
+            floor = -min(65536.0, max(
+                float(MAX_UDP_STREAM + DATA_PREFIX),
+                self._pacing_rate() * 0.05))
+            if self.tokens < floor:
+                self.tokens = floor
+        sent = self._send_raw(dg)
         self.ack_due_at = None
         self.ack_count = 0
+        self.ack_deferred_since = None
+        return sent
 
     def _send_status_request_locked(self):
         """Ask the server to dial (early not accepted) / resend STATUS."""
@@ -7481,6 +7530,8 @@ class UDPSession:
             self._closed = True
             was_dead = self.dead.is_set()
             self._set_dead_locked()
+            self.pre_reply = []
+            self.pre_reply_bytes = 0
         # Drop the cached sealed hellos under the hello
         # lock: a retransmit racing close either completes
         # before this or sends nothing.
@@ -7518,18 +7569,27 @@ class UDPSession:
 
     # -- sender loop --
     def _pacing_rate(self):
-        ceiling = CFG.udp_mbps * 1e6 / 8.0
+        ceiling = (CFG.udp_mbps if CFG is not None else 400) \
+            * 1e6 / 8.0
         if self.srtt:
             return min(ceiling, self.cwnd / self.srtt)
         return ceiling
 
-    def _take_tokens(self, cost, now):
+    def _refill_tokens(self, now):
         rate = self._pacing_rate()
         burst = min(65536.0, max(4096.0, rate * 0.01))
         self.tokens = min(burst, self.tokens
                           + (now - self.last_token_at) * rate)
         self.last_token_at = now
-        if self.tokens >= cost:
+
+    def _take_tokens(self, cost, now, reserve=0):
+        """Spend cost from the pacing bucket, leaving
+        reserve tokens behind for a waiting lane whose
+        gate the refill is accumulating toward: a smaller
+        packet must not skim the increments a larger
+        waiting packet needs to reach its cost."""
+        self._refill_tokens(now)
+        if self.tokens >= cost + reserve:
             self.tokens -= cost
             return True
         return False
@@ -7544,7 +7604,7 @@ class UDPSession:
             return 0.0
         return (cost - self.tokens) / rate
 
-    def _packetize_locked(self, now, budget=64):
+    def _packetize_locked(self, now, budget=64, reserve=0):
         # Bounded per call: sealing and sending a whole token
         # burst under cond stalls ACK processing and app
         # queueing behind it. Return value tells the caller
@@ -7572,13 +7632,20 @@ class UDPSession:
             window = min(self.cwnd, float(self.peer_rwnd),
                          float(UNACKED_MAX_BYTES))
             room = int(window - inflight)
-            # rwnd=0 is respected for DATA, except one persist probe
-            # per second when nothing is in flight, so a lost window
-            # reopening cannot stall the stream forever. FIN may still
-            # go out so a half-close is not stuck behind a closed window.
+            # rwnd=0 is respected for DATA, except a
+            # one-byte persist probe at most once per RTO
+            # when nothing is in flight, so a lost window
+            # reopening cannot stall the stream forever
+            # and the probe itself does not spend the
+            # closed window on a full chunk. With data in
+            # flight the probe is a retransmission of the
+            # oldest unacknowledged datagram instead. FIN
+            # may still go out so a half-close is not
+            # stuck behind a closed window.
             persist_probe = (typ == DG_DATA and self.peer_rwnd == 0
                              and not self.unacked
-                             and now - self.last_persist_at >= 1.0)
+                             and now - self.last_persist_at
+                             >= self.rto)
             if typ == DG_DATA and room <= 0 and not persist_probe:
                 return
             if inflight > 0 and room < 256 and typ == DG_DATA:
@@ -7603,8 +7670,12 @@ class UDPSession:
                     return  # buffered until FS keys arrive
             chunk_len = 0
             if typ == DG_DATA:
-                chunk_len = min(len(self.out_buf), MAX_UDP_STREAM,
-                                room if room > 0 else MAX_UDP_STREAM)
+                if persist_probe:
+                    chunk_len = 1
+                else:
+                    chunk_len = min(
+                        len(self.out_buf), MAX_UDP_STREAM,
+                        room if room > 0 else MAX_UDP_STREAM)
                 if early:
                     chunk_len = min(chunk_len,
                                     EARLY_MAX_BYTES - self.early_sent_bytes)
@@ -7614,8 +7685,8 @@ class UDPSession:
                 self._set_dead_locked()
                 return
             cost = UDP_HDR + 2 + DATA_PREFIX + chunk_len + 16
-            if not self._take_tokens(cost, now):
-                return self._token_wait(cost, now)
+            if not self._take_tokens(cost, now, reserve):
+                return self._token_wait(cost + reserve, now)
             data = bytes(self.out_buf[:chunk_len])
             del self.out_buf[:chunk_len]
             pkt = _Pkt(self.next_seq, typ, data)
@@ -7659,12 +7730,9 @@ class UDPSession:
     def _retransmit_locked(self, pkt, now):
         if pkt.wire is None:
             return
-        if pkt.send_ts is not None:
-            # Karn: RTT samples echoing a retransmitted packet are
-            # ambiguous and must not be sampled.
-            self.retx_ts.add(pkt.send_ts)
-            if len(self.retx_ts) > 4096:
-                self.retx_ts.clear()
+        # Karn eligibility is read from the packet's own
+        # retry count when it is acknowledged, so no
+        # separate timestamp set is kept or cleared.
         pkt.sent_at = now
         pkt.deadline = now + self.rto * (2 ** min(pkt.retries, 4))
         self._send_raw(pkt.wire)
@@ -7719,15 +7787,119 @@ class UDPSession:
                     deadlines.append(max(
                         self.last_ack_at + 2 * self.srtt,
                         self.last_probe_at + self.srtt))
-            if self.out_buf and self.peer_rwnd == 0 \
-                    and not self.unacked:
-                deadlines.append(self.last_persist_at + 1.0)
+            if self.out_buf and self.peer_rwnd == 0:
+                deadlines.append(
+                    self.last_persist_at + self.rto)
         if self.keys:
             deadlines.append(self.last_send_at + 25)
         if self.status_event.is_set() and CFG is not None:
             deadlines.append(self.last_activity + CFG.idle_timeout)
         future = [d - now for d in deadlines if d > now]
         return min([0.5] + future)
+
+    def _retransmit_due_locked(self, now):
+        """Send due retransmissions, the persist probe
+        and the tail-loss probe before any new data is
+        packetized, so new data cannot spend the pacing
+        bucket or the window ahead of loss recovery.
+        Returns (wait_hint, reserve, exhausted): reserve
+        is the cost of the first due packet the bucket
+        could not afford, which packetizing must leave
+        behind while the refill accumulates toward it,
+        and exhausted reports the retry budget ending
+        the session. A token-blocked due packet also
+        holds back later due packets in the same pass,
+        so a smaller later packet cannot skim the
+        refill the earlier one is waiting for."""
+        wait_hint = None
+        reserve = 0
+        sent = set()
+        oldest_seq = min(self.unacked) if self.unacked else None
+        persist_due = (self.peer_rwnd == 0 and self.out_buf
+                       and now - self.last_persist_at
+                       >= self.rto)
+        for pkt in list(self.unacked.values()):
+            if pkt.wire is None:
+                if self.keys is None:
+                    continue  # FS seal impossible pre-reply
+                cost = len(pkt.data) + 64
+                if self._take_tokens(cost, now):
+                    self._transmit_locked(pkt, now, early=False)
+                    if self.peer_rwnd == 0 \
+                            and pkt.seq == oldest_seq:
+                        self.last_persist_at = now
+                    sent.add(pkt.seq)
+                    continue
+                reserve = cost
+                wait_hint = self._token_wait(cost, now)
+                break
+            rto_due = now >= pkt.deadline
+            persist = persist_due and pkt.seq == oldest_seq
+            if not rto_due and not persist:
+                continue
+            if pkt.early and self.keys is None \
+                    and (self.hello_started is None
+                         or now - self.hello_started
+                         > EARLY_MAX_SEC):
+                # Past the early window an early datagram
+                # is not sent again; it is re-sealed under
+                # FS keys after the reply.
+                continue
+            if now - pkt.first_sent > 30:
+                log("warn", "udp stream retry budget "
+                    "exhausted, closing")
+                self._send_rst_locked()
+                self._set_dead_locked()
+                self.on_rst()
+                return wait_hint, reserve, True
+            if not self._take_tokens(len(pkt.wire), now):
+                reserve = len(pkt.wire)
+                wait_hint = self._token_wait(
+                    len(pkt.wire), now)
+                break
+            pkt.retries += 1
+            if rto_due:
+                self._loss_event_locked(now)
+            if self.peer_rwnd == 0 and pkt.seq == oldest_seq:
+                # The oldest retransmission while the
+                # window is closed is the persist probe,
+                # whether its own timer or the persist
+                # timer sent it.
+                self.last_persist_at = now
+            self._retransmit_locked(pkt, now)
+            sent.add(pkt.seq)
+        # Tail-loss probe (byte-identical): only with a
+        # single packet in flight, before its RTO timer,
+        # and never while the window is closed, where the
+        # persist probe covers it. It counts as a
+        # retransmission for the retry budget and as a
+        # loss event, so probing cannot extend a dead
+        # stream, and it charges the pacing bucket like
+        # any other retransmission.
+        if not reserve and len(self.unacked) == 1 \
+                and self.srtt and self.peer_rwnd > 0 \
+                and now - self.last_ack_at > 2 * self.srtt \
+                and now - self.last_probe_at > self.srtt:
+            oldest = self.unacked[min(self.unacked)]
+            if (oldest.seq not in sent
+                    and oldest.wire is not None
+                    and now < oldest.deadline
+                    and now - oldest.first_sent <= 30
+                    and not (oldest.early
+                             and self.keys is None
+                             and (self.hello_started is None
+                                  or now - self.hello_started
+                                  > EARLY_MAX_SEC))):
+                if self._take_tokens(len(oldest.wire), now):
+                    self.last_probe_at = now
+                    oldest.retries += 1
+                    self._loss_event_locked(now)
+                    self._retransmit_locked(oldest, now)
+                else:
+                    reserve = len(oldest.wire)
+                    wait_hint = self._token_wait(
+                        len(oldest.wire), now)
+        return wait_hint, reserve, False
 
     def _send_loop(self):
         while not self.dead.is_set():
@@ -7776,7 +7948,6 @@ class UDPSession:
                     self._zeroize_early()
                 wait_hint = None
                 if self.mode == MODE_UDP_STREAM:
-                    wait_hint = self._packetize_locked(now)
                     # FIN with a hole older than 4*RTO: RST, never splice.
                     if (self.fin_hole_since is not None
                             and now - self.fin_hole_since > 4 * self.rto):
@@ -7786,67 +7957,23 @@ class UDPSession:
                         self._set_dead_locked()
                         self.on_rst()
                         break
-                    # retransmissions (byte-identical, paced)
-                    for pkt in list(self.unacked.values()):
-                        if pkt.wire is None:
-                            if self.keys is None:
-                                continue  # FS seal impossible pre-reply
-                            cost = len(pkt.data) + 64
-                            if self._take_tokens(cost, now):
-                                self._transmit_locked(pkt, now, early=False)
-                            elif wait_hint is None or (wait_hint and
-                                    self._token_wait(cost, now)
-                                    < wait_hint):
-                                wait_hint = self._token_wait(cost, now)
-                        elif now >= pkt.deadline:
-                            if pkt.early and self.keys is None \
-                                    and (self.hello_started is None
-                                         or now - self.hello_started
-                                         > EARLY_MAX_SEC):
-                                # Past the early window an
-                                # early datagram is not sent
-                                # again; it is re-sealed
-                                # under FS keys after the
-                                # reply.
-                                continue
-                            if now - pkt.first_sent > 30:
-                                log("warn", "udp stream retry budget "
-                                    "exhausted, closing")
-                                self._send_rst_locked()
-                                self._set_dead_locked()
-                                self.on_rst()
-                                break
-                            if not self._take_tokens(len(pkt.wire), now):
-                                token_wait = self._token_wait(
-                                    len(pkt.wire), now)
-                                if wait_hint is None or (wait_hint and
-                                        token_wait < wait_hint):
-                                    wait_hint = token_wait
-                                continue
-                            pkt.retries += 1
-                            self._loss_event_locked(now)
-                            self._retransmit_locked(pkt, now)
-                    # Tail-loss probe (byte-identical): only with a
-                    # single packet in flight, and it counts as a
-                    # retransmission for the retry budget and as a loss
-                    # event, so probing cannot extend a dead stream.
-                    if (len(self.unacked) == 1 and self.srtt
-                            and now - self.last_ack_at > 2 * self.srtt
-                            and now - self.last_probe_at > self.srtt):
-                        oldest = self.unacked[min(self.unacked)]
-                        if (oldest.wire is not None
-                                and now - oldest.first_sent <= 30
-                                and not (oldest.early
-                                         and self.keys is None
-                                         and (self.hello_started
-                                              is None
-                                              or now
-                                              - self.hello_started
-                                              > EARLY_MAX_SEC))):
-                            self.last_probe_at = now
-                            oldest.retries += 1
-                            self._loss_event_locked(now)
-                            self._retransmit_locked(oldest, now)
+                    # Retransmissions first, then new data
+                    # packetized behind the reserve a
+                    # token-blocked retransmission or a
+                    # pending ACK is accumulating toward.
+                    wait_hint, reserve, exhausted = \
+                        self._retransmit_due_locked(now)
+                    if exhausted:
+                        break
+                    if self.ack_due_at:
+                        reserve = max(reserve, ACK_WIRE_MAX)
+                    hint = self._packetize_locked(
+                        now, reserve=reserve)
+                    if hint == 0.0:
+                        wait_hint = 0.0
+                    elif hint is not None:
+                        wait_hint = hint if wait_hint is None \
+                            else min(wait_hint, hint)
                     if self.ack_due_at and now >= self.ack_due_at:
                         self._send_ack_locked()
                 # both FINs exchanged and acked: session complete
@@ -7919,11 +8046,19 @@ class UDPSession:
                 # to poll.
                 self.cond.notify_all()
         acked = 0
+        echo_pkt = None
+        acked_retransmitted = False
         for seq in list(self.unacked):
             if seq < ack_next or seq in sacked:
                 pkt = self.unacked.pop(seq)
                 self.unacked_bytes -= len(pkt.data) + DATA_PREFIX
                 acked += len(pkt.data) + DATA_PREFIX
+                if pkt.retries > 0:
+                    acked_retransmitted = True
+                elif echo_ts and pkt.send_ts == echo_ts \
+                        and (echo_pkt is None
+                             or pkt.sent_at > echo_pkt.sent_at):
+                    echo_pkt = pkt
         if acked:
             self.last_ack_at = now
             if self.cwnd < self.ssthresh:
@@ -7936,7 +8071,8 @@ class UDPSession:
         # Duplicate-ACK counting keys on ackNext alone: SACK progress
         # above a hole does not reset it, because the hole is exactly
         # what the duplicate ACKs are reporting.
-        if ack_next > self.last_ack_next:
+        cumulative_advance = ack_next > self.last_ack_next
+        if cumulative_advance:
             self.dup_acks = 0
             self.fast_retx_for = 0
         elif (ack_next == self.last_ack_next and ack_next in self.unacked
@@ -7961,14 +8097,19 @@ class UDPSession:
                         pkt.deadline = now
                         self.cond.notify_all()
                     break
-        # RTT sample from echoed send timestamp (Karn: never sample a
-        # retransmitted packet's timestamp).
-        if echo_ts and echo_ts != self.last_echo \
-                and echo_ts not in self.retx_ts:
-            self.last_echo = echo_ts
-            diff = ((int(now * 1000) & 0xFFFFFFFF) - echo_ts) & 0xFFFFFFFF
-            if 0 < diff < 10000:
-                sample = diff / 1000.0
+        # RTT sample only on a cumulative advance whose
+        # echoed timestamp ties to a packet this ACK
+        # newly acknowledged, and only when no packet it
+        # acknowledged was retransmitted (Karn). A
+        # free-floating echo would let the peer fabricate
+        # the sample, and a SACK-only or duplicate ACK
+        # proves no new round trip. The sample is the
+        # tied packet's local age, bounded to the same
+        # range the timestamp difference allowed.
+        if cumulative_advance and echo_pkt is not None \
+                and not acked_retransmitted:
+            sample = now - echo_pkt.sent_at
+            if 0 < sample < 10.0:
                 if self.srtt is None:
                     self.srtt = sample
                     self.rttvar = sample / 2
@@ -8080,14 +8221,18 @@ class UDPSession:
             self.last_recv_at = self.reply_at
             # Unacked early packets are re-sealed under FS keys (same seq,
             # different key). first_sent is preserved: the retry budget
-            # ages from the original first transmission.
+            # ages from the original first transmission. The
+            # early send timestamp is dropped, so an ACK for
+            # the early delivery cannot tie an RTT sample to
+            # a packet that is about to be sent again.
             for pkt in self.unacked.values():
                 if pkt.early:
                     pkt.wire = None
                     pkt.retries = 0
+                    pkt.send_ts = None
             # FS proof immediately, even with no app data, so the server
             # lifts the early s2c cap instead of stalling the download.
-            self._send_ack_locked()
+            self._send_ack_locked(force=True)
             if not early_acc:
                 # Early target was not acted on; ask the server to dial.
                 self._send_status_request_locked()
@@ -8186,6 +8331,35 @@ class UDPSession:
                     self.on_eof()
                 elif dtyp == DG_UDPDG:
                     self.on_dgram(ddata)
+
+    def _buffer_pre_reply_locked(self, dg, addr, typ):
+        """Buffer one unauthenticated datagram that beat
+        the reply, for replay once FS keys exist. The
+        buffer is capped, duplicates of a datagram
+        already held take no second slot, and a STATUS
+        datagram evicts the oldest non-STATUS entry
+        when the cap is reached: nothing in the buffer
+        is authenticated yet, so a flood of spoofed or
+        repeated datagrams from the pinned address must
+        not be able to fill every slot ahead of the
+        STATUS the buffer exists to preserve. Caller
+        must hold self.lock."""
+        if any(held == dg for held, _addr in self.pre_reply):
+            return
+        while (len(self.pre_reply) >= PRE_REPLY_MAX_PKTS
+               or self.pre_reply_bytes + len(dg)
+               > PRE_REPLY_MAX_BYTES):
+            if typ != DG_STATUS:
+                return
+            for i, (held, _addr) in enumerate(self.pre_reply):
+                if len(held) <= 16 or held[16] != DG_STATUS:
+                    self.pre_reply_bytes -= len(held)
+                    del self.pre_reply[i]
+                    break
+            else:
+                return
+        self.pre_reply.append((dg, addr))
+        self.pre_reply_bytes += len(dg)
 
     def _handle_datagram(self, dg, addr, now):
         """Process one datagram; returns deliveries for the callbacks.
@@ -8297,11 +8471,7 @@ class UDPSession:
             # it raw and replay once keys exist. Pinned peer only, capped.
             if self.keys is None and addr == self.peer:
                 with self.lock:
-                    if (len(self.pre_reply) < PRE_REPLY_MAX_PKTS
-                            and self.pre_reply_bytes + len(dg)
-                            <= PRE_REPLY_MAX_BYTES):
-                        self.pre_reply.append((dg, addr))
-                        self.pre_reply_bytes += len(dg)
+                    self._buffer_pre_reply_locked(dg, addr, typ)
             return []
         if len(pt) < 2:
             return []

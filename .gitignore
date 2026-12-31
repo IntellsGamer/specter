@@ -15,10 +15,14 @@
 __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[pP][yY][cC]
 
-# Config files, wherever they are placed. The checked-in examples
-# are explicitly un-ignored by path at the end of this file; a
-# same-named file anywhere else stays ignored, since a filled-in
-# copy of an example carries a real PSK.
+# Config files, wherever they are placed and whatever they are
+# named: a config passed by explicit path may carry any name, so
+# every JSON file (and any suffix copy of one) stays out, not
+# only the conventional config names below. The checked-in
+# examples are explicitly un-ignored by path at the end of this
+# file; a same-named file anywhere else stays ignored, since a
+# filled-in copy of an example carries a real PSK.
+*.[jJ][sS][oO][nN]*
 [cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN]
 *[cC][oO][nN][fF][iI][gG]*.[jJ][sS][oO][nN]*
 [sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN]

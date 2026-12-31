@@ -95,8 +95,11 @@ func TestHelloTotalDrawIndependentOfTarget(t *testing.T) {
 			for len(h.helloC) < helloFixedLen+helloPadMax {
 				h.helloC = append(h.helloC, 0)
 			}
-			dg := buildHelloDatagram(h, sid, modeUDPStream,
+			dg, err := buildHelloDatagram(h, sid, modeUDPStream,
 				make([]byte, targetLen), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(dg) < 1023 || len(dg) > udpHelloMax {
 				t.Fatalf("target %d: hello total %d outside [1023,%d]",
 					targetLen, len(dg), udpHelloMax)
