@@ -177,16 +177,17 @@ func TestTrunkBufTuner(t *testing.T) {
 	}
 	var tuner trunkBufTuner
 	// Upload-only (read direction) growth.
-	tuner.start = time.Now().Add(-time.Second)
+	tuner.read.start = time.Now().Add(-time.Second)
 	tuner.observe(nil, 2<<20, false)
-	if tuner.level != 256<<10 {
-		t.Fatalf("read-direction level=%d", tuner.level)
+	if tuner.read.level != 512<<10 {
+		t.Fatalf("read-direction level=%d", tuner.read.level)
 	}
-	// Idle window: no shrink.
-	tuner.start = time.Now().Add(-time.Second)
+	// Idle window in the other direction: no shrink of
+	// the proven read level.
+	tuner.write.start = time.Now().Add(-time.Second)
 	tuner.observe(nil, 0, true)
-	if tuner.level != 256<<10 {
-		t.Fatalf("idle shrink to %d", tuner.level)
+	if tuner.read.level != 512<<10 {
+		t.Fatalf("idle shrink to %d", tuner.read.level)
 	}
 }
 

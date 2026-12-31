@@ -293,6 +293,12 @@ func TestValidUTF16Units(t *testing.T) {
 // mask for named and group entries, and a malformed ACL
 // fails closed.
 func TestPosixACLGrants(t *testing.T) {
+	// No owner context: every named grant is beyond
+	// the owner.
+	posixACLGrants := func(buf []byte, perm uint16) bool {
+		return posixACLGrantsFor(buf, perm,
+			^uint32(0), ^uint32(0))
+	}
 	build := func(entries ...[3]uint16) []byte {
 		buf := make([]byte, 4)
 		binary.LittleEndian.PutUint32(buf, 2)

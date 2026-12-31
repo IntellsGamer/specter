@@ -1068,7 +1068,14 @@ func createMigratedTemp(target string, before os.FileInfo,
 	if err != nil {
 		return nil, nil, err
 	}
-	parent := res.dirPaths[len(res.dirPaths)-1]
+	// The temp parent is the lexical parent of the
+	// target, walked and bound-checked by
+	// createTempWithSecurity, as on Unix: a ".." after
+	// a junction in it resolves against the junction
+	// target during that walk, and the bound identity
+	// refuses the creation if the directory it reaches
+	// is not the one captured before the rewrite read.
+	parent := lexicalParentDir(target)
 	tmp, err := createTempWithSecurity(parent, ".config-",
 		sd, createFlags, bound)
 	if err != nil {

@@ -451,6 +451,19 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		if err != nil || len(b) != 32 {
 			return nil, errors.New("each PSK must be 64 hex chars (32 bytes)")
 		}
+		// An all-zero PSK is a publicly known key, not a
+		// secret: accepting it would let anyone who guesses
+		// the placeholder configuration authenticate.
+		zero := true
+		for _, v := range b {
+			if v != 0 {
+				zero = false
+				break
+			}
+		}
+		if zero {
+			return nil, errors.New("each PSK must not be all zero")
+		}
 		out = append(out, b)
 	}
 	return out, nil
@@ -2354,10 +2367,34 @@ func unknownSpecterEnv(environ []string) []string {
 		known[name] = true
 	}
 	var unknown []string
+	seen := map[string]bool{}
 	for _, kv := range environ {
 		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, "SPECTER_") && !known[name] {
-			unknown = append(unknown, name)
+		if !strings.HasPrefix(name, "SPECTER_") || known[name] ||
+			seen[name] {
+			continue
+		}
+		// The name is written to the log verbatim, so only
+		// plain variable-name characters may pass: an
+		// environment entry carrying newlines or terminal
+		// escapes could otherwise forge log lines. The
+		// list is also capped, so a flooded environment
+		// cannot bury startup output.
+		plain := len(name) > len("SPECTER_") &&
+			len(name) <= 128
+		for i := 0; plain && i < len(name); i++ {
+			c := name[i]
+			plain = c == '_' || ('A' <= c && c <= 'Z') ||
+				('a' <= c && c <= 'z') ||
+				('0' <= c && c <= '9')
+		}
+		if !plain {
+			continue
+		}
+		seen[name] = true
+		unknown = append(unknown, name)
+		if len(unknown) >= 32 {
+			break
 		}
 	}
 	return unknown
@@ -3578,6 +3615,128 @@ type nonceCacheT struct {
 	m     map[[32]byte]nonceRecord
 	order []nonceEntry
 	next  uint64
+	// issued counts unconsumed RETRY issuance records.
+	// Issuance is capped below the full cache size so a
+	// flood of first hellos cannot occupy every slot and
+	// leave consumed nonces, the records that stop cookie
+	// replay, with nowhere to go.
+	issued int
+	// Overflow tombstones, partitioned by record kind:
+	// consumed nonces, issued nonces, and issued
+	// nonce+address bindings. When the map is full a
+	// presentation still leaves a tombstone, so its
+	// replay reads as seen instead of unknown again.
+	// A tombstone never grants freshness: a binding hit
+	// reports unknown, exactly as a full cache did, so a
+	// false positive can only withhold early acceptance,
+	// never mint it for a replay.
+	consumedBloom nonceBloom
+	issuedBloom   nonceBloom
+	issuedIPBloom nonceBloom
+}
+
+// nonceBloom is a rotating Bloom filter: three
+// generations, each covering half the cache window, so a
+// tombstone stands for between one and one and a half
+// windows and then expires with the records it replaced.
+type nonceBloom struct {
+	gens  [3][]uint64
+	start time.Time
+}
+
+const (
+	nonceBloomBits   = 1 << 22
+	nonceBloomHashes = 6
+	nonceBloomEpoch  = nonceCacheWindow / 2
+)
+
+func (b *nonceBloom) rotateLocked(now time.Time) {
+	if b.start.IsZero() {
+		b.start = now
+		return
+	}
+	elapsed := now.Sub(b.start)
+	if elapsed < nonceBloomEpoch {
+		return
+	}
+	if elapsed >= 3*nonceBloomEpoch {
+		b.gens = [3][]uint64{}
+		b.start = now
+		return
+	}
+	for elapsed >= nonceBloomEpoch {
+		b.gens[2] = b.gens[1]
+		b.gens[1] = b.gens[0]
+		b.gens[0] = nil
+		b.start = b.start.Add(nonceBloomEpoch)
+		elapsed = now.Sub(b.start)
+	}
+}
+
+func nonceBloomPos(key [32]byte, i int) uint64 {
+	h1 := binary.BigEndian.Uint64(key[0:8])
+	h2 := binary.BigEndian.Uint64(key[8:16]) | 1
+	return (h1 + uint64(i)*h2) % nonceBloomBits
+}
+
+func (b *nonceBloom) addLocked(key [32]byte, now time.Time) {
+	b.rotateLocked(now)
+	if b.gens[0] == nil {
+		b.gens[0] = make([]uint64, nonceBloomBits/64)
+	}
+	for i := 0; i < nonceBloomHashes; i++ {
+		pos := nonceBloomPos(key, i)
+		b.gens[0][pos/64] |= 1 << (pos % 64)
+	}
+}
+
+func (b *nonceBloom) hasLocked(key [32]byte, now time.Time) bool {
+	b.rotateLocked(now)
+	for _, gen := range b.gens {
+		if gen == nil {
+			continue
+		}
+		hit := true
+		for i := 0; i < nonceBloomHashes; i++ {
+			pos := nonceBloomPos(key, i)
+			if gen[pos/64]&(1<<(pos%64)) == 0 {
+				hit = false
+				break
+			}
+		}
+		if hit {
+			return true
+		}
+	}
+	return false
+}
+
+// deleteLocked removes one record, keeping the issued
+// count exact. Caller holds nc.mu.
+func (nc *nonceCacheT) deleteLocked(k [32]byte) {
+	if rec, ok := nc.m[k]; ok {
+		if rec.issued && nc.issued > 0 {
+			nc.issued--
+		}
+		delete(nc.m, k)
+	}
+}
+
+// consumeLocked marks a record consumed and touched.
+// Caller holds nc.mu.
+func (nc *nonceCacheT) consumeLocked(k [32]byte, rec nonceRecord) {
+	if rec.issued && nc.issued > 0 {
+		nc.issued--
+	}
+	rec.issued = false
+	rec.touched = true
+	nc.m[k] = rec
+}
+
+func nonceIPKey(nonce, identity []byte, ip netip.Addr) [32]byte {
+	bound := append(append([]byte{}, identity...),
+		ip.Unmap().String()...)
+	return nonceKey(nonce, bound)
 }
 
 var nonceCache = &nonceCacheT{m: map[[32]byte]nonceRecord{}}
@@ -3615,7 +3774,7 @@ func (nc *nonceCacheT) pruneLocked(now time.Time) {
 		e := nc.order[0]
 		nc.order = nc.order[1:]
 		if rec, ok := nc.m[e.key]; ok && !rec.exp.After(now) {
-			delete(nc.m, e.key)
+			nc.deleteLocked(e.key)
 		}
 	}
 	if len(nc.order) > 2*len(nc.m)+1024 {
@@ -3662,12 +3821,15 @@ func (nc *nonceCacheT) checkAndRecordState(nonce, identity []byte) (nonceFreshne
 	defer nc.mu.Unlock()
 	nc.pruneLocked(now)
 	if rec, seen := nc.m[k]; seen {
-		rec.issued = false
-		rec.touched = true
-		nc.m[k] = rec
+		nc.consumeLocked(k, rec)
+		return nonceSeen, 0
+	}
+	if nc.consumedBloom.hasLocked(k, now) ||
+		nc.issuedBloom.hasLocked(k, now) {
 		return nonceSeen, 0
 	}
 	if len(nc.m) >= nonceCacheCap {
+		nc.consumedBloom.addLocked(k, now)
 		statInc("nonce_cache_full")
 		return nonceUnknownFull, 0
 	}
@@ -3707,7 +3869,18 @@ func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 		nc.m[k] = rec
 		return false
 	}
-	if len(nc.m) >= nonceCacheCap {
+	if nc.consumedBloom.hasLocked(k, now) ||
+		nc.issuedBloom.hasLocked(k, now) {
+		// A tombstoned issuance keeps its first binding:
+		// a replay from another address must not add its
+		// own address binding beside it.
+		return false
+	}
+	if len(nc.m) >= nonceCacheCap ||
+		nc.issued >= nonceCacheCap*3/4 {
+		nc.issuedBloom.addLocked(k, now)
+		nc.issuedIPBloom.addLocked(
+			nonceIPKey(nonce, identity, clientIP), now)
 		statInc("nonce_cache_full")
 		return false
 	}
@@ -3715,6 +3888,7 @@ func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 	nc.m[k] = nonceRecord{
 		exp: exp, issuedIP: clientIP.Unmap(), issued: true,
 	}
+	nc.issued++
 	nc.order = append(nc.order, nonceEntry{k, exp})
 	return true
 }
@@ -3722,15 +3896,19 @@ func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 // unrecordRetryIssued rolls back a reservation created
 // by recordRetryIssued when the RETRY was not sent. It
 // removes the record only while it is still the
-// unconsumed issuance to the same address, so a cookie
-// presentation that already consumed it stands.
+// unconsumed, untouched issuance to the same address:
+// a cookie presentation that already consumed it stands,
+// and so does a record another presentation has since
+// observed, since deleting that one would make a nonce
+// a second presenter already saw read as fresh again.
 func (nc *nonceCacheT) unrecordRetryIssued(nonce, identity []byte,
 	clientIP netip.Addr) {
 	k := nonceKey(nonce, identity)
 	nc.mu.Lock()
 	if rec, seen := nc.m[k]; seen && rec.issued &&
+		!rec.touched &&
 		rec.issuedIP == clientIP.Unmap() {
-		delete(nc.m, k)
+		nc.deleteLocked(k)
 		if len(nc.order) > 2*len(nc.m)+1024 {
 			nc.compactLocked()
 		}
@@ -3760,21 +3938,39 @@ func (nc *nonceCacheT) checkAndRecordCookieState(nonce, identity []byte,
 	if rec, seen := nc.m[k]; seen {
 		fresh := rec.issued &&
 			rec.issuedIP == clientIP.Unmap()
-		rec.issued = false
-		rec.touched = true
-		nc.m[k] = rec
+		nc.consumeLocked(k, rec)
 		if fresh {
 			return nonceFresh
 		}
 		return nonceSeen
 	}
+	if nc.consumedBloom.hasLocked(k, now) {
+		return nonceSeen
+	}
+	issuedTombstone := nc.issuedBloom.hasLocked(k, now)
+	if issuedTombstone && !nc.issuedIPBloom.hasLocked(
+		nonceIPKey(nonce, identity, clientIP), now) {
+		// Issued to another address: presenting its
+		// cookie here consumes it, as the map record
+		// would, so the first address cannot use it
+		// afterwards either.
+		nc.consumedBloom.addLocked(k, now)
+		return nonceSeen
+	}
 	if len(nc.m) >= nonceCacheCap {
+		nc.consumedBloom.addLocked(k, now)
 		statInc("nonce_cache_full")
 		return nonceUnknownFull
 	}
 	exp := now.Add(nonceCacheWindow)
 	nc.m[k] = nonceRecord{exp: exp}
 	nc.order = append(nc.order, nonceEntry{k, exp})
+	if issuedTombstone {
+		// Space freed after the issuance overflowed:
+		// the binding tombstone cannot prove freshness,
+		// so record the consumption and stay unknown.
+		return nonceUnknownFull
+	}
 	return nonceFresh
 }
 
@@ -3813,7 +4009,7 @@ func (nc *nonceCacheT) unrecordOwned(nonce, identity []byte, owner uint64) {
 	nc.mu.Lock()
 	if rec, seen := nc.m[k]; seen && !rec.touched &&
 		(owner == 0 || rec.owner == owner) {
-		delete(nc.m, k)
+		nc.deleteLocked(k)
 		if len(nc.order) > 2*len(nc.m)+1024 {
 			nc.compactLocked()
 		}
@@ -5139,75 +5335,221 @@ func tuneTrunkTCP(c net.Conn) {
 // the BDP of any path under 500ms RTT, so each level proves the
 // next. A 400kbit/s link measures 50KB/s and stays at the floor.
 func trunkBufWant(rate float64) int {
+	return trunkBufWantRTT(rate, 0)
+}
+
+// trunkBufWantRTT adds the propagation delay to the
+// sizing. Rate alone self-caps on a long path: the
+// measured rate is itself capped by the effective
+// buffer over the RTT, at well under the buffer size
+// once batching and ACK clocking leave part of it
+// unused, so a quarter-second of that rate can sit at
+// or below the current level forever. At 185ms RTT and
+// ~110KB/s measured, only ~20KiB is in flight per RTT
+// against a 32KiB effective buffer. Sizing the request
+// to the full measured BDP (rate times min-RTT) makes
+// the effective buffer two BDPs at the measured rate,
+// so a buffer-capped rate proves the next level; a
+// demand-limited rate on a genuinely slow path, whose
+// min-RTT excludes its own queueing, stays near the
+// floor because its BDP is small.
+const (
+	trunkBufMin = 16 << 10
+	trunkBufMax = 1 << 20
+)
+
+func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
 	want := int(rate * 0.25)
-	for _, level := range []int{16 << 10, 32 << 10, 64 << 10, 128 << 10, 256 << 10} {
+	if rttWant := int(rate * minRTT.Seconds()); rttWant > want {
+		want = rttWant
+	}
+	for _, level := range []int{16 << 10, 32 << 10, 64 << 10,
+		128 << 10, 256 << 10, 512 << 10, 1 << 20} {
 		if want <= level {
 			return level
 		}
 	}
-	return 256 << 10
+	return trunkBufMax
 }
 
-// trunkBufTuner adapts trunk socket buffers to measured rate in
-// either direction: slow links keep a small kernel queue so new
+// trunkMinRTT reads the connection's minimum RTT, the
+// propagation baseline without queueing, or zero when
+// the platform does not report it.
+func trunkMinRTT(c net.Conn) time.Duration {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var minRTT time.Duration
+	_ = raw.Control(func(fd uintptr) {
+		info, err := unix.GetsockoptTCPInfo(int(fd),
+			unix.IPPROTO_TCP, unix.TCP_INFO)
+		if err == nil && info.Min_rtt > 0 &&
+			info.Min_rtt < uint32(time.Hour/time.Microsecond) {
+			minRTT = time.Duration(info.Min_rtt) * time.Microsecond
+		}
+	})
+	return minRTT
+}
+
+// trunkBufTuner adapts trunk socket buffers to measured rate,
+// per direction: slow links keep a small kernel queue so new
 // streams are not stuck behind seconds of bulk; fast links grow
-// buffers for throughput. Growth is immediate on proof; shrink
-// requires four consecutive low windows, so an idle or
-// download-only window does not re-cap the next burst, but a path
-// that durably downgraded does not keep a fast link's kernel queue
+// buffers for throughput. Each direction carries its own window,
+// level, and idle clock, so a download-only trunk does not grow
+// the read queue, an upload-only trunk does not grow the write
+// queue, and a direction that sat idle restarts its window
+// instead of diluting its next burst across the idle gap or
+// counting that gap as a low-rate window. Growth is immediate
+// on proof; shrink requires four consecutive low windows, so an
+// idle window does not re-cap the next burst, but a path that
+// durably downgraded does not keep a fast link's kernel queue
 // standing ahead of interactive streams forever.
-type trunkBufTuner struct {
-	mu         sync.Mutex
+type trunkBufDir struct {
 	start      time.Time
-	readBytes  int64
-	writeBytes int64
+	last       time.Time
+	bytes      int64
 	level      int
 	lowWindows int
 }
 
-func (b *trunkBufTuner) observe(c net.Conn, n int, write bool) {
-	now := time.Now()
+type trunkBufTuner struct {
+	mu    sync.Mutex
+	read  trunkBufDir
+	write trunkBufDir
+}
+
+// levelFor reports the current buffer request level
+// for a direction, zero before the first window closes.
+func (b *trunkBufTuner) levelFor(write bool) int {
 	b.mu.Lock()
-	if b.start.IsZero() {
-		b.start = now
-	}
+	defer b.mu.Unlock()
 	if write {
-		b.writeBytes += int64(n)
-	} else {
-		b.readBytes += int64(n)
+		return b.write.level
 	}
-	elapsed := now.Sub(b.start)
-	if elapsed < 500*time.Millisecond {
+	return b.read.level
+}
+
+func (b *trunkBufTuner) observe(c net.Conn, n int, write bool) {
+	// Min-RTT is read only when a window closes, in
+	// observeAt, not on every record.
+	b.observeAt(c, n, write, time.Now(), 0)
+}
+
+// observeAt is observe with the clock and min-RTT
+// supplied, so the window arithmetic is testable
+// without a live socket.
+func (b *trunkBufTuner) observeAt(c net.Conn, n int, write bool,
+	now time.Time, minRTT time.Duration) {
+	b.mu.Lock()
+	dir := &b.read
+	if write {
+		dir = &b.write
+	}
+	if dir.start.IsZero() || (!dir.last.IsZero() &&
+		now.Sub(dir.last) > time.Second) {
+		// First traffic, or the first after an idle gap
+		// in this direction: restart the window here.
+		// Counting the gap would dilute the rate and
+		// read as a low window the path never proved.
+		dir.start = now
+		dir.bytes = 0
+	}
+	if dir.level == 0 {
+		// The socket starts at the floor request; the
+		// tuner level starts there too, so the first
+		// window can already prove the buffer is the
+		// cap instead of spending a window discovering
+		// the starting level.
+		dir.level = trunkBufMin
+	}
+	dir.last = now
+	dir.bytes += int64(n)
+	elapsed := now.Sub(dir.start)
+	// The window is 200ms, just over one long-path RTT,
+	// so a buffer-limited direction proves its rate
+	// within about one RTT instead of holding the
+	// starting window for several.
+	if elapsed < 200*time.Millisecond {
 		b.mu.Unlock()
 		return
 	}
-	rate := float64(b.readBytes) / elapsed.Seconds()
-	if wr := float64(b.writeBytes) / elapsed.Seconds(); wr > rate {
-		rate = wr
+	rate := float64(dir.bytes) / elapsed.Seconds()
+	dir.start = now
+	dir.bytes = 0
+	if minRTT == 0 && c != nil {
+		// Read the baseline outside the tuner lock is
+		// not possible here without reopening the
+		// window race; the query is one getsockopt at
+		// most twice a second per direction.
+		minRTT = trunkMinRTT(c)
 	}
-	b.start = now
-	b.readBytes = 0
-	b.writeBytes = 0
-	want := trunkBufWant(rate)
-	if want > b.level {
-		b.lowWindows = 0
-	} else if want < b.level {
-		b.lowWindows++
-		if b.lowWindows < 4 {
+	want := trunkBufWantRTT(rate, minRTT)
+	// When the measured rate clocks the current level
+	// more than four times a second, the buffer is the
+	// cap, not the link: the usable window is roughly
+	// five quarters of the request once per-buffer
+	// overhead is counted, so that ratio means the path
+	// RTT is under ~300ms and every RTT moves a full
+	// window. Growth then jumps four levels at once
+	// instead of one level per window: from the 16KiB
+	// floor at 185ms RTT (usable ~20KiB per RTT,
+	// ~110KB/s) the first window jumps to 64KiB and
+	// the second to 256KiB, whose usable window clocks
+	// ~1.7MB/s at that RTT. A 400kbit/s link measures
+	// 50KB/s, a ratio of three against the floor, and
+	// never jumps. The ceiling is a 1MiB request, so
+	// the socket buffer stops being the cap once the
+	// tuner has grown it there.
+	if rate > 4*float64(dir.level) && want < dir.level*4 {
+		want = dir.level * 4
+		if want > trunkBufMax {
+			want = trunkBufMax
+		}
+	}
+	// Saturation probe for longer paths, where the
+	// ratio above cannot fire: when the measured BDP
+	// already exceeds the current request level (half
+	// the effective buffer), the measured rate is
+	// buffer-capped and understates the path, so BDP
+	// sizing alone creeps one level per window toward
+	// a BDP that grows with every level. Jump one
+	// level past the BDP want; the shrink path returns
+	// the buffer if the next windows do not prove it.
+	if minRTT >= 100*time.Millisecond &&
+		rate*minRTT.Seconds() > float64(dir.level) &&
+		want < trunkBufMax {
+		want *= 2
+		if want > trunkBufMax {
+			want = trunkBufMax
+		}
+	}
+	if want > dir.level {
+		dir.lowWindows = 0
+	} else if want < dir.level {
+		dir.lowWindows++
+		if dir.lowWindows < 4 {
 			b.mu.Unlock()
 			return
 		}
-		b.lowWindows = 0
+		dir.lowWindows = 0
 	} else {
-		b.lowWindows = 0
+		dir.lowWindows = 0
 		b.mu.Unlock()
 		return
 	}
-	b.level = want
+	dir.level = want
 	b.mu.Unlock()
 	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetWriteBuffer(want)
-		_ = tc.SetReadBuffer(want)
+		if write {
+			_ = tc.SetWriteBuffer(want)
+		} else {
+			_ = tc.SetReadBuffer(want)
+		}
 	}
 }
 
@@ -5849,6 +6191,12 @@ func (q *outQueue) drain() {
 type controlFrame struct {
 	frame     []byte
 	droppable bool
+	// aged marks a droppable datagram frame a gather
+	// already skipped because it could not fit the
+	// control share beside backlogged bulk. An aged
+	// frame takes one oversize turn in a later gather,
+	// so sustained bulk cannot starve it forever.
+	aged bool
 	// Incarnation identity for essential frames: the stream
 	// or pending this RST/SYNFAIL belongs to. Both nil means
 	// no incarnation existed at enqueue; if one exists at
@@ -6939,17 +7287,36 @@ const (
 // fast links keep large batches.
 func (w *muxWriter) batchCap() int {
 	if w.trunk.udpOut != nil {
-		if r := w.trunk.rateHint.Load(); r > 0 {
-			cap := int(float64(r) * 0.05)
-			if cap < 2<<10 {
-				cap = 2 << 10
-			}
-			if cap > 64<<10 {
-				cap = 64 << 10
-			}
-			return cap
+		// A zero hint is a probe rate, not an unknown
+		// one: before the first estimate, and after a
+		// migration or idle discount resets it, a
+		// maximum batch would stand ahead of
+		// interactive frames on a path that has proved
+		// nothing yet. The floor batch still makes
+		// progress and the hint rises with the estimate.
+		r := w.trunk.rateHint.Load()
+		cap := int(float64(r) * 0.05)
+		if cap < 2<<10 {
+			cap = 2 << 10
 		}
-		return writerBatchCap
+		if cap > 64<<10 {
+			cap = 64 << 10
+		}
+		return cap
+	}
+	// TCP: the batch follows the proven write buffer.
+	// A fixed 16KiB batch on a long path leaves the
+	// sender application-limited at about one batch
+	// per RTT however large the socket buffer grows;
+	// a batch sized to the tuner level keeps several
+	// batches in flight, while a slow path, whose
+	// level stays at the floor, keeps the small batch
+	// that bounds interactive delay behind bulk.
+	if level := w.trunk.bufTuner.levelFor(true); level > writerBatchCapTCP {
+		if level > 64<<10 {
+			return 64 << 10
+		}
+		return level
 	}
 	return writerBatchCapTCP
 }
@@ -7027,6 +7394,7 @@ func (w *muxWriter) gather() []outItem {
 	// under a SYNACK flood the lane cap otherwise serves the
 	// lowest sids every gather and high sids wait indefinitely.
 	newSids = rotateSids(newSids, synackCursor)
+	agedTurnUsed := false
 	takeControl := func(share int) {
 		// trunk.mu before w.mu: essential incarnation
 		// validation must be atomic with sid reuse, which
@@ -7089,8 +7457,24 @@ func (w *muxWriter) gather() []outItem {
 			oversize := len(frames) == 0 && wl > batchCap &&
 				(!cf.droppable || !essentialQueued) &&
 				!(cf.droppable && bulkBacklogged)
-			if (total+wl > batchCap && len(frames) > 0) ||
-				(used+wl > share && !oversize) {
+			// An oversize datagram frame that already
+			// waited a gather beside backlogged bulk
+			// takes one turn past the share, like the
+			// waited bulk queue's guarantee: without
+			// it, sustained bulk refills every batch
+			// and the frame, which can never fit the
+			// share on a slow link, starves until it
+			// is evicted. One per gather, and only
+			// while the batch is at most half full, so
+			// overshoot stays one frame past the cap
+			// beside the bulk guarantee.
+			agedTurn := cf.aged && cf.droppable &&
+				len(cf.frame) >= 8 && cf.frame[4] == muxUDPDG &&
+				wl > share && !agedTurnUsed &&
+				total <= batchCap/2
+			if !agedTurn &&
+				((total+wl > batchCap && len(frames) > 0) ||
+					(used+wl > share && !oversize)) {
 				// A large datagram frame at the head must not
 				// block essential frames behind it: it may
 				// never fit the share on a slow link, so
@@ -7098,8 +7482,16 @@ func (w *muxWriter) gather() []outItem {
 				// Skip droppable frames that do not fit and
 				// keep scanning for essential ones that do;
 				// droppable order among themselves is kept.
+				if cf.droppable && bulkBacklogged &&
+					len(cf.frame) >= 8 &&
+					cf.frame[4] == muxUDPDG && wl > share {
+					cf.aged = true
+				}
 				kept = append(kept, cf)
 				continue
+			}
+			if agedTurn {
+				agedTurnUsed = true
 			}
 			item := outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen}
 			w.protectFrameLocked(item)
@@ -7298,20 +7690,27 @@ func (w *muxWriter) gather() []outItem {
 	// waited and rotate through later gathers.
 	largeServed := false
 	waitedServed := false
+	// Cache the bulk set as a list and the waited set
+	// resolved against current queues once: needBulk is
+	// consulted on every DRR iteration, and rescanning
+	// the bulk map with a lock per sid made a gather
+	// quadratic in the stream count.
+	bulkList := make([]uint32, 0, len(bulkSids))
+	for sid := range bulkSids {
+		bulkList = append(bulkList, sid)
+	}
 	w.mu.Lock()
 	waitedSnapshot := make(map[uint32]*outQueue, len(w.waited))
+	waitedNow := make(map[uint32]bool, len(w.waited))
 	for sid, q := range w.waited {
 		waitedSnapshot[sid] = q
+		if w.queues[sid] == q {
+			waitedNow[sid] = true
+		}
 	}
 	w.mu.Unlock()
 	isWaited := func(sid uint32) bool {
-		if servedSids[sid] {
-			return false
-		}
-		w.mu.Lock()
-		q := w.queues[sid]
-		w.mu.Unlock()
-		return q != nil && waitedSnapshot[sid] == q
+		return !servedSids[sid] && waitedNow[sid]
 	}
 	needBulkSid := func(sid uint32) bool {
 		if servedSids[sid] {
@@ -7325,13 +7724,24 @@ func (w *muxWriter) gather() []outItem {
 		}
 		return bulkSids[sid] && !waitedServed && isWaited(sid)
 	}
+	// Memoized until a frame is served, the only event
+	// that changes servedSids, largeServed, or
+	// waitedServed during DRR.
+	needBulkValid := false
+	needBulkCached := false
 	needBulk := func() bool {
-		for sid := range bulkSids {
+		if needBulkValid {
+			return needBulkCached
+		}
+		needBulkCached = false
+		for _, sid := range bulkList {
 			if needBulkSid(sid) {
-				return true
+				needBulkCached = true
+				break
 			}
 		}
-		return false
+		needBulkValid = true
+		return needBulkCached
 	}
 	rounds := 0
 	for total < batchCap || !dataServed || needBulk() {
@@ -7411,7 +7821,16 @@ func (w *muxWriter) gather() []outItem {
 				if total > batchCap && !needBulkSid(sid) {
 					break
 				}
-				if total > batchCap+batchCap/2 {
+				// The ceiling does not bar the one
+				// waited small queue: a bulk frame
+				// alone can overshoot past it, and
+				// barring the small frame there
+				// starved it gather after gather
+				// behind bulk that was already
+				// served. One waited frame per
+				// gather bounds the extra overshoot.
+				if total > batchCap+batchCap/2 &&
+					!(needBulkSid(sid) && !largeBulkSids[sid]) {
 					break
 				}
 				// Pop and protect under w.mu: the
@@ -7444,6 +7863,7 @@ func (w *muxWriter) gather() []outItem {
 				frames = append(frames, item)
 				total += wl
 				progress = true
+				needBulkValid = false
 				if !item.synack {
 					dataServed = true
 					if waitedSnapshot[sid] == q && !largeBulkSids[sid] {
@@ -8799,14 +9219,45 @@ func (s *muxStream) maybeGrant(force bool) {
 		fairCap := s.trunk.fairWindowCap(0)
 		switch {
 		case s.targetWin > minInitialWin &&
-			s.receivedSince < s.targetWin/4 &&
+			s.receivedSince < s.targetWin/2 &&
 			!(s.inQ.empty() && s.receivedSince >= s.targetWin/2):
 			desired = s.targetWin / 2
+			// The decay floor follows the measured
+			// rate: two seconds of received bytes is
+			// many BDPs on any path under a second
+			// of RTT, so an active stream keeps a
+			// window far above its BDP instead of
+			// halving toward the minimum while it is
+			// still filling the path. A trickle's
+			// floor is negligible and decay proceeds
+			// as before.
+			if floor := 2 * s.receivedSince; desired < floor {
+				desired = floor
+			}
 			if desired > fairCap {
 				desired = fairCap
 			}
 		case s.targetWin > fairCap:
 			desired = fairCap
+		}
+		if s.decayTarget == 0 &&
+			2*s.receivedSince >= s.targetWin &&
+			s.targetWin <= fairCap {
+			// Activity at or above the rate floor
+			// for the whole window starts no decay:
+			// the window is filling a path, not
+			// sitting oversized. A decay already
+			// running is not disarmed by activity;
+			// its target was set under admission
+			// pressure and freeing it is the point.
+			s.decayTarget = 0
+			desired = 0
+			// Backdate past the growth interval:
+			// autotune growth is due on this same
+			// grant, and stamping now would block
+			// it, while leaving the stamp old would
+			// reassess decay on every grant.
+			s.lastAutotune = time.Now().Add(-200 * time.Millisecond)
 		}
 		if desired > 0 {
 			if desired < minInitialWin {
@@ -8814,6 +9265,13 @@ func (s *muxStream) maybeGrant(force bool) {
 			}
 			if desired < s.targetWin &&
 				(s.decayTarget == 0 || desired < s.decayTarget) {
+				// The target only moves down while
+				// decay runs, so the reservation
+				// shrinks monotonically toward it.
+				// The rate floor above shapes a
+				// newly set target; it does not
+				// raise one admission pressure
+				// already set.
 				s.decayTarget = desired
 			}
 			s.receivedSince = 0
@@ -8827,6 +9285,16 @@ func (s *muxStream) maybeGrant(force bool) {
 	}
 	if s.decayTarget > 0 && s.targetWin > s.decayTarget && s.grantPending > 0 {
 		withhold := s.targetWin - s.decayTarget
+		// Withhold the whole earned grant toward the
+		// target: re-granting part of it frees the
+		// reservation at only part of the consumption
+		// rate, and admission past the headroom waits
+		// on exactly that freeing. The rate floor on
+		// a newly set target bounds the pause: an
+		// active stream's target stays at two seconds
+		// of its received rate, far above its BDP, so
+		// the withheld total is the excess over that
+		// floor, not the window itself.
 		if withhold > s.grantPending {
 			withhold = s.grantPending
 		}
@@ -8887,7 +9355,19 @@ func (s *muxStream) maybeGrant(force bool) {
 		s.receivedSince = 0
 		s.lastAutotune = time.Now()
 	}
-	if s.decayTarget == 0 && s.inQ.empty() && s.receivedSince >= s.targetWin/2 &&
+	// Growth does not require a perfectly empty queue:
+	// on a long path the sender refills the queue as
+	// fast as the pump drains it, so the empty instant
+	// may never coincide with a grant, and the window
+	// stayed at its initial size while the sender was
+	// plainly window-limited. A queue drained to a
+	// quarter of the window while half a window was
+	// received is the same proof.
+	s.inQ.mu.Lock()
+	inQueued := int64(s.inQ.bytes)
+	s.inQ.mu.Unlock()
+	if s.decayTarget == 0 && inQueued <= s.targetWin/4 &&
+		s.receivedSince >= s.targetWin/2 &&
 		time.Since(s.lastAutotune) > 100*time.Millisecond &&
 		s.targetWin < muxMaxWindow {
 		// Fair-share ceiling: while other streams are pending
@@ -10992,8 +11472,16 @@ type udpSession struct {
 	// address its cookie or FS proof validated for a
 	// reply resend. peer moves on migration and is
 	// actor-owned, so the resend path cannot read it.
-	helloIP    netip.Addr
-	helloPort  int
+	helloIP   netip.Addr
+	helloPort int
+	// peerIP and peerPort are the current peer address,
+	// published under helloMu on migration: a repeated
+	// hello from the address the session migrated to
+	// earns the same reply resend as one from the hello
+	// address, and the resend path cannot read the
+	// actor-owned peer field.
+	peerIP     netip.Addr
+	peerPort   int
 	helloMu    sync.Mutex
 	lastResend time.Time
 	resendCnt  int
@@ -11405,6 +11893,12 @@ type udpSession struct {
 	candidateExpiry time.Time
 	lastChallenge   time.Time
 	challengeTries  int
+	// candidateRST stashes an RST that triggered the
+	// migration challenge. Its counter is consumed as a
+	// trigger, so the peer will not resend it from the
+	// new address; applying it once migration proves
+	// the path keeps the close from being lost.
+	candidateRST bool
 	// Datagrams that issued a challenge: their replays must not
 	// issue another, even after the candidate expires. A set,
 	// not just the last one: alternating two captured datagrams
@@ -14906,6 +15400,17 @@ func (s *udpSession) pacerRate() float64 {
 	return ceiling
 }
 
+// publishRateHint mirrors the current rate estimate to
+// the mux writer, including a reset or discounted one:
+// publishing only positive estimates left the writer
+// sizing batches to the pre-migration or pre-idle rate
+// while the session paced at the probe rate.
+func (s *udpSession) publishRateHint() {
+	if s.mux != nil {
+		s.mux.rateHint.Store(int64(s.estRate))
+	}
+}
+
 // ageCCOnIdle discounts congestion state after a long idle gap,
 // before the first fresh ACK can correct it. Without this a trunk
 // resuming after a route change bursts at the stale estimate's
@@ -14932,19 +15437,24 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 		s.srtt = 100 * time.Millisecond
 	}
 	s.rttvar = 0
+	if s.estRate > 512<<10 {
+		// Discount the estimate to a probe rate in
+		// both modes: it also sizes the writer batch
+		// and the retransmit budget, so a stale
+		// estimate bursts there even when AIMD pacing
+		// itself runs off cwnd and srtt.
+		s.estRate = 512 << 10
+	}
 	if cfg.udpCCDelay && s.estRate > 0 {
 		// Clear the propagation baseline so startup gain
 		// cannot multiply the discounted estimate before a
-		// fresh sample re-proves the path, and discount the
-		// estimate to a probe rate: pacing at a stale
-		// 1MiB/s into a slow link is the post-idle burst.
+		// fresh sample re-proves the path: pacing at a
+		// stale 1MiB/s into a slow link is the post-idle
+		// burst.
 		s.minRTT = 0
 		s.minRTTAt = time.Time{}
 		s.estPeakAt = now.Add(-ccEstRateWindow - time.Second)
 		s.lastSample = 0
-		if s.estRate > 512<<10 {
-			s.estRate = 512 << 10
-		}
 		s.resetAckWin()
 	}
 	if cap := s.urgentTokenCap(); s.urgentTokens > cap {
@@ -14955,6 +15465,7 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 	}
 	// Mark the aging done; the next RTT sample re-baselines.
 	s.lastRTTAt = now
+	s.publishRateHint()
 }
 
 // releaseSendSegment drops a segment's parked reference, if
@@ -18102,6 +18613,7 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		s.candidateAddr = nil
 		s.candidateNonce = nil
 		s.challengeTries = 0
+		s.candidateRST = false
 	}
 	if typ == udpPATHRESP {
 		if seq>>56 != uint64(udpPATHRESP) || len(data) != 16 {
@@ -18187,6 +18699,10 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.lastCtrlSeq[udpPATHRESP] = counter
 			s.peer = ev.addr
 			s.clientIP = newIP
+			s.helloMu.Lock()
+			s.peerIP = newIP
+			s.peerPort = ev.addr.Port
+			s.helloMu.Unlock()
 			if s.nat != nil {
 				s.nat.setClientIP(newIP)
 			}
@@ -18267,9 +18783,17 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			// address earned or bytes sent to it.
 			s.bytesRecv.Store(int64(len(ev.pkt)))
 			s.bytesSent.Store(0)
+			s.publishRateHint()
 			s.proveFS()
 			s.sendMigrationACK()
 			statInc("udp_peer_migrated")
+			if s.candidateRST {
+				// The RST that triggered this migration
+				// was consumed as a trigger; apply it
+				// now that the path is proven.
+				s.candidateRST = false
+				s.close()
+			}
 		}
 		return
 	}
@@ -18405,6 +18929,17 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			typ == udpRST || typ == udpUDPDG {
 			s.lastCtrlSeq[typ] = seq & ((1 << 56) - 1)
 		}
+		// A suppressed RST from the standing candidate
+		// is consumed like any other, so it is stashed
+		// on the same terms as one that issued the
+		// challenge: the peer will not resend it, and
+		// dropping it here loses the close when the
+		// earlier challenge proves the path. An RST
+		// from another address stashes nothing; it is
+		// not the candidate whose proof would apply it.
+		if typ == udpRST && sameCandidate {
+			s.candidateRST = true
+		}
 	}
 	if s.candidateAddr != nil && now.Before(s.candidateExpiry) && !sameCandidate {
 		// An existing candidate is not clobbered by another address.
@@ -18439,8 +18974,12 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		s.candidateNonce = nonce
 		s.challengeTries = 0
 		s.candidateExpiry = now.Add(10 * time.Second)
+		s.candidateRST = false
 	} else if s.candidateNonce == nil {
 		s.candidateNonce = nonce
+	}
+	if typ == udpRST {
+		s.candidateRST = true
 	}
 	// The candidate window runs from the first
 	// challenge and is not extended by re-challenges:
@@ -18524,7 +19063,14 @@ func (s *udpSession) tick() {
 		s.candidateAddr = nil
 		s.candidateNonce = nil
 		s.challengeTries = 0
+		s.candidateRST = false
 	}
+	// Discount stale congestion state on the tick as
+	// well as on send: a retransmit burst after an idle
+	// gap must not run at the pre-idle estimate just
+	// because no new data arrived to trigger the send
+	// path first.
+	s.ageCCOnIdle(now)
 	// Retransmission-waiting holds persist across ticks
 	// until served or acknowledged; only acknowledged
 	// packets are pruned here. Clearing the droppable
@@ -18544,9 +19090,7 @@ func (s *udpSession) tick() {
 	// re-granted ahead of a shed SYNACK for the same stream.
 	s.flushEssentialRetry()
 	s.flushShedWin()
-	if s.mux != nil && s.estRate > 0 {
-		s.mux.rateHint.Store(int64(s.estRate))
-	}
+	s.publishRateHint()
 	if !s.fsProven && now.Sub(s.helloTime) > 5*time.Second {
 		statInc("udp_no_fs_proof")
 		s.close()
@@ -18864,11 +19408,18 @@ type udpPacketWriter interface {
 }
 
 func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
-	clientIP := remoteIP(addr)
-	if !handshakeBuckets.allow(ipKey(clientIP)) {
+	if !handshakeBuckets.allow(ipKey(remoteIP(addr))) {
 		statInc("udp_hello_rate_limited")
 		return
 	}
+	handleUDPHelloChecked(conn, addr, pkt)
+}
+
+// handleUDPHelloChecked is handleUDPHello for a hello
+// whose rate-limit token was already taken before it
+// entered the hello queue.
+func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
+	clientIP := remoteIP(addr)
 	if len(pkt) < udpHelloMinLen || len(pkt) > udpMaxDatagram {
 		return
 	}
@@ -19002,8 +19553,10 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			bytes.Equal(existing.earlyTarget, targetData) {
 			existing.helloMu.Lock()
 			replyLen := int64(len(existing.replyDgram))
-			samePeer := existing.helloPort == addr.Port &&
-				existing.helloIP == clientIP
+			samePeer := (existing.helloPort == addr.Port &&
+				existing.helloIP == clientIP) ||
+				(existing.peerPort == addr.Port &&
+					existing.peerIP == clientIP)
 			validated := samePeer &&
 				(existing.fsProvenAtom.Load() ||
 					existing.cookieValid)
@@ -19219,6 +19772,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		helloC:     append([]byte{}, hi.helloC...),
 		replyDgram: replyDgram,
 		helloIP:    clientIP, helloPort: addr.Port,
+		peerIP: clientIP, peerPort: addr.Port,
 		inbox:        make(chan udpEvent, 256),
 		targetChunks: make(chan []byte, 8),
 		targetDone:   make(chan error, 1),
@@ -19336,7 +19890,25 @@ func udpWorker(queue chan udpEvent, helloQueue chan udpEvent) {
 
 func udpHelloWorker(conn *net.UDPConn, queue chan udpEvent) {
 	for ev := range queue {
-		handleUDPHello(conn, ev.addr, ev.pkt)
+		handleUDPHelloChecked(conn, ev.addr, ev.pkt)
+	}
+}
+
+// enqueueUDPHello rate-limits a hello before it takes a
+// queue slot: checking only in the worker let a flood
+// from one address fill the queue and drop legitimate
+// hellos behind it before any limit applied.
+func enqueueUDPHello(queue chan udpEvent, ev udpEvent) bool {
+	if !handshakeBuckets.allow(ipKey(remoteIP(ev.addr))) {
+		statInc("udp_hello_rate_limited")
+		return false
+	}
+	select {
+	case queue <- ev:
+		return true
+	default:
+		statInc("udp_hello_queue_drop")
+		return false
 	}
 }
 
@@ -19398,11 +19970,7 @@ func udpLoop(conn *net.UDPConn) {
 			isHello = !live
 		}
 		if isHello {
-			select {
-			case helloQueue <- ev:
-			default:
-				statInc("udp_hello_queue_drop")
-			}
+			enqueueUDPHello(helloQueue, ev)
 		} else {
 			select {
 			case queue <- ev:

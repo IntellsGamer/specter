@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -314,8 +315,12 @@ func defaultConfigPath(exe string) string {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
+	// Split and join without cleaning: a ".." after a
+	// link in the executable path resolves against the
+	// link target, and a cleaned path would name the
+	// config beside a different directory.
 	return winLiteralSafeForm(
-		filepath.Join(filepath.Dir(exe), "config.json"))
+		lexicalJoin(lexicalParentDir(exe), "config.json"))
 }
 
 // configDefaults are the built-in defaults for every config key
@@ -649,7 +654,10 @@ func validServerValue(s string) bool {
 }
 
 // validPSKValue reports whether a PSK value is 64 hex
-// characters or an unset placeholder.
+// characters or an unset placeholder. The all-zero key
+// is refused: it is a publicly known value, never a
+// generated secret, so accepting it would run the
+// session under a key anyone can reproduce.
 func validPSKValue(s string) bool {
 	text := strings.TrimSpace(s)
 	if text == "" || strings.HasPrefix(text, "REPLACE") {
@@ -658,8 +666,16 @@ func validPSKValue(s string) bool {
 	if len(text) != 64 {
 		return false
 	}
-	_, err := hex.DecodeString(text)
-	return err == nil
+	raw, err := hex.DecodeString(text)
+	if err != nil {
+		return false
+	}
+	for _, b := range raw {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeConfigValue validates one present config value
@@ -693,6 +709,9 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 			return invalid()
 		}
 		if key == "server" && !validServerValue(s) {
+			return invalid()
+		}
+		if key == "psk" && !validPSKValue(s) {
 			return invalid()
 		}
 		if (key == "socks_user" || key == "socks_pass") &&
@@ -1347,8 +1366,8 @@ func loadConfig() {
 		log.Fatal(msg)
 	}
 	b, err := hex.DecodeString(strings.TrimSpace(cfg.Psk))
-	if err != nil || len(b) != 32 {
-		log.Fatal("psk must be 64 hex chars")
+	if err != nil || len(b) != 32 || !validPSKValue(cfg.Psk) {
+		log.Fatal("psk must be 64 hex chars and not all zero")
 	}
 	psk = b
 	if net.ParseIP(cfg.Server) == nil && cfg.ServerIP == "" {
@@ -1457,6 +1476,27 @@ func ticketFresh(t []byte) bool {
 	return issued <= now+5 && now-issued <= 120
 }
 
+// canonicalTicketHost returns the host spelling the
+// ticket cache key carries. Spellings that name the
+// same endpoint share one entry: a DNS name is
+// case-insensitive and a trailing root dot names the
+// same name, and an IP literal has one canonical text
+// form however it was written, including the
+// IPv4-mapped form of an IPv4 address. A zone suffix
+// stays as written, since it selects the interface the
+// address is reached through.
+func canonicalTicketHost(host string) string {
+	if i := strings.LastIndex(host, "%"); i >= 0 {
+		if ip := net.ParseIP(host[:i]); ip != nil {
+			return ip.String() + host[i:]
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
 func ticketKey(transport, mode byte) string {
 	// The ticket MAC also covers the PSK fingerprint, so the cache key
 	// does too: rotating the PSK must not resurrect a stale ticket.
@@ -1469,7 +1509,8 @@ func ticketKey(transport, mode byte) string {
 	if cfg.ServerIP != "" {
 		host = cfg.ServerIP
 	}
-	return net.JoinHostPort(host, strconv.Itoa(cfg.Port)) +
+	return net.JoinHostPort(canonicalTicketHost(host),
+		strconv.Itoa(cfg.Port)) +
 		"/" + strconv.Itoa(int(transport)) + "/" + strconv.Itoa(int(mode)) +
 		"/" + hex.EncodeToString(fp[:8])
 }
@@ -1498,6 +1539,14 @@ func parseTicketCache(data []byte) (map[string]string, error) {
 	}
 	m := make(map[string]string, len(fields))
 	for key, raw := range fields {
+		// A null value is not a ticket string: the
+		// decoder would leave the empty string, a
+		// spelling no client writes, and the entry
+		// would merge forward as if it were one.
+		if string(raw) == "null" {
+			return nil, errors.New(
+				"ticket cache is not a JSON object of ticket strings")
+		}
 		var value string
 		if err := json.Unmarshal(raw, &value); err != nil {
 			return nil, errors.New(
@@ -3348,6 +3397,7 @@ type muxStream struct {
 	finFlushed   bool // FIN batch actually written to the trunk socket
 	credit       int64
 	recvTgt      int64
+	growthRead   int64 // totalRead at the last window growth
 	consumed     int64 // bytes delivered since last WIN grant
 	grantTmr     *time.Timer
 	totalRead    int64
@@ -3378,8 +3428,26 @@ func (s *muxStream) Read(p []byte) (int, error) {
 			s.inQ = s.inQ[1:]
 		}
 		if len(s.readBuf) > 0 {
+			// Return everything already queued that
+			// fits, not one frame-sized chunk: the
+			// pump reads with a 64KiB buffer, and a
+			// chunk-at-a-time return made it cycle
+			// per frame and earned credit back in
+			// frame-sized pieces. Nothing waits for
+			// more to arrive.
 			n := copy(p, s.readBuf)
 			s.readBuf = s.readBuf[n:]
+			for n < len(p) && len(s.inQ) > 0 {
+				chunk := s.inQ[0]
+				m := copy(p[n:], chunk)
+				n += m
+				if m == len(chunk) {
+					s.inQ = s.inQ[1:]
+				} else {
+					s.readBuf = chunk[m:]
+					s.inQ = s.inQ[1:]
+				}
+			}
 			s.inBytes -= n
 			s.trunk.queued.Add(-int64(n))
 			s.consumed += int64(n)
@@ -3393,8 +3461,20 @@ func (s *muxStream) Read(p []byte) (int, error) {
 			if s.consumed >= 16<<10 || (len(s.inQ) == 0 && len(s.readBuf) == 0 && s.consumed >= 8<<10) {
 				grant = s.consumed
 				s.consumed = 0
-				// Autotune: queue drained while bulk is flowing.
-				if len(s.inQ) == 0 && s.recvTgt < muxMaxWin && s.totalRead > s.recvTgt &&
+				// Autotune: the queue drained while
+				// bulk is flowing, so the application
+				// is keeping up and the window, not
+				// the reader, is what paces the
+				// sender. Growth needs half the
+				// current target drained since the
+				// last growth, so the target at most
+				// doubles per half-target of reads
+				// and a drained queue alone cannot
+				// run it to the ceiling in a few
+				// grants.
+				if len(s.inQ) == 0 && len(s.readBuf) == 0 &&
+					s.recvTgt < muxMaxWin &&
+					s.totalRead-s.growthRead >= s.recvTgt/2 &&
 					s.trunk.queued.Load() < muxTrunkQueueCap {
 					newTgt := s.recvTgt * 2
 					if newTgt > muxMaxWin {
@@ -3402,6 +3482,7 @@ func (s *muxStream) Read(p []byte) (int, error) {
 					}
 					grant += newTgt - s.recvTgt
 					s.recvTgt = newTgt
+					s.growthRead = s.totalRead
 				}
 			}
 			if grant == 0 && s.consumed > 0 && s.grantTmr == nil && !s.dead {
@@ -3678,6 +3759,12 @@ type muxTrunk struct {
 
 	winMu      sync.Mutex
 	winPending map[uint32]winEntry
+	// winCursor is the last sid served WIN credit, so
+	// a WIN share smaller than the pending set rotates
+	// through sids instead of serving whichever subset
+	// map iteration happens to visit first each pass.
+	// Guarded by winMu.
+	winCursor uint32
 
 	rstMu     sync.Mutex
 	rstWindow time.Time
@@ -4322,6 +4409,24 @@ func (t *muxTrunk) sendWINFor(sid uint32, credit uint32, stream *muxStream) {
 	t.wakeWriter()
 }
 
+// winSidsLocked returns pending WIN sids in sorted
+// order rotated to start just past the last sid
+// served, wrapping around. Caller holds winMu.
+func (t *muxTrunk) winSidsLocked() []uint32 {
+	sids := make([]uint32, 0, len(t.winPending))
+	for sid := range t.winPending {
+		sids = append(sids, sid)
+	}
+	slices.Sort(sids)
+	start := slices.IndexFunc(sids,
+		func(sid uint32) bool { return sid > t.winCursor })
+	if start <= 0 {
+		return sids
+	}
+	rotated := append([]uint32{}, sids[start:]...)
+	return append(rotated, sids[:start]...)
+}
+
 // kill tears the trunk down exactly once. The CAS (not sync.Once)
 // matters: closing the UDP carrier fires its onDead callback, which
 // is this same kill, reentrantly on the same goroutine. Once.Do
@@ -4535,9 +4640,14 @@ func tuneTrunkTCP(c net.Conn) {
 // (Linux doubles the request) holds ~500ms of rate, above the
 // BDP of any path under 500ms RTT, so each level proves the
 // next. A 400kbit/s link measures 50KB/s and stays at the floor.
+// The ceiling is a 1MiB request: at 185ms RTT the usable window
+// it admits clocks several MB/s, well past the BDP of a
+// multi-Mbit path, so the socket buffer stops being the cap
+// once the tuner has grown it there.
 func trunkBufWant(rate float64) int {
 	want := int(rate * 0.25)
-	for _, level := range []int{16 << 10, 32 << 10, 64 << 10, 128 << 10, 256 << 10} {
+	for _, level := range []int{16 << 10, 32 << 10, 64 << 10,
+		128 << 10, 256 << 10, 512 << 10, 1 << 20} {
 		if want <= level {
 			return level
 		}
@@ -4563,7 +4673,7 @@ type trunkBufTuner struct {
 
 const (
 	trunkBufMin = 16 << 10
-	trunkBufMax = 256 << 10
+	trunkBufMax = 1 << 20
 )
 
 func (b *trunkBufTuner) apply(c net.Conn) {
@@ -4579,7 +4689,20 @@ func (b *trunkBufTuner) apply(c net.Conn) {
 // observe folds n bytes moved in this direction into the tuner
 // and resizes the buffer toward trunkBufWant of the measured
 // rate. Growth is immediate on proof; shrink requires four
-// consecutive low windows.
+// consecutive low windows. The window is 200ms, just over one
+// long-path RTT, so a buffer-limited direction proves its rate
+// within about one RTT instead of holding the starting window
+// for several. When the measured rate clocks the current level
+// more than four times a second, the buffer is the cap, not
+// the link: the usable window is roughly five quarters of the
+// request once per-buffer overhead is counted, so that ratio
+// means the path RTT is under ~300ms and every RTT moves a
+// full window. Growth then jumps four levels at once instead
+// of one level per window: from the 16KiB floor at 185ms RTT
+// (usable ~20KiB per RTT, ~110KB/s) the first window jumps to
+// 64KiB and the second to 256KiB, whose usable window clocks
+// ~1.7MB/s at that RTT. A 400kbit/s link measures 50KB/s,
+// a ratio of three against the floor, and never jumps.
 func (b *trunkBufTuner) observe(c net.Conn, n int) {
 	now := time.Now()
 	if b.level == 0 {
@@ -4595,12 +4718,18 @@ func (b *trunkBufTuner) observe(c net.Conn, n int) {
 	}
 	b.bytes += int64(n)
 	elapsed := now.Sub(b.start)
-	if elapsed < 500*time.Millisecond {
+	if elapsed < 200*time.Millisecond {
 		return
 	}
 	rate := float64(b.bytes) / elapsed.Seconds()
 	b.start, b.bytes = now, 0
 	want := trunkBufWant(rate)
+	if rate > 4*float64(b.level) && want < b.level*4 {
+		want = b.level * 4
+		if want > trunkBufMax {
+			want = trunkBufMax
+		}
+	}
 	switch {
 	case want > b.level:
 		b.level = want
@@ -4857,6 +4986,21 @@ func (t *muxTrunk) writerLoop() {
 				pendingControl = pendingControl[1:]
 				continue
 			}
+			if pendingData != nil &&
+				len(f) >= muxFrameHdr && f[4] == muxUDPDG {
+				// Datagram payload rides the data
+				// lane, and a data batch is already
+				// waiting for backlog space: the
+				// frame stays queued for the next
+				// data batch instead of gathering
+				// into a batch that cannot be
+				// emitted behind the pending one.
+				// Essential frames ahead of it in
+				// the partition have already
+				// gathered, so stopping here holds
+				// only datagram payload.
+				break
+			}
 			if len(f) >= muxFrameHdr && f[4] == muxUDPDG &&
 				dgBytes > 0 && dgBytes+len(f) > dgBudget {
 				break
@@ -4917,16 +5061,22 @@ func (t *muxTrunk) writerLoop() {
 		// return progresses one frame per pass against churn
 		// instead of waiting for a pass with room to spare.
 		t.winMu.Lock()
-		winSids := make([]uint32, 0, len(t.winPending))
-		for sid := range t.winPending {
-			winSids = append(winSids, sid)
-		}
+		winSids := t.winSidsLocked()
 		t.winMu.Unlock()
 		winGathered := 0
 		for _, sid := range winSids {
 			est := sealedRecordLen(modeMux, muxFrameHdr+4)
 			if ctrlBytes > 0 && (ctrlBytes+est > ctrlBudget || batchBytes+est > batchCap) &&
 				winGathered > 0 {
+				// Rotation resumes at the first
+				// sid the share cut off, not past
+				// the last one served: a cut sid
+				// later sids overtook would
+				// otherwise rotate to the back
+				// every pass.
+				t.winMu.Lock()
+				t.winCursor = sid - 1
+				t.winMu.Unlock()
 				break
 			}
 			t.winMu.Lock()
@@ -4950,6 +5100,9 @@ func (t *muxTrunk) writerLoop() {
 			sealItem(item)
 			ctrlBytes += est
 			winGathered++
+			t.winMu.Lock()
+			t.winCursor = sid
+			t.winMu.Unlock()
 		}
 		// Deficit round-robin over the persistent stream order,
 		// starting at the cursor left by the previous batch.
@@ -5318,8 +5471,19 @@ func (t *muxTrunk) writerLoop() {
 					}
 				}
 			}
-			if pendingData == nil && len(batch) > 0 {
-				pendingData = batch
+			if len(batch) > 0 {
+				if pendingData == nil {
+					pendingData = batch
+				} else {
+					// A data batch gathered while
+					// one is already pending
+					// merges behind it in order
+					// instead of being dropped
+					// with the pass that
+					// gathered it.
+					pendingData = append(
+						pendingData, batch...)
+				}
 				finStreams = nil
 			}
 			if pendingData != nil {
@@ -10455,12 +10619,26 @@ func (t *muxTrunk) emitEssential(items []ctrlItem) (
 // by WriteUrgent and must not be granted again.
 func (t *muxTrunk) requeueWinFrames(ctrlBatch []ctrlItem, queued int) {
 	off := 0
+	resumed := false
 	for _, item := range ctrlBatch {
 		frame := item.frame
 		encLen := len(frame) + 2
 		if off >= queued && frame[4] == muxWIN && len(frame) == muxFrameHdr+4 {
 			sid := binary.BigEndian.Uint32(frame[0:4])
 			t.sendWINFor(sid, binary.BigEndian.Uint32(frame[muxFrameHdr:]), item.stream)
+			if !resumed {
+				// Rotation resumes at the first
+				// shed sid: gathering already
+				// advanced the cursor past it,
+				// and leaving the cursor there
+				// would serve every later sid
+				// before the shed credit is
+				// gathered again.
+				resumed = true
+				t.winMu.Lock()
+				t.winCursor = sid - 1
+				t.winMu.Unlock()
+			}
 		}
 		off += encLen
 	}

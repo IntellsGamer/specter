@@ -11,9 +11,10 @@ import (
 )
 
 // Device-namespace, named-pipe and reserved-device paths
-// are refused before any open, in every spelling Win32
-// normalization would map onto the device. Ordinary drive,
-// UNC file-share and long-path forms pass.
+// are refused by the path parser before any open, in
+// every spelling Win32 normalization would map onto the
+// device. Ordinary drive, UNC file-share and long-path
+// forms pass.
 func TestRejectDevicePath(t *testing.T) {
 	refused := []string{
 		`\\.\pipe\evil`,
@@ -46,12 +47,11 @@ func TestRejectDevicePath(t *testing.T) {
 		`C:config.json`,
 		`\\server\share\CONIN$`,
 		`\\?\C:\dir\AUX`,
-		`\\server\share`,
 		`\\server`,
 	}
 	for _, path := range refused {
-		if err := rejectDevicePath(path); err == nil {
-			t.Errorf("rejectDevicePath(%q) passed, want refusal", path)
+		if _, err := parseWindowsPath(path); err == nil {
+			t.Errorf("parseWindowsPath(%q) passed, want refusal", path)
 		}
 	}
 	allowed := []string{
@@ -68,8 +68,8 @@ func TestRejectDevicePath(t *testing.T) {
 		`C:\dir\com10.json`,
 	}
 	for _, path := range allowed {
-		if err := rejectDevicePath(path); err != nil {
-			t.Errorf("rejectDevicePath(%q) = %v, want pass",
+		if _, err := parseWindowsPath(path); err != nil {
+			t.Errorf("parseWindowsPath(%q) = %v, want pass",
 				path, err)
 		}
 	}

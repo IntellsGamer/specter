@@ -379,10 +379,14 @@ server-side across trunk, client address, and global demand, so a
 first stream cannot take the whole budget while others are pending;
 reclaim under pressure takes only ungranted credit, never credit
 already promised to a sender).
-Writer batches are small and rate-sized (16 KiB on TCP trunks, about
-50 ms of estimated rate on UDP trunks) with bounded control/WIN
-shares and deficit-round-robin stream scheduling, and TCP trunk
-socket buffers start small and grow only on proven-fast links, so a
+Writer batches are small and rate-sized (16 KiB on TCP trunks,
+growing with the proven write level to at most 64 KiB server-side,
+about 50 ms of estimated rate on UDP trunks) with bounded
+control/WIN shares and deficit-round-robin stream scheduling, and
+TCP trunk socket buffers start at 16 KiB per direction and grow
+fast only on proven buffer-limited links (fourfold jumps per
+200 ms window, to at most 1 MiB requested), so a long-RTT path is
+not capped near the starting buffer per RTT while a
 bulk stream cannot starve interactive ones or a new stream behind
 seconds of kernel queue, and a slow target cannot block the trunk. FIN is a real half-close in both directions; errors RST the
 stream, not the trunk. The client PINGs an idle trunk every 25 s

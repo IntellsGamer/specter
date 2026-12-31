@@ -211,18 +211,18 @@ func TestEstRateGrowthBounded(t *testing.T) {
 // MED: tuner shrinks after sustained low windows, not on one idle.
 func TestTrunkBufTunerShrink(t *testing.T) {
 	var tuner trunkBufTuner
-	tuner.level = 256 << 10
+	tuner.write.level = 256 << 10
 	for i := 0; i < 3; i++ {
-		tuner.start = time.Now().Add(-time.Second)
+		tuner.write.start = time.Now().Add(-time.Second)
 		tuner.observe(nil, 50_000, true)
-		if tuner.level != 256<<10 {
+		if tuner.write.level != 256<<10 {
 			t.Fatalf("shrank after %d low windows", i+1)
 		}
 	}
-	tuner.start = time.Now().Add(-time.Second)
+	tuner.write.start = time.Now().Add(-time.Second)
 	tuner.observe(nil, 50_000, true)
-	if tuner.level != 16<<10 {
-		t.Fatalf("no shrink after sustained low: level=%d", tuner.level)
+	if tuner.write.level != 16<<10 {
+		t.Fatalf("no shrink after sustained low: level=%d", tuner.write.level)
 	}
 }
 

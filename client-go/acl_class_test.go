@@ -332,8 +332,8 @@ func TestDarwinACLGrants(t *testing.T) {
 			0o7, false, true, true},
 	}
 	for _, c := range cases {
-		if got := darwinACLGrants(c.buf, c.perm,
-			c.isDir, c.parent); got != c.want {
+		if got := darwinACLGrantsFor(c.buf, c.perm,
+			c.isDir, c.parent, nil); got != c.want {
 			t.Errorf("%s: got %v want %v",
 				c.name, got, c.want)
 		}

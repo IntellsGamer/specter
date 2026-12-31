@@ -126,8 +126,8 @@ func TestWindowsTrailingDotParity(t *testing.T) {
 		`\\server\share.\config.json`,
 		`\\?\UNC\server\share.\config.json`,
 	} {
-		if err := rejectDevicePath(path); err != nil {
-			t.Errorf("rejectDevicePath(%q) = %v, want pass",
+		if _, err := parseWindowsPath(path); err != nil {
+			t.Errorf("parseWindowsPath(%q) = %v, want pass",
 				path, err)
 		}
 	}
@@ -138,8 +138,8 @@ func TestWindowsTrailingDotParity(t *testing.T) {
 		`\\server\pipe.\config.json`,
 		`\\?\UNC\server\IPC$\config.json`,
 	} {
-		if err := rejectDevicePath(path); err == nil {
-			t.Errorf("rejectDevicePath(%q) passed, want refusal",
+		if _, err := parseWindowsPath(path); err == nil {
+			t.Errorf("parseWindowsPath(%q) passed, want refusal",
 				path)
 		}
 	}

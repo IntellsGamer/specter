@@ -127,6 +127,18 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[mM][dD][mM][pP]
 *.[hH][pP][rR][oO][fF]
 
+# Logs and traffic captures under any name: session logs and
+# packet captures can carry targets, tickets and key material,
+# and a capture saved under an arbitrary name is still a capture.
+*.[lL][oO][gG]
+*.[lL][oO][gG].*
+*.[pP][cC][aA][pP]
+*.[pP][cC][aA][pP][nN][gG]
+*.[cC][aA][pP]
+*.[hH][aA][rR]
+*.[tT][rR][aA][cC][eE]
+*.[eE][tT][lL]
+
 # Checked-in examples, with placeholder values only. These
 # negations come last so no pattern above can cover them, and
 # they name the checked-in paths only: an example-named file

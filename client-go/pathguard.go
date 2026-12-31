@@ -205,99 +205,6 @@ func checkPathComponents(path string, components []string) error {
 	return nil
 }
 
-// rejectDevicePath refuses a device-namespace, named-pipe or
-// reserved-device path before any open: opening one can
-// connect to a named pipe or block on a device instead of
-// reading a file. Ordinary drive, UNC file-share and
-// long-path forms pass. The UNC pipe and IPC shares are
-// refused for every host, including localhost and IP
-// literals, in plain and long-path UNC form.
-func rejectDevicePath(path string) error {
-	p := strings.ReplaceAll(path, "/", `\`)
-	lower := strings.ToLower(p)
-	if strings.HasPrefix(lower, `\\.\`) ||
-		strings.HasPrefix(lower, `\??\`) {
-		return fmt.Errorf("%s is not a regular file", path)
-	}
-	if strings.HasPrefix(lower, `\\?\`) {
-		rest := p[4:]
-		components := strings.Split(rest, `\`)
-		if len(components) >= 2 && len(components[0]) == 2 &&
-			components[0][1] == ':' &&
-			((components[0][0] >= 'a' && components[0][0] <= 'z') ||
-				(components[0][0] >= 'A' && components[0][0] <= 'Z')) {
-			// Long-path drive form: \\?\C:\dir\file.
-			return checkPathComponents(path, components[1:])
-		}
-		if len(components) >= 3 &&
-			strings.EqualFold(components[0], "UNC") {
-			return checkUNCComponents(path, components[1:])
-		}
-		return fmt.Errorf("%s is not a regular file", path)
-	}
-	if strings.HasPrefix(p, `\\`) {
-		return checkUNCComponents(path,
-			strings.Split(p[2:], `\`))
-	}
-	components := strings.Split(p, `\`)
-	if len(components) >= 2 && len(components[0]) == 2 &&
-		components[0][1] == ':' &&
-		((components[0][0] >= 'a' && components[0][0] <= 'z') ||
-			(components[0][0] >= 'A' && components[0][0] <= 'Z')) {
-		// Drive-absolute form: C:\dir\file. A drive-relative
-		// form (C:file) keeps its colon in the first
-		// component and is refused by the component check.
-		return checkPathComponents(path, components[1:])
-	}
-	return checkPathComponents(path, components)
-}
-
-// checkUNCComponents validates the server, share and file
-// components of a UNC path. The pipe and IPC shares are the
-// named-pipe namespace, never a file share.
-func checkUNCComponents(path string, components []string) error {
-	if len(components) < 3 || components[0] == "" ||
-		components[1] == "" {
-		return fmt.Errorf("%s is not a regular file", path)
-	}
-	share := strings.TrimRight(components[1], ". ")
-	if i := strings.Index(share, "."); i >= 0 {
-		share = strings.TrimRight(share[:i], ". ")
-	}
-	switch strings.ToUpper(share) {
-	case "PIPE", "PIPE$", "IPC$":
-		return fmt.Errorf("%s is not a regular file", path)
-	}
-	return checkPathComponents(path, components)
-}
-
-// isBroadSID reports whether a SID string names a group
-// whose membership is effectively everyone who can log on
-// or reach the machine, rather than a specific user or a
-// deliberately chosen group.
-func isBroadSID(sid string) bool {
-	switch sid {
-	case "S-1-1-0", // Everyone
-		"S-1-2-0",      // LOCAL
-		"S-1-2-1",      // CONSOLE LOGON
-		"S-1-5-2",      // NETWORK
-		"S-1-5-4",      // INTERACTIVE
-		"S-1-5-7",      // ANONYMOUS LOGON
-		"S-1-5-11",     // Authenticated Users
-		"S-1-5-32-545", // BUILTIN\Users
-		"S-1-5-32-546": // BUILTIN\Guests
-		return true
-	}
-	// Domain Users and Domain Computers cover every account
-	// in the domain.
-	if strings.HasPrefix(sid, "S-1-5-21-") &&
-		(strings.HasSuffix(sid, "-513") ||
-			strings.HasSuffix(sid, "-515")) {
-		return true
-	}
-	return false
-}
-
 // Access kinds for the strict-config check. The file itself
 // must not be readable, writable, deletable or re-ACLable
 // beyond its owner and privileged system principals. The
@@ -697,14 +604,9 @@ func migrationOwnerError(ownerSID, currentSID string,
 			"not rewriting it (%v)", ownerSID, err)
 }
 
-// posixACLGrants reports whether a present POSIX access
-// ACL grants perm (4 read, 2 write, 1 execute) to anyone
-// beyond the owner, without owner context.
-func posixACLGrants(buf []byte, perm uint16) bool {
-	return posixACLGrantsFor(buf, perm, ^uint32(0), ^uint32(0))
-}
-
-// posixACLGrantsFor is posixACLGrants judged for an
+// posixACLGrantsFor reports whether a present POSIX
+// access ACL grants perm (4 read, 2 write, 1 execute)
+// to anyone beyond the owner, judged for an
 // object owned by ownerUID and read by a process with
 // effective uid euid: a named user or group, the owning
 // group, or others. A named-user grant to root grants
@@ -814,14 +716,8 @@ func darwinGeneratedGUID(uid uint32) []byte {
 	return guid
 }
 
-// darwinACLGrants reports whether a kauth_filesec record
-// grants perm beyond the owner, without self context.
-func darwinACLGrants(buf []byte, perm uint16,
-	isDir, parent bool) bool {
-	return darwinACLGrantsFor(buf, perm, isDir, parent, nil)
-}
-
-// darwinACLGrantsFor is darwinACLGrants with the
+// darwinACLGrantsFor reports whether a kauth_filesec
+// record grants perm beyond the owner, with the
 // effective user's GUID: an entry for the owner GUID,
 // for root, or for the effective user itself is not a
 // grant beyond the owner, as on a root-owned file the

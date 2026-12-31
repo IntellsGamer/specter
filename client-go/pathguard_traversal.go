@@ -469,7 +469,15 @@ func parseReparseTarget(data []byte, linkPath string) (string, error) {
 	if !validUTF16Units(units) {
 		return "", fmt.Errorf("bad reparse target")
 	}
-	target := string(utf16.Decode(units))
+	// A stored target may spell its separators with
+	// forward slashes, which name the same components:
+	// normalize them before classifying the prefix, so
+	// a drive or NT-namespace target in that spelling
+	// is judged by the same form as its backslash
+	// spelling instead of refused or left to parse as
+	// a relative path.
+	target := strings.ReplaceAll(
+		string(utf16.Decode(units)), "/", `\`)
 	lower := strings.ToLower(target)
 	switch {
 	case strings.HasPrefix(lower, `\??\unc\`):

@@ -1253,10 +1253,18 @@ cannot be starved indefinitely, and stream data is scheduled by
 deficit round-robin (4 KiB quantum) with bounded priority for new
 and small-queue streams. TCP trunk socket buffers start at 16 KiB
 requested in each direction and grow in proportion to the measured
-trunk rate in that direction (about 250 ms of rate requested,
-clamped to [16 KiB, 256 KiB]), so a long-RTT path is not capped at
-the starting buffer divided by the RTT, while kernel queues cannot
-hold seconds of bulk data ahead of a new stream on a slow link.
+trunk rate in that direction, judged per direction over 200 ms
+windows with idle gaps resetting that direction's measurement
+rather than diluting it: when the measured rate clocks the current
+buffer level more than four times per second the level jumps
+fourfold (the path is buffer-limited, not link-limited), otherwise
+it grows toward about 250 ms of rate, clamped to [16 KiB, 1 MiB];
+on paths whose minimum RTT exceeds about 512 ms the level is also
+sized toward the bandwidth-delay product. A long-RTT path is
+therefore not capped at the starting buffer divided by the RTT for
+more than the first few windows, while a slow link, whose rate
+never clocks the starting level, keeps the small buffer so kernel
+queues cannot hold seconds of bulk data ahead of a new stream.
 
 ### 7.4 Half-close and teardown
 
@@ -2660,7 +2668,13 @@ exists, is charged against no session credit, and is capped at
 the length of the hello that triggered it (Section 3.5), so each
 RETRY is at most 1:1 reflection of its triggering datagram;
 repeated spoofed hellos can each elicit one, bounded by the
-per-address handshake rate limit, not by this cap.
+per-address handshake rate limit, not by this cap. That rate limit
+is charged before a hello takes a queue slot, so a flood cannot
+fill the handshake queue with datagrams that will only be refused
+afterwards. A reply resend is charged to, and sent to, the
+session's current peer address and port; a resend request arriving
+from any other address earns no resend on the original peer's
+allowance.
 Credit is cumulative for the session's unvalidated phase and is not
 refunded. Sent bytes count every datagram type at full actual wire
 length: reply, DATA, ACK, STATUS, RST, CHALLENGE, and NAT replies,
