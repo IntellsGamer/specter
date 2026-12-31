@@ -776,6 +776,20 @@ func saveTicket(t []byte, transport, mode byte) {
 		_ = json.Unmarshal(data, &m)
 	}
 	m[ticketKey(transport, mode)] = base64.StdEncoding.EncodeToString(t)
+	// Bound the cache well under the 64 KiB read cap: an
+	// unbounded map eventually exceeds it, the read then
+	// fails, and the next save silently loses every
+	// stored ticket. Tickets are short-lived, so dropping
+	// arbitrary older entries past the bound is safe; the
+	// entry just saved always stays.
+	for len(m) > 128 {
+		for k := range m {
+			if k != ticketKey(transport, mode) {
+				delete(m, k)
+				break
+			}
+		}
+	}
 	out, err := json.Marshal(m)
 	if err != nil {
 		return

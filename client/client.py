@@ -1600,6 +1600,15 @@ class UDPSession:
                 self.sock.sendto(self._hello_datagram(), self.peer)
             except OSError:
                 pass
+            except ValueError as e:
+                # A target over the longest hello form can
+                # never build; fail honestly instead of
+                # retrying the same build until timeout.
+                log("warn", "hello build failed: %s" % e)
+                self.status = 1  # general failure
+                self.dead.set()
+                self.status_event.set()
+                return
             except Exception as e:
                 # A failed build cached and sent nothing; leave
                 # last_hello_at stale so the retransmit loop
@@ -1719,15 +1728,25 @@ class UDPSession:
 
     # -- public sender API --
     def queue_data(self, data):
+        # Append in cap-sized slices: waiting only until
+        # the total is below the cap and then appending a
+        # whole chunk overshot the cap by up to the chunk.
         with self.cond:
-            while (len(self.out_buf) + self.unacked_bytes
-                   >= UNACKED_MAX_BYTES and not self.dead.is_set()):
-                self.cond.wait(0.5)
-            if self.dead.is_set():
-                raise OSError("session dead")
-            self.out_buf += data
-            self.last_activity = time.monotonic()
-            self.cond.notify_all()
+            view = memoryview(data)
+            while view:
+                while (len(self.out_buf) + self.unacked_bytes
+                       >= UNACKED_MAX_BYTES
+                       and not self.dead.is_set()):
+                    self.cond.wait(0.5)
+                if self.dead.is_set():
+                    raise OSError("session dead")
+                room = (UNACKED_MAX_BYTES - len(self.out_buf)
+                        - self.unacked_bytes)
+                take = min(room, len(view))
+                self.out_buf += view[:take]
+                view = view[take:]
+                self.last_activity = time.monotonic()
+                self.cond.notify_all()
 
     def queue_fin(self):
         with self.cond:
@@ -2032,8 +2051,30 @@ class UDPSession:
                 # release cond and retry at once so ACK
                 # processing and app queueing interleave with
                 # the burst instead of waiting behind it.
+                # Otherwise wait until the next timer is
+                # actually due instead of polling: queueing,
+                # ACK progress, reply, FIN, and close all
+                # notify, so an idle session need not wake
+                # hundreds of times a second. The half-second
+                # cap is a safety net for any missed notify.
                 if not more_work:
-                    self.cond.wait(0.005)
+                    if self.out_buf or self.unacked:
+                        self.cond.wait(0.005)
+                    else:
+                        deadlines = [now + 0.5,
+                                     self.last_send_at + 25,
+                                     self.last_activity
+                                     + CFG.idle_timeout]
+                        if self.ack_due_at:
+                            deadlines.append(self.ack_due_at)
+                        if not self.status_event.is_set():
+                            deadlines.append(self.last_hello_at
+                                             + 0.15)
+                            if self.keys:
+                                deadlines.append(
+                                    self.status_requested_at + 0.5)
+                        wait = min(deadlines) - now
+                        self.cond.wait(max(0.001, min(0.5, wait)))
 
     def _send_rst_locked(self):
         if self.keys:
@@ -2622,9 +2663,13 @@ class AppWriter:
     def _put(self, item):
         size = len(item)
         with self.cond:
+            # An item larger than the byte cap can never
+            # fit beside anything; admit it into an empty
+            # queue instead of waiting forever.
             while not self.aborted.is_set() and not self.done.is_set() and (
                     len(self.q) >= APP_QUEUE_MAX_CHUNKS
-                    or self.queued + size > APP_QUEUE_MAX_BYTES):
+                    or (self.queued > 0
+                        and self.queued + size > APP_QUEUE_MAX_BYTES)):
                 self.put_waiters += 1
                 try:
                     self.cond.wait(0.5)

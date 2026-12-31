@@ -298,21 +298,26 @@ func TestDroppableRetransmitShareGate(t *testing.T) {
 	if s.retransmit(mpkt) {
 		t.Fatal("mixed retransmit admitted on droppable payload share alone")
 	}
-	s.droppableTokens = 200
+	// Held shed WIN credit is distinct from the WIN frame
+	// in this packet: the retransmission leaves its
+	// smallest first-transmission gate affordable in both
+	// buckets (128 share, 1408 aggregate) instead of
+	// refreshing the hold past it.
+	s.droppableTokens = 256
 	s.droppableLast = time.Now()
 	s.urgentTokens = udpMaxDatagram // packet plus reserve not covered
 	s.urgentLast = time.Now()
 	if s.retransmit(mpkt) {
 		t.Fatal("mixed retransmit spent the droppable reserve")
 	}
-	s.urgentTokens = 128 + udpMaxDatagram
+	s.urgentTokens = 256 + udpMaxDatagram
 	s.urgentLast = time.Now()
 	dropCharge, ok = s.retransmitGate(mpkt)
 	if !ok || dropCharge != 128 {
 		t.Fatalf("mixed retransmit gate = %d, %v", dropCharge, ok)
 	}
 	s.chargeRetransmit(mpkt, dropCharge)
-	if s.droppableTokens > 200-120 {
+	if s.droppableTokens > 256-120 {
 		t.Fatalf("mixed retransmit wire length not charged: %v", s.droppableTokens)
 	}
 	if s.urgentTokens < udpMaxDatagram-100 {

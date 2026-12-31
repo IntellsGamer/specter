@@ -49,7 +49,7 @@ Run the client once and it writes a dummy `config.json` next to itself
 
 ```
 specter/
-├── server/                  # Go relay server (stdlib + x/crypto only)
+├── server/                  # Go relay server (stdlib + x/crypto/x/sys)
 │   ├── main.go
 │   ├── go.mod / go.sum
 │   └── env.example          # server env vars; optional JSON config too
@@ -337,11 +337,10 @@ an ACK is deferred and coalesced for the refill time of the
 actual deficit; a deferred STATUS retries from the tick at
 its refill deadline, and a deferred RST drops with no
 waiting state latched. A write error keeps the charge but
-serves no turn. While an ACK waits, gated lanes leave the
-ACK charge floor (2560 bytes, or 3968 while essential
-frames wait) affordable, while the essential flush and
-essential-only first transmissions leave the full
-4096-byte ACK/STATUS gate affordable and never spend the
+serves no turn. While an ACK waits, every other lane
+leaves its full need affordable (2688 bytes, or 4096 while
+essential frames wait, or 4224 while a STATUS also waits
+and cross-floors its charge), and never spends the
 served turn a gated lane is waiting for: that turn is
 owned by the WIN/retransmission lanes it releases, and
 only their sends consume it. Waiting WIN
@@ -350,9 +349,10 @@ protection on the server: until WIN has served a turn, every
 other lane — essential, droppable, and mixed first transmissions
 and retransmissions of any size, ACK charges included — leaves
 the WIN gate affordable (2560 bytes, or 3968 while essential
-frames wait), and a waiting STATUS/RST keeps its charge floor
-(2560 bytes, or 3968 while essential frames wait, with the
-same served-turn release) affordable against
+frames wait), and a waiting STATUS/RST keeps its full need
+(2624 bytes, or 4032 while essential frames wait, or 4160
+while an ACK also waits, with the same served-turn release)
+affordable against
 the same lanes, so small packets cannot skim every refill
 increment below either gate. A served WIN turn is measured
 against the credit waiting when it was served: credit arriving
@@ -368,8 +368,9 @@ retry queue, whose per-tick flush takes at most a third of
 the bucket cap and leaves each waiting lane's gate affordable
 until that lane is served — 3968 bytes for waiting WIN
 credit, 3840 for a waiting retransmission (gated fast and
-persist attempts included), the full 4096-byte gate for a
-waiting ACK or STATUS — so the
+persist attempts included), the full need for a waiting
+ACK (4096 bytes, 4224 with a STATUS also waiting) or
+STATUS (4032 bytes, 4160 with an ACK also waiting) — so the
 lanes alternate instead of the flush skimming every refill
 increment. Only a WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the

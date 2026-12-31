@@ -1179,12 +1179,14 @@ Sender rules:
   until that lane is served: 3968 bytes for waiting WIN
   credit, 3840 bytes for a waiting retransmission (a gated
   fast, persist, or tail-probe attempt counts, RTO-due or
-  not), and the full 4096-byte gate for a waiting ACK or
-  STATUS, so those lanes progress in turn. The ACK/STATUS
+  not), and the full need for a waiting ACK (4096 bytes,
+  4224 with a STATUS also waiting) or STATUS (4032 bytes,
+  4160 with an ACK also waiting), so those lanes progress
+  in turn. The ACK/STATUS
   served turn is owned by the gated lanes it releases
-  (WIN credit and retransmissions): the essential flush
-  and essential-only first transmissions leave the full
-  gate affordable and never spend that turn while a gated
+  (WIN credit and retransmissions): every other lane
+  leaves the full need affordable and never spends that
+  turn while a gated
   lane waits for it, and only a gated lane's send consumes
   it. Only a WIN packet attempted on the wire
   serves the WIN turn and only a retransmission serves the
@@ -1263,9 +1265,10 @@ Sender rules:
   write error on any of the three keeps the charge but
   serves no turn, since nothing reached the wire. While an ACK waits,
   retransmissions, essential and droppable control, and
-  the essential retry flush leave the ACK charge floor
-  affordable (2560 bytes, or 3968 bytes while essential
-  frames wait), and an ACK attempted on the wire while a
+  the essential retry flush leave the ACK full need
+  affordable (2688 bytes, or 4096 bytes while essential
+  frames wait, or 4224 bytes while a STATUS also waits),
+  and an ACK attempted on the wire while a
   gated lane waits serves a turn releasing the reserve for
   one bounded bypass, so the lanes alternate. Waiting
   WIN credit and a deferred STATUS/RST have the same deadline
@@ -1274,8 +1277,9 @@ Sender rules:
   retransmissions of any size, ACK charges included — leaves
   the WIN gate affordable (2560 bytes, or 3968 bytes while
   essential frames wait), and a waiting STATUS/RST keeps its
-  charge floor (2560 bytes, or 3968 bytes while essential
-  frames wait, with the same served-turn release)
+  full need (2624 bytes, or 4032 bytes while essential
+  frames wait, or 4160 bytes while an ACK also waits, with
+  the same served-turn release)
   affordable against the same lanes, so small packets cannot
   skim every refill increment below either gate and neither
   credit return nor the STATUS/RST datagram starves behind a

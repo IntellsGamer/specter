@@ -41,6 +41,9 @@ ExecStart=/usr/local/bin/specter-server
 # a static User= that owns /etc/specter. See server/env.example
 # for the keys.
 DynamicUser=yes
+# The credential source file stays root-owned mode 0600;
+# systemd copies it into the service's private credentials
+# directory, so the transient user never reads /etc/specter.
 LoadCredential=specter-psk:/etc/specter/psk
 Environment=SPECTER_LISTEN=:43117
 Environment=SPECTER_TRANSPORT=both

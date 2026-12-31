@@ -16,9 +16,13 @@ import (
 // longer than the limit is an error, never a silent
 // truncation.
 func readRegularFile(path string, limit int64) ([]byte, error) {
-	if fi, err := os.Stat(path); err != nil {
+	before, err := os.Lstat(path)
+	if err != nil {
 		return nil, err
-	} else if !fi.Mode().IsRegular() {
+	} else if !before.Mode().IsRegular() {
+		// Lstat, not Stat: a reparse point swapped in
+		// for the config must not redirect the open to
+		// a named pipe, whose open can block.
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	f, err := os.Open(path)
@@ -30,7 +34,7 @@ func readRegularFile(path string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() || !os.SameFile(before, fi) {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
