@@ -269,6 +269,22 @@ func TestDarwinACLRootSelfExemptions(t *testing.T) {
 		0o4, false, false, self) {
 		t.Fatal("self permit entry counted broad")
 	}
+	// A network account's GUID is its directory GUID,
+	// not the generated form of its uid: a permit entry
+	// naming that GUID is a grant to the account itself
+	// when the resolved self GUID is passed in.
+	networkSelf := []byte{
+		0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+	}
+	if darwinACLGrantsFor(record(networkSelf),
+		0o4, false, false, networkSelf) {
+		t.Fatal("network-account self permit entry counted broad")
+	}
+	if !darwinACLGrantsFor(record(networkSelf),
+		0o4, false, false, self) {
+		t.Fatal("network-account permit entry cleared by generated GUID")
+	}
 	if !darwinACLGrantsFor(record(darwinGeneratedGUID(1002)),
 		0o4, false, false, self) {
 		t.Fatal("other permit entry not broad")

@@ -27,6 +27,20 @@ All traffic encryption uses ChaCha20-Poly1305 AEAD. Key agreement uses
 X25519. Hashing uses SHA-256 and HMAC-SHA256. Key derivation uses HKDF
 with SHA-256.
 
+Every value this specification calls random — ephemeral private
+keys, hello nonces and the hello `random` field, UDP session ids,
+the mux stream-id counter start, ticket and cookie keys, migration
+challenge nonces, handshake padding lengths, ratios and bytes, and
+the seeds for record-padding jitter — is drawn from a
+cryptographically secure random source (the operating system
+CSPRNG or an equivalent), never from a time-seeded or otherwise
+predictable generator. A draw that fails is fatal to the operation
+that needed it: the handshake, session, challenge, or connection
+is abandoned rather than continued with a predictable, zero, or
+reused value. Deterministic expansion (for example bit adjustment
+of shaped padding, or jitter from a CSPRNG-drawn seed) is permitted
+only downstream of such a draw, never as a substitute for one.
+
 ## 2. Modes and transports
 
 Each session has a transport byte and a mode byte, both carried in the
@@ -714,8 +728,11 @@ processing of the reply — so early data sealed inside the sender's
 window can still arrive after the receiver's window has closed.
 Such data is dropped, not delivered late, and is recovered by FS
 retransmission (below); the window bounds exposure, it does not
-guarantee delivery. A sender that reaches a bound pauses until FS
-keys are proven. If
+guarantee delivery. The one exception is the TCP single-mode early
+record (Section 6.3), which is not retransmitted under FS keys on
+the same connection: a late early record closes that connection
+and the client recovers by opening a new session. A sender that
+reaches a bound pauses until FS keys are proven. If
 the server receives no FS-sealed message within 5 seconds of the
 hello, it terminates the session; this applies on TCP (single and
 mux) as well as UDP, and the early record alone does not count as
@@ -861,7 +878,13 @@ hello, sealed under the hello key with sequence number 0, type DATA
 (AD type byte 0, Section 5.1), `data` equal to the target address
 (empty for ASSOCIATE). The server reads it before any FS record; a
 missing, undecryptable, or non-DATA early record closes the
-connection. The server dials on it only under the conditions of
+connection, and so does a late one: an early record that arrives
+after the Section 5.4 early window has closed (the earlier of
+3 seconds from the hello and 2 seconds after the reply) is not
+acted on, is not recovered by an FS re-send on the same
+connection, and closes the connection without dialing, even if
+the 5-second FS proof deadline has not yet passed. Recovery is a
+new session. The server dials on it only under the conditions of
 Section 5.3. When it does, the dial starts as soon as the early
 record is read, concurrently with reading the FS proof record;
 STATUS and any target bytes still wait for the proof, and a dialed
@@ -1017,11 +1040,21 @@ it would leave a permanent sequence hole.) A duplicate SYN for a live or
 pending stream id resets that stream id. A second SYNACK for an
 established stream is ignored.
 
-Data sent by the client before SYNACK is parked by the server, bounded
-by the initial window in bytes, at most 1024 chunks, and at most 64
-pending streams per trunk. Parked data is delivered to the target in
-order once the stream is established; on SYNFAIL or RST it is
-discarded.
+Data sent by the client before SYNACK is parked by the server. The
+client's pre-SYNACK sending allowance is the guaranteed minimum
+initial window, 64 KiB (Section 7.3): the admitted initial window
+is only known from SYNACK and may be that minimum, so a client
+must not send more than 64 KiB of DATA for a stream before its
+SYNACK arrives, however it is framed, and those bytes count
+against the SYNACK window once it arrives. The server parks the
+full 64 KiB for a pending stream, subject only to the aggregate
+queued-byte caps of Section 7.3 (its inbound queue holds at most
+1024 chunks after coalescing, which 64 KiB cannot reach), and at
+most 64 streams per trunk may be pending at once. Sending past
+the pre-SYNACK allowance, or past the SYNACK window plus granted
+WIN credit after it, resets the stream. Parked data is delivered
+to the target in order once the stream is established; on SYNFAIL
+or RST it is discarded.
 
 At most 256 client-initiated streams per trunk are open at once (the
 server never initiates streams). A client may maintain a pool of trunks (default 4,
@@ -1036,9 +1069,14 @@ client's is fixed at 1 MiB. Under aggregate pressure the reference
 server admits a smaller initial window (minimum 64 KiB, or SYNFAIL
 when even that does not fit its outstanding-window budget), so a
 client must use the SYNACK value, clamped to the 32 MiB credit cap,
-rather than assuming 1 MiB. A sender must not send more DATA bytes than its
+rather than assuming 1 MiB. Before SYNACK the client's credit for
+the stream is the 64 KiB minimum initial window and no more
+(Section 7.2). A sender must not send more DATA bytes than its
 current credit for the stream; partial sends are permitted. Data
-parked before SYNACK counts against the initial window.
+parked before SYNACK counts against the initial window: when
+SYNACK arrives, the client's remaining credit is the SYNACK value
+minus the bytes already sent before it, plus any WIN credit
+granted since.
 
 The receiver grants credit with WIN frames for the exact number of
 bytes consumed, batched (reference: client at 16 KiB consumed, 8 KiB
@@ -1193,7 +1231,7 @@ on exact values, only on the bounds):
 | Handshake completion (server) | 10 s | Section 13 |
 | Mux PING when trunk idle | 25 s without meaningful activity (empty DATA does not count) | this section |
 | UDP session keepalive | 25 s idle: mux PING in udp-mux, ACK datagram in udp-stream/udp-dgram | this section |
-| Trunk idle close | 180 s (server and client default; client `idle_timeout_sec`); client anchored at last meaningful inbound frame | this section |
+| Trunk idle close | 180 s at the server, and the client default (`idle_timeout_sec` may set the client's own close shorter or longer, but never extends the server's 180 s); client anchored at last meaningful inbound frame | this section |
 | UDP session idle close (server) | 120 s without accepted authenticated activity (replays and malformed datagrams do not refresh it); keepalive ACKs refresh the session, not streams | Section 9.8 |
 | Stream idle timeout | 180 s, activity on that stream in either direction; trunk keepalive does not refresh it | this section |
 | ASSOCIATE destination expiry | 120 s with no traffic in either direction | Section 12 |
@@ -1204,6 +1242,17 @@ on exact values, only on the bounds):
 | Delayed ACK | every 2 DATA or 10 ms | Section 9.4 |
 | RTO | Jacobson, clamped [250 ms, 3 s], initial 1 s | Section 9.4 |
 | Retry budget / FIN-with-hole reset | 30 s / 4×RTO | Section 9.4 |
+
+The client's `idle_timeout_sec` is a client-local close timer
+only. Setting it above the server's caps does not keep a session
+alive longer: the server still closes a trunk or stream idle for
+180 seconds and a UDP session idle for 120 seconds, whatever the
+client configured, and keepalive traffic that refreshes the
+trunk or session does not refresh an individual stream's idle
+clock. A client that wants a longer-lived idle stream must
+generate meaningful activity on that stream itself; a larger
+`idle_timeout_sec` only delays the client's own teardown after
+the server has already closed its side.
 
 ## 8. Address encoding
 
@@ -2626,8 +2675,9 @@ padding receiver framing bound 1024 bytes, reply padding at
 most 590 bytes (16-byte minimum on TCP only), record and
 datagram zero padding at most 512 bytes (Sections 3.1, 3.2,
 6.1, 9.1); mux 256
-streams per trunk, 64 pending streams, 1024 parked chunks per
-pending stream, 256 KiB outbound queue per stream, 4096 chunks
+streams per trunk, 64 pending streams, 64 KiB parked per pending
+stream before SYNACK in at most 1024 queue chunks (Section 7.2),
+256 KiB outbound queue per stream, 4096 chunks
 per queue, 18 MiB queued per trunk / 24 MiB per per-address key /
 64 MiB global queued, admission reservations 16 MiB inbound /
 2 MiB outbound per trunk, 16 MiB / 8 MiB per key, 48 MiB / 16 MiB
@@ -2655,13 +2705,22 @@ victim's allowance; config file read bound 64 KiB at the server
 and 1 MiB at both clients.
 
 Client transport selection `auto` is a client-side race, not a wire
-feature: the client starts a TCP leg (mux or single) and a UDP leg
-(udp-mux when mux is on, else udp-stream) concurrently, keeps the
-first that completes establishment, and
-tears the loser down. Both legs may dial the target, so the target
-can see two connections, one of which is closed immediately;
-applications with non-idempotent first bytes should pick a transport
-explicitly.
+feature: the client starts a TCP leg and a UDP leg concurrently,
+keeps the first that completes establishment, and tears the loser
+down. The legs depend on the request and the mux setting. For a
+stream (CONNECT) with mux on, TCP mux races udp-mux; with mux off,
+single races udp-stream. For UDP ASSOCIATE with mux on, a TCP mux
+trunk races a udp-mux trunk and the winner carries UDPDG frames
+(Section 12); with mux off, a single-mode session with an empty
+target races a udp-dgram session. A leg that fails does not fail
+the request while the other leg can still succeed; the request
+fails only when both legs fail. For CONNECT both legs may dial
+the target, so the target can see two connections, one of which
+is closed immediately; applications with non-idempotent first
+bytes should pick a transport explicitly. For ASSOCIATE the loser
+may have created a session and NAT state at the server, which its
+teardown releases; datagrams are sent only on the winning
+carrier.
 
 ## 14. Security properties
 

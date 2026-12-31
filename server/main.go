@@ -1228,8 +1228,12 @@ func openDirForCheck(dir string) (*os.File, os.FileInfo,
 // dirWritableByOthers reports whether group or others can
 // replace entries in dir. A sticky directory still protects
 // files owned by someone else from replacement under mode
-// bits and POSIX ACLs, so it does not count on those
-// terms; an NFSv4 ACL is judged first, since its
+// bits, so group/other mode write does not count there; a
+// POSIX ACL write grant is judged even under the sticky
+// bit, as in both clients: the grant names accounts beyond
+// the owner who can plant entries beside the file, and a
+// masked grant is latent until a group-bits chmod unmasks
+// it. An NFSv4 ACL is judged first, since its
 // delete-child grant is not bounded by the sticky bit or
 // described by the POSIX record. A directory that cannot
 // be opened is judged
@@ -1304,10 +1308,8 @@ func checkDirVerdict(dir string) (os.FileInfo, aclVerdict) {
 			return fi, aclNFS4Present
 		}
 	}
-	if fi.Mode()&os.ModeSticky != 0 {
-		return fi, aclNoGrant
-	}
-	if fi.Mode().Perm()&0o022 != 0 {
+	if fi.Mode().Perm()&0o022 != 0 &&
+		fi.Mode()&os.ModeSticky == 0 {
 		return fi, aclGrant
 	}
 	if !aclReadable {
@@ -1644,14 +1646,20 @@ func rewriteConfigFileParent(path string, data []byte, mode os.FileMode, id file
 	// must still name the file that was read; a swapped
 	// or moved entry is refused instead of renamed into
 	// place, and the cleanup above empties the created
-	// file by descriptor.
+	// file by descriptor. Either entry gaining a hard
+	// link since it was checked is refused at the same
+	// point: renaming over a hardlinked target would
+	// leave the old contents, PSK included, behind at
+	// the other name, and a hardlinked temp file would
+	// leave the new contents there.
 	var tst unix.Stat_t
 	if err := unix.Fstatat(dfd, tmpName, &tst,
 		unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	} else if uint64(tst.Dev) != tmpID.dev ||
 		uint64(tst.Ino) != tmpID.ino ||
-		tst.Mode&unix.S_IFMT != unix.S_IFREG {
+		tst.Mode&unix.S_IFMT != unix.S_IFREG ||
+		tst.Nlink != 1 {
 		return errors.New("temp file changed since it was written")
 	}
 	var ost unix.Stat_t
@@ -1659,7 +1667,7 @@ func rewriteConfigFileParent(path string, data []byte, mode os.FileMode, id file
 		unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	} else if uint64(ost.Dev) != id.dev ||
-		uint64(ost.Ino) != id.ino {
+		uint64(ost.Ino) != id.ino || ost.Nlink != 1 {
 		return errors.New("config file changed since it was read")
 	}
 	if err := unix.Renameat(dfd, tmpName, dfd, base); err != nil {
@@ -1906,11 +1914,14 @@ func (lc *loadedConfig) migrate() {
 	if lc == nil {
 		return
 	}
+	if !lc.missing {
+		return
+	}
 	if lc.hardlinked {
 		log.Printf("warn: config file %s has multiple hard links; not rewriting it, and the other links keep its current contents", lc.path)
 		return
 	}
-	if !lc.missing || lc.noMigrate {
+	if lc.noMigrate {
 		return
 	}
 	if !lc.unchanged() {
@@ -4769,7 +4780,9 @@ type recordWriter struct {
 
 func newRecordWriter(sk *sessionKeys, keys *dirKeys, maxData int) *recordWriter {
 	var seed [8]byte
-	rand.Read(seed[:])
+	if _, err := rand.Read(seed[:]); err != nil {
+		panic(err)
+	}
 	return &recordWriter{sk: sk, keys: keys, maxData: maxData, rng: splitmix{state: binary.BigEndian.Uint64(seed[:])}}
 }
 
@@ -11363,9 +11376,16 @@ func (s *udpSession) sendBufWinCredit() int64 {
 	var total int64
 	off := 0
 	for _, seg := range s.sendSegs {
-		if seg.n >= 14 && off+seg.n <= len(s.sendBuf) {
+		// Only an uncommitted segment is a whole frame at a
+		// known offset. A committed segment is the remainder
+		// of a partially packetized frame (or untracked
+		// bytes): parsing its payload as a frame header
+		// would invent WIN credit from stream data.
+		if !seg.committed && seg.n == 14 &&
+			off+seg.n <= len(s.sendBuf) {
 			frame := s.sendBuf[off+2 : off+seg.n]
-			if len(frame) >= 12 && frame[4] == muxWIN {
+			if frame[4] == muxWIN && frame[5] == 0 &&
+				binary.BigEndian.Uint16(frame[6:8]) == 4 {
 				total += int64(
 					binary.BigEndian.Uint32(frame[8:12]))
 			}
@@ -17885,7 +17905,9 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	nonce := s.candidateNonce
 	if !sameCandidate || nonce == nil {
 		nonce = make([]byte, 16)
-		rand.Read(nonce)
+		if _, err := rand.Read(nonce); err != nil {
+			return
+		}
 	}
 	wire := s.sealDatagram(&s.sk.s2c, udpCHALLENGE, s.nextCtrlSeq(udpCHALLENGE), nonce)
 	// The candidate address is unproven: never answer with more bytes

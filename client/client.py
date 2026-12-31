@@ -1980,14 +1980,24 @@ def _win_reopen_scrub(tmp_path, tmp_ident):
     or None when the reopen cannot be verified, in
     which case cleanup falls back to the
     identity-checked path."""
-    try:
-        # GENERIC_READ | GENERIC_WRITE | DELETE,
-        # OPEN_EXISTING.
-        res = _win_traverse(
-            tmp_path, 0x80000000 | 0x40000000 | 0x10000,
-            share=0x1 | 0x2 | 0x4, disposition=3,
-            follow_final=False)
-    except OSError:
+    res = None
+    # GENERIC_READ | GENERIC_WRITE, with DELETE where
+    # the copied DACL grants it: a DACL that denies
+    # DELETE must not also deny the scrub reopen, or an
+    # unpublished temp file that cannot be deleted
+    # keeps its bytes as well. OPEN_EXISTING.
+    for access in (0x80000000 | 0x40000000 | 0x10000,
+                   0x80000000 | 0x40000000):
+        try:
+            res = _win_traverse(
+                tmp_path, access,
+                share=0x1 | 0x2 | 0x4, disposition=3,
+                follow_final=False)
+            break
+        except OSError as e:
+            if e.errno != 5 or not access & 0x10000:
+                return None
+    if res is None:
         return None
     try:
         _win_validate_regular(res["handle"], tmp_path)
@@ -2253,15 +2263,33 @@ def _win_replace_file(tmp_path, target, tmp_ident=None,
         _win_close_result(tmp_res)
 
 
+def _win_delete_retryable(err_no):
+    """True when a failed temp-file delete open or
+    disposition is worth retrying: another process
+    briefly holding the file without delete sharing (a
+    scanner or indexer pass over a just-written temp
+    file) surfaces as a sharing, lock, or access-denied
+    failure that clears on its own. Any other failure
+    is final, so cleanup never spins on a real refusal."""
+    # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION,
+    # ERROR_LOCK_VIOLATION.
+    return err_no in (5, 32, 33)
+
+
 def _win_delete_handle(handle):
     """Delete the file named by an open handle, clearing a
     read-only attribute first. The handle itself is the
     identity, so cleanup of a file whose identity could
     not be recorded still removes exactly the file that
-    was created and nothing a swapped path names."""
+    was created and nothing a swapped path names. A
+    transient sharing, lock, or access-denied failure is
+    retried a bounded number of times: a single attempt
+    would leave the temp file behind whenever another
+    process held it briefly without delete sharing.
+    Returns True when the disposition was set."""
     import ctypes
     if not handle:
-        return
+        return False
     kernel32, _advapi32, _user32 = _win_dlls()
     try:
         _win_set_basic_attrs(handle, _WIN_ATTR_NORMAL)
@@ -2270,9 +2298,17 @@ def _win_delete_handle(handle):
     # FileDispositionInfoEx: delete, POSIX semantics,
     # ignore read-only.
     flags = ctypes.c_uint32(0x1 | 0x2 | 0x10)
-    kernel32.SetFileInformationByHandle(
-        ctypes.c_void_p(handle), 21,
-        ctypes.byref(flags), ctypes.sizeof(flags))
+    for attempt in range(10):
+        if kernel32.SetFileInformationByHandle(
+                ctypes.c_void_p(handle), 21,
+                ctypes.byref(flags), ctypes.sizeof(flags)):
+            return True
+        if not _win_delete_retryable(
+                ctypes.get_last_error()) \
+                or attempt == 9:
+            return False
+        time.sleep(min(0.01 * (1 << attempt), 0.1))
+    return False
 
 
 def _win_remove_temp(path, ident=None):
@@ -2280,22 +2316,77 @@ def _win_remove_temp(path, ident=None):
     when the path still names the exact file that was
     created: a path swapped or replanted after publishing
     is left alone. Removal is by handle, clearing a
-    read-only attribute first."""
+    read-only attribute first. The DELETE open retries
+    transient sharing failures, and a copied DACL that
+    denies DELETE to its owner is reset to owner-only
+    through the owner's WRITE_DAC right, after the
+    identity and owner are verified, so the temp file
+    does not survive undeletable with its bytes."""
     if not path or ident is None:
         return
-    try:
-        # DELETE plus attribute access only.
-        res = _win_traverse(
-            path, 0x10000 | 0x100 | 0x80, follow_final=False)
-    except OSError:
-        return
-    try:
+    dacl_reset = False
+    for attempt in range(10):
         try:
-            _win_verify_identity(res, path, ident)
-        except OSError:
+            # DELETE plus attribute access only.
+            res = _win_traverse(
+                path, 0x10000 | 0x100 | 0x80,
+                follow_final=False)
+        except OSError as e:
+            if e.errno == 5 and not dacl_reset:
+                dacl_reset = True
+                if _win_reset_temp_dacl(path, ident):
+                    continue
+                return
+            if not _win_delete_retryable(e.errno) \
+                    or attempt == 9:
+                return
+            time.sleep(min(0.01 * (1 << attempt), 0.1))
+            continue
+        try:
+            try:
+                _win_verify_identity(res, path, ident)
+            except OSError:
+                return
+            _win_delete_handle(res["handle"])
             return
-        _win_delete_handle(res["handle"])
+        finally:
+            _win_close_result(res)
+
+
+def _win_reset_temp_dacl(path, ident):
+    """Reset the DACL of the exact temp file at path to
+    owner-only, so a copied DACL denying DELETE does not
+    leave it undeletable. The file is reached by walking
+    every component, its identity must still be the
+    created file, and its owner must be the current user
+    exactly: another owner's file is left untouched.
+    Returns True when the DACL was reset."""
+    try:
+        # WRITE_DAC | READ_CONTROL |
+        # FILE_READ_ATTRIBUTES. The owner holds
+        # WRITE_DAC implicitly even when the DACL
+        # grants no DELETE.
+        res = _win_traverse(
+            path, 0x40000 | 0x20000 | 0x80,
+            follow_final=False)
+    except OSError:
+        return False
+    sd = None
+    try:
+        _win_verify_identity(res, path, ident)
+        if _sd_owner_sid(_win_sd_bytes(
+                res["handle"], 0x1)) \
+                != _win_current_sid():
+            return False
+        sd, _sid = _win_user_only_sd()
+        _win_reset_dacl(res["handle"], sd)
+        return True
+    except OSError:
+        return False
     finally:
+        if sd is not None:
+            kernel32, _advapi32, _user32 = _win_dlls()
+            kernel32.LocalFree(sd)
         _win_close_result(res)
 
 
@@ -4088,7 +4179,8 @@ def _win_dummy_parent_name(target, cwd):
     return directory, name
 
 
-def _create_dummy_config(target, content):
+def _create_dummy_config(target, content,
+                         parent_ident=None):
     """Create the first-run dummy config restricted to the
     owner at creation, verified before the content lands,
     in a parent directory held open through the fill and
@@ -4115,6 +4207,13 @@ def _create_dummy_config(target, content):
                         "dummy config parent directory is "
                         "accessible or replaceable beyond "
                         "its owner")
+                if parent_ident is not None \
+                        and _win_handle_identity(
+                            dir_res["handle"]) \
+                        != tuple(parent_ident):
+                    raise OSError(
+                        "dummy config parent directory "
+                        "changed since it was checked")
                 # A literal final name under a parent that
                 # resolved to ordinary form (a link hop
                 # changed the root form) is created in
@@ -4180,6 +4279,14 @@ def _create_dummy_config(target, content):
                     try:
                         _win_verify_identity(
                             check, target, ident)
+                        if _win_handle_identity(
+                                check["parent"]) \
+                                != _win_handle_identity(
+                                    dir_res["handle"]):
+                            raise OSError(
+                                "dummy config parent "
+                                "directory changed since "
+                                "it was checked")
                     finally:
                         _win_close_result(check)
                 except BaseException:
@@ -4203,6 +4310,12 @@ def _create_dummy_config(target, content):
             raise OSError(
                 "dummy config parent directory is accessible "
                 "or replaceable beyond its owner")
+        if parent_ident is not None \
+                and _fd_identity(parent_fd) \
+                != tuple(parent_ident):
+            raise OSError(
+                "dummy config parent directory changed "
+                "since it was checked")
         fd = os.open(walked["name"],
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | getattr(os, "O_NOFOLLOW", 0)
@@ -5781,8 +5894,32 @@ def _ticket_source_unchanged(target, before, before_st):
                       "being saved; not overwriting it")
 
 
+def _ticket_parent_identity(target):
+    """Identity of the directory holding the ticket cache
+    target, captured before the lock is taken and bound
+    through the merge read and the publish: a parent path
+    flipped to a link naming another directory after the
+    capture refuses the save instead of publishing into
+    that directory, where a hard link to the same cache
+    inode would pass every file-identity check while the
+    entry that was read keeps its old tickets."""
+    if os.name == "nt":
+        directory, _name = _win_dummy_parent_name(
+            target, os.getcwd())
+        res = _win_traverse_dir(directory)
+        try:
+            return _win_handle_identity(res["handle"])
+        finally:
+            _win_close_result(res)
+    walked = _unix_traverse(target, "parent")
+    try:
+        return _fd_identity(walked["fd"])
+    finally:
+        os.close(walked["fd"])
+
+
 def _publish_ticket_cache(target, content, before,
-                          before_st):
+                          before_st, parent_ident=None):
     """Publish the merged cache restricted to the owner:
     the temp file is created restricted and verified
     before ticket bytes land in it, then renamed over
@@ -5791,7 +5928,9 @@ def _publish_ticket_cache(target, content, before,
     tickets behind at the other name, in a directory
     this walk never judged, while the cache name moved
     on to fresh tickets. The merge source is rechecked
-    immediately before the rename."""
+    immediately before the rename, and the held parent
+    must still be the directory captured before the
+    lock when parent_ident is given."""
     if before_st is not None and os.name != "nt" \
             and before_st.st_nlink != 1:
         raise OSError("ticket cache is hardlinked; "
@@ -5799,7 +5938,9 @@ def _publish_ticket_cache(target, content, before,
     if os.name == "nt":
         import msvcrt
         if before is None and not _path_present(target):
-            _create_dummy_config(target, content)
+            _create_dummy_config(
+                target, content,
+                parent_ident=parent_ident)
             return
         directory, name = _win_dummy_parent_name(
             target, os.getcwd())
@@ -5825,8 +5966,14 @@ def _publish_ticket_cache(target, content, before,
                     "ticket cache parent directory is "
                     "accessible or replaceable beyond "
                     "its owner")
-            parent_ident = _win_handle_identity(
+            held_parent = _win_handle_identity(
                 dir_res["handle"])
+            if parent_ident is not None \
+                    and held_parent != tuple(parent_ident):
+                raise OSError(
+                    "ticket cache parent directory "
+                    "changed since it was checked")
+            parent_ident = held_parent
             handle, tmp_path = \
                 _win_create_temp_with_security(
                     directory, ".specter-tickets-",
@@ -5891,6 +6038,13 @@ def _publish_ticket_cache(target, content, before,
                         try:
                             _win_validate_regular(
                                 target_res["handle"], target)
+                            if _win_handle_identity(
+                                    target_res["parent"]) \
+                                    != parent_ident:
+                                raise OSError(
+                                    "ticket cache parent "
+                                    "directory changed "
+                                    "since it was checked")
                             if _win_file_attributes(
                                     target_res["handle"]
                                     ).links != 1:
@@ -5957,6 +6111,12 @@ def _publish_ticket_cache(target, content, before,
             raise OSError(
                 "ticket cache parent directory is "
                 "accessible or replaceable beyond its owner")
+        if parent_ident is not None \
+                and _fd_identity(parent_fd) \
+                != tuple(parent_ident):
+            raise OSError(
+                "ticket cache parent directory changed "
+                "since it was checked")
         for _attempt in range(100):
             tmp_name = ".specter-tickets-%s.tmp" \
                 % secrets.token_hex(8)
@@ -6015,6 +6175,32 @@ def _publish_ticket_cache(target, content, before,
                     "changed while it was being saved")
         finally:
             os.close(again["fd"])
+        # The entry in the held parent must still be the
+        # cache that was read, single-linked, or still
+        # absent when none was read: an entry swapped in
+        # under the held parent after the source recheck
+        # is refused instead of renamed over, so a
+        # hardlinked replacement cannot leave its old
+        # tickets behind at another name.
+        try:
+            entry = os.stat(walked["name"],
+                            dir_fd=parent_fd,
+                            follow_symlinks=False)
+        except FileNotFoundError:
+            entry = None
+        if before_st is None:
+            if entry is not None:
+                raise OSError(
+                    "ticket cache appeared while it was "
+                    "being saved; not overwriting it")
+        elif entry is None \
+                or not statmod.S_ISREG(entry.st_mode) \
+                or (entry.st_dev, entry.st_ino) != (
+                    before_st.st_dev, before_st.st_ino) \
+                or entry.st_nlink != 1:
+            raise OSError(
+                "ticket cache changed while it was "
+                "being saved; not overwriting it")
         os.rename(tmp_name, walked["name"],
                   src_dir_fd=parent_fd,
                   dst_dir_fd=parent_fd)
@@ -6075,9 +6261,18 @@ def _write_ticket_file(snapshot, deleted=()):
             raise OSError(
                 "ticket cache parent directory is "
                 "accessible or replaceable beyond its owner")
+        # The parent identity is captured before the
+        # lock and bound through the merge read and the
+        # publish, so a parent flipped to a link naming
+        # another directory at any point after this
+        # capture refuses the save instead of publishing
+        # into that directory.
+        bound_parent = _ticket_parent_identity(target)
         release = _acquire_ticket_lock(target)
         try:
-            if _ticket_target(cache_path) != target:
+            if _ticket_target(cache_path) != target \
+                    or _ticket_parent_identity(target) \
+                    != bound_parent:
                 continue
             if _parent_chain_broad(cache_path) \
                     or _parent_chain_broad(target):
@@ -6101,8 +6296,9 @@ def _write_ticket_file(snapshot, deleted=()):
             if len(content) > _TICKET_CACHE_MAX:
                 raise OSError("ticket cache exceeds %d "
                               "bytes" % _TICKET_CACHE_MAX)
-            _publish_ticket_cache(target, content, before,
-                                  before_st)
+            _publish_ticket_cache(
+                target, content, before, before_st,
+                parent_ident=bound_parent)
             return
         finally:
             release()
@@ -6145,9 +6341,12 @@ def _persist_tickets():
     global _ticket_dirty
     path = _ticket_file_path()
     if path is None:
+        # No cache file is configured yet; the dirty
+        # flag stays set so a ticket or eviction recorded
+        # now is still persisted once a cache path
+        # exists, instead of being dropped here.
         with _ticket_lock:
             _prune_ticket_tombstones_locked()
-            _ticket_dirty = False
         return
     while True:
         if not _ticket_persist_lock.acquire(
@@ -6156,6 +6355,15 @@ def _persist_tickets():
         try:
             while True:
                 with _ticket_lock:
+                    if not _ticket_dirty:
+                        # Nothing new to persist: a
+                        # clean persist must not rewrite
+                        # the cache or re-apply a live
+                        # eviction tombstone to a fresh
+                        # ticket another process saved
+                        # for that key after the eviction
+                        # was already persisted.
+                        return
                     snapshot = {}
                     for key, ticket in list(
                             _tickets.items()):

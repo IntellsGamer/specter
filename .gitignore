@@ -1,27 +1,32 @@
+# Every name below is spelled with letter-case classes: on a
+# case-insensitive filesystem a config, key or binary under a
+# differently-cased spelling is the same file, and it must stay
+# ignored under that spelling too.
+
 # Binaries, including release-style names with a platform suffix.
-specter-server
-specter-client
-specter-server-*-*
-specter-client-*-*
-*.exe
-*.dll
-*.so
-*.dylib
-__pycache__/
-*.pyc
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]-*-*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]-*-*
+*.[eE][xX][eE]
+*.[dD][lL][lL]
+*.[sS][oO]
+*.[dD][yY][lL][iI][bB]
+__[pP][yY][cC][aA][cC][hH][eE]__/
+*.[pP][yY][cC]
 
 # Config files, wherever they are placed. The checked-in examples
 # are explicitly un-ignored by path at the end of this file; a
 # same-named file anywhere else stays ignored, since a filled-in
 # copy of an example carries a real PSK.
-config.json
-server.json
-client.json
-specter.json
-specter-server.json
-specter-client.json
-config.example.json
-env.example
+[cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN]
+[sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN]
+[cC][lL][iI][eE][nN][tT].[jJ][sS][oO][nN]
+[sS][pP][eE][cC][tT][eE][rR].[jJ][sS][oO][nN]
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN]
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[jJ][sS][oO][nN]
+[cC][oO][nN][fF][iI][gG].[eE][xX][aA][mM][pP][lL][eE].[jJ][sS][oO][nN]
+[eE][nN][vV].[eE][xX][aA][mM][pP][lL][eE]
 .[Ee][Nn][Vv]*
 [Ee][Nn][Vv]
 [Ee][Nn][Vv].*
@@ -31,61 +36,61 @@ env.example
 # PSK and key material: any file whose name contains "psk" in any
 # letter case, plus key files under their common names.
 *[Pp][Ss][Kk]*
-*.key
-*.pem
-*.p12
-*.pfx
-*.der
-id_rsa*
-id_ed25519*
-id_ecdsa*
-id_dsa*
+*.[kK][eE][yY]
+*.[pP][eE][mM]
+*.[pP]12
+*.[pP][fF][xX]
+*.[dD][eE][rR]
+[iI][dD]_[rR][sS][aA]*
+[iI][dD]_[eE][dD]25519*
+[iI][dD]_[eE][cC][dD][sS][aA]*
+[iI][dD]_[dD][sS][aA]*
 
 # Ticket cache, its lock, and their temporaries.
-.specter-tickets.json
-.specter-tickets.lock
-.specter-tickets.json.tmp-*
-.specter-tickets.*.tmp
-.specter-tickets-*.tmp
-.specter-tickets.json.bak*
+.[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT][sS].[jJ][sS][oO][nN]
+.[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT][sS].[lL][oO][cC][kK]
+.[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT][sS].[jJ][sS][oO][nN].[tT][mM][pP]-*
+.[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT][sS].*.[tT][mM][pP]
+.[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT][sS]-*.[tT][mM][pP]
+.[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT][sS].[jJ][sS][oO][nN].[bB][aA][kK]*
 
 # Migration and editor temporaries and backups of any of the above.
-.specter-server.json.tmp-*
-.specter-server.json.tmp*
-.config-*.tmp
-.config.json.tmp-*
-config.json.tmp-*
-specter.json.tmp-*
-specter-server.json.tmp-*
-config.json.*
-server.json.*
-client.json.*
-specter.json.*
-specter-server.json.*
-specter-client.json.*
-*.tmp
-*.tmp.*
-*.temp
-*.bak
-*.bak.*
-*.bak*
-*.orig
-*.orig.*
-*.rej
+.[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN].[tT][mM][pP]-*
+.[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN].[tT][mM][pP]*
+.[cC][oO][nN][fF][iI][gG]-*.[tT][mM][pP]
+.[cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN].[tT][mM][pP]-*
+[cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN].[tT][mM][pP]-*
+[sS][pP][eE][cC][tT][eE][rR].[jJ][sS][oO][nN].[tT][mM][pP]-*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN].[tT][mM][pP]-*
+[cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN].*
+[sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN].*
+[cC][lL][iI][eE][nN][tT].[jJ][sS][oO][nN].*
+[sS][pP][eE][cC][tT][eE][rR].[jJ][sS][oO][nN].*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN].*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[jJ][sS][oO][nN].*
+*.[tT][mM][pP]
+*.[tT][mM][pP].*
+*.[tT][eE][mM][pP]
+*.[bB][aA][kK]
+*.[bB][aA][kK].*
+*.[bB][aA][kK]*
+*.[oO][rR][iI][gG]
+*.[oO][rR][iI][gG].*
+*.[rR][eE][jJ]
 *~
-*.swp
-*.swo
+*.[sS][wW][pP]
+*.[sS][wW][oO]
 .#*
 #*#
 
 # Crash dumps, which can carry key material from process memory.
-core
-core.*
-*.core
-vgcore.*
-*.dmp
-*.mdmp
-*.hprof
+[cC][oO][rR][eE]
+[cC][oO][rR][eE].*
+*.[cC][oO][rR][eE]
+[vV][gG][cC][oO][rR][eE].*
+*.[dD][mM][pP]
+*.[mM][dD][mM][pP]
+*.[hH][pP][rR][oO][fF]
 
 # Checked-in examples, with placeholder values only. These
 # negations come last so no pattern above can cover them, and

@@ -4474,6 +4474,140 @@ class TicketCacheTest(unittest.TestCase):
         self.assertEqual(client._ticket_deleted, {})
         self.assertFalse(client._ticket_retry_scheduled)
 
+    def test_clean_persist_does_not_reapply_eviction(self):
+        # An eviction already persisted stays persisted: a
+        # later clean persist neither rewrites the cache
+        # nor re-applies the live tombstone to a fresh
+        # ticket another process saved for the key.
+        old = self._ticket(31)
+        client.put_ticket(old, client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        client.forget_ticket(client.TR_UDP,
+                             client.MODE_UDP_STREAM)
+        self.assertFalse(client._ticket_dirty)
+        key = client._ticket_key(client.TR_UDP,
+                                 client.MODE_UDP_STREAM)
+        fresh = self._ticket(32)
+        with open(self.cache, "w", encoding="utf-8") as f:
+            json.dump({key: base64.b64encode(
+                fresh).decode("ascii")}, f)
+        os.chmod(self.cache, 0o600)
+        with mock.patch.object(
+                client, "_write_ticket_file") as write:
+            client._persist_tickets()
+        write.assert_not_called()
+        with open(self.cache, encoding="utf-8") as f:
+            self.assertIn(key, json.load(f))
+
+    def test_dirty_eviction_without_cache_path_kept(self):
+        # An eviction recorded while no cache path is
+        # configured keeps the dirty flag, so it is still
+        # persisted once a cache path exists instead of
+        # being dropped.
+        old = self._ticket(33)
+        client.put_ticket(old, client.TR_UDP,
+                          client.MODE_UDP_STREAM)
+        config_path = client.CFG.config_path
+        client.CFG.config_path = ""
+        try:
+            client.forget_ticket(client.TR_UDP,
+                                 client.MODE_UDP_STREAM)
+            self.assertTrue(client._ticket_dirty)
+        finally:
+            client.CFG.config_path = config_path
+        client.put_ticket(self._ticket(34), client.TR_TCP,
+                          client.MODE_SINGLE)
+        self.assertFalse(client._ticket_dirty)
+        with open(self.cache, encoding="utf-8") as f:
+            stored = json.load(f)
+        self.assertNotIn(client._ticket_key(
+            client.TR_UDP, client.MODE_UDP_STREAM), stored)
+        self.assertIn(client._ticket_key(
+            client.TR_TCP, client.MODE_SINGLE), stored)
+
+    def test_publish_parent_identity_bound(self):
+        # The publish is bound to the parent directory
+        # captured before the lock: a different parent
+        # identity refuses it and leaves the cache
+        # untouched, the captured one publishes.
+        with open(self.cache, "wb") as f:
+            f.write(b"{}")
+        os.chmod(self.cache, 0o600)
+        before_st = os.stat(self.cache)
+        bound = client._ticket_parent_identity(self.cache)
+        wrong = bound[:-1] + (bound[-1] + 1,)
+        with self.assertRaisesRegex(
+                OSError, "parent directory changed"):
+            client._publish_ticket_cache(
+                self.cache, b'{"x": "y"}', b"{}",
+                before_st, parent_ident=wrong)
+        with open(self.cache, "rb") as f:
+            self.assertEqual(f.read(), b"{}")
+        client._publish_ticket_cache(
+            self.cache, b'{"x": "y"}', b"{}",
+            before_st, parent_ident=bound)
+        with open(self.cache, "rb") as f:
+            self.assertEqual(f.read(), b'{"x": "y"}')
+
+    def test_publish_entry_hardlinked_after_read(self):
+        # A cache that gains a hard link after the merge
+        # read is refused at publish, so its old tickets
+        # do not survive at the other name.
+        if os.name == "nt":
+            self.skipTest("Unix hard link semantics")
+        with open(self.cache, "wb") as f:
+            f.write(b"{}")
+        os.chmod(self.cache, 0o600)
+        before_st = os.stat(self.cache)
+        other = os.path.join(self.dir, "other.json")
+        os.link(self.cache, other)
+        with self.assertRaisesRegex(
+                OSError, "hardlinked|changed"):
+            client._publish_ticket_cache(
+                self.cache, b'{"x": "y"}', b"{}",
+                before_st)
+        for path in (self.cache, other):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"{}")
+
+    def test_win_remove_temp_retries_and_resets_dacl(self):
+        # A transient sharing failure on the DELETE open
+        # retries instead of leaving the temp file, and a
+        # DACL denying DELETE is reset through the
+        # owner's WRITE_DAC right before retrying.
+        res = {"handle": 7}
+        denied = OSError(32, "sharing violation")
+        with mock.patch.object(
+                client, "_win_traverse",
+                side_effect=[denied, denied, res]) as trav, \
+                mock.patch.object(
+                    client, "_win_verify_identity"), \
+                mock.patch.object(
+                    client, "_win_delete_handle") as delete, \
+                mock.patch.object(
+                    client, "_win_close_result"), \
+                mock.patch("time.sleep"):
+            client._win_remove_temp("temp", (1, 2))
+        self.assertEqual(trav.call_count, 3)
+        delete.assert_called_once_with(7)
+        denied = OSError(5, "access denied")
+        with mock.patch.object(
+                client, "_win_traverse",
+                side_effect=[denied, res]) as trav, \
+                mock.patch.object(
+                    client, "_win_reset_temp_dacl",
+                    return_value=True) as reset, \
+                mock.patch.object(
+                    client, "_win_verify_identity"), \
+                mock.patch.object(
+                    client, "_win_delete_handle") as delete, \
+                mock.patch.object(
+                    client, "_win_close_result"):
+            client._win_remove_temp("temp", (1, 2))
+        reset.assert_called_once_with("temp", (1, 2))
+        self.assertEqual(trav.call_count, 2)
+        delete.assert_called_once_with(7)
+
     def test_early_accepted_without_fresh_ticket(self):
         hello_c = b"hello"
         sid = bytes(16)

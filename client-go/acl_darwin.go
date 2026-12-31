@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -92,9 +93,51 @@ func darwinACLAccessBeyondOwner(f *os.File, perm uint16,
 		return false
 	}
 	return darwinACLGrantsFor(buf[start:start+size], perm,
-		isDir, parent,
-		darwinGeneratedGUID(uint32(os.Geteuid())))
+		isDir, parent, darwinSelfGUID())
 }
+
+var (
+	darwinSelfGUIDOnce  sync.Once
+	darwinSelfGUIDValue []byte
+)
+
+// darwinSelfGUID is the effective user's GUID as ACL
+// entries name it, resolved through mbr_uid_to_uuid: a
+// network account's GUID is its directory GUID, not the
+// generated FFFFEEEE form of its uid, so synthesizing
+// that form would count a grant to the account itself
+// as a grant beyond the owner. The generated form is
+// the fallback when the resolution fails, which still
+// matches a local account and fails closed for a
+// network account it cannot name. The lookup runs once;
+// the effective user does not change under a running
+// client.
+func darwinSelfGUID() []byte {
+	darwinSelfGUIDOnce.Do(func() {
+		uid := uint32(os.Geteuid())
+		guid := make([]byte, 16)
+		r1, _, _ := syscall_syscall6(
+			libc_mbr_uid_to_uuid_trampoline_addr,
+			uintptr(uid),
+			uintptr(unsafe.Pointer(&guid[0])),
+			0, 0, 0, 0)
+		if int32(r1) == 0 {
+			darwinSelfGUIDValue = guid
+			return
+		}
+		darwinSelfGUIDValue = darwinGeneratedGUID(uid)
+	})
+	return darwinSelfGUIDValue
+}
+
+var libc_mbr_uid_to_uuid_trampoline_addr uintptr
+
+//go:cgo_import_dynamic libc_mbr_uid_to_uuid mbr_uid_to_uuid "/usr/lib/libSystem.B.dylib"
+
+// Implemented in the runtime package (runtime/sys_darwin.go).
+func syscall_syscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
+
+//go:linkname syscall_syscall6 syscall.syscall6
 
 // openHeldDirAt opens the directory named by name under
 // a held parent directory handle, without following a

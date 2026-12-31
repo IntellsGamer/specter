@@ -866,7 +866,9 @@ including the parents of every symlink traversed to reach
 it — must be owned by root or the server user and must not let others
 replace entries in it (a sticky directory owned by root or the
 server user, which still protects another owner's file from
-replacement, does not count, unless it carries an NFSv4 ACL,
+replacement, does not count for its group/other mode write,
+but a POSIX ACL write grant on it still counts, as in both
+clients, and so does an NFSv4 ACL,
 whose delete-child grant the sticky bit does not bound and the
 POSIX ACL record does not describe — and on a filesystem that
 can carry such an ACL, an ancestor that cannot be opened for
@@ -918,7 +920,11 @@ existing config file that is missing keys is auto-migrated
 once, after the whole configuration validates: the missing keys
 are filled with their defaults and the file is rewritten
 atomically as pretty JSON, preserving existing values, the file
-mode, the owner, and the access ACL. Where the filesystem
+mode, the owner, and the access ACL. The migrated file always
+carries both PSK keys, `psk` and `psk_file`, with the unused
+one empty: an empty value means unset, so the pair as migrated
+is not the both-set error below, which takes both keys
+non-empty. Where the filesystem
 supports it the temporary file is created unnamed and linked
 into the directory only once it holds its final owner, ACL,
 mode, and content, so no grantee of an inherited ACL can open
@@ -1026,8 +1032,10 @@ PSK sources: exactly one environment source may be set —
 `$CREDENTIALS_DIRECTORY/specter-psk` (`LoadCredential`) — and it
 overrides the config file's `psk`/`psk_file` as a whole (the
 override is logged). Setting more than one environment source
-is fatal, as is setting both `psk` and `psk_file` in the config
-file with no environment source set; there is no silent
+is fatal, as is setting both `psk` and `psk_file` non-empty in
+the config file with no environment source set (the migrated
+file carries both keys with the unused one empty, above);
+there is no silent
 precedence within a source. An empty `CREDENTIALS_DIRECTORY`, a
 credentials directory without the `specter-psk` credential, and
 an empty credential are all fatal rather than a fallthrough to
@@ -1450,7 +1458,8 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_UDP_MBPS` here is the client pacing ceiling in true Mbit/s —
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
-PSK. The repo `.gitignore` covers, at any level, `config.json`,
+PSK. The repo `.gitignore` covers, at any level and in any
+letter-case spelling of each name, `config.json`,
 `server.json`, `client.json`, `specter.json`, `specter-server.json`, and
 `specter-client.json`; the ticket cache
 `.specter-tickets.json` with its `.specter-tickets.lock` lock file

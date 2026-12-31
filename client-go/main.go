@@ -143,9 +143,21 @@ func clampStatus(code byte) byte {
 func randSeed() uint64 {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return uint64(time.Now().UnixNano())
+		panic(err)
 	}
 	return binary.BigEndian.Uint64(b[:])
+}
+
+// randOddID draws the random odd stream-id counter start for
+// a trunk. A randomness failure is fatal, as in randSeed:
+// falling back to a predictable start would silently weaken
+// the draw.
+func randOddID() uint32 {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return binary.BigEndian.Uint32(b[:]) | 1
 }
 
 const (
@@ -3796,8 +3808,17 @@ func (t *muxTrunk) takeEssentialRetry(limit int) (
 		}
 		kept = append(kept, key)
 	}
-	if len(kept) > 0 && !t.dead.Load() {
+	if len(kept) > 0 {
 		t.controlMu.Lock()
+		if t.dead.Load() {
+			// Checked under controlMu, the lock kill
+			// clears the queues under: a check before
+			// the lock could pass, lose the race with
+			// teardown, and re-park the kept frames
+			// into a dead trunk no writer will drain.
+			t.controlMu.Unlock()
+			return items, expired
+		}
 		// Frames parked while the take was being
 		// judged stay behind the kept prefix, in
 		// shed order; a kept key re-parked in the
@@ -5383,12 +5404,10 @@ func createTrunk() (*muxTrunk, error) {
 		return nil, fmt.Errorf("mux handshake reply padding: %w", err)
 	}
 	h.ks.retireEarly()
-	var idb [4]byte
-	_, _ = rand.Read(idb[:])
 	t := &muxTrunk{
 		conn: c, br: br, ks: h.ks,
 		streams:    map[uint32]*muxStream{},
-		nextID:     binary.BigEndian.Uint32(idb[:]) | 1,
+		nextID:     randOddID(),
 		control:    make(chan ctrlItem, controlQueueCap),
 		wake:       make(chan struct{}, 1),
 		winPending: map[uint32]winEntry{},
@@ -5421,12 +5440,10 @@ func createUDPTrunk() (*muxTrunk, error) {
 	if err != nil {
 		return nil, err
 	}
-	var idb [4]byte
-	_, _ = rand.Read(idb[:])
 	t := &muxTrunk{
 		udp:        u,
 		streams:    map[uint32]*muxStream{},
-		nextID:     binary.BigEndian.Uint32(idb[:]) | 1,
+		nextID:     randOddID(),
 		control:    make(chan ctrlItem, controlQueueCap),
 		wake:       make(chan struct{}, 1),
 		winPending: map[uint32]winEntry{},
