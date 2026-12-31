@@ -137,9 +137,9 @@ func TestDRRSynackRetryDeliversAndWinHeld(t *testing.T) {
 	}
 }
 
-// Mass loss recovers at the estimated rate: the first due
-// retransmit goes out, the rest wait for the bucket refill
-// instead of dumping on forgiven pacer debt.
+// Mass loss recovers at the estimated rate: the shared
+// exempt bucket's burst goes out, the rest wait for the
+// refill instead of dumping on forgiven pacer debt.
 func TestRetransmitBucketBoundsMassLoss(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -156,20 +156,21 @@ func TestRetransmitBucketBoundsMassLoss(t *testing.T) {
 	now := time.Now()
 	sent := 0
 	for seq := 0; seq < 32; seq++ {
-		if s.retxAllow(now) {
+		if s.retxAllow(now, udpMaxDatagram) {
 			sent++
-			s.retxTokens -= udpMaxDatagram
+			s.urgentTokens -= udpMaxDatagram
 		}
 	}
-	if sent != 1 {
-		t.Fatalf("mass-loss burst admitted %d packets at once, want 1", sent)
+	if sent != 2 {
+		t.Fatalf("mass-loss burst admitted %d packets at once, want 2", sent)
 	}
-	// After ~10ms of refill at 50KB/s one more packet fits.
-	if !s.retxAllow(now.Add(10 * time.Millisecond)) {
+	// After ~21ms of refill at the pacing rate one more
+	// packet fits, and only one.
+	if !s.retxAllow(now.Add(21*time.Millisecond), udpMaxDatagram) {
 		t.Fatal("retransmit still blocked after refill interval")
 	}
-	s.retxTokens -= udpMaxDatagram
-	if s.retxAllow(now.Add(10 * time.Millisecond)) {
+	s.urgentTokens -= udpMaxDatagram
+	if s.retxAllow(now.Add(21*time.Millisecond), udpMaxDatagram) {
 		t.Fatal("retransmit bucket allowed a second burst packet")
 	}
 }

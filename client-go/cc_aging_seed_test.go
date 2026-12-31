@@ -187,3 +187,109 @@ func TestSlowLinkRecoveryProgresses(t *testing.T) {
 	}
 	t.Fatal("slow-link retransmit or urgent packet did not progress")
 }
+
+// Aging applies once per idle episode. A second idle window with
+// no fresh delivery in between must retain the aged estimate and
+// probe window: re-deriving the rate from the cleared estimate
+// (or from cwnd over a lone tiny RTT sample) either drops the
+// bound entirely or inflates pacing by an order of magnitude,
+// and resetting ssthresh re-expands the probe window. The aged
+// bound also caps the first re-seed, and clears once fresh
+// delivery proves a new estimate so a later idle gap ages that
+// estimate normally.
+func TestCCSecondIdleWindowRetainsAgedEstimate(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	mk := func() *udpSession {
+		return &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+			ceiling: 400e6 / 8, srtt: 100 * time.Millisecond,
+			rttvar: 10 * time.Millisecond, minRTT: 100 * time.Millisecond,
+			minRTTAt: now, bwEst: 50000, bwEstAt: now, lastRTTAt: now}
+	}
+
+	// No fresh sample at all between windows.
+	idle := mk()
+	idle.ageCCLocked(now.Add(11 * time.Second))
+	aged, pace := idle.agedBw, idle.paceRateLocked()
+	probeCwnd, probeSsthresh := idle.cwnd, idle.ssthresh
+	if aged <= 0 || aged > 50000 {
+		t.Fatalf("aged estimate %v, want in (0, 50000]", aged)
+	}
+	idle.ageCCLocked(now.Add(22 * time.Second))
+	if idle.agedBw != aged {
+		t.Fatalf("second window changed aged estimate: %v -> %v",
+			aged, idle.agedBw)
+	}
+	if idle.cwnd != probeCwnd || idle.ssthresh != probeSsthresh {
+		t.Fatalf("second window re-expanded probe: cwnd=%v ssthresh=%v",
+			idle.cwnd, idle.ssthresh)
+	}
+	if rate := idle.paceRateLocked(); rate > pace*1.01 {
+		t.Fatalf("second window pacing jumped: %v -> %v", pace, rate)
+	}
+
+	// A lone tiny RTT sample between windows proves no delivery
+	// rate; the next window must not derive one from cwnd/srtt.
+	u := mk()
+	u.ageCCLocked(now.Add(11 * time.Second))
+	aged, pace = u.agedBw, u.paceRateLocked()
+	u.ccSampleLocked(5*time.Millisecond, 0, now.Add(11*time.Second))
+	u.ageCCLocked(now.Add(22 * time.Second))
+	u.ageCCLocked(now.Add(33 * time.Second))
+	if u.agedBw != aged {
+		t.Fatalf("later windows changed aged estimate: %v -> %v",
+			aged, u.agedBw)
+	}
+	if rate := u.paceRateLocked(); rate > pace*1.01 {
+		t.Fatalf("later windows pacing jumped: %v -> %v", pace, rate)
+	}
+	if u.ssthresh > ccMinWindow {
+		t.Fatalf("later windows re-expanded ssthresh: %v", u.ssthresh)
+	}
+
+	// The retained bound caps the first re-seed: a compressed
+	// ACK burst over a tiny RTT must not seed far above it.
+	u.ccSampleLocked(5*time.Millisecond, 100, now.Add(33*time.Second))
+	u.ccSampleLocked(5*time.Millisecond, 1<<20,
+		now.Add(33*time.Second+5*time.Millisecond))
+	if u.bwEst <= 0 || u.bwEst > 2*aged*1.01 {
+		t.Fatalf("re-seed %v, want in (0, %v]", u.bwEst, 2*aged)
+	}
+	if u.agedBw != 0 {
+		t.Fatalf("aged bound not lifted after re-seed: %v", u.agedBw)
+	}
+
+	// The episode ended at the re-seed: a later idle gap ages
+	// the fresh estimate instead of retaining the old bound.
+	fresh := u.bwEst
+	u.ageCCLocked(now.Add(50 * time.Second))
+	if u.agedBw <= 0 || u.agedBw >= fresh {
+		t.Fatalf("post-episode aging: aged=%v fresh=%v", u.agedBw, fresh)
+	}
+}
+
+// ACK datagrams share the bottleneck with data and exempt
+// traffic, so a sent ACK is charged to both token buckets
+// instead of bypassing pacing accounting entirely.
+func TestAckLaneCountedInPacingAccounting(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	u := testUDPSession(t, modeUDPMux)
+	now := time.Now()
+	u.mu.Lock()
+	u.cwnd, u.ssthresh, u.ceiling = 64<<10, 64<<10, 400e6/8
+	u.bwEst = 50000
+	u.minRTT, u.minRTTAt, u.srtt = 100*time.Millisecond, now, 100*time.Millisecond
+	u.tokens, u.exemptTokens = 10000, 10000
+	u.mu.Unlock()
+	u.sendAck()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.tokens >= 10000 || u.exemptTokens >= 10000 {
+		t.Fatalf("ACK not counted: tokens=%v exempt=%v",
+			u.tokens, u.exemptTokens)
+	}
+	if u.tokens != u.exemptTokens {
+		t.Fatalf("ACK charged unevenly: tokens=%v exempt=%v",
+			u.tokens, u.exemptTokens)
+	}
+}

@@ -3619,6 +3619,7 @@ type udpSession struct {
 	bwEst       float64       // bytes/sec, ACK delivery-rate estimate
 	bwEstAt     time.Time     // when bwEst last rose to a new peak
 	agedBw      float64       // discounted pre-idle rate; bounds the post-idle probe until bwEst re-seeds
+	agedEpisode bool          // idle aging already applied; retained until fresh delivery re-seeds
 	rateBytes   int           // acked bytes accumulated for the next estimate
 	rateSince   time.Time
 	lastDelayAt time.Time // last RTT-inflation cwnd cut
@@ -4094,12 +4095,43 @@ func (u *udpSession) ccBwEstLocked() float64 {
 // 100ms of the aged rate, pacing follows it until the estimate
 // re-seeds from fresh delivery, and the RTT baseline (srtt,
 // rttvar, minRTT) is cleared so no stale propagation delay
-// steers pacing, queueing detection, or the RTO. Reports whether
-// aging happened, so a fresh sample in the same call can re-seed
-// srtt from itself instead of blending with the stale value.
+// steers pacing, queueing detection, or the RTO. Aging applies
+// once per idle episode: further idle windows before fresh
+// delivery re-seeds the estimate retain the aged bound instead
+// of re-deriving it from cleared state. Reports whether aging
+// happened, so a fresh sample in the same call can re-seed srtt
+// from itself instead of blending with the stale value.
 func (u *udpSession) ageCCLocked(now time.Time) bool {
 	if u.lastRTTAt.IsZero() || now.Sub(u.lastRTTAt) <= ccMinRTTWindow {
 		return false
+	}
+	if u.agedEpisode && u.ccBwEstLocked() <= 0 {
+		// Aging already applied for this idle episode and no
+		// fresh delivery has re-seeded the estimate since.
+		// Re-aging would derive the rate from the cleared
+		// estimate, dropping the aged bound, or from cwnd
+		// over a lone RTT sample, inflating it; either way
+		// pacing and the probe window jump. Retain the aged
+		// estimate, probe window, and seed bound, and clear
+		// only the RTT baseline and delivery interval that
+		// went stale over this further gap.
+		u.rateBytes = 0
+		u.rateSince = time.Time{}
+		u.srtt = 0
+		u.rttvar = 0
+		u.minRTT = 0
+		u.minRTTPrev = 0
+		u.minRTTAt = time.Time{}
+		u.lastRTTAt = now
+		if rate := u.paceRateLocked(); rate > 0 {
+			if burst := paceBurst(rate); u.tokens > burst {
+				u.tokens = burst
+			}
+			if burst := ccExemptBurst(rate, u.cwnd); u.exemptTokens > burst {
+				u.exemptTokens = burst
+			}
+		}
+		return true
 	}
 	idle := now.Sub(u.lastRTTAt)
 	aged := u.ccBwEstLocked()
@@ -4123,6 +4155,7 @@ func (u *udpSession) ageCCLocked(now time.Time) bool {
 		}
 	}
 	u.agedBw = aged
+	u.agedEpisode = true
 	u.bwEst = 0
 	u.bwEstAt = time.Time{}
 	u.rateBytes = 0
@@ -4182,6 +4215,7 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		// slow-start growth govern again.
 		if ackedBytes >= ccMinWindow {
 			u.agedBw = 0
+			u.agedEpisode = false
 		}
 		return
 	}
@@ -4266,6 +4300,15 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				if seedCap > ccSeedMaxRate {
 					seedCap = ccSeedMaxRate
 				}
+				// The aged bound persists across the idle
+				// episode and caps the re-seed the same way
+				// the doubling bound caps later growth: a
+				// tiny first RTT would otherwise let the
+				// window/RTT cap seed pacing far above the
+				// aged rate before delivery proves it.
+				if u.agedBw > 0 && seedCap > 2*u.agedBw {
+					seedCap = 2 * u.agedBw
+				}
 				if inst > seedCap {
 					inst = seedCap
 				}
@@ -4320,6 +4363,7 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		// Fresh delivery has re-seeded the estimate; the
 		// aged probe bound no longer applies.
 		u.agedBw = 0
+		u.agedEpisode = false
 	}
 	minRTT := u.ccMinRTTAtLocked(now)
 	if u.srtt == 0 || minRTT == 0 || !u.ccQueueingAtLocked(now) {
@@ -4827,6 +4871,22 @@ func (u *udpSession) sendAck() {
 	u.mu.Lock()
 	if err == nil {
 		u.lastSend = time.Now()
+		// ACKs share the bottleneck with data and exempt
+		// traffic, so charge the datagram to both token
+		// buckets like an exempt packet. The ACK itself is
+		// never gated on the buckets (credit return must
+		// progress), and debt is clamped at the same floor
+		// as exempt packets so an ACK stream cannot starve
+		// later traffic beyond a bounded refill.
+		rate := u.paceRateLocked()
+		u.tokens -= float64(len(dg))
+		if floor := ccDebtFloor(rate); u.tokens < floor {
+			u.tokens = floor
+		}
+		u.exemptTokens -= float64(len(dg))
+		if floor := ccDebtFloor(rate); u.exemptTokens < floor {
+			u.exemptTokens = floor
+		}
 	} else if !u.dead {
 		// The ACK never reached the wire; keep it pending so the
 		// sender retries instead of waiting for new data to

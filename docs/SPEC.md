@@ -742,7 +742,10 @@ window whose sender uses only a small slice of it decays by
 withholding earned-but-ungranted credit toward the promised floor
 at the rate credit is earned, so even a trickle sender's window
 shrinks and frees its reservation, and idle windows decay without
-waiting for admission pressure.
+waiting for admission pressure. Decay persists until the window
+reaches its fair/headroom target regardless of sender activity,
+and the reservation only shrinks while it runs; renewed activity
+does not disarm it or regrow the window past the target.
 Under admission pressure the server reclaims only
 earned-but-ungranted credit and outbound queue space above queued
 bytes, from the requesting trunk and same-address trunks only
@@ -1031,13 +1034,17 @@ Sender rules:
 - Unacknowledged data is capped at 2 MiB and 1024 datagrams;
   backpressure is applied to the local stream when full.
 - Retransmissions are byte-identical (Section 5.1). Pacing-exempt
-  traffic (retransmissions and out-of-band control) draws from one
-  aggregate token bucket refilling at the pacing rate, so combined
-  exempt lanes cannot exceed it; essential control holds a reserve
-  inside that bound that droppable control and retransmissions may
-  not spend. The pacer budgets full wire length including header,
-  tag, and padding. Before any rate estimate exists, exempt budgets
-  are initial-window sized and refill at the probe rate.
+  traffic (retransmissions, out-of-band control, and standalone
+  ACKs) draws from one aggregate token bucket refilling at the
+  pacing rate, so combined exempt lanes cannot exceed it;
+  essential control holds a reserve inside that bound that
+  droppable control and retransmissions may not spend. The pacer
+  budgets full wire length including header, tag, and padding.
+  Before any rate estimate exists, the exempt budget is
+  initial-window sized and refills at the probe rate. Implied
+  `cwnd / srtt` rates floor `srtt` at 10 ms, so a millisecond
+  timestamp sample cannot inflate pacing or exempt-bucket
+  scaling on a slow path.
 - RTT estimation: the receiver echoes the latest `sendTs` it has
   seen in `echoTs`. A sample is taken only when an ACK newly advances
   `ackNext` and the highest newly acknowledged datagram was never
@@ -1117,10 +1124,12 @@ Sender rules:
     the propagation baseline cleared so startup gain cannot
     multiply it (server), and srtt/rttvar/minRTT re-seed from fresh
     samples.
-    Retransmission and urgent-control token budgets refill at the
-    pacing rate (floored at one datagram per second) with bursts of
-    about 50 ms of rate bounded to [2 datagrams, 256 KiB], so recovery
-    progresses on slow links without fixed floors overrunning them.
+    The shared pacing-exempt token bucket (retransmissions,
+    urgent control, standalone ACKs) refills at the pacing rate
+    (floored at one datagram per second) with a rate-scaled
+    burst bounded to [2 datagrams, 64 KiB], so recovery
+    progresses on slow links without fixed floors overrunning
+    them and the exempt lanes cannot sum past the bound.
   - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
     and inflight exceeds the estimated BDP, `cwnd` and the rate
     estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,

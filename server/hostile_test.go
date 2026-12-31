@@ -30,7 +30,7 @@ func TestKillSessionNoDeadlock(t *testing.T) {
 		deficits: map[uint32]int{}, synackPending: map[uint32]bool{},
 	}
 	s.mux = trunk
-	s.muxOut = make(chan []byte)
+	s.muxOut = make(chan muxCtrlChunk)
 	closed := make(chan struct{})
 	s.onClose = func(*udpSession) { close(closed) }
 	base := globalStreams.Load()
@@ -145,7 +145,7 @@ func TestCCNoSpiralSimulation(t *testing.T) {
 
 // H5: oversize first control frame must not wedge the lane.
 func TestControlOversizeFirstFrame(t *testing.T) {
-	trunk := &muxTrunk{dead: make(chan struct{}), udpOut: make(chan []byte)}
+	trunk := &muxTrunk{dead: make(chan struct{}), udpOut: make(chan muxCtrlChunk)}
 	trunk.rateHint.Store(40_000) // batchCap = 2000
 	w := &muxWriter{
 		trunk: trunk, winPending: map[uint32]uint32{},
@@ -476,7 +476,7 @@ func TestMuxFinDrainOrder(t *testing.T) {
 	trunk := &muxTrunk{
 		streams: map[uint32]*muxStream{}, pending: map[uint32]*muxPending{},
 		dead: make(chan struct{}), drained: make(chan struct{}),
-		udpOut: make(chan []byte),
+		udpOut: make(chan muxCtrlChunk),
 	}
 	trunk.writer = &muxWriter{
 		trunk: trunk, winPending: map[uint32]uint32{},
@@ -490,7 +490,7 @@ func TestMuxFinDrainOrder(t *testing.T) {
 	trunk.beginDrain()
 	select {
 	case chunk := <-trunk.udpOut:
-		if len(chunk) == 0 {
+		if len(chunk.data) == 0 {
 			t.Fatal("empty drain chunk")
 		}
 	case <-trunk.drained:

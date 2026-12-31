@@ -65,7 +65,7 @@ func TestAckCannotDeleteUnsentUrgent(t *testing.T) {
 
 func regateWriter(t *testing.T, rateHint int64) (*muxTrunk, *muxWriter) {
 	t.Helper()
-	trunk := &muxTrunk{dead: make(chan struct{}), udpOut: make(chan []byte)}
+	trunk := &muxTrunk{dead: make(chan struct{}), udpOut: make(chan muxCtrlChunk)}
 	trunk.rateHint.Store(rateHint)
 	w := &muxWriter{
 		trunk: trunk, winPending: map[uint32]uint32{},

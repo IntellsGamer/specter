@@ -14,7 +14,7 @@ func muxCtrlSession(t *testing.T) (*udpSession, *muxTrunk) {
 	s, conn := testUDPSession(t)
 	t.Cleanup(func() { conn.Close() })
 	s.mode = modeUDPMux
-	s.muxOut = make(chan []byte, 16)
+	s.muxOut = make(chan muxCtrlChunk, 16)
 	s.muxCtrlOut = make(chan muxCtrlChunk, 16)
 	trunk := &muxTrunk{
 		sk: s.sk, streams: map[uint32]*muxStream{},
@@ -272,7 +272,7 @@ func TestMuxWriterPartition(t *testing.T) {
 		case c := <-s.muxCtrlOut:
 			ctrlChunk = append(ctrlChunk, c.data...)
 		case c := <-s.muxOut:
-			dataChunk = append(dataChunk, c...)
+			dataChunk = append(dataChunk, c.data...)
 		case <-deadline:
 			t.Fatalf("writer lanes incomplete: ctrl=%d data=%d", len(ctrlChunk), len(dataChunk))
 		}
