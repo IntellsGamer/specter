@@ -16,6 +16,9 @@ import (
 // derives the same FS keys as the server side.
 func TestVerifyReplyForgedFirst(t *testing.T) {
 	setupTicketCache(t)
+	// The genuine reply below is early-accepted, which
+	// requires a presented ticket.
+	saveTicket(freshTicket(0x11), transportUDP, modeUDPStream)
 	h, err := makeHello(transportUDP, modeUDPStream)
 	if err != nil {
 		t.Fatal(err)

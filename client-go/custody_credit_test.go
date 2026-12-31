@@ -95,6 +95,7 @@ func TestRetryExpiredInWriterCustody(t *testing.T) {
 // budget a second time.
 func TestEarlyDuplicateDoesNotBurnBudget(t *testing.T) {
 	u := testUDPSession(t, modeUDPStream)
+	u.earlyAccepted = true
 	payload := append(make([]byte, udpDataPrefix),
 		[]byte("hello")...)
 	dg := serverDatagram(u, udpData, 1, payload, true)

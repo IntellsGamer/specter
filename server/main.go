@@ -1687,6 +1687,34 @@ var configKeys = []string{
 	"udp_mbps", "udp_global_mbps",
 }
 
+// parseListenAddr validates a listen address in its
+// exact spelling: an empty host or a canonical IP
+// literal, and a decimal port with no sign or leading
+// zeros. Hostnames and alternate address spellings are
+// rejected rather than resolved or normalized, so the
+// address the operator wrote is the address bound and
+// the address the private-destination check compares
+// against.
+func parseListenAddr(s string) (netip.Addr, int, bool) {
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil || !exactNumberSpelling(portStr, false) {
+		return netip.Addr{}, 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return netip.Addr{}, 0, false
+	}
+	if host == "" {
+		return netip.Addr{}, port, true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" || addr.Is4In6() ||
+		addr.String() != host {
+		return netip.Addr{}, 0, false
+	}
+	return addr.Unmap(), port, true
+}
+
 // fileValueValid reports whether one decoded config value is
 // semantically valid on its own, independent of any
 // environment override. An invalid value is fatal when
@@ -1721,12 +1749,8 @@ func fileValueValid(key string, fc *fileConfig) bool {
 		if fc.Listen == nil {
 			return false
 		}
-		_, portStr, err := net.SplitHostPort(strings.TrimSpace(*fc.Listen))
-		if err != nil {
-			return false
-		}
-		port, err := strconv.Atoi(portStr)
-		return err == nil && port >= 1 && port <= 65535
+		_, _, ok := parseListenAddr(strings.TrimSpace(*fc.Listen))
+		return ok
 	case "transport":
 		if fc.Transport == nil {
 			return false
@@ -2774,21 +2798,12 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 
 	var listenLabel string
 	c.listen, listenLabel = pickString("SPECTER_LISTEN", "listen", fileString(fc, func(f *fileConfig) *string { return f.Listen }), ":43117")
-	host, portStr, err := net.SplitHostPort(c.listen)
-	if err != nil {
-		return c, fmt.Errorf("%s %q: %w", listenLabel, c.listen, err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return c, fmt.Errorf("%s port must be 1-65535", listenLabel)
+	hostAddr, port, listenOK := parseListenAddr(c.listen)
+	if !listenOK {
+		return c, fmt.Errorf("%s %q must be an IP literal or empty host with a decimal port 1-65535", listenLabel, c.listen)
 	}
 	listenPort = port
-	listenIP = netip.Addr{}
-	if host != "" {
-		if a, err := netip.ParseAddr(host); err == nil {
-			listenIP = a.Unmap()
-		}
-	}
+	listenIP = hostAddr
 	transport, transportLabel := pickString("SPECTER_TRANSPORT", "transport", fileString(fc, func(f *fileConfig) *string { return f.Transport }), "both")
 	switch t := strings.ToLower(transport); t {
 	case "both", "tcp", "udp":
@@ -3544,6 +3559,20 @@ func nonceKey(nonce, identity []byte) [32]byte {
 const nonceCacheCap = 262144
 const nonceCacheWindow = 130 * time.Second
 
+// nonceFreshness distinguishes a nonce that was seen
+// before from one whose freshness is unknown because
+// the cache is full. The two must not collapse into one
+// boolean: a replayed cookie establishes nothing, while
+// a cookie whose nonce could not be recorded may still
+// establish a session with no early acceptance.
+type nonceFreshness int
+
+const (
+	nonceSeen nonceFreshness = iota
+	nonceFresh
+	nonceUnknownFull
+)
+
 // pruneLocked drops expired records from the head of the
 // expiry order. Caller holds nc.mu.
 func (nc *nonceCacheT) pruneLocked(now time.Time) {
@@ -3587,6 +3616,11 @@ func (nc *nonceCacheT) checkAndRecord(nonce, identity []byte) bool {
 // presentation that observed the nonce consumed cannot
 // be followed by a rollback that makes it fresh again.
 func (nc *nonceCacheT) checkAndRecordOwned(nonce, identity []byte) (bool, uint64) {
+	state, owner := nc.checkAndRecordState(nonce, identity)
+	return state == nonceFresh, owner
+}
+
+func (nc *nonceCacheT) checkAndRecordState(nonce, identity []byte) (nonceFreshness, uint64) {
 	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
@@ -3596,17 +3630,17 @@ func (nc *nonceCacheT) checkAndRecordOwned(nonce, identity []byte) (bool, uint64
 		rec.issued = false
 		rec.touched = true
 		nc.m[k] = rec
-		return false, 0
+		return nonceSeen, 0
 	}
 	if len(nc.m) >= nonceCacheCap {
 		statInc("nonce_cache_full")
-		return false, 0
+		return nonceUnknownFull, 0
 	}
 	nc.next++
 	exp := now.Add(nonceCacheWindow)
 	nc.m[k] = nonceRecord{exp: exp, owner: nc.next}
 	nc.order = append(nc.order, nonceEntry{k, exp})
-	return true, nc.next
+	return nonceFresh, nc.next
 }
 
 // recordRetryIssued reserves the RETRY issuance binding
@@ -3623,9 +3657,9 @@ func (nc *nonceCacheT) checkAndRecordOwned(nonce, identity []byte) (bool, uint64
 // address earns its own cookie for that address, but
 // presenting it does not make the nonce fresh there.
 // When the cache is full the issuance goes unrecorded
-// and the cookie presentation is refused freshness by
-// the same cap, so a full cache cannot be used to
-// launder a replay into a fresh nonce.
+// and the cookie presentation reports unknown freshness
+// by the same cap, so a full cache cannot be used to
+// launder a replay into a fresh nonce or early dial.
 func (nc *nonceCacheT) recordRetryIssued(nonce, identity []byte,
 	clientIP netip.Addr) bool {
 	k := nonceKey(nonce, identity)
@@ -3677,6 +3711,12 @@ func (nc *nonceCacheT) unrecordRetryIssued(nonce, identity []byte,
 // presented twice for two early dials.
 func (nc *nonceCacheT) checkAndRecordCookie(nonce, identity []byte,
 	clientIP netip.Addr) bool {
+	return nc.checkAndRecordCookieState(nonce, identity,
+		clientIP) == nonceFresh
+}
+
+func (nc *nonceCacheT) checkAndRecordCookieState(nonce, identity []byte,
+	clientIP netip.Addr) nonceFreshness {
 	k := nonceKey(nonce, identity)
 	now := time.Now()
 	nc.mu.Lock()
@@ -3688,16 +3728,19 @@ func (nc *nonceCacheT) checkAndRecordCookie(nonce, identity []byte,
 		rec.issued = false
 		rec.touched = true
 		nc.m[k] = rec
-		return fresh
+		if fresh {
+			return nonceFresh
+		}
+		return nonceSeen
 	}
 	if len(nc.m) >= nonceCacheCap {
 		statInc("nonce_cache_full")
-		return false
+		return nonceUnknownFull
 	}
 	exp := now.Add(nonceCacheWindow)
 	nc.m[k] = nonceRecord{exp: exp}
 	nc.order = append(nc.order, nonceEntry{k, exp})
-	return true
+	return nonceFresh
 }
 
 // compactLocked drops order entries whose map record is gone (rolled
@@ -6948,6 +6991,13 @@ func (w *muxWriter) gather() []outItem {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		used := 0
+		var firstSkipped *uint32
+		noteSkipped := func(sid uint32) {
+			if firstSkipped == nil {
+				v := sid
+				firstSkipped = &v
+			}
+		}
 		for _, sid := range w.winSidsLocked() {
 			c := w.winPending[sid]
 			q, ok := w.queues[sid]
@@ -6956,6 +7006,7 @@ func (w *muxWriter) gather() []outItem {
 				continue
 			}
 			if w.synackHeldLocked(sid, q) {
+				noteSkipped(sid)
 				continue
 			}
 			var d [4]byte
@@ -6963,6 +7014,7 @@ func (w *muxWriter) gather() []outItem {
 			frame := muxEncode(sid, muxWIN, 0, d[:])
 			wl := frameWireLen(frame)
 			if total+wl > batchCap && len(frames) > 0 || used+wl > share {
+				noteSkipped(sid)
 				continue
 			}
 			item := outItem{frame: frame, queue: q, gen: q.gen,
@@ -6975,6 +7027,15 @@ func (w *muxWriter) gather() []outItem {
 			w.winGathered++
 			w.winGatheredCredit += int64(c)
 			w.clearWinLocked(sid)
+		}
+		if firstSkipped != nil {
+			// Rotation resumes at the first sid this
+			// gather skipped, not past the last one
+			// served: a held or share-cut sid that
+			// later sids overtook otherwise rotated
+			// to the back every gather and starved
+			// behind newer sids.
+			w.winCursor = *firstSkipped - 1
 		}
 	}
 	// Control and WIN shares scale with the batch: absolute shares
@@ -7545,6 +7606,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 	// They ride the reserved share in both modes.
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var firstSkipped *uint32
 	for _, sid := range w.winSidsLocked() {
 		c := w.winPending[sid]
 		q, ok := w.queues[sid]
@@ -7553,6 +7615,10 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 			continue
 		}
 		if w.synackHeldLocked(sid, q) {
+			if firstSkipped == nil {
+				v := sid
+				firstSkipped = &v
+			}
 			continue
 		}
 		var d [4]byte
@@ -7560,6 +7626,10 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 		frame := muxEncode(sid, muxWIN, 0, d[:])
 		wl := frameWireLen(frame)
 		if total+wl > batchCap && len(frames) > 0 {
+			if firstSkipped == nil {
+				v := sid
+				firstSkipped = &v
+			}
 			continue
 		}
 		item := outItem{frame: frame, queue: q, gen: q.gen,
@@ -7571,6 +7641,9 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 		w.winGathered++
 		w.winGatheredCredit += int64(c)
 		w.clearWinLocked(sid)
+	}
+	if firstSkipped != nil {
+		w.winCursor = *firstSkipped - 1
 	}
 	return frames
 }
@@ -10744,6 +10817,13 @@ type udpSession struct {
 
 	helloNonce []byte
 	ephC       []byte
+	// helloC is the exact client hello transcript the
+	// reply tag covers, nonce and ticket included. A
+	// reply resend is bound to it: a repeated hello
+	// with the same nonce and ephemeral but a different
+	// ticket or padding is a different transcript, and
+	// the cached reply does not validate against it.
+	helloC     []byte
 	replyDgram []byte
 	// helloIP and helloPort are the immutable source
 	// address the session hello arrived from, the only
@@ -12076,9 +12156,11 @@ func (s *udpSession) syncControlTurns() {
 		s.shareFirstServed = false
 		s.droppableRetxWinServed = false
 	}
-	if !s.winWaiting() {
-		s.shareRetxServed = false
-	}
+	// shareRetxServed is not cleared for want of
+	// waiting WIN credit: credit arriving after the
+	// retransmission served is still owed its turn
+	// against this episode. The latch clears when
+	// the episode drains (refreshRetxWaiting).
 }
 
 // shareFirstAllowed reports whether a droppable first
@@ -12378,6 +12460,21 @@ func (s *udpSession) refreshRetxWaiting() {
 	}
 	if !s.droppableRetxWaiting {
 		s.droppableRetxWinServed = false
+		if !s.winWaiting() {
+			// The share alternation latches belong
+			// to the episode that just drained.
+			// Leaving them set with no WIN credit
+			// waiting crossed the owed WIN turn
+			// into a later episode, where a newly
+			// gated retransmission was share-gated
+			// behind a WIN turn it had never
+			// served against. Credit already
+			// waiting at the drain keeps the latch:
+			// the next gated packet is owed that
+			// WIN turn.
+			s.shareFirstServed = false
+			s.shareRetxServed = false
+		}
 	}
 }
 
@@ -12575,6 +12672,26 @@ func (s *udpSession) sendMigrationACK() {
 }
 
 func (s *udpSession) sendACKMode(migration bool) {
+	if !migration && !s.fsProven &&
+		!(s.earlyAccept && !s.earlyExpired(time.Now())) {
+		// Before FS proof a standalone ACK is sealed
+		// under FS keys to a peer that has proved
+		// nothing yet. It is owed only for accepted
+		// early DATA inside the early window; other
+		// pre-proof triggers (a replayed or duplicate
+		// FS datagram, a deferred retry) wait for
+		// proof instead of drawing FS-sealed traffic.
+		if !s.ackWaiting {
+			s.ackWaitStatusServed = false
+		}
+		s.ackWaiting = true
+		if s.ackDeadline.IsZero() ||
+			!time.Now().Before(s.ackDeadline) {
+			s.ackDeadline = time.Now().
+				Add(25 * time.Millisecond)
+		}
+		return
+	}
 	ackNext, sack, rwnd := s.ackFields()
 	d := make([]byte, 24)
 	binary.BigEndian.PutUint64(d[0:8], ackNext)
@@ -12615,6 +12732,13 @@ func (s *udpSession) sendACKMode(migration bool) {
 		deficit = d
 	}
 	if !charged {
+		if !s.ackWaiting {
+			// A new waiting episode starts with no
+			// cross-served turn: a STATUS serve
+			// against an earlier ACK wait does not
+			// age-protect this one.
+			s.ackWaitStatusServed = false
+		}
 		s.ackWaiting = true
 		// An unspent served turn stands across this
 		// deferral: the turn was earned against a
@@ -12668,6 +12792,9 @@ func (s *udpSession) sendACKMode(migration bool) {
 		// attempt was made, and the unspent turn
 		// stands across it.
 		s.ackServedTurn = false
+		if !s.ackWaiting {
+			s.ackWaitStatusServed = false
+		}
 		s.ackWaiting = true
 		if s.ackDeadline.IsZero() {
 			s.ackDeadline = time.Now().Add(25 * time.Millisecond)
@@ -12729,6 +12856,9 @@ func (s *udpSession) sendStatus(code byte) {
 // unspent served turn stands across the deferral, as
 // with a deferred ACK.
 func (s *udpSession) deferStatus(code byte, deficit float64) {
+	if !s.statusWaiting {
+		s.statusWaitAckServed = false
+	}
 	s.statusWaiting = true
 	s.statusPendingCode = code
 	wait := time.Duration(deficit / s.urgentRefillRate() *
@@ -14495,6 +14625,16 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 // may already have arrived, which would re-grant WIN
 // credit twice.
 func (s *udpSession) retransmit(pkt *udpPkt) bool {
+	if pkt.early && (s.fsProven || !s.canDialEarly ||
+		s.earlyExpired(time.Now())) {
+		// An early-sealed packet is retransmitted only
+		// inside the early window it was first sent
+		// in. Past it the peer drops early keys, so
+		// the resend is wire volume nobody can open;
+		// FS proof re-seals the packet under FS keys
+		// and the ordinary timer takes over.
+		return false
+	}
 	dropCharge, ok := s.retransmitGate(pkt)
 	if !ok {
 		return false
@@ -16470,6 +16610,76 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				payload, payloadIDs = nil, nil
 				return true
 			}
+			// Droppable frames surviving beside the
+			// essential remainder revalidate against
+			// the droppable gates on their own terms:
+			// the packet entered carrying the owed
+			// WIN exemptions, and a PING or a second
+			// WIN frame riding the remainder past
+			// the share gate, the retransmission
+			// hold, or half the urgent bound spends
+			// the turn the stale WIN frame never
+			// served. Frames that fail shed here,
+			// WIN credit held, and the essential
+			// remainder continues alone.
+			if dropCharge > 0 && !s.owedWinPacket(payload) {
+				dropRes := float64(udpMaxDatagram)
+				if s.essentialWaiting {
+					dropRes = droppableReserveWaiting()
+				}
+				if r := s.ackReserve(); r > dropRes {
+					dropRes = r
+				}
+				if r := s.statusReserve(); r > dropRes {
+					dropRes = r
+				}
+				if r := s.protectedRetxReserve(); r > dropRes {
+					dropRes = r
+				}
+				if r := s.flushDebtReserve(); r > dropRes {
+					dropRes = r
+				}
+				if payloadHasWin(payload) &&
+					!s.winFirstTurnOwed() &&
+					(s.winTurnValid() ||
+						s.droppableRetxWinServed) &&
+					s.retxCompetingWaiting(now) &&
+					s.droppableRetxGateMax() > dropRes {
+					dropRes = s.droppableRetxGateMax()
+				}
+				if (s.droppableRetxWaiting &&
+					(!payloadHasWin(payload) ||
+						s.droppableRetxWinServed)) ||
+					(!payloadHasWin(payload) &&
+						(winRemaining > 0 ||
+							s.winWaiting())) ||
+					s.urgentTokens < float64(wireLen)+dropRes ||
+					s.droppableTokens < float64(dropCharge) ||
+					!s.shareFirstAllowedWin(dropCharge,
+						payloadHasWin(payload)) ||
+					s.urgentPkts >= urgentMaxPkts/2 ||
+					s.urgentByt+wireLen > urgentMaxByt/2 {
+					if kept, keptIDs, shed, shedIDs, mixed :=
+						splitDroppableCtrl(payload,
+							payloadIDs); mixed {
+						statInc("udp_mux_ctrl_urgent_shed")
+						s.noteShedWinPayload(shed, shedIDs)
+						payload, payloadIDs = kept, keptIDs
+						wireLen = paddedWireLen(
+							24 + len(payload))
+						dropCharge = 0
+					}
+				}
+			}
+			if s.urgentPkts >= urgentMaxPkts ||
+				s.urgentByt+wireLen > urgentMaxByt {
+				statInc("udp_mux_ctrl_essential_shed")
+				s.noteShedWinPayload(payload, payloadIDs)
+				s.noteEssentialRetryIDs(payload, payloadIDs)
+				s.syncEssentialWaiting()
+				payload, payloadIDs = nil, nil
+				return true
+			}
 			if !fromRetry && (len(s.essentialRetry) > 0 ||
 				s.winFirstTurnOwed()) {
 				statInc("udp_mux_ctrl_essential_shed")
@@ -17871,11 +18081,23 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 	}
 	// Freshness applies to every type: data seq must not be a replay,
 	// control counters must advance. A datagram that already issued
-	// a challenge is consumed: replaying it (from any address, after
-	// candidate expiry) buys no second challenge. Remembering only
-	// the last trigger let two captured datagrams alternate,
-	// re-squatting the candidate slot and re-earning credit.
-	if s.migTriggers[migTriggerKey{typ, seq}] {
+	// a challenge is consumed: replaying it from another address,
+	// or after candidate expiry, buys no second challenge.
+	// Remembering only the last trigger let two captured
+	// datagrams alternate, re-squatting the candidate slot
+	// and re-earning credit. The one exception is the same
+	// candidate re-presenting its trigger while its
+	// candidate window stands: a lost CHALLENGE is
+	// recovered by the client's ordinary retransmission
+	// of that datagram, bounded by the challenge rate
+	// and try cap below, with the same challenge nonce.
+	sameCandidateEarly := s.candidateAddr != nil &&
+		ev.addr.IP.Equal(s.candidateAddr.IP) &&
+		ev.addr.Port == s.candidateAddr.Port &&
+		time.Now().Before(s.candidateExpiry)
+	rechallenge := s.migTriggers[migTriggerKey{typ, seq}] &&
+		sameCandidateEarly
+	if s.migTriggers[migTriggerKey{typ, seq}] && !rechallenge {
 		statInc("udp_migration_replay_drop")
 		return
 	}
@@ -17902,7 +18124,7 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 				return
 			}
 		}
-		if seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] || s.pendingCtrl[seq] {
+		if !rechallenge && (seq < s.expect || s.pending[seq] != nil || s.pendingFIN[seq] || s.pendingCtrl[seq]) {
 			return
 		}
 		// The trigger must be acceptable on the peer
@@ -17911,8 +18133,12 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		// parked there, and letting it squat the
 		// candidate slot here would let replays of
 		// a datagram the receiver cannot accept
-		// block a genuine migration.
-		if typ == udpMuxCtrl {
+		// block a genuine migration. A same-candidate
+		// re-challenge is exempt: the datagram already
+		// earned this candidate, and its sequence may
+		// since have been delivered on the old path.
+		if rechallenge {
+		} else if typ == udpMuxCtrl {
 			if seq != s.expect &&
 				len(s.pending)+len(s.pendingFIN)+
 					len(s.pendingCtrl) >= 256 {
@@ -17931,7 +18157,17 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			return
 		}
 	case udpACK, udpSTATUS, udpRST, udpUDPDG:
-		if seq>>56 != uint64(typ) || !s.ctrlFresh(typ, seq&((1<<56)-1), false) {
+		counter := seq & ((1 << 56) - 1)
+		// A control trigger re-presented by the same
+		// candidate is a re-challenge on the same terms
+		// as a reliable-sequence trigger: its counter
+		// was consumed when the first challenge issued.
+		if sameCandidateEarly && counter != 0 &&
+			counter == s.lastCtrlSeq[typ] {
+			rechallenge = true
+		}
+		if seq>>56 != uint64(typ) ||
+			(!rechallenge && !s.ctrlFresh(typ, counter, false)) {
 			return
 		}
 		switch typ {
@@ -17949,7 +18185,7 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			}
 		case udpUDPDG:
 			if s.mode != modeUDPDgram || s.nat == nil ||
-				s.dgramSeen[seq] {
+				(!rechallenge && s.dgramSeen[seq]) {
 				return
 			}
 			if _, port, consumed, ok := parseAddr(data); !ok ||
@@ -18008,8 +18244,15 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 		s.candidateAddr = ev.addr
 		s.candidateNonce = nonce
 		s.challengeTries = 0
+		s.candidateExpiry = now.Add(10 * time.Second)
+	} else if s.candidateNonce == nil {
+		s.candidateNonce = nonce
 	}
-	s.candidateExpiry = now.Add(10 * time.Second)
+	// The candidate window runs from the first
+	// challenge and is not extended by re-challenges:
+	// extending it on every attempt let a candidate
+	// hold the slot past the window the try cap and
+	// rate limit were sized for.
 	s.lastChallenge = now
 	s.challengeTries++
 	// No amplification credit is recorded for the
@@ -18083,6 +18326,11 @@ func retransmitBudget(cwnd, estRate float64, srtt time.Duration) int {
 
 func (s *udpSession) tick() {
 	now := time.Now()
+	if s.candidateAddr != nil && !now.Before(s.candidateExpiry) {
+		s.candidateAddr = nil
+		s.candidateNonce = nil
+		s.challengeTries = 0
+	}
 	// Retransmission-waiting holds persist across ticks
 	// until served or acknowledged; only acknowledged
 	// packets are pruned here. Clearing the droppable
@@ -18543,6 +18791,8 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		if existing.mode == mode &&
 			bytes.Equal(existing.helloNonce, hi.nonce) &&
 			bytes.Equal(existing.ephC, hi.ephC) &&
+			(existing.helloC == nil ||
+				bytes.Equal(existing.helloC, hi.helloC)) &&
 			bytes.Equal(existing.earlyTarget, targetData) {
 			existing.helloMu.Lock()
 			replyLen := int64(len(existing.replyDgram))
@@ -18571,6 +18821,20 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		}
 		return
 	}
+
+	// Validate the client ephemeral before any RETRY
+	// cookie is issued against it: a low-order ephemeral
+	// can never complete the handshake, and issuing a
+	// cookie first burned the nonce issuance binding on
+	// a hello that was bound to fail at session setup.
+	priv, ephS := genEphemeral()
+	shared, sharedOK := x25519Shared(priv, hi.ephC)
+	clear(priv)
+	if !sharedOK {
+		statInc("udp_hello_reject")
+		return
+	}
+	defer clear(shared)
 
 	ticketValid := validTicket(hi.ticket, hi.psk, clientIP, mode)
 	// An invalid cookie beside a valid ticket is ignored:
@@ -18629,15 +18893,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		return
 	}
 
-	priv, ephS := genEphemeral()
-	shared, ok := x25519Shared(priv, hi.ephC)
-	clear(priv)
-	if !ok {
-		statInc("udp_hello_reject")
-		return
-	}
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, append([]byte{}, sid...), shared)
-	clear(shared)
 
 	if !reserveCounter(&globalStreams, globalStreamCap) {
 		sk.zeroizeAll()
@@ -18667,18 +18923,25 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	// presentation is fresh only when the nonce was never
 	// seen from any address.
 	identity := pskFingerprint(hi.psk)
-	freshNonce := false
+	nonceState := nonceSeen
 	if cookieValid {
-		freshNonce = nonceCache.checkAndRecordCookie(
+		nonceState = nonceCache.checkAndRecordCookieState(
 			hi.nonce, identity, clientIP)
 	} else {
-		freshNonce = nonceCache.checkAndRecord(hi.nonce, identity)
+		nonceState, _ = nonceCache.checkAndRecordState(
+			hi.nonce, identity)
 	}
-	if cookieValid && !ticketValid && !freshNonce {
+	freshNonce := nonceState == nonceFresh
+	if cookieValid && !ticketValid && nonceState == nonceSeen {
 		// A cookie is single-use: a consumed cookie with
 		// no valid ticket establishes no session. A live
 		// session's duplicate hello is answered by the
-		// reply-resend path before this point.
+		// reply-resend path before this point. Unknown
+		// freshness from a full cache is different: the
+		// cookie still proves routability, so the
+		// session establishes with no early acceptance,
+		// no early dial, and no ticket minted, exactly
+		// as a ticket hello does when the cache is full.
 		udpPerIP[ipKey(clientIP)]--
 		if udpPerIP[ipKey(clientIP)] <= 0 {
 			delete(udpPerIP, ipKey(clientIP))
@@ -18704,6 +18967,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		sid: append([]byte{}, sid...), sidKey: sidKey, sk: sk,
 		mode: mode, clientIP: clientIP, countedIP: clientIP, peer: addr, conn: conn,
 		helloNonce: append([]byte{}, hi.nonce...), ephC: append([]byte{}, hi.ephC...),
+		helloC:     append([]byte{}, hi.helloC...),
 		replyDgram: replyDgram,
 		helloIP:    clientIP, helloPort: addr.Port,
 		inbox:        make(chan udpEvent, 256),

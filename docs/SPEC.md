@@ -197,7 +197,16 @@ wins over the 16-byte minimum if it is lower; for a conforming
 hello of at least 576 bytes the cap is above 590 and does not
 bind). A UDP
 datagram whose total is not exactly `92 + padLen` for its masked
-`padLen` is not a reply.
+`padLen` is not a reply. The reply datagram has no type, seq,
+or AEAD nonce field of its own: byte 16 is the version byte
+(0x05, the same value as the FIN datagram type) and the bytes
+where a sealed datagram carries its seq are the start of
+`ephS`, so a reply is distinguished from a FIN only by that
+exact total and the tag check, never by parsing a seq out of
+it. The AEAD nonce rule of Section 5.1 applies to sealed
+datagrams only. A re-sent reply (Section 9.3) is the identical
+wire bytes — same ephemeral, ticket, and padding — so it
+mints no second ticket and consumes no nonce or counter.
 
 The client verifies `tagS` before using or judging any reply field,
 the version byte included, rejects
@@ -236,7 +245,11 @@ Clock disagreement can therefore lose 0-RTT on later hellos, since
 such a ticket is not cached or presented while outside the window,
 but it does not fail the session the reply establishes. A zero
 `ticket'`, or one with nonzero reserved bytes, beside
-`earlyAccepted` 1 remains a contradictory reply and is rejected.
+`earlyAccepted` 1 remains a contradictory reply and is rejected,
+as is `earlyAccepted` 1 in reply to a cold hello that presented
+the zero ticket: early acceptance requires a presented ticket,
+so no correct server sends it and both reference clients reject
+the reply rather than act on it.
 Because the ticket MAC covers the mode and the PSK
 fingerprint, the cache is keyed by the effective server endpoint,
 transport, mode, and PSK fingerprint; a ticket issued for one mode
@@ -253,6 +266,14 @@ under the same configured name or share a PSK.
 
 Both sides validate the peer ephemeral: an X25519 error or an all-zero
 shared secret aborts the handshake before any target is dialed.
+On UDP the server validates the client ephemeral before any
+RETRY cookie is issued against it: after the hello tag, the
+AEAD target, and the mode's target shape check out, it
+computes the shared secret, and a hello carrying a low-order
+ephemeral is dropped with no cookie issued, no issuance
+record left, and no freshness consumed. On TCP the shared
+secret is likewise checked before the nonce is recorded and
+before the reply.
 The retained raw copies of the ephemeral private keys and the
 shared secret are overwritten after key derivation. That
 overwrite covers raw bytes the implementation holds; AEAD
@@ -357,7 +378,19 @@ still be fresh (issued at most 5 seconds in the future, fresh
 for 120 seconds), so a persist that keeps failing does not
 retry forever and a fresh ticket another process saved for
 the same key is not blocked or merged away indefinitely, and
-a fresh ticket for the key clears the tombstone at once. On
+a fresh ticket for the key clears the tombstone at once. The
+stored cache is bounded on every save in both clients to at
+most 128 entries and a 48 KiB encoded-size bound, well under
+the 64 KiB read cap, so a cache merged from many endpoints
+cannot grow past what the next start will read; entries the
+saving process holds are evicted last. Both clients measure
+the exact encoded JSON size, escapes included — a key whose
+characters expand several-fold under `\uXXXX` escaping is
+charged its encoded length, not its decoded one — and differ
+only in eviction order, sorted key order in the Python client
+and map order in the Go client, so the surviving set past the
+bound can differ between clients even though both stay
+inside it. On
 Windows, the cache, its lock file and the config file are
 reached by walking every path component: an intermediate
 junction or symlink resolving to a named-pipe share or device
@@ -404,6 +437,11 @@ expiry is within 120 seconds of the client clock in either
 direction, and it arrives from the
 pinned server address; anything else is ignored, so a forged RETRY
 can at most cause one wasted cookie round trip, never a dial.
+The padding content is not inspected. One acceptance detail
+differs: the Python client also ignores an all-zero cookie,
+which no server issues, while the Go client accepts it into
+the bounded acceptance below and lets the server's cookie
+check refuse it.
 Acceptance is bounded in both reference clients, since RETRY is
 unauthenticated: at most 16 cookies are accepted during one
 handshake, and a different cookie replaces the current one only
@@ -453,7 +491,10 @@ establishes nothing. The cookie is single-use: a cookie-form
 hello whose nonce record is already consumed, without a valid
 ticket, is dropped with no session state; a duplicate hello
 for a live session is answered by the reply-resend path
-instead. A cookie never
+instead, and a cookie whose nonce cannot be recorded because
+the cache is full is not consumed but unknown, and establishes
+an FS session with no early dial and no ticket minted
+(Section 5.3). A cookie never
 authorizes delivery of the client's early DATA or pre-FS-proof
 udp-mux SYN dialing. The cookie is
 bound to the client port as well as the IP: if a NAT rebinds the
@@ -705,12 +746,25 @@ The server records a hello nonce in its nonce cache only after the
 hello tag, ephemeral, and AEAD validation succeed; a RETRY answer
 records the nonce as issued to the presenting IP. The cache
 retains nonces for 130 seconds and holds at most 262144 entries.
-Freshness requires a successful recording: when the cache is full
-and a nonce cannot be recorded, that hello is not fresh for early
-acceptance on any path — ticket, cookie, or RETRY issuance — so a
-full cache cannot launder a replay into a fresh presentation or a
-second early dial. The session may still be established and dial
-after FS proof. Cache entries are keyed by a hash
+Freshness requires a successful recording, and a full cache
+is a third state beside fresh and seen: unknown. A
+presentation whose unseen nonce cannot be recorded — ticket,
+cookie-only, or any TCP hello — is not fresh: no early
+acceptance, no early dial, a zero ticket in the reply, and
+the session is still established to dial after FS proof. A
+valid cookie still proves return routability in that state,
+so the cookie single-use rule of Section 3.5 drops only a
+cookie whose nonce record is already consumed, never one
+whose freshness is merely unknown. A RETRY issuance that
+cannot be recorded is still answered: the RETRY goes out
+with no issuance binding, so the cookie presentation is
+judged as an unseen nonce — fresh if the cache has room by
+then, unknown if it is still full — and the binding to the
+first presenting IP is lost for that hello. In every case
+the unrecorded nonce stays unrecorded, so a later
+presentation is judged again rather than inheriting this
+one's verdict; what a full cache never does is make a
+recorded nonce fresh again or authorize a second early dial. Cache entries are keyed by a hash
 of the nonce and the matched PSK's fingerprint only, not the client
 address: the same nonce under the same PSK is one entry from any
 address. A ticket or TCP presentation is fresh only when the nonce
@@ -745,6 +799,41 @@ the server receives no FS-sealed message within 5 seconds of the
 hello, it terminates the session; this applies on TCP (single and
 mux) as well as UDP, and the early record alone does not count as
 FS proof.
+
+What a cold client sends early is a sender choice within
+those bounds, and the reference clients make the same one.
+Both send the target in the hello itself, and on TCP single
+mode both send the early target record with no ticket
+presented. On UDP, neither seals early DATA on a cold hello:
+application DATA is queued unsealed — in the Go client's
+unacked backlog, in the Python client's output buffer — and
+transmitted under FS keys once the reply arrives, since a
+cookie permits dialing, not DATA delivery, and exposing the
+first bytes under the early keys would buy nothing. Only a
+presented ticket unlocks bounded early DATA in either
+client — a locally fresh, non-zero ticket latched at hello
+time, whose server-side validity the client cannot know, so
+a presented ticket the server rejects (address changed,
+cache full) still exposes that early DATA to the
+drop-and-resend path. Presenting a RETRY cookie does not
+unlock early DATA in either client: a cookie permits the
+early dial and early server-to-client data, never delivery
+of the client's early DATA. A standalone ACK is
+never early in either client: it is sealed under FS keys
+only, sent immediately after the reply as proof, and an
+ACK arriving under early keys is dropped and proves
+nothing, as is the piggyback prefix of early DATA (below).
+Retransmission of an early datagram is byte-identical and
+is not new early data, but the window still governs it in
+the reference clients: the Python client re-sends an
+unacknowledged early datagram only inside the hello+3 s
+bound and re-seals it under FS keys after the reply, the
+Go client sends its early datagrams once during the
+handshake and re-seals the unacknowledged ones under FS
+keys after the reply, and the server may retransmit an
+early server-to-client datagram byte-identically until FS
+proof retires the early keys, with the receiver dropping
+any copy that arrives after its window closes.
 
 The server counts an FS-sealed datagram or record as FS proof
 only when it is accepted as a message of its type: the AEAD
@@ -1243,7 +1332,7 @@ on exact values, only on the bounds):
 | UDP session idle close (server) | 120 s without accepted authenticated activity (replays and malformed datagrams do not refresh it); keepalive ACKs refresh the session, not streams | Section 9.8 |
 | Stream idle timeout | 180 s, activity on that stream in either direction; trunk keepalive does not refresh it | this section |
 | ASSOCIATE destination expiry | 120 s with no traffic in either direction | Section 12 |
-| Migration candidate lifetime | 10 s, ≤3 challenges, ≤1/s | Section 9.7 |
+| Migration candidate lifetime | 10 s from the first challenge (re-challenges do not extend it), ≤3 challenges per candidate, ≤1/s per session | Section 9.7 |
 | STATUS re-request (client) | every 500 ms until STATUS | Section 9.5 |
 | STATUS resend rate limit (server) | once per 50 ms | Sections 9.5, 9.8 |
 | Reply resend (repeated hello) | ≤1 per 100 ms, ≤10 per session | Section 9.3 |
@@ -1312,7 +1401,7 @@ matches only itself (another interface address at the same port
 is not the listen socket and is not blocked by this rule), an
 IPv4 wildcard listen matches every local IPv4 address, loopback
 aliases included, and no IPv6 address, and a dual-stack wildcard
-listen (including an empty or hostname listen host, which binds
+listen (including an empty listen host, which binds
 the dual-stack wildcard) matches every local address of either
 family, loopback included. No destination can therefore be
 dialed back into the server itself. That always-on rule is
@@ -1730,7 +1819,23 @@ Sender rules:
   3840 bytes affordable for a maximum-size mixed packet
   carrying that turn, so two maximum-size retransmissions
   and re-granted shed WIN credit cannot cycle with neither
-  lane able to progress; one WIN send ends the owed state.
+  lane able to progress. The owed state is a latch pair, not
+  a queue: a droppable retransmission reaching the wire sets
+  the retransmission-served latch and clears the
+  first-served latch, a droppable first transmission
+  reaching the wire does the reverse, and the turn is owed
+  exactly while a droppable retransmission remains gated
+  with the first latch set and the second clear. Either
+  latch can therefore be armed before the competing lane
+  waits — a retransmission served before any WIN credit
+  arrives still owes the next gated episode its WIN packet
+  once credit waits — and each latch clears when its lane
+  drains (no gated droppable retransmission, or no waiting
+  WIN credit), so a drained episode leaves no owed turn for
+  a later one. One droppable first send ends the owed
+  state, WIN-carrying or not; in practice the hold sheds
+  non-WIN droppable first transmissions behind it, so the
+  send that ends it is the owed WIN packet.
   That packet sends however it is packed: mixed with
   essential frames it does not shed its WIN frames behind
   the hold or the essential retry queue, queue behind the
@@ -1773,7 +1878,8 @@ Sender rules:
   (128 bytes on the wire) and STATUS/RST (64 bytes)
   datagrams gate on their wire length above a 2560-byte
   floor (3968 bytes while essential frames wait, 3840
-  bytes while a WIN first turn is owed) and
+  bytes while a WIN first turn is owed; the floors take
+  the maximum, never the sum, when both states hold) and
   charge in full, so their sustained rate is bounded by
   the aggregate refill and their volume cannot pin the
   bucket below the gated lanes. Below the gate an ACK is
@@ -1806,9 +1912,13 @@ Sender rules:
   skim every refill increment below either gate and neither
   credit return nor the STATUS/RST datagram starves behind a
   continuing supply of small exempt packets. A served WIN turn
-  is measured against the credit waiting when it was served:
-  credit arriving afterwards makes the bypass stale, and the
-  first packet that spends below the WIN gate consumes it (the
+  is measured against the total credit waiting when it was
+  served — held shed credit, pending and gathered writer
+  credit, WIN frames in the writer control queue, and credit
+  already in the send buffer: the bypass goes stale only
+  when that total later exceeds the snapshot, so credit
+  arriving while other credit leaves does not stale it, and
+  the first packet that spends below the WIN gate consumes it (the
   essential retry flush consumes it once for its whole
   share-bounded batch), so one served turn cannot be skimmed
   behind repeatedly; after WIN serves, droppable progress in
@@ -2287,10 +2397,33 @@ On a qualifying datagram from a new address, that address becomes
 the migration candidate and the server sends a CHALLENGE datagram
 (FS-sealed, 16-byte random nonce as its whole data) to it, at most
 once per second per session and at most 3 challenges per candidate.
-Bulk traffic continues to the old address. An unexpired candidate
-(10-second lifetime) is not replaced by a different address; after
-expiry the candidate is cleared and a later qualifying datagram may
-start a new candidacy. Per-address session accounting follows the
+A further qualifying datagram from the same candidate address
+re-challenges it: the same nonce is re-sent under a fresh
+control counter, never a new nonce, and each challenge —
+including one the global or control bucket then drops, or
+whose write fails, since the candidate state commits before
+the send — counts against the 3 and restarts the 1-second
+spacing. A trigger suppressed by the spacing, the count, or
+a live different candidate is consumed if it is a control
+datagram (its counter is recorded, so replaying it after the
+suppression lifts buys no challenge); a reliable-sequence
+trigger is not consumed that way. A datagram that did issue
+a challenge is remembered: replaying it from another
+address, or after the candidate window closes, buys no
+second challenge, but the same candidate re-presenting its
+trigger while its window stands is the re-challenge above —
+a lost CHALLENGE is recovered by the client's ordinary
+retransmission of that datagram, with the same nonce, under
+the same spacing and count bounds. Bulk traffic continues
+to the old address. An unexpired candidate is not replaced
+by a different address. Its expiry is 10 seconds from the
+first challenge and is not extended by re-challenges, so a
+candidate cannot hold the slot past that window however the
+3 challenges are spaced; a PATHRESP at or after expiry does
+not move the session. After expiry the candidate and its challenge
+count are cleared and a later qualifying datagram, from the
+same or another address, may start a new candidacy with a
+fresh nonce. Per-address session accounting follows the
 peer: on migration the old address count is decremented and the new
 one incremented. The client answers with PATHRESP echoing the nonce
 under FS keys from the candidate address; only a fresh PATHRESP

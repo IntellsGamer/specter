@@ -23,6 +23,9 @@ func setupPSK(t *testing.T) {
 // Simulate the server side of the handshake and verify the client accepts.
 func TestHandshakeAndRecords(t *testing.T) {
 	setupTicketCache(t)
+	// The reply below is early-accepted, which requires
+	// a presented ticket.
+	saveTicket(freshTicket(0x11), transportTCP, modeSingle)
 	h, err := makeHello(transportTCP, modeSingle)
 	if err != nil {
 		t.Fatal(err)

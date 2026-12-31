@@ -12,7 +12,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -32,53 +31,10 @@ func reparseTarget(h windows.Handle, linkPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if returned < 16 {
-		return "", errors.New("short reparse data")
-	}
-	tag := binary.LittleEndian.Uint32(buf[0:4])
-	var headerLen uint32
-	switch tag {
-	case windows.IO_REPARSE_TAG_SYMLINK:
-		headerLen = 20
-	case windows.IO_REPARSE_TAG_MOUNT_POINT:
-		headerLen = 16
-	default:
-		return "", fmt.Errorf(
-			"%s is not a regular file", linkPath)
-	}
-	if returned < headerLen {
-		return "", errors.New("short reparse data")
-	}
-	subOff := uint32(binary.LittleEndian.Uint16(buf[8:10]))
-	subLen := uint32(binary.LittleEndian.Uint16(buf[10:12]))
-	start := headerLen + subOff
-	end := start + subLen
-	if subLen == 0 || subLen%2 != 0 || end > returned {
+	if int(returned) > len(buf) {
 		return "", errors.New("bad reparse target")
 	}
-	units := make([]uint16, subLen/2)
-	for i := range units {
-		units[i] = binary.LittleEndian.Uint16(
-			buf[start+uint32(2*i):])
-	}
-	if !validUTF16Units(units) {
-		return "", errors.New("bad reparse target")
-	}
-	target := string(utf16.Decode(units))
-	switch {
-	case strings.HasPrefix(target, `\??\UNC\`):
-		return `\\` + target[len(`\??\UNC\`):], nil
-	case strings.HasPrefix(target, `\??\`):
-		rest := target[len(`\??\`):]
-		if len(rest) >= 3 && rest[1] == ':' && rest[2] == '\\' {
-			return rest, nil
-		}
-		return target, nil
-	case strings.HasPrefix(target, `\\?\UNC\`):
-		return `\\` + target[len(`\\?\UNC\`):], nil
-	default:
-		return target, nil
-	}
+	return parseReparseTarget(buf[:returned], linkPath)
 }
 
 func currentUserSID() (string, error) {

@@ -480,6 +480,31 @@ func parseSocksListen(s string) (string, int, error) {
 	return host, port, nil
 }
 
+// isLoopbackHost reports whether a socks_listen host is
+// a loopback address as spelled: a loopback IP literal,
+// or "localhost" in any case resolving only to loopback
+// addresses. Any other hostname is not loopback, however
+// it resolves, because the answer can change between
+// this check and the bind.
+func isLoopbackHost(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if !strings.EqualFold(host, "localhost") {
+		return false
+	}
+	addrs, err := net.LookupIP(host)
+	if err != nil || len(addrs) == 0 {
+		return false
+	}
+	for _, addr := range addrs {
+		if !addr.IsLoopback() {
+			return false
+		}
+	}
+	return true
+}
+
 // parseDecimalInt reads an integer written as plain
 // decimal digits, with no sign, padding or underscores.
 func parseDecimalInt(s string) (int, error) {
@@ -941,33 +966,29 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 
 // configAccessProblem reports the broad-access problem
 // with a present config file, if any, and whether it is
-// fatal. The check applies when the file contains a PSK
-// and when the PSK comes from the environment: a
-// replaceable config can redirect an environment PSK to
-// another server or weaken the settings around it, so an
-// environment PSK does not exempt a broadly accessible
-// config from validation. With no PSK from either source
-// there is nothing to protect yet. A check that cannot be
-// made is fatal under strict mode rather than a silent
-// pass.
+// fatal. The check applies to every present config,
+// wherever the PSK comes from and even before one is
+// set: a replaceable config can redirect a PSK to
+// another server or weaken the settings around it, and
+// a file the user is about to put a PSK into must not
+// already be broadly accessible when they do. A check
+// that cannot be made is fatal under strict mode rather
+// than a silent pass.
 func configAccessProblem(path string, present bool,
-	filePSK, envPSK string, read regularFileRead,
-	strict bool) (string, bool) {
-	if !present || (filePSK == "" && envPSK == "") {
+	read regularFileRead, strict bool) (string, bool) {
+	if !present {
 		return "", false
 	}
 	if read.checkErr != nil {
 		return fmt.Sprintf(
-			"cannot verify who can access config %s, "+
-				"which is used with a PSK: %v",
+			"cannot verify who can access config %s: %v",
 			path, read.checkErr), strict
 	}
 	if read.broad {
 		return fmt.Sprintf(
 			"config %s is accessible or replaceable "+
-				"beyond its owner and is used with a PSK; "+
-				"restrict it and its parent directory "+
-				"to the owner", path), strict
+				"beyond its owner; restrict it and its "+
+				"parent directory to the owner", path), strict
 	}
 	return "", false
 }
@@ -993,7 +1014,58 @@ func validateSocksCredentials(user, pass string) error {
 	return nil
 }
 
+// unknownSpecterEnv names SPECTER_* variables no
+// component reads, so a misspelled setting is visible
+// instead of silently falling back to defaults. Names
+// only: values may be credentials. Server variables are
+// known because both may share one environment. A name
+// carrying characters no setting name carries is not
+// echoed, so a crafted environment cannot inject log
+// lines through it.
+func unknownSpecterEnv(environ []string) []string {
+	known := map[string]bool{}
+	for _, name := range []string{
+		"SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
+		"SPECTER_PSK_FILE", "SPECTER_LISTEN",
+		"SPECTER_TRANSPORT", "SPECTER_MUX",
+		"SPECTER_BLOCK_PRIVATE", "SPECTER_LOG",
+		"SPECTER_STATS_SEC", "SPECTER_UDP_CC",
+		"SPECTER_UDP_MBPS", "SPECTER_UDP_GLOBAL_MBPS",
+		"SPECTER_SOCKS_LISTEN", "SPECTER_SOCKS_USER",
+		"SPECTER_SOCKS_PASS", "SPECTER_STRICT_CONFIG",
+	} {
+		known[name] = true
+	}
+	var unknown []string
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(name, "SPECTER_") ||
+			known[name] {
+			continue
+		}
+		plain := len(name) > len("SPECTER_")
+		for _, r := range name[len("SPECTER_"):] {
+			if r != '_' &&
+				(r < 'a' || r > 'z') &&
+				(r < 'A' || r > 'Z') &&
+				(r < '0' || r > '9') {
+				plain = false
+				break
+			}
+		}
+		if plain {
+			unknown = append(unknown, name)
+		}
+	}
+	return unknown
+}
+
 func loadConfig() {
+	for _, name := range unknownSpecterEnv(os.Environ()) {
+		logf(logWarn,
+			"warning: unknown environment variable %s ignored",
+			name)
+	}
 	// SPECTER_STRICT_CONFIG is a security knob: anything
 	// other than 0 or 1 is fatal instead of silently
 	// disabling strict mode.
@@ -1086,12 +1158,11 @@ func loadConfig() {
 		// owner on Unix, owner and DACL on Windows,
 		// including write, delete, WRITE_DAC and
 		// WRITE_OWNER grants and every traversed parent
-		// directory. It applies to an environment PSK
-		// as well as a file PSK.
+		// directory. It applies to every present
+		// config, wherever the PSK comes from.
 		strict := os.Getenv("SPECTER_STRICT_CONFIG") == "1"
 		if msg, fatal := configAccessProblem(cfgPath,
-			configPresent, cfg.Psk,
-			os.Getenv("SPECTER_PSK"), configRead,
+			configPresent, configRead,
 			strict); msg != "" {
 			if fatal {
 				log.Fatal(msg)
@@ -1637,15 +1708,26 @@ func pruneTicketCache(m map[string]string, keep map[string][]byte) {
 	}
 	// Bound both the entry count and the encoded size, so
 	// long keys cannot push the file past the read cap.
+	// The size is the JSON encoding itself, escapes
+	// included: a key full of characters the encoder
+	// writes as \uXXXX sequences is several times its
+	// decoded length on disk, and estimating from the
+	// decoded length let such a cache prune to a size
+	// the marshal then refused, failing every save.
+	entrySize := func(k, v string) int {
+		encodedKey, _ := json.Marshal(k)
+		encodedValue, _ := json.Marshal(v)
+		return len(encodedKey) + len(encodedValue) + 2
+	}
 	size := 2
 	for k, v := range m {
-		size += len(k) + len(v) + 6
+		size += entrySize(k, v)
 	}
 	for len(m) > 128 || size > 48<<10 {
 		evicted := false
 		for k := range m {
 			if _, ok := keep[k]; !ok {
-				size -= len(k) + len(m[k]) + 6
+				size -= entrySize(k, m[k])
 				delete(m, k)
 				evicted = true
 				break
@@ -1653,7 +1735,7 @@ func pruneTicketCache(m map[string]string, keep map[string][]byte) {
 		}
 		if !evicted {
 			for k := range m {
-				size -= len(k) + len(m[k]) + 6
+				size -= entrySize(k, m[k])
 				delete(m, k)
 				break
 			}
@@ -2261,6 +2343,12 @@ type helloState struct {
 	ks        *keySet
 	transport byte
 	mode      byte
+	// presentedTicket records whether the hello carried a
+	// cached ticket rather than the zero ticket. Early
+	// acceptance requires a presented ticket, so a cold
+	// hello neither sends early data under the early keys
+	// nor accepts an early-accepted reply.
+	presentedTicket bool
 	// udpHelloTotal is the datagram length drawn for the first UDP
 	// hello; the cookie-retry hello reuses it. Zero until drawn.
 	udpHelloTotal int
@@ -2315,7 +2403,9 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	helloC = append(helloC, rnd...)
 	helloC = append(helloC, nonce...)
 	helloC = append(helloC, pub...)
-	helloC = append(helloC, loadTicket(transport, mode)...)
+	ticket := loadTicket(transport, mode)
+	presentedTicket := !bytes.Equal(ticket, make([]byte, 24))
+	helloC = append(helloC, ticket...)
 	helloC = append(helloC, shapedPad(helloPad, padOnes())...)
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 client-hello"))
@@ -2324,7 +2414,7 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	ks := &keySet{}
 	ks.earlyC2S, ks.earlyS2C, ks.hello, ks.earlyC2SIV, ks.earlyS2CIV, ks.helloIV, ks.earlyRaw =
 		earlyKeys(helloC, nonce)
-	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode}, nil
+	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode, presentedTicket: presentedTicket}, nil
 }
 
 // discard clears the ephemeral private key. Callers defer it so the key
@@ -2387,16 +2477,19 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	// Early acceptance requires a fresh nonce and a
 	// valid presented ticket, and a fresh nonce earns a
 	// newly minted ticket in the reply. Early accepted
-	// with a zero ticket, or one with nonzero reserved
-	// bytes, is a reply no correct server sends; the
-	// tag verified, so it is genuine but contradictory
-	// and no later reply can complete this hello. A
-	// minted ticket outside the local freshness window
-	// is clock disagreement between the endpoints, not
-	// a contradiction: the session proceeds and the
-	// ticket is simply not saved or presented again.
+	// on a cold hello that presented the zero ticket,
+	// with a zero ticket in the reply, or with nonzero
+	// reserved bytes, is a reply no correct server
+	// sends; the tag verified, so it is genuine but
+	// contradictory and no later reply can complete
+	// this hello. A minted ticket outside the local
+	// freshness window is clock disagreement between
+	// the endpoints, not a contradiction: the session
+	// proceeds and the ticket is simply not saved or
+	// presented again.
 	if reply[57] == 1 &&
-		(bytes.Equal(reply[33:57], make([]byte, 24)) ||
+		(!h.presentedTicket ||
+			bytes.Equal(reply[33:57], make([]byte, 24)) ||
 			reply[53] != 0 || reply[54] != 0 ||
 			reply[55] != 0 || reply[56] != 0) {
 		h.discard()
@@ -3504,12 +3597,25 @@ type muxTrunk struct {
 	// incarnation, in shed order. Guarded by controlMu.
 	essentialRetry      map[essentialRetryKey]ctrlItem
 	essentialRetryOrder []essentialRetryKey
-	wake                chan struct{}
-	dead                atomic.Bool
-	lastMeaningful      atomic.Int64
-	lastActivity        atomic.Int64 // last non-PING frame either direction
-	lastPing            atomic.Int64
-	pingOutstanding     atomic.Int64 // timestamp of the PING awaiting its PONG, 0 if none
+	// essentialQueued mirrors the essential frames still
+	// in the control channel, which the writer cannot
+	// inspect in place: without the mirror a frame queued
+	// behind a full pending batch could pass the
+	// essential deadline with no custody ever judging
+	// it. Entries leave the mirror as the writer drains
+	// the channel. rstDrained records when a reset
+	// incarnation last reached writer custody, so a
+	// duplicate reset queued before that drain does not
+	// expire the trunk after its first copy was taken.
+	// Both are guarded by controlMu.
+	essentialQueued []ctrlItem
+	rstDrained      map[essentialRetryKey]time.Time
+	wake            chan struct{}
+	dead            atomic.Bool
+	lastMeaningful  atomic.Int64
+	lastActivity    atomic.Int64 // last non-PING frame either direction
+	lastPing        atomic.Int64
+	pingOutstanding atomic.Int64 // timestamp of the PING awaiting its PONG, 0 if none
 
 	winMu      sync.Mutex
 	winPending map[uint32]winEntry
@@ -3613,12 +3719,25 @@ func (t *muxTrunk) sendControlItem(item ctrlItem) bool {
 	droppable := len(frame) >= muxFrameHdr &&
 		(frame[4] == muxUDPDG || frame[4] == muxPING || frame[4] == muxPONG)
 	t.controlMu.Lock()
+	if t.dead.Load() {
+		// Rechecked under the lock kill clears the
+		// queues under, so a frame racing teardown
+		// cannot resurrect a mirror entry no writer
+		// will drain.
+		t.controlMu.Unlock()
+		return false
+	}
 	if droppable && len(t.control) >= controlDGMaxFill {
 		t.controlMu.Unlock()
 		return false
 	}
 	select {
 	case t.control <- item:
+		if len(frame) >= muxFrameHdr &&
+			(frame[4] == muxSYN || frame[4] == muxRST) {
+			t.essentialQueued = append(
+				t.essentialQueued, item)
+		}
 		t.controlMu.Unlock()
 		t.wakeWriter()
 		return true
@@ -3892,6 +4011,79 @@ func (t *muxTrunk) rstPendingExpired(now time.Time) bool {
 	return false
 }
 
+// noteControlDrained removes one essential frame from
+// the queued mirror as the writer takes it from the
+// control channel into its own custody, where the
+// pending-batch deadline check judges it. The match is
+// by frame identity, incarnation and stamp, so duplicate
+// resets each keep their own mirror entry.
+func (t *muxTrunk) noteControlDrained(item ctrlItem) {
+	if len(item.frame) < muxFrameHdr ||
+		(item.frame[4] != muxSYN && item.frame[4] != muxRST) {
+		return
+	}
+	t.controlMu.Lock()
+	defer t.controlMu.Unlock()
+	for i, queued := range t.essentialQueued {
+		if len(queued.frame) == len(item.frame) &&
+			&queued.frame[0] == &item.frame[0] &&
+			queued.stream == item.stream &&
+			queued.absent == item.absent &&
+			queued.retrySince.Equal(item.retrySince) {
+			t.essentialQueued = append(
+				t.essentialQueued[:i],
+				t.essentialQueued[i+1:]...)
+			break
+		}
+	}
+	if item.frame[4] == muxRST {
+		if key, ok := essentialRetryKeyOf(item); ok {
+			if t.rstDrained == nil {
+				t.rstDrained = map[essentialRetryKey]time.Time{}
+			}
+			t.rstDrained[key] = time.Now()
+		}
+	}
+}
+
+// controlQueuedExpired reports whether an essential
+// frame still in the control channel has waited past
+// the essential deadline. A stale frame does not expire
+// the trunk, and neither does a duplicate reset whose
+// incarnation already reached writer custody after the
+// duplicate was queued: that copy is coalesced there,
+// and the reset obligation is already being served.
+func (t *muxTrunk) controlQueuedExpired(now time.Time) bool {
+	t.controlMu.Lock()
+	var expired []ctrlItem
+	for _, item := range t.essentialQueued {
+		if !retryExpired([]ctrlItem{item}, now) {
+			continue
+		}
+		if item.frame[4] == muxRST {
+			if key, ok := essentialRetryKeyOf(item); ok {
+				if drained, seen := t.rstDrained[key]; seen &&
+					!drained.Before(item.retrySince) {
+					continue
+				}
+			}
+		}
+		expired = append(expired, item)
+	}
+	for key, drained := range t.rstDrained {
+		if now.Sub(drained) > essentialRetryDeadline {
+			delete(t.rstDrained, key)
+		}
+	}
+	t.controlMu.Unlock()
+	for _, item := range expired {
+		if !t.ctrlStale(item) {
+			return true
+		}
+	}
+	return false
+}
+
 // takeEssentialRetry takes at most limit frames from
 // the retry queue in shed order for the writer loop,
 // dropping frames whose incarnation has been replaced.
@@ -4097,6 +4289,8 @@ func (t *muxTrunk) kill() {
 	t.rstPendingOrder = nil
 	t.essentialRetry = nil
 	t.essentialRetryOrder = nil
+	t.essentialQueued = nil
+	t.rstDrained = nil
 	t.controlMu.Unlock()
 	for _, s := range streams {
 		s.killLocal(1)
@@ -4488,7 +4682,8 @@ func (t *muxTrunk) writerLoop() {
 		// so the parked queues keep their caps and
 		// their remaining frames instead of refilling
 		// behind an unbounded writer backlog.
-		custodyExpired := t.rstPendingExpired(time.Now())
+		custodyExpired := t.rstPendingExpired(time.Now()) ||
+			t.controlQueuedExpired(time.Now())
 		for _, item := range pendingControl {
 			if custodyExpired {
 				break
@@ -4533,6 +4728,7 @@ func (t *muxTrunk) writerLoop() {
 		for len(pendingControl) < controlQueueCap {
 			select {
 			case f := <-t.control:
+				t.noteControlDrained(f)
 				pendingControl = append(pendingControl, f)
 			default:
 				goto drained
@@ -6247,10 +6443,19 @@ type udpSession struct {
 	onDead     func()
 	deadOnce   sync.Once
 	earlyUntil time.Time
-	flipped    bool
-	lastRecv   time.Time
-	lastSend   time.Time
-	wake       chan struct{}
+	// earlyAccepted and cookiePresented record how the
+	// handshake authorized early server-to-client data:
+	// an early-accepted reply, or a RETRY cookie the
+	// client presented. Early DATA is accepted only
+	// under one of the two; on a cold handshake neither
+	// holds and early-key datagrams are dropped, with
+	// FS retransmission recovering the bytes.
+	earlyAccepted   bool
+	cookiePresented bool
+	flipped         bool
+	lastRecv        time.Time
+	lastSend        time.Time
+	wake            chan struct{}
 
 	lastDupAck   time.Time
 	lastChall    time.Time
@@ -6584,7 +6789,9 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 	// reorder cap burn the budget before dedup judges it.
 	// handleDatagram charges the budget at its acceptance
 	// point, under the session lock.
-	if aead, iv := u.ks.earlySnapshot(false); typ == udpData && aead != nil && time.Now().Before(u.earlyUntil) {
+	if aead, iv := u.ks.earlySnapshot(false); typ == udpData && aead != nil &&
+		(u.earlyAccepted || u.cookiePresented) &&
+		time.Now().Before(u.earlyUntil) {
 		defer clear(iv)
 		if data, err = try(aead, iv); err == nil {
 			streamBytes := len(data) - udpDataPrefix
@@ -8924,19 +9131,17 @@ func (u *udpSession) exemptDroppableAllowedLocked(reserve, burst, wire float64) 
 }
 
 // wireEstimate is the sealed size estimate used by the exempt
-// gates before a packet is sealed: payload plus prefix,
-// header, tag, and padding allowance, capped at one maximum
-// datagram. A retransmit already sealed reports its size.
+// gates before a packet is sealed. It charges the same
+// maximum on-wire length as the urgent bound: a fixed
+// padding allowance undercharges mid-size and large packets,
+// whose padding draw can reach several hundred bytes, and
+// lets the exempt lanes spend tokens the sealed datagram
+// then exceeds. A retransmit already sealed reports its size.
 func (p *udpPkt) wireEstimate() float64 {
 	if len(p.sealed) > 0 {
 		return float64(len(p.sealed))
 	}
-	wire := float64(len(p.data) + udpDataPrefix +
-		udpHdrLen + 18 + 128)
-	if wire > udpMaxTotal {
-		wire = udpMaxTotal
-	}
-	return wire
+	return float64(urgentWireLen(len(p.data)))
 }
 
 // droppableWireEstimate is the droppable share estimate of
@@ -10487,6 +10692,67 @@ func parseRetry(dg, sid []byte) ([]byte, bool) {
 	return append([]byte(nil), dg[25:61]...), true
 }
 
+// queueEarlyData registers bounded first-flight data in
+// the session's unacked set and returns the datagrams to
+// write now. With a presented ticket the packets are
+// sealed under the early keys and sent before the reply.
+// On a cold hello the server cannot deliver early DATA
+// (a cookie permits dialing, not DATA delivery), so the
+// packets stay in backlog unsealed instead of exposing
+// the first bytes under the early keys for no benefit;
+// the sender transmits them under FS keys once the reply
+// arrives.
+func queueEarlyData(u *udpSession, earlyData []byte,
+	presentedTicket bool) [][]byte {
+	data := earlyData
+	if len(data) > earlyMaxBytes {
+		data = data[:earlyMaxBytes]
+	}
+	var datagrams [][]byte
+	for dgCount := 0; len(data) > 0 &&
+		dgCount < earlyMaxDgrams; dgCount++ {
+		n := len(data)
+		if n > udpMaxChunk {
+			n = udpMaxChunk
+		}
+		u.mu.Lock()
+		if u.nextSeq >= seqCeiling {
+			u.mu.Unlock()
+			break
+		}
+		seq := u.nextSeq
+		u.nextSeq++
+		p := &udpPkt{seq: seq,
+			data:  append([]byte(nil), data[:n]...),
+			early: presentedTicket}
+		u.allocLocked(p)
+		u.mu.Unlock()
+		data = data[n:]
+		if !presentedTicket {
+			continue
+		}
+		prefix := make([]byte, udpDataPrefix)
+		p.sendTs = uint32(time.Now().UnixMilli())
+		binary.BigEndian.PutUint32(prefix[0:4], p.sendTs)
+		binary.BigEndian.PutUint64(prefix[4:12], 1)
+		binary.BigEndian.PutUint32(prefix[20:24], 1<<20)
+		dg := u.seal(udpData, seq, append(prefix, p.data...), true)
+		p.sealed = dg
+		u.mu.Lock()
+		p.sentAt = time.Now()
+		p.firstSent = p.sentAt
+		u.backlogByt -= len(p.data)
+		u.backlogPkts--
+		u.inflightByt += len(p.data) + udpDataPrefix
+		if seq > u.maxSentSeq {
+			u.maxSentSeq = seq
+		}
+		u.mu.Unlock()
+		datagrams = append(datagrams, dg)
+	}
+	return datagrams
+}
+
 // establishUDP runs hello/RETRY/reply, sends bounded early data when given,
 // then waits for STATUS in both modes.
 func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
@@ -10595,6 +10861,7 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 			len(dg) == 16+replyFixedLen+replyPadLen(dg[16:16+replyBodyLen]) {
 			if accepted, _, err := h.verifyReply(dg[16:16+replyFixedLen], sid); err == nil {
 				earlyAccepted = accepted
+				u.earlyAccepted = accepted
 				return true
 			}
 		}
@@ -10619,6 +10886,7 @@ handshake:
 			lastHelloWrite = time.Now()
 			nextHelloWrite = lastHelloWrite.Add(250 * time.Millisecond)
 			if cookie != nil {
+				u.cookiePresented = true
 				cookieTries++
 				if cookieTries > 8 {
 					// The cookie hello is getting no reply (bogus
@@ -10636,46 +10904,9 @@ handshake:
 		}
 		if !earlySent && len(earlyData) > 0 && (mode == modeUDPStream || mode == modeUDPMux) {
 			earlySent = true
-			data := earlyData
-			if len(data) > earlyMaxBytes {
-				data = data[:earlyMaxBytes]
-			}
-			dgCount := 0
-			for len(data) > 0 && dgCount < earlyMaxDgrams {
-				n := len(data)
-				if n > udpMaxChunk {
-					n = udpMaxChunk
-				}
-				u.mu.Lock()
-				if u.nextSeq >= seqCeiling {
-					u.mu.Unlock()
-					break
-				}
-				seq := u.nextSeq
-				u.nextSeq++
-				p := &udpPkt{seq: seq, data: append([]byte(nil), data[:n]...), early: true}
-				u.allocLocked(p)
-				u.mu.Unlock()
-				prefix := make([]byte, udpDataPrefix)
-				p.sendTs = uint32(time.Now().UnixMilli())
-				binary.BigEndian.PutUint32(prefix[0:4], p.sendTs)
-				binary.BigEndian.PutUint64(prefix[4:12], 1)
-				binary.BigEndian.PutUint32(prefix[20:24], 1<<20)
-				dg := u.seal(udpData, seq, append(prefix, p.data...), true)
-				p.sealed = dg
-				u.mu.Lock()
-				p.sentAt = time.Now()
-				p.firstSent = p.sentAt
-				u.backlogByt -= len(p.data)
-				u.backlogPkts--
-				u.inflightByt += len(p.data) + udpDataPrefix
-				if seq > u.maxSentSeq {
-					u.maxSentSeq = seq
-				}
-				u.mu.Unlock()
+			for _, dg := range queueEarlyData(u, earlyData,
+				h.presentedTicket) {
 				_, _ = conn.Write(dg)
-				data = data[n:]
-				dgCount++
 			}
 		}
 		// Wait for the next datagram or the next scheduled hello
@@ -11452,20 +11683,7 @@ func main() {
 	initLog()
 	loadConfig()
 	host, _, _ := parseSocksListen(cfg.SocksListen)
-	ip := net.ParseIP(host)
-	loopback := ip != nil && ip.IsLoopback()
-	if host == "localhost" {
-		// Verify localhost actually resolves to loopback only.
-		loopback = false
-		if addrs, err := net.LookupIP(host); err == nil && len(addrs) > 0 {
-			loopback = true
-			for _, a := range addrs {
-				if !a.IsLoopback() {
-					loopback = false
-				}
-			}
-		}
-	}
+	loopback := isLoopbackHost(host)
 	if !loopback && cfg.SocksUser == "" {
 		if !cfg.AllowInsecureBind {
 			log.Fatalf("socks_listen %s is not loopback and no socks_user is set; set socks_user/socks_pass or allow_insecure_bind", cfg.SocksListen)

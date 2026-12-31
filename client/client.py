@@ -178,6 +178,38 @@ _CONFIG_DEFAULTS = {
 }
 
 
+# Every SPECTER_* variable either client or the server
+# reads. Both may share one environment, so a server
+# variable is known here even though this client ignores
+# it; anything else under the prefix is a misspelling
+# that would otherwise fall back to defaults silently.
+_KNOWN_SPECTER_ENV = frozenset((
+    "SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
+    "SPECTER_TRANSPORT", "SPECTER_MUX",
+    "SPECTER_SOCKS_LISTEN", "SPECTER_SOCKS_USER",
+    "SPECTER_SOCKS_PASS", "SPECTER_UDP_MBPS",
+    "SPECTER_UDP_CC", "SPECTER_LOG",
+    "SPECTER_STRICT_CONFIG", "SPECTER_PSK_FILE",
+    "SPECTER_LISTEN", "SPECTER_BLOCK_PRIVATE",
+    "SPECTER_STATS_SEC", "SPECTER_UDP_GLOBAL_MBPS",
+))
+
+
+def _warn_unknown_specter_env(environ):
+    """Warn about SPECTER_* variables no component
+    reads, by name only: a value may be a credential.
+    A name carrying control or non-ASCII bytes is
+    quoted, so it cannot forge a log line."""
+    for name in sorted(environ):
+        if not name.startswith("SPECTER_") \
+                or name in _KNOWN_SPECTER_ENV:
+            continue
+        shown = name if all(
+            33 <= ord(c) <= 126 for c in name) else repr(name)
+        log("warn", "unknown environment variable %s "
+                    "ignored" % shown)
+
+
 def _object_no_duplicates(pairs):
     """object_pairs_hook that refuses duplicate keys instead of
     resolving them last-wins: which of two values for one key
@@ -3761,6 +3793,18 @@ def _migrate_config(path, cfg):
     rewritten. The write is atomic (restricted temp file in
     the same directory, then rename; ReplaceFile on
     Windows)."""
+    # Every present value is judged, the non-defaulted
+    # server and psk and any unknown key included, and
+    # before the nothing-to-do return: an invalid value
+    # (a lone surrogate escape in any string, say) is
+    # never carried forward into a rewritten file, and
+    # a complete file carrying one is refused rather
+    # than reported as already migrated.
+    for key, value in cfg.items():
+        if _config_value_invalid(key, value):
+            raise OSError(
+                "config %s has an invalid value; not rewriting"
+                % key)
     fill = {k: v for k, v in _CONFIG_DEFAULTS.items()
             if cfg.get(k) is None}
     # Enum values are canonicalized to their trimmed
@@ -3939,11 +3983,11 @@ def _migrate_config(path, cfg):
                 # Final mode on the temp fd before rename,
                 # capped owner-only like the Go client: a
                 # pathname chmod after rename could widen a
-                # swapped-in file.
-                try:
-                    os.fchmod(f.fileno(), (mode & 0o600) | 0o400)
-                except (AttributeError, OSError):
-                    pass
+                # swapped-in file. A failure refuses the
+                # migration, original untouched, rather
+                # than publishing the temp file's wider
+                # creation mode in place of a capped one.
+                os.fchmod(f.fileno(), (mode & 0o600) | 0o400)
             os.fsync(f.fileno())
         # Re-check identity, contents and the symlink target
         # immediately before publishing, narrowing the
@@ -4568,6 +4612,7 @@ def load_config(argv):
     c = Config()
     c.config_path = path
     env = os.environ
+    _warn_unknown_specter_env(env)
     # An environment variable set to an empty value is an
     # error, never a silent fallback to the config file.
     for name in ("SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
@@ -4629,11 +4674,14 @@ def load_config(argv):
     else:
         c.psk = bytes.fromhex(psk_text)
     # Validate the config file's access whenever one was
-    # read, wherever the PSK came from: a file copy of the
-    # PSK is still on disk when the environment overrides
-    # it, and the file still controls the server and bind
-    # settings when the PSK comes only from the
-    # environment. The check covers read, write, delete
+    # read, wherever the PSK comes from and even before
+    # one is set: a file copy of the PSK is still on
+    # disk when the environment overrides it, the file
+    # still controls the server and bind settings when
+    # the PSK comes only from the environment, and a
+    # file the user is about to put a PSK into must not
+    # already be broadly accessible when they do. The
+    # check covers read, write, delete
     # and re-ACL grants, the owner, and every traversed
     # directory, on every platform, and a check that
     # cannot be made is fatal under strict mode rather
@@ -4849,14 +4897,22 @@ def parse_listen(s):
 
 def is_loopback_host(host):
     try:
-        return ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
         pass
-    # Only "localhost" may name loopback: any other
-    # hostname is a bind the user did not spell as an
-    # address, and what it resolves to can change
-    # between this check and the bind. Even localhost
-    # counts only if every resolved address is loopback.
+    else:
+        # An IPv4-mapped IPv6 loopback binds the same
+        # loopback address; judge the mapped form by
+        # the address it maps, as the Go client does.
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return ip.is_loopback or (
+            mapped is not None and mapped.is_loopback)
+    # Only "localhost", in any case, may name loopback:
+    # a trailing dot or any other hostname is a bind
+    # the user did not spell as an address, and what it
+    # resolves to can change between this check and
+    # the bind. Even localhost counts only if every
+    # resolved address is loopback.
     if host.lower() != "localhost":
         return False
     try:
@@ -5172,7 +5228,8 @@ def reply_pad_len(reply):
             ^ int.from_bytes(reply[1:3], "big"))
 
 
-def verify_reply(psk, hello_c, sid, reply, tag_s):
+def verify_reply(psk, hello_c, sid, reply, tag_s,
+                 presented_ticket=True):
     """reply = ver|ephS|ticket'|earlyAccepted|padLenMasked (60B).
     Returns (ephS, ticket, early, pad_len), where pad_len counts the
     padding bytes that follow the tag on the wire."""
@@ -5203,14 +5260,16 @@ def verify_reply(psk, hello_c, sid, reply, tag_s):
     # Early acceptance requires a fresh nonce and a
     # valid presented ticket, and a fresh nonce earns a
     # newly minted ticket in the reply. Early accepted
-    # with a zero ticket, or one with nonzero reserved
-    # bytes, is a reply no correct server sends and is
-    # rejected, not acted on. A minted ticket outside
-    # the local freshness window is clock disagreement
-    # between the endpoints, not a contradiction: the
-    # session proceeds and the ticket is simply not
-    # saved or presented again.
-    if early and (reply[33:57] == b"\x00" * 24
+    # on a cold hello that presented the zero ticket,
+    # with a zero ticket in the reply, or with nonzero
+    # reserved bytes, is a reply no correct server
+    # sends and is rejected, not acted on. A minted
+    # ticket outside the local freshness window is
+    # clock disagreement between the endpoints, not a
+    # contradiction: the session proceeds and the
+    # ticket is simply not saved or presented again.
+    if early and (not presented_ticket
+                  or reply[33:57] == b"\x00" * 24
                   or reply[53:57] != b"\x00" * 4):
         raise ValueError(
             "early accepted without a fresh ticket")
@@ -5899,10 +5958,20 @@ def _acquire_ticket_lock(target):
 def _prune_ticket_entries(merged, keep):
     """Bound the stored cache well under the read cap.
     Expired and malformed entries were dropped on read;
-    entries this process holds are evicted last."""
+    entries this process holds are evicted last. The
+    size is the encoded JSON size, escapes included:
+    a key read from the file can carry characters that
+    expand several-fold when written back, and counting
+    characters instead of encoded bytes let such a key
+    push the written cache past the read cap, failing
+    every later save."""
     def size():
-        return 2 + sum(len(k) + len(v) + 6
-                       for k, v in merged.items())
+        if not merged:
+            return 2
+        return 2 + sum(
+            len(json.dumps(k)) + len(json.dumps(v)) + 2
+            for k, v in merged.items()) \
+            + 2 * (len(merged) - 1)
 
     while len(merged) > 128 or size() > 48 * 1024:
         candidates = sorted(k for k in merged
@@ -6611,9 +6680,9 @@ class TCPSession:
         nonce = os.urandom(16)
         eph_priv = bytearray(os.urandom(32))
         eph_pub = x25519_pub(eph_priv)
+        presented = get_ticket(TR_TCP, MODE_SINGLE)
         hello_c, tag = build_hello(CFG.psk, TR_TCP, MODE_SINGLE,
-                                   nonce, eph_pub,
-                                   get_ticket(TR_TCP, MODE_SINGLE))
+                                   nonce, eph_pub, presented)
         early = derive_early(CFG.psk, hello_c, nonce)
         try:
             self.sock = connect_tcp_server(timeout=10)
@@ -6626,7 +6695,8 @@ class TCPSession:
             deadline = time.monotonic() + 15
             rep = self._read_exact(REPLY_FIXED, deadline=deadline)
             eph_s, ticket, self.early_accepted, pad_len = verify_reply(
-                CFG.psk, hello_c, b"", rep[:REPLY_BODY], rep[REPLY_BODY:])
+                CFG.psk, hello_c, b"", rep[:REPLY_BODY], rep[REPLY_BODY:],
+                presented != b"\x00" * 24)
             # Shaped padding follows the reply tag; consume it
             # before the record stream starts.
             if pad_len:
@@ -7984,7 +8054,8 @@ class UDPSession:
         try:
             eph_s, ticket, early_acc, _pad_len = verify_reply(
                 CFG.psk, self.hello_c, self.sid,
-                dg[16:16 + REPLY_BODY], dg[16 + REPLY_BODY:16 + REPLY_FIXED])
+                dg[16:16 + REPLY_BODY], dg[16 + REPLY_BODY:16 + REPLY_FIXED],
+                self.presented_ticket)
         except ValueError:
             return False
         with self.lock:

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"unicode/utf16"
@@ -268,6 +269,76 @@ type winTraversalResult struct {
 type winStackEntry struct {
 	name   string
 	handle any
+}
+
+// parseReparseTarget reads the substitute name from a
+// symlink or junction reparse buffer and returns it as a
+// path the next hop can open. The declared reparse data
+// length bounds every field after the 8-byte header:
+// bytes past it are not part of the target however long
+// the buffer the caller read is. An NT-namespace UNC
+// target returns in plain UNC form and a drive target
+// in drive form, with the prefix matched
+// case-insensitively as the namespace itself is, so a
+// stored \??\unc\server\share target is judged by the
+// same share check as its uppercase spelling instead of
+// refused as a device path. A target in the rest of the
+// device namespace is returned as-is so the traversal
+// refuses it before any open.
+func parseReparseTarget(data []byte, linkPath string) (string, error) {
+	if len(data) < 16 {
+		return "", fmt.Errorf("short reparse data")
+	}
+	tag := binary.LittleEndian.Uint32(data[0:4])
+	var headerLen int
+	switch tag {
+	case 0xA000000C: // IO_REPARSE_TAG_SYMLINK
+		headerLen = 20
+	case 0xA0000003: // IO_REPARSE_TAG_MOUNT_POINT
+		headerLen = 16
+	default:
+		return "", fmt.Errorf(
+			"%s is not a regular file", linkPath)
+	}
+	if len(data) < headerLen {
+		return "", fmt.Errorf("short reparse data")
+	}
+	declared := int(binary.LittleEndian.Uint16(data[4:6]))
+	if declared < headerLen-8 || 8+declared > len(data) {
+		return "", fmt.Errorf("bad reparse target")
+	}
+	subOff := int(binary.LittleEndian.Uint16(data[8:10]))
+	subLen := int(binary.LittleEndian.Uint16(data[10:12]))
+	start := headerLen + subOff
+	end := start + subLen
+	if subLen == 0 || subLen%2 != 0 || end > 8+declared {
+		return "", fmt.Errorf("bad reparse target")
+	}
+	units := make([]uint16, subLen/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(
+			data[start+2*i:])
+	}
+	if !validUTF16Units(units) {
+		return "", fmt.Errorf("bad reparse target")
+	}
+	target := string(utf16.Decode(units))
+	lower := strings.ToLower(target)
+	switch {
+	case strings.HasPrefix(lower, `\??\unc\`):
+		return `\\` + target[len(`\??\UNC\`):], nil
+	case strings.HasPrefix(lower, `\??\`):
+		rest := target[len(`\??\`):]
+		if len(rest) >= 3 && isDriveLetter(rest[0]) &&
+			rest[1] == ':' && rest[2] == '\\' {
+			return rest, nil
+		}
+		return target, nil
+	case strings.HasPrefix(lower, `\\?\unc\`):
+		return `\\` + target[len(`\\?\UNC\`):], nil
+	default:
+		return target, nil
+	}
 }
 
 // traverseWindowsPath walks path one component at a time.

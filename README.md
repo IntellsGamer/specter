@@ -212,7 +212,9 @@ and not inspected.
 `sidOrEmpty` in the spec; the transcript hash below uses the same
 convention.) The client verifies the reply tag — a MITM without the PSK cannot complete
 the handshake. Low-order X25519 points are rejected on both sides before
-anything is dialed.
+anything is dialed; on UDP the server validates the client ephemeral
+before issuing any RETRY cookie, so a low-order ephemeral earns no
+cookie and leaves no issuance record.
 
 ### Keys
 
@@ -277,9 +279,19 @@ Early keys have no forward secrecy, so they are bounded hard:
   the target and early data is never re-delivered: within the
   nonce-cache window (130 s) the nonce is not fresh, after it the
   captured ticket has expired (120 s validity, per-boot ticket and
-  cookie keys, so restarts invalidate both too), and a nonce that
-  cannot be recorded because the cache is full is not fresh on any
-  path, so a full cache cannot launder a replay into a second dial.
+  cookie keys, so restarts invalidate both too). A full nonce
+  cache makes freshness unknown rather than consumed, and the
+  session still establishes on every path: a ticket or
+  cookie-only presentation that cannot be recorded is not
+  fresh, earns no early acceptance or early dial and no new
+  ticket, but dials after FS proof — the valid cookie still
+  proves return routability, so only a cookie whose nonce
+  record is already consumed, with no valid ticket, establishes
+  nothing. A RETRY issued while the cache is full goes out
+  unrecorded, so its cookie presentation is judged as an unseen
+  nonce: fresh only if the cache has room by then, otherwise
+  the same unknown-freshness session. No path makes a recorded
+  nonce fresh again or authorizes a second early dial.
   A captured hello carrying the all-zero absent ticket is no
   exception: the zero ticket is simply invalid, never a wildcard,
   so replaying that hello can never become early-accepted by
@@ -301,8 +313,23 @@ Early keys have no forward secrecy, so they are bounded hard:
   does not fail the session: a reply ticket outside the client's
   local validity window is simply not cached or presented. A cold client
   with no ticket pays one extra RTT once, then steady-state 0-RTT.
+  Neither client seals early UDP DATA on a cold hello: both
+  send the target in the hello (and the TCP early target
+  record), but application DATA is queued unsealed — in the
+  Go client's backlog, in the Python client's output buffer —
+  and sent under FS keys after the reply, unless the hello
+  presented a locally fresh ticket. A RETRY cookie alone does
+  not unlock it, since a cookie never authorizes delivery of
+  the client's early data, and an `earlyAccepted` reply to a
+  cold hello is rejected as contradictory by both clients.
+  Early retransmission is byte-identical and window-bound in
+  the clients (Python re-sends only inside hello+3 s, Go sends
+  early datagrams once in the handshake; both re-seal
+  unacknowledged early data under FS keys after the reply).
   Early acceptance covers data only — early ACK/status/datagram/reset/
-  FIN/mux-control frames are not acted on, and a FIN waits for
+  FIN/mux-control frames are not acted on, a standalone ACK is
+  FS-sealed only and doubles as the proof sent right after the
+  reply, and a FIN waits for
   forward-secret proof instead of being sealed under early keys.
 - Caps: at most 16 KiB / 64 datagrams of early data each direction,
   inside one time window that closes at the earlier of 3 s from the
@@ -385,7 +412,13 @@ byte-identical resend, which the receiver would discard as a
 replay (UDPDG counters are duplicate suppression only, with a
 window below the highest seen). Sessions can roam to a new client address only after a
 challenge/response proves the FS keys from that address; replayed packets
-cannot move a session.
+cannot move a session. A candidate address is challenged at
+most once per second per session and at most 3 times, each
+re-challenge re-sending the same nonce under a fresh counter;
+the candidate expires 10 s after the first challenge, and
+re-challenges do not extend that expiry. A different address
+cannot replace a live candidate, and after expiry a new
+candidacy starts fresh (SPEC Section 9.7).
 
 `udp-mux` runs that same reliable session as a trunk: DATA/FIN/UDPDG
 mux frames ride the byte stream length-prefixed (`len u16 | frame`),
@@ -466,8 +499,10 @@ wait, or 4160 with both, with the same served-turn release)
 affordable against
 the same lanes, so small packets cannot skim every refill
 increment below either gate. A served WIN turn is measured
-against the credit waiting when it was served: credit arriving
-afterwards makes the bypass stale, and the first packet that
+against the total credit waiting when it was served (held,
+pending, gathered, queued, and send-buffer credit): the
+bypass goes stale only when that total later exceeds the
+snapshot, not on any arrival, and the first packet that
 spends below the gate consumes it, so the bypass cannot be
 skimmed behind repeatedly. The server
 bucket cap floor is 4224 bytes,
@@ -621,8 +656,14 @@ turn re-grants and crosses half the urgent bound (64 datagrams /
 flushing across the half bound ahead of it, since unacked
 volume cannot drain while the gated retransmission waits
 for the WIN send. The full urgent bound and the token and
-share gates still apply. One WIN send ends the
-owed state, so a WIN supply still cannot skim the refill.
+share gates still apply. The owed state is a latch pair — a
+droppable retransmission on the wire arms it, a droppable
+first transmission on the wire clears it, and either latch
+clears when its lane drains — so it can be armed before WIN
+credit waits, and one droppable first send ends it, in
+practice the owed WIN packet, since the hold sheds non-WIN
+droppable first transmissions behind it. A WIN supply still
+cannot skim the refill behind it.
 The exemptions belong to the WIN frames themselves: an
 essential remainder whose WIN frames shed at a gate, or drop
 as a superseded incarnation at emission, queues behind the
@@ -1030,7 +1071,18 @@ and beside the binary for an auto-discovered config — never
 against the working directory; a relative `SPECTER_PSK_FILE`, by
 contrast, resolves against the working directory, since no config
 file anchors it. A `psk_file` value made inert by an environment
-PSK source is not resolved or opened at all.
+PSK source is not resolved or opened at all. The effective
+listen address is parsed as `host:port` without trimming, in
+its exact spelling: the host is empty (dual-stack wildcard)
+or a canonical IP literal — hostnames, zone suffixes, and
+IPv4-in-IPv6 forms are refused, never resolved or normalized
+— and the port is a plain decimal integer with no sign and
+no leading zeros (service names are not accepted either).
+Padding around the effective value is a startup error even
+though a padded file value passes its validity check. An
+unrecognized `SPECTER_*` variable is warned about by name
+and ignored, as in both clients; recognized client variables
+are not warned about.
 
 PSK sources: exactly one environment source may be set —
 `SPECTER_PSK`, `SPECTER_PSK_FILE`, or the systemd credential
@@ -1209,17 +1261,25 @@ config path that is not a regular file is refused rather than
 opened, and a dangling symlink is a present but unreadable
 config, never a missing one replaced with a dummy. A file that
 fails to parse or validate is left byte-identical. A present
-config file used with a PSK from the file or the environment
-that is accessible or replaceable beyond its owner draws a
-warning — an environment-only PSK does not exempt a
-world-writable config (`SPECTER_STRICT_CONFIG=1` makes it
-fatal; the variable accepts only `0` or `1`). The check runs
+config file that is accessible or replaceable beyond its
+owner draws a warning in both clients, wherever the PSK comes
+from and even before one is set — an environment-only PSK
+does not exempt a world-writable config, and neither does
+having no PSK yet, since a file about to receive one must not
+already be broadly accessible (`SPECTER_STRICT_CONFIG=1`
+makes it fatal; the variable accepts only `0` or `1`). The check runs
 on every platform and covers more than readability: on Unix,
 group/other access bits and ACL grants (POSIX ACLs on Linux
 and extended ACLs on macOS in both clients, read from the
 held handle; a non-local, ignore-ownership, or
 non-APFS/HFS macOS volume fails closed, and both clients
-traverse execute-only ancestors search-only; a filesystem whose
+traverse execute-only ancestors search-only. Two macOS ACL
+details differ: audit and alarm entries are skipped by the
+Go client and fail closed as unmodeled in the Python
+client, as does any entry type the Python client does not
+model, while the Go client also fails closed on rights
+bits outside its modeled set where the Python client can
+only probe the rights it models; a filesystem whose
 ACLs mode bits cannot bound, such as NFS/CIFS, FUSE,
 virtiofs, 9p, ZFS, NTFS, overlayfs, or a filesystem with a
 synthesized mode, an unknown filesystem type in either client, a
@@ -1313,7 +1373,12 @@ first-run dummy config carries the same `"mux": "auto"` with
 only `server`, `port`, `psk`, `transport`, and `mux` present.
 An invalid present value is fatal at load in both clients,
 masked by an override or not, and migration likewise refuses
-to carry one forward, leaving the file byte-identical with a
+to carry one forward — every present key is judged, the
+non-defaulted `server` and `psk` and unknown keys included,
+however complete the file is, so a value that cannot be
+encoded back out (a lone surrogate escape, for example) is
+refused instead of being left in place as nothing-to-do —
+leaving the file byte-identical with a
 warning rather than rewriting it into a different value. A
 hardlinked config is not migrated: replacement would leave
 the old bytes, PSK included, at the other name.
@@ -1333,7 +1398,10 @@ restriction could be applied, since that handle would keep its
 access. On Unix both clients leave the rewritten file
 owner-only, capped from the original mode (group and world
 access and the original inode's ACLs and ownership are not
-carried over). On Windows both clients create the temporary
+carried over); if applying that capped mode to the
+temporary fails, the migration is refused with the original
+untouched rather than publishing a wider mode than the
+original had. On Windows both clients create the temporary
 file with the original owner, group, DACL and mandatory label
 already applied, with the DACL-protected and SACL-protected
 bits set on the copied descriptor so neither ACL takes
@@ -1432,7 +1500,12 @@ past the point where the evicted ticket could still be fresh
 — so a persist that keeps failing does not retry forever and
 a fresh ticket another process saved for the same key is not
 blocked indefinitely, and a fresh ticket for the key clears
-the tombstone at once.
+the tombstone at once. Every save bounds the stored cache to
+128 entries and a 48 KiB encoded-size bound under the 64 KiB
+read cap, evicting entries the saving process does not hold
+first; both clients measure the exact encoded JSON size,
+escapes included, and differ only in eviction order — sorted
+key order in the Python client, map order in the Go client.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
@@ -1459,7 +1532,13 @@ the default. The same ranges apply to the environment variables.
 Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_PSK`, `SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_SOCKS_LISTEN`,
 `SPECTER_SOCKS_USER`, `SPECTER_SOCKS_PASS`, `SPECTER_UDP_MBPS`,
-`SPECTER_UDP_CC`, `SPECTER_LOG` (plus `SPECTER_STRICT_CONFIG=1`, above). Note
+`SPECTER_UDP_CC`, `SPECTER_LOG` (plus `SPECTER_STRICT_CONFIG=1`, above).
+An unrecognized `SPECTER_*` variable is warned about by name
+and ignored by the server and both clients, so a typo
+cannot silently leave the intended setting at its default.
+Names of the other component's variables are recognized and
+not warned about.
+Note
 `SPECTER_UDP_MBPS` here is the client pacing ceiling in true Mbit/s —
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
@@ -1481,7 +1560,12 @@ backups (`.config-*`, `.specter-server.json.tmp-*`,
 `*.dmp`), which can carry key material from process memory; and
 built binaries including release-style names
 (`specter-server`, `specter-client`, `specter-server-*`,
-`specter-client-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`). The
+`specter-client-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`); and
+archives (`*.zip`, `*.tar`, `*.tgz`, `*.gz`, `*.bz2`, `*.xz`,
+`*.zst`, `*.lz4`, `*.lzma`, `*.7z`, `*.rar`, `*.cab`,
+`*.jar`, `*.war`, `*.iso`, `*.dmg`, compound forms ending in
+a listed suffix included), since an archive of a config
+directory carries the PSK and tickets inside it. The
 checked-in examples (`client/config.example.json` and
 `server/env.example`) are explicitly un-ignored by path; an
 example-named file at any other path stays ignored, since a
@@ -1545,6 +1629,14 @@ the server unresolved and resolved there.)
   Binding SOCKS to a non-loopback address without auth is
   refused unless `allow_insecure_bind` is set — an open SOCKS proxy
   hands your PSK-backed egress to anyone who can reach it.
+  Loopback is judged by spelling in both clients: a loopback
+  IP literal (an IPv4-mapped form such as `::ffff:127.0.0.1`
+  counts) or the name `localhost` in any case resolving only
+  to loopback; `localhost.`, `127.1`, and `0177.0.0.1` do
+  not count, whatever the resolver would do with them. The port is plain decimal in both clients —
+  leading zeros read as decimal, service names, signs, and
+  padding are refused — and an IPv6 host needs brackets with
+  no zone suffix.
 
 v2ray outbound example:
 

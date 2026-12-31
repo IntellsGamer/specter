@@ -346,35 +346,30 @@ func TestPosixACLGrants(t *testing.T) {
 	}
 }
 
-// An environment PSK does not exempt a present config
-// from the broad-access check, and strict mode makes the
-// problem fatal.
+// Every present config gets the broad-access check,
+// wherever the PSK comes from and even before one is
+// set, and strict mode makes the problem fatal.
 func TestConfigAccessProblemEnvPSK(t *testing.T) {
 	broad := regularFileRead{broad: true}
 	unchecked := regularFileRead{
 		checkErr: errors.New("cannot inspect")}
 	cases := []struct {
 		present     bool
-		filePSK     string
-		envPSK      string
 		read        regularFileRead
 		strict      bool
 		wantProblem bool
 		wantFatal   bool
 	}{
-		{true, "", "env", broad, true, true, true},
-		{true, "", "env", broad, false, true, false},
-		{true, "file", "", broad, true, true, true},
-		{true, "", "env", unchecked, true, true, true},
-		{true, "", "", broad, true, false, false},
-		{false, "", "env", broad, true, false, false},
-		{true, "", "env", regularFileRead{}, true,
-			false, false},
+		{true, broad, true, true, true},
+		{true, broad, false, true, false},
+		{true, unchecked, true, true, true},
+		{true, unchecked, false, true, false},
+		{false, broad, true, false, false},
+		{true, regularFileRead{}, true, false, false},
 	}
 	for i, c := range cases {
 		msg, fatal := configAccessProblem("config.json",
-			c.present, c.filePSK, c.envPSK, c.read,
-			c.strict)
+			c.present, c.read, c.strict)
 		if (msg != "") != c.wantProblem ||
 			fatal != c.wantFatal {
 			t.Errorf("case %d: msg %q fatal %v", i, msg,

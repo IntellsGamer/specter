@@ -91,6 +91,29 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 .#*
 #*#
 
+# Archives of any of the above: a tarball or zip of a
+# config directory carries the PSK and tickets inside
+# it under a name no pattern above matches. Compound
+# forms (.tar.gz and friends) end in a listed suffix.
+*.[zZ][iI][pP]
+*.[tT][aA][rR]
+*.[tT][gG][zZ]
+*.[gG][zZ]
+*.[bB][zZ]2
+*.[tT][bB][zZ]2
+*.[xX][zZ]
+*.[tT][xX][zZ]
+*.[zZ][sS][tT]
+*.[lL][zZ]4
+*.[lL][zZ][mM][aA]
+*.[7][zZ]
+*.[rR][aA][rR]
+*.[cC][aA][bB]
+*.[jJ][aA][rR]
+*.[wW][aA][rR]
+*.[iI][sS][oO]
+*.[dD][mM][gG]
+
 # Crash dumps, which can carry key material from process memory.
 [cC][oO][rR][eE]
 [cC][oO][rR][eE].*

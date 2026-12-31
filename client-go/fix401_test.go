@@ -103,6 +103,7 @@ func TestControlLengthBeforeFreshness(t *testing.T) {
 
 func TestEarlyDataReceiverCap(t *testing.T) {
 	u := testUDPSession(t, modeUDPStream)
+	u.earlyAccepted = true
 	payload := append(make([]byte, udpDataPrefix), make([]byte, udpMaxChunk)...)
 	for seq := uint64(1); seq <= 20; seq++ {
 		u.handleDatagram(serverDatagram(u, udpData, seq, payload, true))

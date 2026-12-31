@@ -8,6 +8,7 @@ import hmac
 import importlib.util
 import json
 import os
+import random
 import socket
 import stat
 import struct
@@ -4763,6 +4764,279 @@ class TicketCacheTest(unittest.TestCase):
         _eph, _ticket, early, _pad = client.verify_reply(
             PSK, hello_c, sid, body, tag)
         self.assertEqual(early, 1)
+
+
+class ParityAndTraceTest(unittest.TestCase):
+    """Seeded property traces and cross-client parity
+    checks for the Python client. The mux scheduler
+    traces (owed WIN, essential retry, lane aging) are
+    Go-only: this client has no mux, so the traceable
+    sender here is the single-stream UDP session."""
+
+    def _cfg(self):
+        old = client.CFG
+        cfg = client.Config()
+        cfg.idle_timeout = 180
+        cfg.udp_mbps = 10000
+        client.CFG = cfg
+        self.addCleanup(setattr, client, "CFG", old)
+        return cfg
+
+    def _session(self):
+        self._cfg()
+        s = make_udp_session()
+        s.keys = {"c2s_key": bytearray(b"K" * 32),
+                  "c2s_iv": bytearray(b"I" * 12),
+                  "s2c_key": bytearray(b"S" * 32),
+                  "s2c_iv": bytearray(b"J" * 12)}
+        s.sock = _FakeSock()
+        s.peer = ("127.0.0.1", 43117)
+        s.rng = client.SplitMix(0x5EED)
+        s.hello_started = time.monotonic()
+        s.tokens = 65536.0
+        s.last_token_at = s.hello_started
+        return s
+
+    def test_unknown_specter_env_warns_names_only(self):
+        env = {"SPECTER_SERVER": "198.51.100.7",
+               "SPECTER_LISTEN": ":43117",
+               "SPECTER_BOGUS": "secret-value",
+               "SPECTER_ALSO_BOGUS": "x",
+               "OTHER": "y"}
+        with mock.patch.object(client, "log") as log:
+            client._warn_unknown_specter_env(env)
+        warned = [call.args[1] for call in log.call_args_list]
+        self.assertEqual(
+            warned,
+            ["unknown environment variable "
+             "SPECTER_ALSO_BOGUS ignored",
+             "unknown environment variable "
+             "SPECTER_BOGUS ignored"])
+        self.assertNotIn("secret-value", " ".join(warned))
+
+    def test_migration_lone_surrogate_refused(self):
+        # A lone surrogate escape in a non-defaulted key
+        # is invalid however complete the file is, and
+        # migration never carries it into a rewrite.
+        for cfg in ({"server": "bad\ud800host",
+                     "psk": "ab" * 32},
+                    {"server": "198.51.100.7",
+                     "psk": "ab" * 31 + "\udfff"}):
+            fd, path = tempfile.mkstemp(suffix=".json")
+            self.addCleanup(os.unlink, path)
+            content = json.dumps(cfg)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+            with self.assertRaises(OSError):
+                client._migrate_config(path, dict(cfg))
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), content)
+
+    @unittest.skipIf(os.name == "nt", "Unix mode path")
+    def test_migration_final_fchmod_failure_refused(self):
+        old = {"server": "198.51.100.7", "psk": "ab" * 32}
+        fd, path = tempfile.mkstemp(suffix=".json")
+        self.addCleanup(os.unlink, path)
+        content = json.dumps(old)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        real_fchmod = os.fchmod
+        calls = []
+
+        def flaky_fchmod(fd_, mode):
+            calls.append(mode)
+            if len(calls) > 1:
+                raise OSError("fchmod refused")
+            return real_fchmod(fd_, mode)
+
+        with mock.patch.object(os, "fchmod", flaky_fchmod):
+            with self.assertRaises(OSError):
+                client._migrate_config(path, dict(old))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
+    def test_loopback_spelling_parity(self):
+        self.assertTrue(client.is_loopback_host("127.0.0.1"))
+        self.assertTrue(client.is_loopback_host("::1"))
+        self.assertTrue(
+            client.is_loopback_host("::ffff:127.0.0.1"))
+        self.assertFalse(
+            client.is_loopback_host("::ffff:192.0.2.1"))
+        # The localhost name counts in any case; other
+        # spellings do not name loopback.
+        for host in ("localhost.", "127.1", "0177.0.0.1"):
+            self.assertFalse(client.is_loopback_host(host),
+                             host)
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6,
+                  "", ("127.0.0.1", 0))]
+        with mock.patch.object(socket, "getaddrinfo",
+                               return_value=infos):
+            self.assertTrue(
+                client.is_loopback_host("localhost"))
+
+    def test_ticket_prune_encoded_size(self):
+        # Keys whose JSON encoding expands several-fold
+        # are pruned by encoded size, so the written
+        # cache stays inside the bound the prune claims.
+        merged = {"é" * 9000: "AAAA",
+                  "a": "AAAA"}
+        client._prune_ticket_entries(merged, set())
+        self.assertLessEqual(
+            len(json.dumps(merged, sort_keys=True)
+                .encode("utf-8")),
+            48 * 1024)
+        many = {"k%d" % i: "AAAA" for i in range(300)}
+        client._prune_ticket_entries(many, {"k299"})
+        self.assertLessEqual(len(many), 128)
+        self.assertIn("k299", many)
+
+    def test_seeded_trace_delayed_drain_age_churn_fault(self):
+        rng = random.Random(20261231)
+        s = self._session()
+        now = s.hello_started
+        s.cwnd = 4096.0
+        s.peer_rwnd = 8192
+        s.rto = 0.5
+        stream = bytes(rng.randrange(256)
+                       for _ in range(60000))
+        queued = 0
+        acked_upto = 1  # next seq the oracle has acked
+        inbound = {}
+        packetized = {}
+        delivered = bytearray()
+        expect = 1
+        fin_seq = 400
+        for step in range(400):
+            now += rng.choice((0.0, 0.01, 0.05, 0.2))
+            action = rng.randrange(5)
+            with s.cond:
+                if action == 0 and queued < len(stream):
+                    take = min(len(stream) - queued,
+                               rng.randrange(1, 5000))
+                    s.out_buf += stream[queued:queued + take]
+                    queued += take
+                elif action == 1:
+                    # Delayed, duplicated and reordered
+                    # ACKs: cumulative point moves only
+                    # forward in the oracle.
+                    acked_upto = max(
+                        acked_upto,
+                        min(s.next_seq,
+                            acked_upto + rng.randrange(4)))
+                    sack = 0
+                    for i in range(8):
+                        if rng.random() < 0.3:
+                            sack |= 1 << i
+                    s._process_ack_locked(
+                        acked_upto, sack,
+                        rng.choice((0, 4096, 8192, 65536)),
+                        0, now)
+                    s.peer_rwnd = max(s.peer_rwnd, 8192)
+                elif action == 2:
+                    # Faulty inbound delivery: duplicates
+                    # and reordering against an oracle
+                    # receiver.
+                    seq = rng.randrange(1, fin_seq)
+                    if seq not in inbound:
+                        inbound[seq] = bytes(
+                            (seq % 251,)) * (seq % 97 + 1)
+                    out = s._deliver_locked(
+                        seq, client.DG_DATA, inbound[seq],
+                        now)
+                    for _typ, data in out:
+                        self.assertEqual(
+                            data, inbound[expect])
+                        delivered += data
+                        expect += 1
+                elif action == 3 and s.unacked:
+                    # Age oracle: a retransmission keeps
+                    # the wire bytes and first_sent, and
+                    # its deadline is the backed-off RTO
+                    # from this attempt.
+                    pkt = s.unacked[rng.choice(
+                        sorted(s.unacked))]
+                    wire, first = pkt.wire, pkt.first_sent
+                    pkt.retries += 1
+                    s._retransmit_locked(pkt, now)
+                    self.assertEqual(pkt.wire, wire)
+                    self.assertEqual(pkt.first_sent, first)
+                    self.assertAlmostEqual(
+                        pkt.deadline,
+                        now + s.rto * 2 ** min(
+                            pkt.retries, 4))
+                s._packetize_locked(now, budget=8)
+                for seq, pkt in s.unacked.items():
+                    packetized.setdefault(seq, pkt.data)
+            # Invariants after every step, whatever the
+            # trace did: accounting is exact, sequence
+            # numbers are contiguous from 1, buffered
+            # plus unacked bytes are the queued stream
+            # suffix, and the receiver oracle agrees.
+            self.assertEqual(
+                s.unacked_bytes,
+                sum(len(p.data) + client.DATA_PREFIX
+                    for p in s.unacked.values()))
+            self.assertLessEqual(
+                len(s.unacked), client.UNACKED_MAX_PKTS)
+            self.assertEqual(s.expect, expect)
+            self.assertEqual(
+                s.pending_bytes,
+                sum(len(d) for _t, d in s.pending.values()))
+            sent = b"".join(
+                packetized[seq]
+                for seq in sorted(packetized))
+            self.assertEqual(sent, stream[:len(sent)])
+            self.assertEqual(
+                bytes(s.out_buf),
+                stream[len(sent):queued])
+        # Drain: ack everything, packetize the rest.
+        for _ in range(200):
+            with s.cond:
+                s._process_ack_locked(
+                    s.next_seq, 0, 1 << 20, 0, now)
+                s.cwnd = float(client.UNACKED_MAX_BYTES)
+                s.peer_rwnd = client.UNACKED_MAX_BYTES
+                s.tokens = 65536.0
+                s.last_token_at = now
+                s._packetize_locked(now, budget=64)
+            if not s.out_buf and not s.unacked:
+                break
+            now += 0.01
+        self.assertEqual(bytes(s.out_buf), b"")
+        self.assertEqual(s.unacked, {})
+        # FIN delivery ends the stream; later data is
+        # never spliced in after it.
+        with s.lock:
+            out = []
+            for seq in range(expect, fin_seq):
+                if seq not in inbound:
+                    inbound[seq] = bytes(
+                        (seq % 251,)) * (seq % 97 + 1)
+                out += s._deliver_locked(
+                    seq, client.DG_DATA, inbound[seq], now)
+            out += s._deliver_locked(
+                fin_seq, client.DG_FIN, b"", now)
+            self.assertEqual(out[-1][0], client.DG_FIN)
+            self.assertEqual(
+                s._deliver_locked(
+                    fin_seq + 1, client.DG_DATA, b"x", now),
+                [])
+
+    def test_seeded_client_padding_trace(self):
+        # The client's own seeded RNG: same seed, same
+        # bucket trace, every total on a bucket step.
+        traces = []
+        for _ in range(2):
+            rng = client.SplitMix(42)
+            traces.append([
+                client.bucket_pad_len(total, 1280, rng)
+                for total in range(64, 1280, 37)])
+        self.assertEqual(traces[0], traces[1])
+        for total, pad in zip(range(64, 1280, 37),
+                              traces[0]):
+            self.assertGreaterEqual(pad, 0)
+            self.assertLessEqual(total + pad, 1280)
+            self.assertLessEqual(pad, client.MAX_PAD)
 
 
 if __name__ == "__main__":

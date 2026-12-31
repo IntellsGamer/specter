@@ -854,7 +854,7 @@ func createMigratedTemp(target string, before os.FileInfo,
 				"not rewriting")
 	}
 	tmp, err := createRestrictedTemp(
-		lexicalParentDir(target), ".config-", mode, false,
+		lexicalParentDir(target), ".config-", mode, true,
 		bound)
 	if err != nil {
 		return nil, nil, err
@@ -1197,8 +1197,20 @@ func acquireFileLock(path string) (func(), bool) {
 			w.close()
 			return nil, false
 		}
+		// The restriction is verified on the handle
+		// after the chmod, not assumed from its
+		// success: mode, owner, link count and ACL
+		// are judged from a fresh stat, as at temp
+		// and dummy creation.
+		fi, err = f.Stat()
+		if err != nil || !fi.Mode().IsRegular() ||
+			fi.Mode().Perm() != 0600 {
+			_ = f.Close()
+			w.close()
+			return nil, false
+		}
 	}
-	if aclAccessBeyondOwner(f, 0o7) {
+	if fileBroadlyAccessibleUnix(fi, f) {
 		_ = f.Close()
 		w.close()
 		return nil, false
