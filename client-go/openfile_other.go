@@ -143,8 +143,14 @@ func (w *unixWalk) closeExcept(keep *os.File) {
 // the ancestors of every link target, each judged with
 // the owner of the child entry that was traversed
 // through it. An ACL write grant beyond the owner
-// replaces entries like a group or other write bit and
-// is checked even under the sticky bit.
+// replaces entries like a group or other write bit. In
+// the parent directory it is checked even under the
+// sticky bit, since a grantee can plant entries beside
+// the final component; in a sticky ancestor holding a
+// trusted child it cannot replace that child, so only
+// an ACL form the sticky bit does not bound (a
+// delete-child grant, an unverifiable filesystem)
+// counts there.
 func (w *unixWalk) broadlyAccessible() (bool, error) {
 	for _, check := range w.checks {
 		fi, err := check.dir.Stat()
@@ -159,8 +165,12 @@ func (w *unixWalk) broadlyAccessible() (bool, error) {
 			check.childOwnerInsecure) {
 			return true, nil
 		}
+		stickyProtected := !check.parent &&
+			!check.childOwnerInsecure &&
+			fi.Mode()&os.ModeSticky != 0
 		if dirACLAccessBeyondOwnerHeld(check.dir,
-			check.pathOnly, check.parent, 0o2) {
+			check.pathOnly, check.parent, 0o2,
+			stickyProtected) {
 			return true, nil
 		}
 	}

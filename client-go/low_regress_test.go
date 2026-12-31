@@ -312,6 +312,9 @@ func TestWindowsReparseTargetTrailingDot(t *testing.T) {
 			uint16(len(data)-8))
 		binary.LittleEndian.PutUint16(data[10:12],
 			uint16(2*len(units)))
+		if strings.HasPrefix(s, `..\`) {
+			binary.LittleEndian.PutUint32(data[16:20], 1)
+		}
 		for i, u := range units {
 			binary.LittleEndian.PutUint16(
 				data[20+2*i:], u)

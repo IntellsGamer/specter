@@ -224,6 +224,7 @@ func TestPosixACLNamedUserExemptions(t *testing.T) {
 		buf := posixACLRecord([][3]uint32{
 			{0x01, 0o6, 0xffffffff},
 			{0x02, 0o6, ident},
+			{0x04, 0, 0xffffffff},
 			{0x10, 0o6, 0xffffffff},
 			{0x20, 0, 0xffffffff},
 		})
@@ -233,13 +234,21 @@ func TestPosixACLNamedUserExemptions(t *testing.T) {
 		}
 	}
 	other := posixACLRecord([][3]uint32{
+		{0x01, 0o6, 0xffffffff},
 		{0x02, 0o4, 1002},
+		{0x04, 0, 0xffffffff},
+		{0x10, 0o4, 0xffffffff},
+		{0x20, 0, 0xffffffff},
 	})
 	if !posixACLGrantsFor(other, 0o4, owner, euid) {
 		t.Fatal("named-user grant to another user not broad")
 	}
 	rootGroup := posixACLRecord([][3]uint32{
+		{0x01, 0o6, 0xffffffff},
+		{0x04, 0, 0xffffffff},
 		{0x08, 0o4, 0},
+		{0x10, 0o4, 0xffffffff},
+		{0x20, 0, 0xffffffff},
 	})
 	if !posixACLGrantsFor(rootGroup, 0o4, owner, euid) {
 		t.Fatal("named-group grant to root group not broad")

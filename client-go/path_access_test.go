@@ -300,6 +300,19 @@ func TestPosixACLGrants(t *testing.T) {
 			^uint32(0), ^uint32(0))
 	}
 	build := func(entries ...[3]uint16) []byte {
+		// Complete the record with the entries every
+		// POSIX ACL carries, at zero permission,
+		// unless the case supplies its own.
+		present := map[uint16]bool{}
+		for _, e := range entries {
+			present[e[0]] = true
+		}
+		for _, tag := range []uint16{0x01, 0x04, 0x20} {
+			if !present[tag] {
+				entries = append(entries,
+					[3]uint16{tag, 0, 0})
+			}
+		}
 		buf := make([]byte, 4)
 		binary.LittleEndian.PutUint32(buf, 2)
 		for _, e := range entries {
@@ -331,10 +344,38 @@ func TestPosixACLGrants(t *testing.T) {
 		[3]uint16{0x10, 0, 0}), 0o2) {
 		t.Fatal("other write grant missed")
 	}
-	// Owner entry alone grants nobody else.
+	// The owner entry grants nobody else.
 	if posixACLGrants(build(
 		[3]uint16{0x01, 0o7, 0}), 0o7) {
 		t.Fatal("owner entry flagged")
+	}
+	// A record missing an entry every POSIX ACL
+	// carries, or a mask beside a named entry, is
+	// malformed and fails closed.
+	for name, buf := range map[string][]byte{
+		"missing owner": posixACLRecord([][3]uint32{
+			{0x04, 0, 0xffffffff},
+			{0x20, 0, 0xffffffff},
+		}),
+		"missing group": posixACLRecord([][3]uint32{
+			{0x01, 0o7, 0xffffffff},
+			{0x20, 0, 0xffffffff},
+		}),
+		"missing other": posixACLRecord([][3]uint32{
+			{0x01, 0o7, 0xffffffff},
+			{0x04, 0, 0xffffffff},
+		}),
+		"named without mask": posixACLRecord([][3]uint32{
+			{0x01, 0o7, 0xffffffff},
+			{0x02, 0, 1002},
+			{0x04, 0, 0xffffffff},
+			{0x20, 0, 0xffffffff},
+		}),
+		"empty record": posixACLRecord(nil),
+	} {
+		if !posixACLGrants(buf, 0o7) {
+			t.Errorf("%s did not fail closed", name)
+		}
 	}
 	if !posixACLGrants([]byte{1, 2, 3}, 0o4) {
 		t.Fatal("malformed ACL did not fail closed")

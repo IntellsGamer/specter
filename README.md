@@ -253,13 +253,20 @@ early keys derived from the PSK and the hello.
 Early keys have no forward secrecy, so they are bounded hard:
 
 - Dialed/sent early only when the hello nonce is **fresh** (never seen)
-  **and** the client presents a valid server-issued **ticket** (on UDP,
-  a **RETRY cookie** also allows the early dial, without early-data
-  delivery). Tickets are presented in the hello, refreshed in the
+  **and** the client presents a valid server-issued **ticket**. A
+  **RETRY cookie** is narrower: with a fresh nonce it allows the
+  early dial and early server-to-client data in **udp-stream only**,
+  without delivery of the client's early data. It never authorizes
+  pre-proof SYN dialing in udp-mux — that requires a fresh nonce
+  with a valid ticket, or forward-secret proof — and in udp-dgram
+  and TCP mux modes the early flag is informational only, with no
+  early dial or data behind it. Tickets are presented in the hello, refreshed in the
   reply to a fresh-nonce hello (a replayed hello's reply carries
   the all-zero ticket instead, so a replay cannot harvest a fresh
-  one; a written reply carrying a minted ticket spends the nonce
-  even if proof then fails, so one captured hello mints at most
+  one; a reply carrying a minted ticket spends the nonce once any
+  of its bytes reaches the wire — a partial TCP write counts as
+  written, and only a zero-byte write failure rolls the nonce
+  back — even if proof then fails, so one captured hello mints at most
   one ticket), valid 120 s, and bound to the exact client address and
   mode. A
   ticket is a **plaintext bearer token**: it travels unencrypted in
@@ -279,19 +286,41 @@ Early keys have no forward secrecy, so they are bounded hard:
   the target and early data is never re-delivered: within the
   nonce-cache window (130 s) the nonce is not fresh, after it the
   captured ticket has expired (120 s validity, per-boot ticket and
-  cookie keys, so restarts invalidate both too). A full nonce
-  cache makes freshness unknown rather than consumed, and the
-  session still establishes on every path: a ticket or
-  cookie-only presentation that cannot be recorded is not
-  fresh, earns no early acceptance or early dial and no new
-  ticket, but dials after FS proof — the valid cookie still
-  proves return routability, so only a cookie whose nonce
-  record is already consumed, with no valid ticket, establishes
-  nothing. A RETRY issued while the cache is full goes out
-  unrecorded, so its cookie presentation is judged as an unseen
-  nonce: fresh only if the cache has room by then, otherwise
-  the same unknown-freshness session. No path makes a recorded
-  nonce fresh again or authorizes a second early dial.
+  cookie keys, so restarts invalidate both too). The exact cache
+  holds 262,144 records, and unconsumed RETRY issuance records are
+  capped at three quarters of it, reserving the rest for consumed
+  nonces so a flood of first hellos cannot occupy every slot.
+  Overflow leaves a Bloom-filter tombstone instead of no record:
+  three partitioned filters track consumed nonces, issued nonces,
+  and issued nonce+address bindings separately, each rotating in
+  65 s generations so a tombstone stands between 130 s and 195 s
+  and then expires, and none survives a restart. A presentation
+  that overflows the exact cache reads unknown-freshness for that
+  presentation — not fresh, no early acceptance or early dial, no
+  new ticket, but the session still establishes and dials after
+  FS proof — while its tombstone makes a later replay read seen
+  rather than unknown again. A RETRY issued past the exact or
+  issuance cap likewise leaves issued and binding tombstones, so
+  its cookie presentation reads unknown even if the exact cache
+  has room by then, never fresh. A cookie presentation whose
+  nonce reads consumed, with no valid ticket, establishes
+  nothing; one whose issuance tombstone names another address
+  reads seen and consumes the nonce for the first address too.
+  Tombstones are probabilistic and adds per generation are capped
+  at the exact-cache size, bounding saturation: past the cap a
+  presentation leaves no tombstone and reads unknown, as a full
+  cache did without tombstones. A false positive never grants
+  freshness or an early dial; it can only withhold early
+  acceptance, or make a cookie-only presentation read consumed
+  and establish nothing, at a bounded rate (about a tenth of a
+  percent per generation at the add cap). A tombstone is
+  committed only for a presentation whose response actually
+  reaches the wire or is otherwise admitted: a RETRY or reply
+  that fails before any byte is sent does not burn the nonce,
+  and a racing presentation that already observed the record
+  prevents rollback from making it fresh again. No path makes a
+  recorded or tombstoned nonce fresh again or authorizes a
+  second early dial.
   A captured hello carrying the all-zero absent ticket is no
   exception: the zero ticket is simply invalid, never a wildcard,
   so replaying that hello can never become early-accepted by
@@ -327,9 +356,15 @@ Early keys have no forward secrecy, so they are bounded hard:
   early datagrams once in the handshake; both re-seal
   unacknowledged early data under FS keys after the reply).
   Early acceptance covers data only — early ACK/status/datagram/reset/
-  FIN/mux-control frames are not acted on, a standalone ACK is
+  FIN/mux-control frames are not acted on, and neither are the
+  piggyback ACK fields or echo timestamp inside an accepted early
+  DATA datagram, so early-key traffic cannot retire sent data,
+  move the receive window, or steer RTT sampling. A standalone ACK is
   FS-sealed only and doubles as the proof sent right after the
-  reply, and a FIN waits for
+  reply; before FS proof the server sends one only to acknowledge
+  accepted early DATA inside the early window, so a malformed,
+  duplicate, or replayed datagram cannot draw FS-sealed traffic to
+  an unproven peer or retire early keys. A FIN waits for
   forward-secret proof instead of being sealed under early keys.
 - Caps: at most 16 KiB / 64 datagrams of early data each direction,
   inside one time window that closes at the earlier of 3 s from the
@@ -379,16 +414,46 @@ server-side across trunk, client address, and global demand, so a
 first stream cannot take the whole budget while others are pending;
 reclaim under pressure takes only ungranted credit, never credit
 already promised to a sender).
-Writer batches are small and rate-sized (16 KiB on TCP trunks,
-growing with the proven write level to at most 64 KiB server-side,
-about 50 ms of estimated rate on UDP trunks) with bounded
-control/WIN shares and deficit-round-robin stream scheduling, and
-TCP trunk socket buffers start at 16 KiB per direction and grow
-fast only on proven buffer-limited links (fourfold jumps per
-200 ms window, to at most 1 MiB requested), so a long-RTT path is
-not capped near the starting buffer per RTT while a
-bulk stream cannot starve interactive ones or a new stream behind
-seconds of kernel queue, and a slow target cannot block the trunk. FIN is a real half-close in both directions; errors RST the
+Writer batches are small and rate-sized, with the numbers split by
+implementation: on TCP trunks the server batch follows the proven
+write-buffer level from 16 KiB to at most 64 KiB, while the Go
+client batch is a fixed 16 KiB; on UDP trunks both size the batch
+to about 50 ms of estimated rate clamped to [2 KiB, 64 KiB], the
+server starting at the 2 KiB floor before any estimate exists and
+the Go client at 64 KiB. Control/WIN shares are bounded (server:
+at most half and a quarter of the batch respectively),
+pending WIN credit rotates across stream ids in both writers so a
+share smaller than the pending set cannot re-serve the same streams
+every gather, and stream data is scheduled by deficit round-robin.
+An aged oversize UDP-associate frame that waited beside backlogged
+bulk may take one turn past the control share per gather while the
+batch is at most half full; that turn does not consume the WIN
+reserve, and the first pending WIN still rides the same batch.
+TCP trunk socket buffers start at 16 KiB requested per direction.
+The first 200 ms window after a start or an idle gap over two
+seconds is a warmup window that changes nothing: completions in it
+measure the kernel queue filling, not the link. Later windows grow
+the level only on proven rate — on the write side the ACK-clocked
+delivery rate where the kernel reports one, never faster than the
+write completions alone would claim — sized toward the larger of
+about 250 ms of rate and the measured bandwidth-delay product
+(rate × minimum RTT, from platform TCP info where it reports
+one — the Go client also falls back to its trunk PING/PONG
+minimum, and bounds its write rate by the acknowledged-byte
+rate between window closes; the
+Go client applies the same BDP sizing, so a long-RTT path is not
+self-capped by rate-only sizing). A buffer-limited direction may
+jump, and a long path may probe past the BDP want, but jump and
+probe combined grow the level at most fourfold per window, to at
+most 1 MiB requested. An idle gap neither dilutes the next burst
+nor counts as a low window and does not itself shrink the
+level (the server also discards low windows counted before the
+gap; the client keeps its level and low-window count); shrink
+requires four consecutive proven low
+windows after traffic resumes. A long-RTT path is therefore not
+capped near the starting buffer per RTT, while a bulk stream
+cannot starve interactive ones or a new stream behind seconds of
+kernel queue, and a slow target cannot block the trunk. FIN is a real half-close in both directions; errors RST the
 stream, not the trunk. The client PINGs an idle trunk every 25 s
 (empty DATA frames do not count as activity for idle purposes and
 cannot keep a trunk or stream alive; NAT survival; the server
@@ -916,8 +981,10 @@ including the parents of every symlink traversed to reach
 it — must be owned by root or the server user and must not let others
 replace entries in it (a sticky directory owned by root or the
 server user, which still protects another owner's file from
-replacement, does not count for its group/other mode write,
-but a POSIX ACL write grant on it still counts, as in both
+replacement, does not count for its group/other mode write or
+for the owning-group and other ACL entries that merely mirror
+those mode bits, but a named-user or named-group POSIX ACL
+write grant on it still counts, as in both
 clients, and so does an NFSv4 ACL,
 whose delete-child grant the sticky bit does not bound and the
 POSIX ACL record does not describe — and on a filesystem that
@@ -963,14 +1030,35 @@ effective value, so a typo can no longer silently enable a
 transport you meant to disable or resurrect a dangerous
 default. When an environment (or credential) override makes an
 invalid file value inert for that start, the override is logged
-and the original value is preserved verbatim through migration,
-never rewritten as a default or a zero value: it stays fatal,
-not dangerous, on a later start without the override. An
+and the original value is preserved verbatim — as its exact
+raw JSON — if a migration rewrite actually occurs, never
+rewritten as a default or a zero value: it stays fatal,
+not dangerous, on a later start without the override, and
+preservation does not make it valid. The qualifications
+matter: migration runs only when keys are missing or `null`,
+so a complete file is left untouched and the invalid value
+simply remains; a refused rewrite (hardlink, changed file,
+unpinned identity, expansion past the read bound, a
+temporary/ACL/owner/mode preservation failure, a read-only
+directory) leaves the original byte-identical with a warning
+and the defaults in memory, so no defaults were filled in on
+disk either; and an invalid environment override itself is
+fatal before any migration, with no rewrite. Unknown keys,
+duplicate keys (nested duplicates included), trailing data,
+and a non-object document are not invalid values eligible
+for override preservation — they stay fatal even when a key
+is overridden. Setting both `psk` and `psk_file` non-empty
+is invalid as a pair and is preserved verbatim the same way
+when an environment PSK source makes the pair inert and a
+rewrite otherwise runs; valid present values, by contrast,
+may be written back in decoded form. An
 existing config file that is missing keys is auto-migrated
 once, after the whole configuration validates: the missing keys
 are filled with their defaults and the file is rewritten
 atomically as pretty JSON, preserving existing values, the file
-mode, the owner, and the access ACL. The migrated file always
+mode — permission bits plus setuid, setgid, and sticky bits,
+with the one exception that a `0000` mode is rewritten as
+`0600` rather than preserved — the owner, and the access ACL. The migrated file always
 carries both PSK keys, `psk` and `psk_file`, with the unused
 one empty: an empty value means unset, so the pair as migrated
 is not the both-set error below, which takes both keys
@@ -994,11 +1082,14 @@ widening first would unmask an inherited default ACL's named
 entries — so the content never sits under wider access than
 the file it replaces. An inherited NFSv4 ACL that cannot be
 stripped from an unnamed temporary file likewise refuses the
-rewrite. If preserving the owner or ACL fails, the rewrite is
+rewrite. If preserving the owner, mode, or ACL fails, the rewrite is
 aborted and startup warns and continues with in-memory defaults
-(group preservation is best-effort when the process is not a
-member of the file's group). A complete file is left untouched,
-and a file that fails to parse or validate is never rewritten.
+(group preservation is best-effort only when the process is not a
+member of the file's group and neither the ACL nor the mode
+makes the group security-relevant; where it does, a group
+preservation failure aborts the rewrite like any other). A complete file is left untouched,
+and a file that fails to parse, or whose effective values fail
+to validate, is never rewritten.
 Migration rechecks the file's identity and contents immediately
 before the rename and refuses to overwrite a file that changed
 since it was read, and an aborted rewrite empties its
@@ -1061,13 +1152,32 @@ export SPECTER_TRANSPORT=both                  # tcp | udp | both
 | `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s (0–100000; `0` disables the global ceiling) |
 
 Those eleven keys are the whole config file schema; any other key
-is fatal. In JSON, `mux` and `block_private` take a boolean (or
+is fatal. The file must be valid UTF-8, and a string value that
+decodes lossily is an invalid value, never silently repaired:
+in particular a `psk_file` containing a lone surrogate escape
+(`"\ud800"`) or invalid UTF-8 does not decode to the replacement
+character and name a different path — it is fatal when
+effective and preserved byte for byte when an environment PSK
+source overrides it, while a valid surrogate pair and a literal
+replacement character are not lossy. `psk_file` must be empty
+(unset) or a clean path string: no NUL or control characters,
+not whitespace-only, and padding is not trimmed into a
+different path. In JSON, `mux` and `block_private` take a boolean (or
 exactly `"on"`/`"off"`, case-insensitive; padded or quoted
 spellings such as `" on "` or `"true"` are fatal when effective,
 never migrated into a clean boolean), `stats_sec` an integer, `udp_mbps` and
 `udp_global_mbps` numbers (numeric keys also accept numeric
 strings in exact JSON number spelling, such as `"250"`; padded
-spellings are invalid), and the rest strings. A missing or `null`
+spellings are invalid), and the rest strings. Enum values
+(`transport`, `log`, `udp_cc`) are case-insensitive in their
+exact spelling: padding around an enum, in the file or the
+environment, is invalid rather than trimmed, the same
+exact-spelling rule as `mux`/`block_private`, numeric strings,
+and `listen`. An all-zero PSK is an invalid present value for
+override and migration classification as well as a load
+failure, not a well-formed key that merely fails later.
+Whitespace around commas in a PSK list, and around the PSK
+file's contents, remains accepted. A missing or `null`
 defaulted key takes its default; an explicit `0` is a present value,
 never a request for the default, and is fatal for every numeric key
 except `udp_global_mbps`, where `0` disables the global ceiling.
@@ -1097,8 +1207,11 @@ preserved verbatim with a warning when an environment
 override makes it inert for that start. An unrecognized
 `SPECTER_*` variable is warned about by name and ignored, as
 in both clients; recognized client variables are not warned
-about, and a name that could forge a log line is omitted or
-quoted rather than echoed raw, so a crafted environment
+about. The warning is capped identically in all three
+components: at most 32 names, names over 128 characters not
+echoed, only plain variable-name characters echoed — a name
+that could forge a log line is omitted, never quoted raw —
+and values never logged, so a crafted environment
 cannot inject log lines through the warning. Because the
 recognized names include the client variables, one
 environment shared by the server and a client applies the
@@ -1242,6 +1355,15 @@ pool. The `mux` key means the same in the shared file for both
 clients: `"on"` and `"auto"` select mux in the Go client and
 single-stream (with a warning) in the Python client, `"off"`
 selects single-stream in both, so one file serves either client.
+Mux writer batches, trunk-buffer tuning, WIN rotation, grant
+decay, and delay-based congestion control are Go-implementation
+behavior and do not apply to it — it always runs legacy AIMD —
+while config, ticket, path-safety, and wire-format rules are
+shared unless a difference is stated. Packaged frozen (for
+example as a one-file executable), the default config and
+ticket cache anchor beside the resolved executable, never
+inside a temporary extraction directory; pass an explicit
+config path when a packaging cannot guarantee that anchor.
 Uses `cryptography` if installed (fast AEAD and
 constant-time X25519), else a pure-Python fallback (browsing only; the
 pure-Python X25519 ladder is not constant-time, though low-order points
@@ -1341,7 +1463,16 @@ not make another owner's file safe to trust — and every traversed directory �
 ancestors, the parents of every symlink traversed, and
 link-target ancestors — that is group/other-writable, a
 sticky writable directory passing only when both its owner
-and the child entry's owner are trusted (on macOS an
+and the child entry's owner are trusted — the sticky bit
+bounds mode-bit deletion and replacement, and with it the
+owning-group and other ACL entries that merely mirror those
+mode bits in an ancestor holding a trusted child; it does not
+neutralize a named-user or named-group ACL write grant, an
+ACL write grant on the parent directory (which can plant
+entries beside the final component), an NFSv4 ACL
+delete-child grant, an unverifiable filesystem, or a foreign
+directory or child owner, all of which still count under a
+sticky directory in both clients as at the server (on macOS an
 ancestor's extended ACL is judged on the rights that can
 replace the child entry — delete, delete-child, re-ACL,
 ownership, generic-all — so an add-file or generic-write
@@ -1418,9 +1549,13 @@ clients, so the PSK never sits in a wider-access temp file —
 including one a directory grantee opened before a later
 restriction could be applied, since that handle would keep its
 access. On Unix both clients leave the rewritten file
-owner-only, capped from the original mode (group and world
-access and the original inode's ACLs and ownership are not
-carried over); if applying that capped mode to the
+owner-only, capped from the original mode as
+`(original & 0600) | 0400`: group and world access and
+execute and special bits are dropped, owner read is always
+present, owner write is preserved only when the original had
+it, and the original inode's ACLs are not carried over (the
+Python client also refuses when replacement would change the
+owner); if applying that capped mode to the
 temporary fails, the migration is refused with the original
 untouched rather than publishing a wider mode than the
 original had. On Windows both clients create the temporary
@@ -1464,7 +1599,18 @@ it, and a link naming a UNC root the walk is not already on
 is refused before that root is opened: following a planted
 link must not contact an SMB server the user never named,
 while an explicitly named UNC config path and a hop within
-the same share remain allowed. A stored component ending in a dot or space is never
+the same share remain allowed. A symlink's reparse flags are
+judged with its substitute name, never the print name: only
+a symlink whose flags carry the relative bit resolves a
+relative substitute name against the link's verified prefix,
+the bit must agree with the target spelling, and an unknown
+flag bit fails closed. A non-relative symlink substitute
+must be absolute in an accepted form (NT namespace,
+long-path, UNC, or drive-absolute); a relative or
+drive-relative substitute without the relative flag is
+refused, not reinterpreted beside the link. A junction or
+mount point has no relative form, so a relative target there
+is refused as well. A stored component ending in a dot or space is never
 silently mapped to its stripped sibling: the Go client
 refuses such components in every path form, long-path
 included, and the Python client opens long-path/NT forms,
@@ -1486,7 +1632,17 @@ the effective server endpoint — the pinned
 `server_ip` when one is set, the configured `server` otherwise,
 with the port — plus transport, mode, and PSK fingerprint, so
 changing `server_ip`, `server`, or `port` never presents a ticket
-issued by a different endpoint, and it is written the same restricted way — and the
+issued by a different endpoint. The host part of the key is
+canonicalized identically in both clients, so equivalent
+spellings share one entry: DNS names compare case-insensitively
+with one trailing root dot stripped (`Example.COM.` is
+`example.com`), and IP literals take their canonical text form,
+with an IPv4-mapped IPv6 address equivalent to the IPv4 address.
+A zone suffix, where the field accepts one, stays part of the
+endpoint identity and is not stripped. Canonicalization is
+cache-key equivalence only; the ticket itself still binds the
+exact client address and mode, never a hostname. The cache
+is written the same restricted way — and the
 restriction is verified before ticket bytes land, so a volume
 that cannot carry it refuses the save — merged under a
 `.specter-tickets.lock` lock file so two client processes
@@ -1522,7 +1678,13 @@ past the point where the evicted ticket could still be fresh
 — so a persist that keeps failing does not retry forever and
 a fresh ticket another process saved for the same key is not
 blocked indefinitely, and a fresh ticket for the key clears
-the tombstone at once. Every save bounds the stored cache to
+the tombstone at once. Every save prunes before it bounds:
+expired and malformed entries read from the file, expired
+entries and tombstones held in memory, and evicted keys are
+dropped rather than merged forward, and a persist whose whole
+snapshot expired while writes kept failing still writes once to
+prune the file instead of leaving expired tickets on disk. The
+stored cache is then bounded to
 128 entries and a 48 KiB encoded-size bound under the 64 KiB
 read cap, evicting entries the saving process does not hold
 first; both clients measure the exact encoded JSON size,
@@ -1559,8 +1721,12 @@ An unrecognized `SPECTER_*` variable is warned about by name
 and ignored by the server and both clients, so a typo
 cannot silently leave the intended setting at its default.
 Names of the other component's variables are recognized and
-not warned about, and a name that could forge a log line is
-omitted or quoted rather than echoed raw. That recognition
+not warned about. The warning is capped identically in all
+three components: at most 32 names are warned about, a name
+longer than 128 characters is not echoed, only plain
+variable-name characters are echoed at all — a name that
+could forge a log line is omitted, never quoted raw — and
+values are never logged. That recognition
 is what lets one environment serve both components, but the
 shared names then apply to both, and several do not mean the
 same thing on each side: `SPECTER_TRANSPORT=both` is fatal
@@ -1597,20 +1763,30 @@ name contains `specter-tickets`, which covers the ticket cache
 their temporaries, and every backup or copy of them under any
 suffix or prefix; any file whose name contains
 `psk` in any letter case, and key files (`*.key`, `*.pem`, `*.p12`,
-`*.pfx`, `*.der`, `id_rsa*` and friends); migration and editor temporaries and
+`*.pfx`, `*.der`, `id_rsa*` and friends); the plain-text names
+`secret.txt`, `credentials` (with `.`/`-`/`_` suffixes),
+`private-key.txt`, `private_key.txt`, `config.txt`, and
+`tickets.txt`, suffix copies included — deliberately not every
+`.txt` file, so notes under other names stay trackable;
+migration and editor temporaries and
 backups (`.config-*`, `.specter-server.json.tmp-*`,
 `*.tmp`, `*.bak*`, `*.orig`, `*.old`, `*.save`, `*.backup`, `*~`,
 `*.swp`); env files in any letter case (`.env*`, `.ENV*`, `env`,
 `env.*`, `*.env`, `envrc*`, and their case variants); crash dumps
 (`core`, `core.*`, `*.core`,
 `*.dmp`), which can carry key material from process memory; and
-built binaries including release-style names
+built binaries including release-style names with hyphen or
+underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
-`specter-client-*`, `*.exe`, `*.dll`, `*.so`, `*.dylib`); and
+`specter-client-*`, `specter-server_*`, `specter-client_*`
+— so `specter-client_linux_amd64` stays out — `*.exe`,
+`*.dll`, `*.so`, `*.dylib`); and
 archives (`*.zip`, `*.tar`, `*.tgz`, `*.gz`, `*.bz2`, `*.xz`,
 `*.zst`, `*.lz4`, `*.lzma`, `*.7z`, `*.rar`, `*.cab`,
 `*.jar`, `*.war`, `*.iso`, `*.dmg`, compound forms ending in
-a listed suffix included), since an archive of a config
+a listed suffix included, plus the renamed `*.zipx` and
+numbered split-archive parts such as `config.7z.001`), since
+an archive of a config
 directory carries the PSK and tickets inside it. The
 checked-in examples (`client/config.example.json` and
 `server/env.example`) are explicitly un-ignored by path; an
@@ -1619,6 +1795,19 @@ filled-in copy carries a real PSK.
 Still check before committing a config or PSK file placed under a
 name none of them cover.
 
+`server` (and `server_ip`) is a bare host in one canonical
+spelling: an IP literal — an IPv6 literal may carry a zone
+suffix naming an interface in plain characters, and a zone is
+valid only there — or a DNS name of letter-digit-hyphen labels
+with at most one trailing root dot, punycode-encoded when
+non-ASCII. Bracketed, `host:port`, URL, userinfo, and path
+spellings are invalid, as are the ambiguous numeric forms some
+resolvers read as an IPv4 address (a single number, fewer than
+four parts, hex or leading-zero parts, a name of numeric labels
+only that is not the canonical dotted quad): carrying an
+ambiguous spelling into the dial address or the ticket key
+would name a different endpoint than the one written, and an
+invalid value is invalid even when an override masks it.
 If `server` is a hostname it is resolved by your local resolver, which
 leaks the name and can be poisoned; the client warns about this at
 startup. Prefer an IP literal, or set `server_ip` to pin the address.
@@ -1648,8 +1837,19 @@ the server unresolved and resolved there.)
   datagram floods cannot bypass flow control; only datagrams
   actually forwarded or queued as replies are charged to that
   allowance, so empty, oversize, blocked, or over-cap drops burn
-  nothing. Empty-payload datagrams are dropped in both directions
-  (an empty reply is not relayed). Datagrams too large for
+  nothing, and a datagram charged while its destination was
+  being set up is refunded if setup fails, a pending or write
+  queue drops it, the table closes, or the destination write
+  fails. The client's own ASSOCIATE pacing bucket follows the
+  same rule: tokens for a datagram then dropped — oversize, a
+  full droppable queue, no pinned client — are refunded, so
+  dropped traffic cannot pace out datagrams that would have
+  been forwarded. Empty-payload datagrams are dropped in both
+  directions, client side included (an empty reply is not
+  relayed, and an address-only datagram forwards nothing, pins
+  nothing, and spends no pacing tokens); an empty datagram is
+  not meaningful activity, refreshes no session, stream, or NAT
+  destination idle timer, and is not forward-secret proof. Datagrams too large for
   their carrier are dropped, not fragmented (payload caps, address
   encoding aside: about 1.2 KB on the udp-dgram carrier, about 8 KB on
   a mux trunk of either carrier, about 16 KB single-stream) — QUIC's

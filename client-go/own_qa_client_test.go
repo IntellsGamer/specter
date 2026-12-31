@@ -270,11 +270,14 @@ func testMuxTrunk() *muxTrunk {
 	return tr
 }
 
-// Invalid mux frames follow the symmetric table:
-// malformed PING/PONG/WIN are ignored, malformed
-// fixed-size stream frames kill only the stream, RST
-// payload is ignored, unknown types earn no credit,
-// and only valid frames refresh the idle deadline.
+// Invalid mux frames follow the client column of the
+// malformed-frame table: malformed PING/PONG and a
+// stream frame on sid 0 close the trunk, a malformed
+// WIN/SYNACK resets a known stream and is ignored for
+// an unknown sid, a malformed SYNFAIL on a known stream
+// closes the trunk, non-empty FIN/RST reset the stream,
+// and only valid frames naming a live stream refresh
+// the idle deadline.
 func TestMuxInvalidFrameTable(t *testing.T) {
 	old := time.Now().Add(-time.Hour).UnixNano()
 	check := func(name string, tr *muxTrunk, frame []byte,
@@ -294,26 +297,32 @@ func TestMuxInvalidFrameTable(t *testing.T) {
 	check("length mismatch", tr,
 		muxFrame(0, muxPING, 0, make([]byte, 8))[:10],
 		false, false)
-	check("malformed PING ignored", tr,
-		muxFrame(0, muxPING, 0, make([]byte, 4)), true, false)
+	check("malformed PING closes trunk", tr,
+		muxFrame(0, muxPING, 0, make([]byte, 4)), false, false)
 	check("valid PING", tr,
 		muxFrame(0, muxPING, 0, make([]byte, 8)), true, true)
 	check("PING nonzero sid", tr,
 		muxFrame(3, muxPING, 0, make([]byte, 8)), false, false)
-	check("malformed PONG ignored", tr,
-		muxFrame(0, muxPONG, 0, make([]byte, 4)), true, false)
+	check("malformed PONG closes trunk", tr,
+		muxFrame(0, muxPONG, 0, make([]byte, 4)), false, false)
+	check("PONG nonzero sid closes trunk", tr,
+		muxFrame(3, muxPONG, 0, make([]byte, 8)), false, false)
 	check("valid PONG", tr,
 		muxFrame(0, muxPONG, 0, make([]byte, 8)), true, true)
-	check("WIN sid 0 ignored", tr,
-		muxFrame(0, muxWIN, 0, make([]byte, 4)), true, false)
-	check("malformed WIN ignored", tr,
+	check("WIN sid 0 closes trunk", tr,
+		muxFrame(0, muxWIN, 0, make([]byte, 4)), false, false)
+	check("malformed WIN unknown sid ignored", tr,
 		muxFrame(3, muxWIN, 0, make([]byte, 3)), true, false)
-	check("valid WIN unknown stream", tr,
-		muxFrame(3, muxWIN, 0, make([]byte, 4)), true, true)
+	check("valid WIN unknown stream no credit", tr,
+		muxFrame(3, muxWIN, 0, make([]byte, 4)), true, false)
+	check("malformed SYNACK unknown sid ignored", tr,
+		muxFrame(3, muxSYNACK, 0, make([]byte, 3)), true, false)
+	check("malformed SYNFAIL unknown sid ignored", tr,
+		muxFrame(3, muxSYNFAIL, 0, make([]byte, 2)), true, false)
 	check("empty DATA no credit", tr,
 		muxFrame(3, muxDATA, 0, nil), true, false)
-	check("DATA unknown stream", tr,
-		muxFrame(3, muxDATA, 0, []byte("x")), true, true)
+	check("DATA unknown stream no credit", tr,
+		muxFrame(3, muxDATA, 0, []byte("x")), true, false)
 	check("SYN from server", tr,
 		muxFrame(3, muxSYN, 0, []byte{1, 127, 0, 0, 1, 0, 80}),
 		true, false)
@@ -328,32 +337,75 @@ func TestMuxInvalidFrameTable(t *testing.T) {
 	check("UDPDG valid address", tr,
 		muxFrame(0, muxUDPDG, 0,
 			[]byte{1, 127, 0, 0, 1, 0, 80, 'x'}), true, true)
-	check("RST unknown stream with payload", tr,
-		muxFrame(3, muxRST, 0, []byte{1, 2, 3}), true, true)
+	check("UDPDG empty payload no credit", tr,
+		muxFrame(0, muxUDPDG, 0,
+			[]byte{1, 127, 0, 0, 1, 0, 80}), true, false)
+	check("RST unknown stream with payload ignored", tr,
+		muxFrame(3, muxRST, 0, []byte{1, 2, 3}), true, false)
+	// A non-empty FIN for an unknown sid is answered
+	// with an RST.
+	drainControl := func(tr *muxTrunk) []ctrlItem {
+		var items []ctrlItem
+		for {
+			select {
+			case item := <-tr.control:
+				items = append(items, item)
+			default:
+				return items
+			}
+		}
+	}
+	drainControl(tr)
+	check("FIN payload unknown sid", tr,
+		muxFrame(3, muxFIN, 0, []byte{1}), true, false)
+	if items := drainControl(tr); len(items) != 1 ||
+		items[0].frame[4] != muxRST {
+		t.Fatalf("FIN payload unknown sid queued %v, want one RST",
+			items)
+	}
 
-	// Malformed SYNFAIL kills only its stream.
+	// A malformed SYNFAIL on a known stream closes
+	// the trunk.
 	tr2 := testMuxTrunk()
 	s := &muxStream{id: 3, trunk: tr2,
 		changed: make(chan struct{}),
 		openRes: make(chan byte, 1)}
 	tr2.streams[3] = s
 	tr2.order = []uint32{3}
-	check("malformed SYNFAIL", tr2,
-		muxFrame(3, muxSYNFAIL, 0, []byte{1, 2}), true, false)
-	if tr2.lookupStream(3) != nil {
-		t.Fatal("malformed SYNFAIL did not kill its stream")
+	check("malformed SYNFAIL known stream closes trunk", tr2,
+		muxFrame(3, muxSYNFAIL, 0, []byte{1, 2}), false, false)
+	// A malformed WIN resets its known stream.
+	s3 := &muxStream{id: 7, trunk: tr2,
+		changed: make(chan struct{}),
+		openRes: make(chan byte, 1)}
+	tr2.streams[7] = s3
+	tr2.order = append(tr2.order, 7)
+	check("malformed WIN known stream resets it", tr2,
+		muxFrame(7, muxWIN, 0, make([]byte, 3)), true, false)
+	if tr2.lookupStream(7) != nil {
+		t.Fatal("malformed WIN did not reset its stream")
 	}
-	// RST with a payload kills its stream, trunk alive,
-	// and earns credit: the payload is ignored.
+	// RST with a payload resets its stream with an
+	// RST reply, trunk alive, and earns no credit.
 	s2 := &muxStream{id: 5, trunk: tr2,
 		changed: make(chan struct{}),
 		openRes: make(chan byte, 1)}
 	tr2.streams[5] = s2
-	tr2.order = []uint32{5}
+	tr2.order = append(tr2.order, 5)
+	drainControl(tr2)
 	check("RST with payload", tr2,
-		muxFrame(5, muxRST, 0, []byte{9, 9}), true, true)
+		muxFrame(5, muxRST, 0, []byte{9, 9}), true, false)
 	if tr2.lookupStream(5) != nil {
 		t.Fatal("RST did not kill its stream")
+	}
+	rstReply := false
+	for _, item := range drainControl(tr2) {
+		if item.frame[4] == muxRST {
+			rstReply = true
+		}
+	}
+	if !rstReply {
+		t.Fatal("RST with payload queued no RST reply")
 	}
 }
 

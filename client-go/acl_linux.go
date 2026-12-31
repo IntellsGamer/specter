@@ -38,6 +38,17 @@ func aclXattrOutcome(err error) int {
 // creation, drops a ticket cache, and makes a config
 // broadly accessible (fatal under strict mode).
 func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
+	return aclBeyondOwner(f, perm, true)
+}
+
+// aclBeyondOwner is aclAccessBeyondOwner with the POSIX
+// grant verdict switchable: in a sticky ancestor holding
+// a trusted child, a POSIX write grant cannot replace
+// that child, so posixCounts is false there and only
+// the filesystem class and an NFSv4 ACL, neither of
+// which the sticky bit bounds, can fail the verdict.
+func aclBeyondOwner(f *os.File, perm uint16,
+	posixCounts bool) bool {
 	var st syscall.Statfs_t
 	if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil {
 		return true
@@ -64,6 +75,9 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 		}
 	} else if !errors.Is(err, syscall.ENODATA) {
 		return true
+	}
+	if !posixCounts {
+		return false
 	}
 	n, err := unix.Fgetxattr(int(f.Fd()),
 		"system.posix_acl_access", nil)
@@ -120,9 +134,15 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 // cannot be cleared this way either, since the NFSv4
 // presence check needs a readable handle, and neither
 // can a filesystem whose ACLs mode bits cannot bound
-// or whose type is unknown.
+// or whose type is unknown. In a sticky ancestor
+// holding a trusted child, a latent or effective POSIX
+// grant still cannot replace that child, so the
+// unreadable-ACL failure does not apply there; the
+// filesystem-class and NFSv4-carrier failures above
+// still do, since neither is bounded by the sticky bit.
 func dirACLAccessBeyondOwnerHeld(f *os.File,
-	pathOnly, parent bool, perm uint16) bool {
+	pathOnly, parent bool, perm uint16,
+	stickyProtected bool) bool {
 	if pathOnly {
 		var st syscall.Statfs_t
 		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||
@@ -134,7 +154,8 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 			0x0BD00BD0: // Lustre
 			return true
 		}
-		if fsACLClass(st.Type) == fsACLMapped {
+		if fsACLClass(st.Type) == fsACLMapped &&
+			!stickyProtected {
 			fi, err := f.Stat()
 			if err != nil {
 				return true
@@ -146,7 +167,7 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 		}
 		return false
 	}
-	return aclAccessBeyondOwner(f, perm)
+	return aclBeyondOwner(f, perm, !stickyProtected)
 }
 
 // openHeldDirAt opens the directory named by name under

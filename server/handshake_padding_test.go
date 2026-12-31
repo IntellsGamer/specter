@@ -461,6 +461,8 @@ func TestUDPRepeatedHelloResendAccounting(t *testing.T) {
 		earlyTarget: target,
 		helloIP:     netip.MustParseAddr("127.0.0.1"),
 		helloPort:   clientAddr.Port,
+		peerIP:      netip.MustParseAddr("127.0.0.1"),
+		peerPort:    clientAddr.Port,
 	}
 	// 150 + 132 <= 3*100 allows the resend on actual length; a
 	// fixed 576 charge would deny it.

@@ -629,28 +629,103 @@ func configMissing(server, serverIP, psk string) bool {
 }
 
 // validServerValue reports whether a server value is a
-// usable host or an unset placeholder. A value with
-// whitespace or control characters, or longer than a DNS
-// name, is invalid even when an override masks it. The
-// value is a bare host, never a bracketed literal or a
-// path: brackets and slashes belong to host:port and URL
-// spellings, and carrying them into the dial address or
-// the ticket key would name a different endpoint.
+// usable host or an unset placeholder. The value is a
+// bare host in one canonical spelling: an IP literal
+// (an IPv6 literal may carry a zone), or a DNS name of
+// letter-digit-hyphen labels with at most one trailing
+// root dot. Bracketed, host:port, URL, userinfo and
+// path spellings are invalid, as are the numeric forms
+// some resolvers read as an IPv4 address (a single
+// number, fewer than four parts, hex or leading-zero
+// parts): carrying an ambiguous spelling into the dial
+// address or the ticket key would name a different
+// endpoint than the one written. A non-ASCII name is
+// written in punycode. An invalid value is invalid even
+// when an override masks it.
 func validServerValue(s string) bool {
 	if serverUnset(s) {
 		return true
 	}
-	if !cleanConfigString(s) ||
-		utf8.RuneCountInString(s) > 253 ||
-		strings.ContainsAny(s, "[]/\\") {
+	if !cleanConfigString(s) || len(s) == 0 ||
+		len(s) > 254 {
 		return false
 	}
-	for _, r := range s {
-		if unicode.IsSpace(r) {
+	host := s
+	if i := strings.LastIndex(host, "%"); i >= 0 {
+		// A zone suffix is valid only on an IPv6
+		// literal, and names an interface in plain
+		// characters.
+		zone := host[i+1:]
+		ip := net.ParseIP(host[:i])
+		if ip == nil || ip.To4() != nil || zone == "" {
 			return false
 		}
+		for j := 0; j < len(zone); j++ {
+			c := zone[j]
+			if c != '-' && c != '_' && c != '.' &&
+				(c < 'a' || c > 'z') &&
+				(c < 'A' || c > 'Z') &&
+				(c < '0' || c > '9') {
+				return false
+			}
+		}
+		return true
 	}
-	return true
+	if ip := net.ParseIP(host); ip != nil {
+		return true
+	}
+	name := strings.TrimSuffix(host, ".")
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	labels := strings.Split(name, ".")
+	allNumeric := true
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 ||
+			label[0] == '-' ||
+			label[len(label)-1] == '-' {
+			return false
+		}
+		numeric := true
+		if len(label) > 2 && label[0] == '0' &&
+			(label[1] == 'x' || label[1] == 'X') {
+			// A hex part is a numeric address part
+			// to resolvers that read one.
+			hex := true
+			for i := 2; i < len(label); i++ {
+				c := label[i]
+				if (c < '0' || c > '9') &&
+					(c < 'a' || c > 'f') &&
+					(c < 'A' || c > 'F') {
+					hex = false
+					break
+				}
+			}
+			if hex {
+				continue
+			}
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			switch {
+			case c >= '0' && c <= '9':
+			case c == '-' ||
+				(c >= 'a' && c <= 'z') ||
+				(c >= 'A' && c <= 'Z'):
+				numeric = false
+			default:
+				return false
+			}
+		}
+		if !numeric {
+			allNumeric = false
+		}
+	}
+	// A name of numeric labels only is an address
+	// spelling, not a DNS name: the canonical dotted
+	// quad was accepted above, and every other numeric
+	// form is ambiguous between resolvers.
+	return !allNumeric
 }
 
 // validPSKValue reports whether a PSK value is 64 hex
@@ -1090,24 +1165,34 @@ func unknownSpecterEnv(environ []string) []string {
 		known[name] = true
 	}
 	var unknown []string
+	seen := map[string]bool{}
 	for _, kv := range environ {
 		name, _, _ := strings.Cut(kv, "=")
 		if !strings.HasPrefix(name, "SPECTER_") ||
-			known[name] {
+			known[name] || seen[name] {
 			continue
 		}
-		plain := len(name) > len("SPECTER_")
-		for _, r := range name[len("SPECTER_"):] {
-			if r != '_' &&
-				(r < 'a' || r > 'z') &&
-				(r < 'A' || r > 'Z') &&
-				(r < '0' || r > '9') {
-				plain = false
-				break
-			}
+		// The name is written to the log verbatim, so
+		// only plain variable-name characters may
+		// pass, and the list is deduplicated and
+		// capped so a flooded environment cannot
+		// bury startup output.
+		plain := len(name) > len("SPECTER_") &&
+			len(name) <= 128
+		for i := 0; plain && i < len(name); i++ {
+			c := name[i]
+			plain = c == '_' ||
+				('A' <= c && c <= 'Z') ||
+				('a' <= c && c <= 'z') ||
+				('0' <= c && c <= '9')
 		}
-		if plain {
-			unknown = append(unknown, name)
+		if !plain {
+			continue
+		}
+		seen[name] = true
+		unknown = append(unknown, name)
+		if len(unknown) >= 32 {
+			break
 		}
 	}
 	return unknown
@@ -1678,25 +1763,38 @@ func persistTickets() {
 				ticketMu.Unlock()
 				break
 			}
-			ticketDirty = false
+			// Prune before clearing the dirty flag:
+			// expired entries and tombstones are
+			// counted first, so a persist whose
+			// whole snapshot expired while writes
+			// kept failing still writes once to
+			// prune the cache file instead of
+			// clearing dirty and leaving expired
+			// tickets on disk.
 			snapshot := make(map[string][]byte, len(ticketMem))
+			pruned := 0
 			for k, v := range ticketMem {
 				if ticketFresh(v) {
 					snapshot[k] = append([]byte(nil), v...)
 				} else {
 					clear(v)
 					delete(ticketMem, k)
+					pruned++
 				}
 			}
+			tombstones := len(ticketDeleted)
 			pruneTicketTombstonesLocked(time.Now())
+			pruned += tombstones - len(ticketDeleted)
 			deleted := make(map[string]bool, len(ticketDeleted))
 			for k := range ticketDeleted {
 				if _, ok := snapshot[k]; !ok {
 					deleted[k] = true
 				}
 			}
+			ticketDirty = false
 			ticketMu.Unlock()
-			if len(snapshot) == 0 && len(deleted) == 0 {
+			if len(snapshot) == 0 && len(deleted) == 0 &&
+				pruned == 0 {
 				continue
 			}
 			written := writeTicketFile(snapshot, deleted)
@@ -4633,9 +4731,8 @@ func tuneTrunkTCP(c net.Conn) {
 // measured rate, clamped. Comparing the rate against what the
 // current buffer can clock at an assumed RTT self-caps on long
 // paths: the starting buffer clocks ~110KB/s at 185ms RTT, below
-// any growth threshold derived from a shorter assumed RTT, and
-// no RTT sample exists while bulk is flowing (PING is idle-only),
-// so the buffer never grew and throughput stayed at buffer/RTT.
+// any growth threshold derived from a shorter assumed RTT, so
+// the buffer never grew and throughput stayed at buffer/RTT.
 // Rate-proportional sizing always can grow: the effective buffer
 // (Linux doubles the request) holds ~500ms of rate, above the
 // BDP of any path under 500ms RTT, so each level proves the
@@ -4645,7 +4742,25 @@ func tuneTrunkTCP(c net.Conn) {
 // multi-Mbit path, so the socket buffer stops being the cap
 // once the tuner has grown it there.
 func trunkBufWant(rate float64) int {
+	return trunkBufWantRTT(rate, 0)
+}
+
+// trunkBufWantRTT adds the propagation delay to the sizing.
+// Rate alone self-caps on a long path: the measured rate is
+// itself capped by the effective buffer over the RTT, so a
+// quarter-second of that rate can sit at or below the current
+// level forever once the RTT passes ~312ms. Sizing the request
+// to the full measured BDP (rate times min-RTT) makes the
+// effective buffer two BDPs at the measured rate, so a
+// buffer-capped rate proves the next level at any RTT; a
+// demand-limited rate on a genuinely slow path, whose min-RTT
+// excludes its own queueing, stays near the floor because its
+// BDP is small: 50KB/s at 185ms is a 9KiB BDP, under the floor.
+func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
 	want := int(rate * 0.25)
+	if rttWant := int(rate * minRTT.Seconds()); rttWant > want {
+		want = rttWant
+	}
 	for _, level := range []int{16 << 10, 32 << 10, 64 << 10,
 		128 << 10, 256 << 10, 512 << 10, 1 << 20} {
 		if want <= level {
@@ -4655,13 +4770,27 @@ func trunkBufWant(rate float64) int {
 	return trunkBufMax
 }
 
+// trunkInfoSample is one platform TCP-info reading: the
+// propagation baseline and, for the write direction, a
+// cumulative acknowledged byte count. A zero minRTT or a
+// false ackedOK means the platform reported nothing usable.
+type trunkInfoSample struct {
+	minRTT  time.Duration
+	acked   uint64
+	ackedOK bool
+}
+
 // trunkBufTuner adapts one direction's trunk socket buffer. Slow
 // links keep a small kernel queue so new streams are not stuck
 // behind seconds of bulk; fast links grow for throughput. The
 // read buffer is sized by read rate and the write buffer by
-// write rate, never both from one. A window spanning an idle
-// gap measures demand, not capacity, so it resets without
-// shrinking; shrinking needs several consecutive low windows.
+// write rate, never both from one. The first window after
+// traffic starts, or after an idle gap, is a warmup window:
+// bytes handed to an empty kernel buffer measure its fill,
+// not the path, so that window cannot prove growth. A window
+// spanning an idle gap measures demand, not capacity, so it
+// resets without shrinking; shrinking needs several
+// consecutive low windows.
 type trunkBufTuner struct {
 	write      bool
 	start      time.Time
@@ -4669,6 +4798,25 @@ type trunkBufTuner struct {
 	bytes      int64
 	level      int
 	lowWindows int
+	// warm is set once a warmup window has closed since
+	// traffic started or resumed after an idle gap.
+	warm bool
+	// minRTT is the smallest propagation sample seen, from
+	// platform TCP info or the trunk PING/PONG probe, and
+	// minRTTAt when a sample last confirmed it. A baseline
+	// no sample has confirmed for 30 seconds is stale: a
+	// route change to a longer path must not leave the
+	// BDP sizing working from the old propagation delay.
+	minRTT   time.Duration
+	minRTTAt time.Time
+	// probeMinRTT supplies the trunk's PING/PONG minimum
+	// RTT when platform TCP info reports none.
+	probeMinRTT func() time.Duration
+	// ackedBase and ackedAt anchor the acknowledged-byte
+	// rate between window closes, write direction only.
+	ackedBase uint64
+	ackedAt   time.Time
+	ackedSeen bool
 }
 
 const (
@@ -4676,46 +4824,83 @@ const (
 	trunkBufMax = 1 << 20
 )
 
-func (b *trunkBufTuner) apply(c net.Conn) {
-	if tc, ok := c.(*net.TCPConn); ok {
-		if b.write {
-			_ = tc.SetWriteBuffer(b.level)
-		} else {
-			_ = tc.SetReadBuffer(b.level)
-		}
+// apply sets the socket buffer to level and reports
+// whether the kernel accepted it, so a refused resize
+// does not leave the tuner believing a level the socket
+// never took.
+func (b *trunkBufTuner) apply(c net.Conn, level int) bool {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return c == nil
 	}
+	if b.write {
+		return tc.SetWriteBuffer(level) == nil
+	}
+	return tc.SetReadBuffer(level) == nil
 }
 
-// observe folds n bytes moved in this direction into the tuner
-// and resizes the buffer toward trunkBufWant of the measured
-// rate. Growth is immediate on proof; shrink requires four
-// consecutive low windows. The window is 200ms, just over one
-// long-path RTT, so a buffer-limited direction proves its rate
-// within about one RTT instead of holding the starting window
-// for several. When the measured rate clocks the current level
-// more than four times a second, the buffer is the cap, not
-// the link: the usable window is roughly five quarters of the
-// request once per-buffer overhead is counted, so that ratio
-// means the path RTT is under ~300ms and every RTT moves a
-// full window. Growth then jumps four levels at once instead
-// of one level per window: from the 16KiB floor at 185ms RTT
-// (usable ~20KiB per RTT, ~110KB/s) the first window jumps to
-// 64KiB and the second to 256KiB, whose usable window clocks
-// ~1.7MB/s at that RTT. A 400kbit/s link measures 50KB/s,
-// a ratio of three against the floor, and never jumps.
+// observe folds n bytes moved in this direction into the
+// tuner. Platform TCP info is read only when a window
+// closes, in observeAt, not on every record.
 func (b *trunkBufTuner) observe(c net.Conn, n int) {
-	now := time.Now()
+	b.observeAt(c, n, time.Now(), trunkInfoSample{})
+}
+
+// observeAt is observe with the clock and TCP-info sample
+// supplied, so the window arithmetic is testable without a
+// live socket. It resizes the buffer toward the BDP sizing
+// of the measured rate. Growth is immediate on proof;
+// shrink requires four consecutive low windows. The window
+// is 200ms, just over one long-path RTT, so a
+// buffer-limited direction proves its rate within about
+// one RTT instead of holding the starting window for
+// several.
+//
+// The first window after traffic starts or resumes is a
+// warmup window and cannot prove growth: on a slow link
+// the first writes fill the empty kernel buffer at once
+// and measure that fill, not the path, so a 50KB/s link
+// would otherwise jump on its first window. The second
+// window measures ACK-clocked movement. For the write
+// direction the acknowledged-byte rate between window
+// closes also bounds the measured rate, so bytes merely
+// queued in the kernel never count as path capacity.
+//
+// When the measured rate clocks the current level more
+// than four times a second, the buffer is the cap, not
+// the link: the usable window is roughly five quarters of
+// the request once per-buffer overhead is counted, so
+// that ratio means the path RTT is under ~312ms and every
+// RTT moves a full window. Growth then jumps four levels
+// at once instead of one level per window: from the 16KiB
+// floor at 185ms RTT (usable ~20KiB per RTT, ~110KB/s)
+// the first proving window jumps to 64KiB and the next to
+// 256KiB, whose usable window clocks ~1.7MB/s at that
+// RTT. A 400kbit/s link measures 50KB/s, a ratio of three
+// against the floor, and never jumps. On longer paths the
+// BDP sizing and the saturation probe below carry the
+// growth the ratio cannot prove.
+func (b *trunkBufTuner) observeAt(c net.Conn, n int,
+	now time.Time, sample trunkInfoSample) {
 	if b.level == 0 {
 		b.level = trunkBufMin
 	}
-	if !b.last.IsZero() && now.Sub(b.last) > 2*time.Second {
-		// Idle gap: restart the window, keep the level.
-		b.start, b.bytes, b.lowWindows = now, 0, 0
+	if b.start.IsZero() || (!b.last.IsZero() &&
+		now.Sub(b.last) > time.Second) {
+		// First traffic, or the first after an idle
+		// gap in this direction: restart the window
+		// here and warm up again. Counting the gap
+		// would dilute the rate and read as a low
+		// window the path never proved, and the
+		// resumed burst fills the kernel buffer
+		// like the first one did. The level and the
+		// low-window count stand.
+		b.start = now
+		b.bytes = 0
+		b.warm = false
+		b.ackedSeen = false
 	}
 	b.last = now
-	if b.start.IsZero() {
-		b.start = now
-	}
 	b.bytes += int64(n)
 	elapsed := now.Sub(b.start)
 	if elapsed < 200*time.Millisecond {
@@ -4723,24 +4908,79 @@ func (b *trunkBufTuner) observe(c net.Conn, n int) {
 	}
 	rate := float64(b.bytes) / elapsed.Seconds()
 	b.start, b.bytes = now, 0
-	want := trunkBufWant(rate)
+	if sample.minRTT == 0 && c != nil {
+		sample = trunkTCPInfo(c)
+	}
+	if sample.minRTT == 0 && b.probeMinRTT != nil {
+		sample.minRTT = b.probeMinRTT()
+	}
+	if sample.minRTT > 0 {
+		switch {
+		case b.minRTT == 0 || sample.minRTT < b.minRTT:
+			b.minRTT, b.minRTTAt = sample.minRTT, now
+		case sample.minRTT <= b.minRTT+b.minRTT/4:
+			// A sample near the baseline confirms it.
+			b.minRTTAt = now
+		case now.Sub(b.minRTTAt) > 30*time.Second:
+			b.minRTT, b.minRTTAt = sample.minRTT, now
+		}
+	}
+	if b.write && sample.ackedOK {
+		if b.ackedSeen && sample.acked >= b.ackedBase &&
+			now.After(b.ackedAt) {
+			ackedRate := float64(sample.acked-b.ackedBase) /
+				now.Sub(b.ackedAt).Seconds()
+			if ackedRate < rate {
+				rate = ackedRate
+			}
+		}
+		b.ackedBase, b.ackedAt, b.ackedSeen =
+			sample.acked, now, true
+	}
+	want := trunkBufWantRTT(rate, b.minRTT)
 	if rate > 4*float64(b.level) && want < b.level*4 {
 		want = b.level * 4
 		if want > trunkBufMax {
 			want = trunkBufMax
 		}
 	}
+	// Saturation probe for longer paths, where the ratio
+	// above cannot fire: when the measured BDP already
+	// exceeds the current request level (half the
+	// effective buffer), the measured rate is
+	// buffer-capped and understates the path, so BDP
+	// sizing alone creeps one level per window toward a
+	// BDP that grows with every level. Jump one level
+	// past the BDP want; the shrink path returns the
+	// buffer if the next windows do not prove it.
+	if b.minRTT >= 100*time.Millisecond &&
+		rate*b.minRTT.Seconds() > float64(b.level) &&
+		want < trunkBufMax {
+		want *= 2
+		if want > trunkBufMax {
+			want = trunkBufMax
+		}
+	}
+	wasWarm := b.warm
+	b.warm = true
 	switch {
 	case want > b.level:
-		b.level = want
+		if !wasWarm {
+			// Warmup window: the fill burst proves
+			// nothing about the path.
+			return
+		}
+		if b.apply(c, want) {
+			b.level = want
+		}
 		b.lowWindows = 0
-		b.apply(c)
 	case want < b.level:
 		b.lowWindows++
 		if b.lowWindows >= 4 {
-			b.level = want
+			if b.apply(c, want) {
+				b.level = want
+			}
 			b.lowWindows = 0
-			b.apply(c)
 		}
 	default:
 		b.lowWindows = 0
@@ -4775,7 +5015,8 @@ func (t *muxTrunk) writerLoop() {
 	// packet ends the owed state; essential frames then
 	// take the following slots in turn.
 	winOwed := false
-	tuner := trunkBufTuner{write: true, level: trunkBufMin}
+	tuner := trunkBufTuner{write: true, level: trunkBufMin,
+		probeMinRTT: t.pingMinRTT}
 	for !t.dead.Load() {
 		// Control/WIN frames and stream data are batched separately
 		// so a UDP carrier can send control urgently (exempt from
@@ -5574,6 +5815,17 @@ func (t *muxTrunk) lastRTT() time.Duration {
 	return t.rttLast
 }
 
+// pingMinRTT is the smallest PING/PONG round trip the
+// trunk has measured, the tuner's propagation baseline
+// where platform TCP info reports none. The first PING
+// goes out as the FS proof right after the reply, so a
+// sample normally exists before bulk traffic starts.
+func (t *muxTrunk) pingMinRTT() time.Duration {
+	t.rttMu.Lock()
+	defer t.rttMu.Unlock()
+	return t.rttMin
+}
+
 // sendPingAt queues a PING stamped with now and records
 // it as the outstanding PING: only a PONG echoing that
 // exact stamp is a timing sample, so an unsolicited or
@@ -5696,7 +5948,8 @@ func (t *muxTrunk) readLoop() {
 			}
 		}
 	}
-	readTuner := trunkBufTuner{write: false, level: trunkBufMin}
+	readTuner := trunkBufTuner{write: false, level: trunkBufMin,
+		probeMinRTT: t.pingMinRTT}
 	for {
 		// Idle deadline anchored at the last meaningful inbound frame;
 		// empty DATA does not refresh it.
@@ -5787,15 +6040,15 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 				return false
 			}
 			if len(data) != 8 {
-				// Ignored, as a malformed PONG or
-				// WIN is: no reply, no credit.
-				return true
+				logf(logWarn, "mux trunk malformed PING length")
+				return false
 			}
 			meaningful()
 			t.sendControl(muxFrame(0, muxPONG, 0, data))
 		case muxPONG:
 			if sid != 0 || len(data) != 8 {
-				return true
+				logf(logWarn, "mux trunk malformed PONG")
+				return false
 			}
 			meaningful()
 			sent := int64(binary.BigEndian.Uint64(data))
@@ -5827,23 +6080,27 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 			}
 		case muxSYNACK, muxSYNFAIL, muxWIN, muxDATA, muxFIN, muxRST:
 			if sid == 0 {
-				if ftyp == muxWIN {
-					// Ignored, as a malformed WIN
-					// is in either direction.
-					return true
-				}
 				logf(logWarn, "mux trunk stream frame on sid 0")
 				return false
 			}
-			// Fixed-size payloads are judged before
-			// the stream lookup, so a malformed frame
-			// for an unknown stream earns no credit
-			// either. WIN is ignored when malformed;
-			// SYNACK, SYNFAIL and FIN reset the stream.
-			// RST payload bytes are ignored.
+			// Fixed-size payloads are judged with the
+			// stream lookup, so a malformed frame for
+			// an unknown stream earns no credit
+			// either. A malformed WIN or SYNACK
+			// resets a known stream and is ignored
+			// for an unknown sid; a malformed
+			// SYNFAIL on a known stream closes the
+			// trunk; a non-empty FIN resets the
+			// stream, with an RST for an unknown sid;
+			// a non-empty RST resets a known stream
+			// with an RST reply and is ignored for
+			// an unknown sid.
 			switch ftyp {
 			case muxWIN:
 				if len(data) != 4 {
+					if s := t.lookupStream(sid); s != nil {
+						t.killStream(s, true)
+					}
 					return true
 				}
 			case muxSYNACK:
@@ -5856,11 +6113,21 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 			case muxSYNFAIL:
 				if len(data) != 1 {
 					if s := t.lookupStream(sid); s != nil {
-						t.killStream(s, true)
+						logf(logWarn, "mux trunk malformed SYNFAIL length")
+						return false
 					}
 					return true
 				}
 			case muxFIN:
+				if len(data) != 0 {
+					if s := t.lookupStream(sid); s != nil {
+						t.killStream(s, true)
+					} else if t.rstAllowed() {
+						t.sendRST(sid)
+					}
+					return true
+				}
+			case muxRST:
 				if len(data) != 0 {
 					if s := t.lookupStream(sid); s != nil {
 						t.killStream(s, true)
@@ -5870,9 +6137,10 @@ func (t *muxTrunk) handleFrame(frame []byte) bool {
 			}
 			s := t.lookupStream(sid)
 			if s == nil {
-				if !(ftyp == muxDATA && len(data) == 0 && flags == 0) {
-					meaningful()
-				}
+				// A frame naming an unknown stream
+				// is not meaningful activity: it
+				// does not refresh the idle
+				// deadline.
 				if (ftyp == muxDATA || ftyp == muxFIN) && t.rstAllowed() {
 					t.sendRST(sid)
 				}
@@ -6011,11 +6279,12 @@ func (t *muxTrunk) noteDest(sink dgSink, addr []byte) {
 	t.dgByDest[key] = dgDestEntry{sink: sink, seen: time.Now()}
 }
 
-// deliverDG reports whether the datagram address parsed;
-// a malformed address is not a valid frame.
+// deliverDG reports whether the datagram address parsed
+// with a non-empty payload after it; a malformed address
+// or an empty payload is not a valid frame.
 func (t *muxTrunk) deliverDG(data []byte) bool {
 	_, _, _, n, err := parseAddr(data)
-	if err != nil {
+	if err != nil || n >= len(data) {
 		return false
 	}
 	t.dgMu.Lock()
@@ -6681,8 +6950,9 @@ type udpSession struct {
 	// earlyAccepted and cookiePresented record how the
 	// handshake authorized early server-to-client data:
 	// an early-accepted reply, or a RETRY cookie the
-	// client presented. Early DATA is accepted only
-	// under one of the two; on a cold handshake neither
+	// client presented. A cookie authorizes early DATA
+	// in udp-stream mode only; udp-mux requires an
+	// early-accepted reply. On a cold handshake neither
 	// holds and early-key datagrams are dropped, with
 	// FS retransmission recovering the bytes.
 	earlyAccepted   bool
@@ -7025,7 +7295,8 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 	// handleDatagram charges the budget at its acceptance
 	// point, under the session lock.
 	if aead, iv := u.ks.earlySnapshot(false); typ == udpData && aead != nil &&
-		(u.earlyAccepted || u.cookiePresented) &&
+		(u.earlyAccepted ||
+			(u.cookiePresented && u.mode == modeUDPStream)) &&
 		time.Now().Before(u.earlyUntil) {
 		defer clear(iv)
 		if data, err = try(aead, iv); err == nil {
@@ -9213,8 +9484,17 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		}
 		if accepted {
 			creditLocked()
-			u.lastEchoTs = sendTs
-			u.processAckLocked(ackNext, sack, rwnd, 0)
+			if !early {
+				// Early acceptance covers DATA only:
+				// the piggyback ACK fields and the
+				// echo timestamp in an early datagram
+				// are not acted on, so early-key
+				// traffic cannot retire sent data,
+				// move the receive window, or steer
+				// RTT sampling.
+				u.lastEchoTs = sendTs
+				u.processAckLocked(ackNext, sack, rwnd, 0)
+			}
 			if seq > u.maxSeen {
 				u.maxSeen = seq
 			}
@@ -11171,9 +11451,13 @@ handshake:
 					// The cookie hello is getting no reply (bogus
 					// cookie, or the server dropped it): fall back
 					// to the seq-0 hello and allow a fresh RETRY
-					// to be accepted.
+					// to be accepted. The discarded cookie
+					// no longer authorizes early DATA: the
+					// presentation that stands is the
+					// cookie-free hello.
 					cookie = nil
 					cookieTries = 0
+					u.cookiePresented = false
 					dg, err := buildHelloDatagram(h, sid,
 						mode, target, nil)
 					if err != nil {
@@ -11409,6 +11693,20 @@ func (b *tokenBucket) allow(n int) bool {
 	return true
 }
 
+// refund returns tokens allow consumed for a datagram
+// that was then dropped for a reason other than pacing
+// (oversize, a full droppable queue, no pinned client),
+// so dropped traffic cannot drain the bucket and pace
+// out datagrams that would have been forwarded.
+func (b *tokenBucket) refund(n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens += float64(n)
+	if b.tokens > 256<<10 {
+		b.tokens = 256 << 10
+	}
+}
+
 type dgAssoc struct {
 	relay      *net.UDPConn
 	control    net.Conn
@@ -11436,16 +11734,19 @@ func (a *dgAssoc) carrierDead() {
 
 func (a *dgAssoc) deliverDG(data []byte) {
 	_, _, _, n, err := parseAddr(data)
-	if err != nil || n > len(data) {
-		return
-	}
-	if a.inBucket != nil && !a.inBucket.allow(len(data)) {
+	if err != nil || n >= len(data) {
+		// An empty payload after the address is
+		// dropped, never forwarded as a zero-length
+		// datagram to the client.
 		return
 	}
 	a.mu.Lock()
 	dst := a.clientAddr
 	a.mu.Unlock()
 	if dst == nil {
+		return
+	}
+	if a.inBucket != nil && !a.inBucket.allow(len(data)) {
 		return
 	}
 	out := append([]byte{0, 0, 0}, data...)
@@ -11474,7 +11775,10 @@ func (a *dgAssoc) run() {
 		}
 		payload := buf[3:n]
 		_, _, _, an, err := parseAddr(payload)
-		if err != nil || an > len(payload) {
+		if err != nil || an >= len(payload) {
+			// An empty payload after the address is
+			// dropped: it forwards nothing, pins
+			// nothing, and spends no pacing tokens.
 			continue
 		}
 		a.mu.Lock()
@@ -11502,6 +11806,12 @@ func (a *dgAssoc) run() {
 			if !errors.Is(err, errDatagramTooLarge) && !errors.Is(err, errDatagramDropped) {
 				a.carrierDead()
 				return
+			}
+			// The datagram was dropped, not
+			// forwarded: its pacing tokens return
+			// to the bucket.
+			if a.outBucket != nil {
+				a.outBucket.refund(len(payload))
 			}
 			continue
 		}

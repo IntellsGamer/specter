@@ -420,7 +420,13 @@ type winStackEntry struct {
 // path the next hop can open. The declared reparse data
 // length bounds every field after the 8-byte header:
 // bytes past it are not part of the target however long
-// the buffer the caller read is. An NT-namespace or
+// the buffer the caller read is. A symlink's flags word
+// (data[16:20]) carries the relative bit and no other
+// defined bit: an unknown bit fails closed, and the bit
+// must agree with the target spelling, since the two
+// readings name different locations. A mount point has
+// no relative form, so a relative target there is
+// refused as well. An NT-namespace or
 // long-path target is literal: a trailing dot or space
 // in a component is part of the name, so it returns in
 // long form with its identity intact instead of ordinary
@@ -478,6 +484,18 @@ func parseReparseTarget(data []byte, linkPath string) (string, error) {
 	// a relative path.
 	target := strings.ReplaceAll(
 		string(utf16.Decode(units)), "/", `\`)
+	// A relative target names a location beside the
+	// link: no root, no drive, no namespace prefix.
+	relativeTarget := !strings.HasPrefix(target, `\`) &&
+		!(len(target) >= 2 && target[1] == ':')
+	if tag == 0xA000000C {
+		flags := binary.LittleEndian.Uint32(data[16:20])
+		if flags&^1 != 0 || (flags&1 != 0) != relativeTarget {
+			return "", fmt.Errorf("bad reparse target")
+		}
+	} else if relativeTarget {
+		return "", fmt.Errorf("bad reparse target")
+	}
 	lower := strings.ToLower(target)
 	switch {
 	case strings.HasPrefix(lower, `\??\unc\`):

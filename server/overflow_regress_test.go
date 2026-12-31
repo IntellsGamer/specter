@@ -15,21 +15,32 @@ func TestTunerPerDirectionIdleReset(t *testing.T) {
 	var tuner trunkBufTuner
 	now := time.Now()
 	tuner.write.level = 256 << 10
+	tuner.write.lowWindows = 3
 	tuner.observeAt(nil, 1000, true, now, 0)
 	// Ten idle seconds, then a small packet: no shrink
-	// pressure from the gap.
+	// pressure from the gap, and the low windows from
+	// before it are cleared.
 	tuner.observeAt(nil, 1000, true, now.Add(10*time.Second), 0)
 	if tuner.write.lowWindows != 0 {
-		t.Fatalf("idle gap counted as low window: %d",
+		t.Fatalf("idle gap kept low windows: %d",
 			tuner.write.lowWindows)
 	}
 	if tuner.write.level != 256<<10 {
 		t.Fatalf("idle gap shrank level to %d", tuner.write.level)
 	}
-	// Read growth does not move the write level.
+	// Read growth does not move the write level. The
+	// first read window is warmup and grows nothing;
+	// the second proves the rate and grows, bounded
+	// to four times the floor in one window.
 	tuner.read.start = now.Add(-time.Second)
 	tuner.observeAt(nil, 2<<20, false, now, 0)
-	if tuner.read.level != 512<<10 ||
+	if tuner.read.level != trunkBufMin {
+		t.Fatalf("warmup window grew read level to %d",
+			tuner.read.level)
+	}
+	tuner.observeAt(nil, 400<<10, false,
+		now.Add(200*time.Millisecond), 0)
+	if tuner.read.level != 64<<10 ||
 		tuner.write.level != 256<<10 {
 		t.Fatalf("levels read=%d write=%d",
 			tuner.read.level, tuner.write.level)
@@ -57,7 +68,7 @@ func TestTunerLongRTTSimulation(t *testing.T) {
 			dir.start = now
 			dir.last = now
 			var rate float64
-			for window := 0; window < 5; window++ {
+			for window := 0; window < 8; window++ {
 				level := dir.level
 				if level == 0 {
 					level = trunkBufMin
@@ -73,7 +84,7 @@ func TestTunerLongRTTSimulation(t *testing.T) {
 			}
 			if rate < 850_000 {
 				t.Fatalf("rtt %v write %v: rate %.0f B/s "+
-					"after 5 windows, level %d",
+					"after 8 windows, level %d",
 					rtt, write, rate, dir.level)
 			}
 			if perRTT := rate * rtt.Seconds(); perRTT < 185<<10 {
@@ -82,7 +93,7 @@ func TestTunerLongRTTSimulation(t *testing.T) {
 			}
 			if dir.level < 256<<10 {
 				t.Fatalf("rtt %v write %v: level %d after "+
-					"5 windows", rtt, write, dir.level)
+					"8 windows", rtt, write, dir.level)
 			}
 		}
 	}

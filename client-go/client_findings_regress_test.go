@@ -167,6 +167,9 @@ func TestReparseTargetForwardSlashes(t *testing.T) {
 			uint16(len(data)-8))
 		binary.LittleEndian.PutUint16(data[10:12],
 			uint16(2*len(units)))
+		if strings.HasPrefix(s, "../") {
+			binary.LittleEndian.PutUint32(data[16:20], 1)
+		}
 		for i, u := range units {
 			binary.LittleEndian.PutUint16(
 				data[20+2*i:], u)
@@ -287,8 +290,9 @@ func TestDefaultConfigPathLexicalDir(t *testing.T) {
 // five quarters of the buffer request (the starting
 // 16KiB request clocks ~20KiB per RTT, the observed
 // ~110KB/s), and each RTT moves one usable window.
-// The tuner must grow the window past the BDP of a
-// multi-Mbit path within two windows, while a
+// The first window is warmup and cannot grow; the
+// tuner must then grow the window past the BDP of a
+// multi-Mbit path within two proving windows, while a
 // 400kbit/s link stays at the floor.
 func TestTrunkBufTunerShaped185msRTT(t *testing.T) {
 	const rtt = 185 * time.Millisecond
@@ -301,17 +305,29 @@ func TestTrunkBufTunerShaped185msRTT(t *testing.T) {
 	if rate < 100_000 || rate > 120_000 {
 		t.Fatalf("starting rate %.0f B/s, want ~110KB/s", rate)
 	}
-	for window := 0; window < 2; window++ {
-		rate = float64(usable(tn.level)) / rtt.Seconds()
-		tn.start = time.Now().Add(-250 * time.Millisecond)
+	now := time.Now()
+	window := func(tn *trunkBufTuner, rate float64) {
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
 		tn.bytes = int64(rate * 0.25)
-		tn.last = time.Now()
-		tn.observe(nil, 0)
+		tn.last = now
+		tn.observeAt(nil, 0, now,
+			trunkInfoSample{minRTT: rtt})
 	}
-	// Two windows in, one RTT must move at least
-	// 320KiB: over 1.7MB/s, past 13Mbit/s at 185ms.
+	// Warmup window: no growth on the fill burst.
+	window(&tn, rate)
+	if tn.level != trunkBufMin {
+		t.Fatalf("warmup window grew to %d, want floor %d",
+			tn.level, trunkBufMin)
+	}
+	for i := 0; i < 2; i++ {
+		window(&tn, float64(usable(tn.level))/rtt.Seconds())
+	}
+	// Two proving windows in, one RTT must move at
+	// least 320KiB: over 1.7MB/s, past 13Mbit/s at
+	// 185ms.
 	if got := usable(tn.level); got < 320<<10 {
-		t.Fatalf("usable window after two windows %d, "+
+		t.Fatalf("usable window after two proving windows %d, "+
 			"want at least 320KiB per RTT", got)
 	}
 	if floor := float64(usable(tn.level)) / rtt.Seconds(); floor < 1_700_000 {
@@ -321,25 +337,19 @@ func TestTrunkBufTunerShaped185msRTT(t *testing.T) {
 	// Growth continues to the ceiling under the same
 	// shaping instead of stopping at an intermediate
 	// level.
-	for window := 0; window < 4 && tn.level < trunkBufMax; window++ {
-		rate = float64(usable(tn.level)) / rtt.Seconds()
-		tn.start = time.Now().Add(-250 * time.Millisecond)
-		tn.bytes = int64(rate * 0.25)
-		tn.last = time.Now()
-		tn.observe(nil, 0)
+	for i := 0; i < 4 && tn.level < trunkBufMax; i++ {
+		window(&tn, float64(usable(tn.level))/rtt.Seconds())
 	}
 	if tn.level != trunkBufMax {
 		t.Fatalf("tuner stopped at %d, want ceiling %d",
 			tn.level, trunkBufMax)
 	}
 	// A 400kbit/s link never jumps: its rate clocks
-	// the floor level only about three times a second.
+	// the floor level only about three times a second,
+	// and its BDP at 185ms is under the floor.
 	slow := trunkBufTuner{write: false, level: trunkBufMin}
-	for window := 0; window < 4; window++ {
-		slow.start = time.Now().Add(-250 * time.Millisecond)
-		slow.bytes = 12_500 // 50KB/s over the window
-		slow.last = time.Now()
-		slow.observe(nil, 0)
+	for i := 0; i < 4; i++ {
+		window(&slow, 50_000)
 	}
 	if slow.level != trunkBufMin {
 		t.Fatalf("slow link grew to %d, want floor %d",

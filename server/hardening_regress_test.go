@@ -266,6 +266,8 @@ func TestUDPReplyResendNeedsAEADAndValidatedSource(t *testing.T) {
 		earlyTarget: target,
 		helloIP:     netip.MustParseAddr("127.0.0.1"),
 		helloPort:   peer.Port,
+		peerIP:      netip.MustParseAddr("127.0.0.1"),
+		peerPort:    peer.Port,
 		cookieValid: true,
 	}
 	// Sent already past 3x received: only the validated

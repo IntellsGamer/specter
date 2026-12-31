@@ -176,17 +176,24 @@ func TestTrunkBufTuner(t *testing.T) {
 		t.Fatalf("high-RTT bootstrap want=%d", got)
 	}
 	var tuner trunkBufTuner
-	// Upload-only (read direction) growth.
+	// Upload-only (read direction) growth. The first
+	// window is warmup; the second proves the rate
+	// and grows, bounded to four times per window.
 	tuner.read.start = time.Now().Add(-time.Second)
 	tuner.observe(nil, 2<<20, false)
-	if tuner.read.level != 512<<10 {
+	if tuner.read.level != trunkBufMin {
+		t.Fatalf("warmup read-direction level=%d", tuner.read.level)
+	}
+	tuner.read.start = time.Now().Add(-time.Second)
+	tuner.observe(nil, 2<<20, false)
+	if tuner.read.level != 64<<10 {
 		t.Fatalf("read-direction level=%d", tuner.read.level)
 	}
 	// Idle window in the other direction: no shrink of
 	// the proven read level.
 	tuner.write.start = time.Now().Add(-time.Second)
 	tuner.observe(nil, 0, true)
-	if tuner.read.level != 512<<10 {
+	if tuner.read.level != 64<<10 {
 		t.Fatalf("idle shrink to %d", tuner.read.level)
 	}
 }

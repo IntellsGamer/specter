@@ -21,7 +21,13 @@ PSK, without early exit, and derives the session from the matched PSK.
 A client is configured with a single PSK. Where an implementation
 reads a JSON config file, duplicate keys in that file are fatal in
 every implementation, never resolved last-wins, and the file is
-left byte-identical.
+left byte-identical. The file must be valid UTF-8, and a string
+value that decodes lossily — a lone surrogate escape or invalid
+UTF-8 that a lenient decoder would replace with U+FFFD — is an
+invalid value, never a silently repaired one: a path-valued
+key such as the server's `psk_file` must not name a different
+file than the one written. A valid surrogate pair and a literal
+U+FFFD are not lossy.
 
 All traffic encryption uses ChaCha20-Poly1305 AEAD. Key agreement uses
 X25519. Hashing uses SHA-256 and HMAC-SHA256. Key derivation uses HKDF
@@ -229,11 +235,14 @@ a captured one.
 as 0x00. The server mints `ticket'` only when the hello nonce is
 fresh (Section 5.3): a reply to a replayed or otherwise non-fresh
 hello carries the all-zero ticket instead, so a replay cannot
-harvest a fresh ticket for a later early dial. Once a reply
-carrying a minted ticket has been written, the nonce record
-stands even if forward-secret proof then fails: rollback is
-only for a reply that never reached the wire, so one captured
-hello can mint at most one ticket. The zero
+harvest a fresh ticket for a later early dial. Once any byte of
+a reply carrying a minted ticket has been written, the nonce
+record stands even if forward-secret proof then fails: a partial
+TCP write counts as written, and rollback is only for a reply
+whose write failed with zero bytes reaching the wire and whose
+record no other presentation has since observed, so one captured
+hello can mint at most one ticket. (A UDP reply is one datagram;
+there is no partial form.) The zero
 ticket is never valid when presented back (Section 3.4). The
 client caches a non-zero `ticket'` for use in later hellos to the
 same server, and never caches, persists, or presents the zero
@@ -260,7 +269,17 @@ configured server address otherwise, in either case with the port.
 Changing the pinned address, the configured address, or the port
 therefore selects a different cache entry: a ticket issued by one
 endpoint is never presented to another, even when both are reached
-under the same configured name or share a PSK.
+under the same configured name or share a PSK. The host part of
+the key is canonicalized identically in both reference clients,
+so equivalent spellings of one endpoint share an entry: DNS
+names compare case-insensitively with one trailing root dot
+stripped, IP literals take their canonical text form, and an
+IPv4-mapped IPv6 address is equivalent to the IPv4 address. A
+zone suffix, where the field accepts one, remains part of the
+endpoint identity as written and is not stripped.
+Canonicalization is cache-key equivalence only; it does not make
+the ticket MAC bind a hostname, and the ticket still binds the
+exact client address and mode (Section 3.4).
 
 ### 3.3 Ephemeral validation
 
@@ -324,7 +343,8 @@ nothing, and the replaying party cannot turn it into the
 sequence-1 cookie form without the PSK, because that form is
 re-sealed under the hello key at a different sequence with a
 shorter plaintext. Only a fresh hello from a PSK holder presenting
-a valid ticket (or, on UDP, a valid cookie) can early-dial.
+a valid ticket can early-dial in general; a valid cookie
+early-dials in udp-stream mode only (Section 5.3).
 
 **A ticket is a plaintext bearer token.** It travels unencrypted in
 the client hello and in the server reply, so any observer of either
@@ -378,7 +398,15 @@ still be fresh (issued at most 5 seconds in the future, fresh
 for 120 seconds), so a persist that keeps failing does not
 retry forever and a fresh ticket another process saved for
 the same key is not blocked or merged away indefinitely, and
-a fresh ticket for the key clears the tombstone at once. The
+a fresh ticket for the key clears the tombstone at once. Every
+save prunes before it bounds: expired and malformed entries read
+from the file, expired entries and expired tombstones held in
+memory, and evicted keys are dropped rather than merged
+forward, including entries the saving process does not hold;
+a persist whose whole snapshot expired while writes kept
+failing still writes once to prune the file rather than
+clearing its dirty state and leaving expired tickets on disk,
+and the prune never resurrects an evicted ticket. The
 stored cache is bounded on every save in both clients to at
 most 128 entries and a 48 KiB encoded-size bound, well under
 the 64 KiB read cap, so a cache merged from many endpoints
@@ -492,11 +520,13 @@ hello whose nonce record is already consumed, without a valid
 ticket, is dropped with no session state; a duplicate hello
 for a live session is answered by the reply-resend path
 instead, and a cookie whose nonce cannot be recorded because
-the cache is full is not consumed but unknown, and establishes
-an FS session with no early dial and no ticket minted
-(Section 5.3). A cookie never
+the cache is full, or whose issuance overflowed into a
+tombstone (Section 5.3), is not consumed but unknown, and
+establishes an FS session with no early dial and no ticket
+minted. A cookie never
 authorizes delivery of the client's early DATA or pre-FS-proof
-udp-mux SYN dialing. The cookie is
+udp-mux SYN dialing; its early-dial and early
+server-to-client-data effect exists in udp-stream mode only. The cookie is
 bound to the client port as well as the IP: if a NAT rebinds the
 source port between the first hello and the retry hello, the cookie
 does not verify and the retry hello is silently rejected, with no
@@ -726,7 +756,10 @@ early-dial freshness by presenting first; the session still works
 after FS proof.
 
 Early acceptance covers DATA only. Early ACK, STATUS, UDPDG, RST,
-FIN and MUXCTRL messages are not acted on; MUXCTRL is sealed under
+FIN and MUXCTRL messages are not acted on, and neither are the
+piggyback ACK fields or the echo timestamp inside an accepted
+early DATA datagram: early-key traffic cannot retire sent data,
+move the receive window, or steer RTT sampling. MUXCTRL is sealed under
 FS keys only, in both directions, and a sender pauses a FIN until
 FS keys are proven instead of sealing it under early keys.
 
@@ -744,33 +777,71 @@ affected: it additionally requires the ephemeral secret.
 
 The server records a hello nonce in its nonce cache only after the
 hello tag, ephemeral, and AEAD validation succeed; a RETRY answer
-records the nonce as issued to the presenting IP. The cache
-retains nonces for 130 seconds and holds at most 262144 entries.
-Freshness requires a successful recording, and a full cache
-is a third state beside fresh and seen: unknown. A
+records the nonce as issued to the presenting IP. The exact cache
+retains nonces for 130 seconds and holds at most 262144 entries,
+and unconsumed RETRY issuance records are capped at three
+quarters of that (196608), reserving the remaining slots for
+consumed nonces so a flood of first hellos cannot occupy every
+slot and leave the records that stop cookie replay with nowhere
+to go. Freshness requires a successful exact recording, and a
+full cache is a third state beside fresh and seen: unknown. A
 presentation whose unseen nonce cannot be recorded — ticket,
 cookie-only, or any TCP hello — is not fresh: no early
 acceptance, no early dial, a zero ticket in the reply, and
 the session is still established to dial after FS proof. A
 valid cookie still proves return routability in that state,
 so the cookie single-use rule of Section 3.5 drops only a
-cookie whose nonce record is already consumed, never one
-whose freshness is merely unknown. A RETRY issuance that
-cannot be recorded is still answered: the RETRY goes out
-with no issuance binding, so the cookie presentation is
-judged as an unseen nonce — fresh if the cache has room by
-then, unknown if it is still full — and the binding to the
-first presenting IP is lost for that hello. In every case
-the unrecorded nonce stays unrecorded, so a later
-presentation is judged again rather than inheriting this
-one's verdict; what a full cache never does is make a
-recorded nonce fresh again or authorize a second early dial. Cache entries are keyed by a hash
-of the nonce and the matched PSK's fingerprint only, not the client
-address: the same nonce under the same PSK is one entry from any
-address. A ticket or TCP presentation is fresh only when the nonce
-was never seen; a cookie presentation is fresh only when the nonce
-was never seen or was recorded solely as a RETRY issuance to the
-presenting IP, and either presentation consumes the record.
+cookie whose nonce reads consumed, never one whose freshness
+is merely unknown.
+Overflow is not unrecorded, however: it leaves a Bloom-filter
+tombstone, partitioned by record kind into three filters —
+consumed nonces, issued nonces, and issued nonce+address
+bindings — so the kinds keep their different verdicts. A
+non-cookie presentation that overflows leaves a consumed
+tombstone and reads unknown for that presentation; a later
+replay reads seen. A RETRY issuance past the exact cap or the
+issuance cap is still answered, and leaves issued and binding
+tombstones: its cookie presentation reads unknown even if the
+exact cache has room by then (recording the consumption
+exactly when it does), never fresh, and a replay from another
+address cannot add its own binding beside the first one. A
+cookie presentation that hits a consumed tombstone reads seen
+and, without a valid ticket, establishes nothing; one that
+hits an issuance tombstone without the matching binding
+tombstone reads seen and consumes the nonce for the first
+address too. Each filter rotates in generations of half the
+cache window (65 seconds, three generations), so a tombstone
+stands between one and one and a half windows — 130 to
+195 seconds, past ticket and cookie validity — and then
+expires; no tombstone survives a restart. Adds per generation
+are capped at the exact-cache size, bounding saturation:
+past the cap a presentation leaves no tombstone and reads
+unknown, the verdict a full cache gave without tombstones,
+rather than the filter filling toward all bits set and
+reading every later nonce as seen. A tombstone is
+probabilistic evidence, not an exact record, and a false
+positive never grants freshness, early acceptance, or an
+early dial; it can only withhold early acceptance or, for a
+cookie-only presentation reading consumed, drop establishment,
+at a bounded rate — about a tenth of a percent per generation
+at the add cap in the reference sizing. A tombstone is
+committed only for a presentation whose response actually
+reaches the wire or is otherwise admitted: a RETRY or reply
+that fails before any byte is sent does not burn the nonce
+through a tombstone that cannot be rolled back, and a racing
+presentation that already observed the record prevents
+rollback from making it fresh again. What overflow never does
+is make a recorded or tombstoned nonce fresh again or
+authorize a second early dial. Cache entries and tombstones
+are keyed by a hash of the nonce and the matched PSK's
+fingerprint only, not the client address — the binding
+partition additionally hashes the presenting IP — so the same
+nonce under the same PSK is one entry from any address. A
+ticket or TCP presentation is fresh only when the nonce was
+never seen; a cookie presentation is fresh only when the
+nonce was never seen or was recorded solely as a RETRY
+issuance to the presenting IP, and either presentation
+consumes the record.
 
 ### 5.4 Early bounds and retirement
 
@@ -817,12 +888,19 @@ a presented ticket the server rejects (address changed,
 cache full) still exposes that early DATA to the
 drop-and-resend path. Presenting a RETRY cookie does not
 unlock early DATA in either client: a cookie permits the
-early dial and early server-to-client data, never delivery
-of the client's early DATA. A standalone ACK is
+early dial and early server-to-client data in udp-stream
+mode only, never delivery of the client's early DATA, and
+never pre-proof SYN dialing in udp-mux. A standalone ACK is
 never early in either client: it is sealed under FS keys
 only, sent immediately after the reply as proof, and an
 ACK arriving under early keys is dropped and proves
 nothing, as is the piggyback prefix of early DATA (below).
+The server side is guarded the same way: before FS proof, a
+standalone FS-sealed ACK is owed only for accepted early DATA
+inside the early window; any other pre-proof trigger waits or
+coalesces rather than drawing FS-sealed traffic to an unproven
+peer, and a malformed, duplicate, or replayed FS datagram
+neither proves FS nor retires the early keys.
 Retransmission of an early datagram is byte-identical and
 is not new early data, but the window still governs it in
 the reference clients: the Python client re-sends an
@@ -1076,11 +1154,23 @@ the trunk up and act on nothing.
 | PING payload length ≠ 8 | `sid` = 0: ignored, no PONG sent; `sid` ≠ 0: close trunk | close trunk, any `sid` |
 | PONG payload length ≠ 8 | ignored, any `sid` | close trunk, any `sid` |
 | UDPDG payload over the frame data cap (8184) | dropped, trunk stays up (`sid` ≠ 0: close trunk, above) | close trunk (frame length check, before dispatch); a within-cap UDPDG whose address-plus-payload exceeds the association payload cap is dropped by the association layer, trunk stays up |
+| UDPDG with a malformed address, or an address with no payload after it | dropped, trunk stays up; not meaningful activity and not FS proof | dropped, trunk stays up; not meaningful activity |
 | frame type not legal on the MUXCTRL lane for that direction (Section 9.8), or malformed MUXCTRL length prefix | close session, nothing from the datagram dispatched | close session, nothing from the datagram dispatched |
+
+One gate precedes the table on the udp-mux carrier: before
+forward-secret proof, and without early acceptance, non-SYN
+frames are dropped before dispatch rather than judged by the
+rows above, so pre-proof traffic cannot act on streams, earn
+credit, or count as activity; a cookie alone does not lift
+that gate for SYN dialing either (Section 5.3). For legal
+MUXCTRL types, the inner frame's payload shape is then judged
+by this table.
 
 Frames for an unknown `sid` that are otherwise well-formed: DATA and
 FIN are answered with RST (rate-limited); RST, WIN, SYNACK, and
-SYNFAIL for unknown ids are ignored. The malformed-payload rows
+SYNFAIL for unknown ids are ignored. A frame naming an unknown
+stream is not meaningful activity and does not refresh the idle
+deadline (Section 7.5). The malformed-payload rows
 above state their own unknown-`sid` handling where it differs
 (FIN, WIN, SYNACK, and SYNFAIL in particular), and those rows win
 over this paragraph.
@@ -1207,13 +1297,41 @@ cannot make a later stream's 64 KiB minimum fail. Inbound and
 outbound admission are independent dimensions: filling one never
 vetoes the other's minimum. A large autotuned
 window whose sender uses only a small slice of it decays by
-withholding earned-but-ungranted credit toward the promised floor
-at the rate credit is earned, so even a trickle sender's window
-shrinks and frees its reservation, and idle windows decay without
-waiting for admission pressure. Decay persists until the window
-reaches its fair/headroom target regardless of sender activity,
-and the reservation only shrinks while it runs; renewed activity
-does not disarm it or regrow the window past the target.
+withholding earned-but-ungranted credit at the rate credit is
+earned, so even a trickle sender's window shrinks and frees its
+reservation, and idle windows decay without waiting for admission
+pressure. Decay is assessed against a persistent target — the
+lower of half the window and the fair/headroom cap for a trickle,
+the fair/headroom cap for an active stream over it — with a newly
+assessed target floored at about two seconds of the measured
+received rate (and at the minimum initial window), so an active
+stream keeps a window far above its BDP; the rate floor shapes a
+newly set target only and never raises a target already standing.
+Decay persists until the window reaches its target regardless of
+sender activity, the target only moves down while decay runs, and
+the reservation only shrinks while it runs; renewed activity does
+not disarm it or regrow the window past the target, and regrowth
+after decay completes needs fresh sustained demand rather than
+activity accumulated while shrinking. Promised credit is never
+revoked: decay and reclaim take only earned-but-ungranted credit
+and unpromised growth, so the sender's usable window never drops
+below queued bytes plus credit already granted and unused, and a
+stream holding no earned-but-ungranted credit frees nothing by
+withholding until credit is earned again. Idle reclaim (reference:
+after 10 s quiet) shrinks the reservation immediately toward the
+minimum/promised floor, but records the fair share, not the
+minimum, as the decay target that persists through renewed
+activity, so a stream that wakes is withheld toward its fair
+share rather than punished down to the minimum; the decay target,
+the reservation, and the sender's promised credit are three
+different quantities and are not conflated. The first grant
+after an idle interval starts no new decay assessment on the
+stale counters from before the gap — the assessment window
+restarts — while a decay already running keeps withholding,
+and idle reclaim bounds the reservation while the stream sits
+quiet. This admission
+accounting is server-side; the client's autotuned receive window
+has no equivalent reservation to decay.
 Under admission pressure the server reclaims only
 earned-but-ungranted credit and outbound queue space above queued
 bytes, from the requesting trunk and same-address trunks only
@@ -1242,29 +1360,74 @@ partitioned by direction and reserved at stream admission;
 a stream that would exceed a cap is reset. The reference client caps
 its trunk queue at 64 MiB.
 
-Writer batches are rate-sized in the reference implementations:
-16 KiB on a TCP trunk, and on udp-mux about 50 ms of the estimated
-rate clamped to [2 KiB, 64 KiB] (64 KiB before any estimate exists),
-with a bounded overshoot of at most half a batch plus one maximum
-frame so a guaranteed bulk frame always makes progress. Control and
-WIN frames have bounded shares of each batch (at most half and a
-quarter respectively in the reference server) so that stream data
-cannot be starved indefinitely, and stream data is scheduled by
+Writer batches are rate-sized in the reference implementations,
+with per-implementation numbers. On a TCP trunk the reference
+server batch follows the proven write-buffer level, from 16 KiB to
+at most 64 KiB; the reference client batch is a fixed 16 KiB. On
+udp-mux both size the batch to about 50 ms of the estimated rate
+clamped to [2 KiB, 64 KiB]; before any estimate exists the server
+uses the 2 KiB floor (a zero rate hint is a probe rate, not an
+unknown one) and the client uses 64 KiB (or about 50 ms of the
+aged post-idle estimate when one stands). Overshoot is bounded —
+at most half a batch plus one maximum frame — so a guaranteed
+bulk frame always makes progress. Control and WIN frames have
+bounded shares of each batch (at most half and a quarter
+respectively in the reference server) so that stream data cannot
+be starved indefinitely. Pending WIN credit rotates across stream
+ids in both reference writers: pending sids are served in sorted
+order rotated past the last sid served, and when a gather's WIN
+share cuts off part of the pending set, rotation resumes at the
+first share-cut sid rather than past the last one served, so a
+cut-off sid is not rotated to the back by every gather. An aged
+oversize UDPDG frame — one that already waited a gather beside
+backlogged bulk because it could not fit the control share — may
+take one turn past that share per gather, only while the batch is
+at most half full; the turn does not consume the WIN reserve, and
+the first pending WIN frame still rides the same batch past the
+batch cap, so a sustained datagram supply cannot starve credit
+return one aged frame per gather. Stream data is scheduled by
 deficit round-robin (4 KiB quantum) with bounded priority for new
-and small-queue streams. TCP trunk socket buffers start at 16 KiB
-requested in each direction and grow in proportion to the measured
-trunk rate in that direction, judged per direction over 200 ms
-windows with idle gaps resetting that direction's measurement
-rather than diluting it: when the measured rate clocks the current
-buffer level more than four times per second the level jumps
-fourfold (the path is buffer-limited, not link-limited), otherwise
-it grows toward about 250 ms of rate, clamped to [16 KiB, 1 MiB];
-on paths whose minimum RTT exceeds about 512 ms the level is also
-sized toward the bandwidth-delay product. A long-RTT path is
-therefore not capped at the starting buffer divided by the RTT for
-more than the first few windows, while a slow link, whose rate
-never clocks the starting level, keeps the small buffer so kernel
-queues cannot hold seconds of bulk data ahead of a new stream.
+and small-queue streams. The Python client has no mux writer and
+none of these batch numbers apply to it.
+TCP trunk socket buffers start at 16 KiB requested in each
+direction and adapt per direction over 200 ms windows. The first
+window after a start or after an idle gap over two seconds in
+that direction is a warmup window and changes nothing: write
+completions in it measure the kernel queue filling from empty,
+not the link, so a slow path whose queue accepts a full buffer at
+once would otherwise read several times its real rate. Only the
+next window, clocked by ACKs or by arrivals, proves a rate growth
+may follow; on the write side, where the kernel reports an
+ACK-clocked delivery rate, growth follows that rate whenever it
+is lower than the write-completion rate. The proven rate sizes
+the level toward the larger of about 250 ms of rate and the
+measured bandwidth-delay product, rate × minimum RTT, clamped to
+[16 KiB, 1 MiB]; both reference endpoints apply the BDP term
+where a minimum RTT is available — platform TCP info at either
+end, and at the client its trunk PING/PONG minimum where the
+platform reports none, with the client's write rate also
+bounded by the acknowledged-byte rate between window closes —
+and fall back to the
+rate term alone where it does not, so a long-RTT path is not
+self-capped by rate-only sizing at either end. When the measured
+rate clocks the current level more than four times per second the
+level may jump fourfold (the path is buffer-limited, not
+link-limited), and on a path of at least about 100 ms minimum RTT
+whose measured BDP already exceeds the level, a saturation probe
+may double the want past the BDP sizing; jump and probe combined
+grow the level at most fourfold in any one window, however the
+rules stack, and the next window re-proves the rate at the new
+level before it grows again. An idle gap resets that direction's
+measurement rather than diluting it and does not itself shrink
+the level — the reference server also discards low windows
+counted before the gap, while the reference client keeps its
+level and low-window count across it — and shrink
+requires four consecutive proven low windows after traffic
+resumes. A long-RTT path is therefore not capped at the starting
+buffer divided by the RTT for more than the first few windows,
+while a slow link, whose rate never clocks the starting level,
+keeps the small buffer so kernel queues cannot hold seconds of
+bulk data ahead of a new stream.
 
 ### 7.4 Half-close and teardown
 
@@ -1369,17 +1532,26 @@ the server. Before resolution the server validates the name with
 exactly these rules (a name that fails is a resolution failure,
 status code 4, never a dial):
 
-- total length 1–253 bytes;
+- total length 1–253 bytes as written, the optional trailing
+  root dot included in the count;
 - labels separated by `.`, each label 1–63 bytes — empty labels are
-  invalid, so a leading dot, consecutive dots, and a trailing dot
-  followed by another dot all fail;
-- one optional trailing dot is stripped before label checks, so
-  `example.com.` is valid and equivalent to `example.com`;
+  invalid, so a leading dot, consecutive dots, a lone dot, and a
+  trailing dot followed by another dot all fail;
+- one optional trailing root dot is stripped before label checks, so
+  `example.com.` is valid and equivalent to `example.com`: the
+  canonical form for validation, resolution caching, and lookup
+  coalescing is the lowercased name with that one root dot
+  stripped, so the two spellings share one cache and flight entry
+  rather than resolving as different names;
 - label bytes are ASCII letters, digits, hyphen, and underscore only;
   a label must not start or end with a hyphen (underscore may appear
   anywhere, including first and last);
 - case is preserved on the wire and in validation; resolution is
-  case-insensitive as usual for DNS;
+  case-insensitive as usual for DNS. This root-dot equivalence is
+  a property of target domain names only: it does not make a
+  trailing-dot spelling a loopback listen address, and it is
+  unrelated to trailing-dot components in filesystem paths,
+  which are literal names, never stripped siblings;
 - no IDNA processing: non-ASCII bytes fail validation, so
   internationalized names must arrive already punycode-encoded
   (`xn--…`) from the application; the server neither encodes nor
@@ -1635,13 +1807,21 @@ is below 576 bytes or above the 1280-byte datagram cap is
 dropped; within that bound the total is not range-checked
 against any per-PSK range.
 A repeated hello that
-matches an existing session (same nonce, ephemeral, and session id)
-may be answered with a byte-identical re-sent reply, sent to the
-source address of the repeated hello, at most once per 100 ms and at
-most 10 times per session, and subject to the per-address handshake
-rate limit and the amplification cap (Section 11); repeated hellos
+matches an existing session exactly — same mode, nonce,
+ephemeral, session id, hello transcript where present, and early
+target — may be answered with a byte-identical re-sent reply, at
+most once per 100 ms and at most 10 times per session, and
+subject to the per-address handshake rate limit, a global resend
+bucket, and the amplification cap (Section 11); repeated hellos
 do not add amplification receive credit beyond the first hello.
-There is no unauthenticated reply-resend path. A session id
+The resend goes only to the session's exact current peer
+address and port — the hello address until migration moves it,
+after which the original hello address is a former peer and
+earns no resend; a replay from any other source earns no
+resend either, and the amplification cap is lifted only for
+that same current peer once forward-secret proof or a valid
+cookie stands. There
+is no unauthenticated reply-resend path. A session id
 colliding with a different existing session causes the hello to be
 rejected.
 
@@ -2428,7 +2608,14 @@ second challenge, but the same candidate re-presenting its
 trigger while its window stands is the re-challenge above —
 a lost CHALLENGE is recovered by the client's ordinary
 retransmission of that datagram, with the same nonce, under
-the same spacing and count bounds. Bulk traffic continues
+the same spacing and count bounds. Reliable-sequence triggers
+(DATA, FIN, MUXCTRL) are remembered in a bounded FIFO of at
+most 128 entries per session, one slot per trigger, oldest
+evicted first; control triggers are consumed through per-type
+counter high-water marks and occupy no FIFO slot. Eviction
+does not by itself make an old sequence fresh: receiver
+sequence state, delivered/pending/FIN bounds, and control
+counters still apply to any replay. Bulk traffic continues
 to the old address. An unexpired candidate is not replaced
 by a different address. Its expiry is 10 seconds from the
 first challenge and is not extended by re-challenges, so a
@@ -2479,7 +2666,13 @@ session, since the byte stream cannot resynchronize. Frame data is
 capped at 8184 bytes, as on the TCP carrier. The hello target is
 unused (empty); streams are established by SYN frames and dialed
 under the same caps, rate limits and address policy as TCP mux.
-Ticket and RETRY-cookie rules are unchanged from udp-stream.
+Ticket rules are unchanged from udp-stream; RETRY-cookie rules
+are unchanged except for the cookie's effect, which does not
+carry over: a cookie permits early dialing and early
+server-to-client data in udp-stream only, and in udp-mux it
+authorizes no pre-proof SYN dialing — only `earlyAccepted`=1
+(a fresh nonce with a valid ticket) or FS proof does
+(Section 5.3).
 
 Mux control frames ride out of band in MUXCTRL datagrams (type 11)
 once FS keys are proven, so credit and stream-state frames are
@@ -2738,22 +2931,37 @@ These are the carrier data cap minus the largest address encoding
 1280 − 25 header − 16 tag − 2 dlen − 19. With a shorter address
 encoding the payload may use the saved bytes up to the carrier cap.
 Larger datagrams are dropped, not fragmented; empty payloads are
-dropped in both directions: an empty client datagram creates no
-destination and is not forwarded, and an empty reply datagram
-from a destination is not relayed to the client and does not
-refresh that destination's idle expiry. Neither empty form
-consumes the association allowance below.
+dropped in both directions, at the client as at the server: an
+empty client datagram creates no destination and is not
+forwarded, an address-only datagram forwards nothing, pins
+nothing, and spends no pacing tokens, and an empty reply
+datagram from a destination is not relayed to the client and
+does not refresh that destination's idle expiry. Neither empty
+form consumes the association allowance below, counts as
+meaningful activity, refreshes a session, stream, or NAT
+destination idle timer, or stands as forward-secret proof; an
+address-only UDPDG is malformed for ASSOCIATE purposes even
+when its address parses (Section 7.1).
 
 Each association is rate-limited by a token bucket at the configured
 UDP ceiling, shared between inbound and outbound datagrams (one
 bucket, not one per direction; reference burst is 10 ms of the
 ceiling clamped to [8 KiB, 64 KiB], charged at wire size including
-address and framing overhead). Only a datagram actually accepted
-for forwarding or actually queued as a reply is charged: a
+address and framing overhead). Only a datagram actually forwarded
+or actually queued as a reply stays charged: a
 datagram dropped for an empty or oversize payload, a blocked or
 unresolvable destination, a destination/pending/write-queue cap,
-or a closed table burns no allowance, and a reply dropped at the
-queue is refunded. Excess datagrams are dropped.
+or a closed table burns no allowance, and a datagram charged
+while its destination was being set up is refunded when setup
+fails (dial rate or admission, resolution, blocked destination,
+dial error), when a pending or write queue drops it, when the
+table closes under it, or when the destination write fails; a
+reply dropped at the queue or on send is likewise refunded.
+The client's ASSOCIATE pacing bucket follows the same rule:
+tokens consumed for a datagram then dropped — oversize, a full
+droppable queue, no pinned client — are refunded, so dropped
+traffic cannot drain the bucket and pace out datagrams that
+would have been forwarded. Excess datagrams are dropped.
 Replies have no priority over other traffic on the carrier and are
 subject to the same pacing and, on UDP, the amplification cap
 (Section 11). NAT destinations count against the server's global
@@ -2829,7 +3037,12 @@ new address's key, subject to that key's caps.
 
 Other enforced caps, for completeness (reference server unless a
 client bound is named; per-address means per per-address key,
-above): nonce cache 262144 entries / 130 s (Section 5.3); early
+above): nonce cache 262144 entries / 130 s with unconsumed
+RETRY issuance capped at three quarters of it and partitioned
+Bloom tombstones standing 130–195 s past overflow, adds per
+65-second generation capped at the cache size (Section 5.3);
+migration reliable-trigger memory 128 entries per session
+(Section 9.7); early
 data 16 KiB / 64 datagrams and the earlier of 3 s from the hello
 and 2 s after the reply, per direction (Section 5.4); hello
 padding receiver framing bound 1024 bytes, reply padding at

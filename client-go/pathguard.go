@@ -626,9 +626,12 @@ func migrationOwnerError(ownerSID, currentSID string,
 // latent rather than removed. A malformed ACL fails
 // closed: a wrong version or length, permission bits
 // outside rwx, an entry type this parser does not
-// model, or a repeated singleton entry (owner, owning
+// model, a repeated singleton entry (owner, owning
 // group, mask, other) whose second reading could
-// contradict the first.
+// contradict the first, or a record missing an entry
+// every POSIX ACL carries (owner, owning group and
+// other, plus a mask beside any named entry), whose
+// absent reading could hide a grant.
 func posixACLGrantsFor(buf []byte, perm uint16,
 	ownerUID, euid uint32) bool {
 	if len(buf) < 4 || (len(buf)-4)%8 != 0 ||
@@ -660,6 +663,15 @@ func posixACLGrantsFor(buf []byte, perm uint16,
 		}
 		entries = append(entries, entry{tag, p,
 			binary.LittleEndian.Uint32(buf[off+4:])})
+	}
+	if !seen[0x01] || !seen[0x04] || !seen[0x20] {
+		return true
+	}
+	for _, e := range entries {
+		if (e.tag == 0x02 || e.tag == 0x08) &&
+			!seen[0x10] {
+			return true
+		}
 	}
 	// A repeated named entry for one user or group is
 	// a second reading that could contradict the first.

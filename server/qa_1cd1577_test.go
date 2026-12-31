@@ -359,9 +359,10 @@ func TestCrossServedLatchEpisodeClear(t *testing.T) {
 	}
 }
 
-// A WIN sid skipped by a gather (held for its SYNACK)
-// resumes rotation at that sid instead of rotating to
-// the back behind newer sids.
+// A WIN sid held for its SYNACK does not pin the
+// rotation cursor: the cursor advances past the sids
+// served, and the held sid rejoins the rotation once
+// its SYNACK gathers.
 func TestWinGatherRotationSkippedSid(t *testing.T) {
 	s, trunk, q := slowExemptSession(t)
 	_ = s
@@ -390,8 +391,8 @@ func TestWinGatherRotationSkippedSid(t *testing.T) {
 	cursor := trunk.writer.winCursor
 	sids := trunk.writer.winSidsLocked()
 	trunk.writer.mu.Unlock()
-	if cursor != 2 || len(sids) != 1 || sids[0] != 3 {
-		t.Fatalf("cursor=%d next=%v, want resume at sid 3",
+	if cursor != 5 || len(sids) != 1 || sids[0] != 3 {
+		t.Fatalf("cursor=%d next=%v, want cursor past served sids",
 			cursor, sids)
 	}
 }

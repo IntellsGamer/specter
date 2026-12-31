@@ -98,6 +98,8 @@ func TestReplyResendDifferentPeerNoCredit(t *testing.T) {
 		earlyTarget: target,
 		helloIP:     netip.MustParseAddr("127.0.0.1"),
 		helloPort:   peer.Port,
+		peerIP:      netip.MustParseAddr("127.0.0.1"),
+		peerPort:    peer.Port,
 	}
 	// The original peer has ample unused allowance.
 	s.bytesRecv.Store(1 << 20)
