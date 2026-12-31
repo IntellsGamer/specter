@@ -30,6 +30,15 @@
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]-*
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_*
+[sS][pP][eE][cC][tT][eE][rR]-[lL][iI][nN][uU][xX]*
+[sS][pP][eE][cC][tT][eE][rR]-[dD][aA][rR][wW][iI][nN]*
+[sS][pP][eE][cC][tT][eE][rR]-[wW][iI][nN][dD][oO][wW][sS]*
+[sS][pP][eE][cC][tT][eE][rR]-[fF][rR][eE][eE][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]-[oO][pP][eE][nN][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]-[nN][eE][tT][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]_[lL][iI][nN][uU][xX]*
+[sS][pP][eE][cC][tT][eE][rR]_[dD][aA][rR][wW][iI][nN]*
+[sS][pP][eE][cC][tT][eE][rR]_[wW][iI][nN][dD][oO][wW][sS]*
 *.[eE][xX][eE]
 *.[dD][lL][lL]
 *.[sS][oO]
@@ -68,6 +77,8 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[cC][oO][nN][fF][iI][gG][._0-9-]*
 *.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS]
 *.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS][._0-9-]*
+*.[xX][mM][lL]
+*.[xX][mM][lL][._0-9-]*
 [cC][oO][nN][fF][iI][gG].[jJ][sS][oO][nN]
 *[cC][oO][nN][fF][iI][gG]*.[jJ][sS][oO][nN]*
 [sS][eE][rR][vV][eE][rR].[jJ][sS][oO][nN]
@@ -87,6 +98,9 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # PSK and key material: any file whose name contains "psk" in any
 # letter case, plus key files under their common names.
 *[Pp][Ss][Kk]*
+*[aA][pP][iI]-[kK][eE][yY]*
+*[aA][pP][iI]_[kK][eE][yY]*
+*[aA][pP][iI][kK][eE][yY]*
 *.[kK][eE][yY]
 *.[kK][eE][yY][._0-9-]*
 *.[pP][eE][mM]
@@ -310,9 +324,285 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[eE][tT][lL][._0-9-]*
 *.[Ee][Nn][Vv][_-]*
 
+# Trailing-dot, trailing-space and alternate-data-stream
+# copies of the names above: a component ending in a dot
+# or space is stripped by Win32 normalization, and a
+# colon suffix names a stream of the same file, so
+# archive.zip with a trailing space, specter-server with
+# a trailing dot, and capture.pcap:stream are the same
+# contents under a spelling the suffix patterns above do
+# not all reach. The dot forms of most extensions are
+# already covered by the suffix-copy patterns; the space
+# and colon forms are listed here, with the exact names
+# that carry no extension.
+*.[yY][aA][mM][lL][ :]*
+*.[yY][mM][lL][ :]*
+*.[tT][oO][mM][lL][ :]*
+*.[iI][nN][iI][ :]*
+*.[cC][fF][gG][ :]*
+*.[cC][oO][nN][fF][ :]*
+*.[cC][oO][nN][fF][iI][gG][ :]*
+*.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS][ :]*
+*.[xX][mM][lL][ :]*
+*.[kK][eE][yY][ :]*
+*.[pP][eE][mM][ :]*
+*.[pP]12[ :]*
+*.[pP][fF][xX][ :]*
+*.[dD][eE][rR][ :]*
+*.[pP]8[ :]*
+*.[aA][sS][cC][ :]*
+*.[gG][pP][gG][ :]*
+*.[pP][gG][pP][ :]*
+*.[kK][eE][yY][sS][tT][oO][rR][eE][ :]*
+*.[jJ][kK][sS][ :]*
+*.[kK][dD][bB][xX][ :]*
+*.[oO][vV][pP][nN][ :]*
+*.[zZ][iI][pP][ :]*
+*.[tT][aA][rR][ :]*
+*.[tT][gG][zZ][ :]*
+*.[gG][zZ][ :]*
+*.[bB][zZ]2[ :]*
+*.[tT][bB][zZ]2[ :]*
+*.[xX][zZ][ :]*
+*.[tT][xX][zZ][ :]*
+*.[zZ][sS][tT][ :]*
+*.[lL][zZ]4[ :]*
+*.[lL][zZ][mM][aA][ :]*
+*.[7][zZ][ :]*
+*.[rR][aA][rR][ :]*
+*.[cC][aA][bB][ :]*
+*.[jJ][aA][rR][ :]*
+*.[wW][aA][rR][ :]*
+*.[iI][sS][oO][ :]*
+*.[dD][mM][gG][ :]*
+*.[bB][rR][ :]*
+*.[tT][bB][zZ][ :]*
+*.[tT][lL][zZ][ :]*
+*.[aA][rR][jJ][ :]*
+*.[aA][cC][eE][ :]*
+*.[lL][zZ][hH][ :]*
+*.[sS][iI][tT][ :]*
+*.[dD][eE][bB][ :]*
+*.[rR][pP][mM][ :]*
+*.[mM][sS][iI][ :]*
+*.[pP][kK][gG][ :]*
+*.[aA][pP][kK][ :]*
+*.[aA][aA][bB][ :]*
+*.[aA][pP][pP][iI][mM][aA][gG][eE][ :]*
+*.[sS][nN][aA][pP][ :]*
+*.[fF][lL][aA][tT][pP][aA][kK][ :]*
+*.[zZ][iI][pP][xX][ :]*
+*.[eE][xX][eE][ :]*
+*.[dD][lL][lL][ :]*
+*.[sS][oO][ :]*
+*.[dD][yY][lL][iI][bB][ :]*
+*.[tT][eE][sS][tT][ :]*
+*.[oO][uU][tT][ :]*
+*.[lL][oO][gG][ :]*
+*.[pP][cC][aA][pP][ :]*
+*.[pP][cC][aA][pP][nN][gG][ :]*
+*.[cC][aA][pP][ :]*
+*.[hH][aA][rR][ :]*
+*.[tT][rR][aA][cC][eE][ :]*
+*.[eE][tT][lL][ :]*
+*.[tT][mM][pP][ :]*
+*.[tT][eE][mM][pP][ :]*
+*.[bB][aA][kK][ :]*
+*.[oO][rR][iI][gG][ :]*
+*.[oO][lL][dD][ :]*
+*.[sS][aA][vV][eE][ :]*
+*.[bB][aA][cC][kK][uU][pP][ :]*
+*.[bB][kK][pP][ :]*
+*.[rR][eE][jJ][ :]*
+*.[sS][wW][pP][ :]*
+*.[sS][wW][oO][ :]*
+*.[sS][wW][xX][ :]*
+*.[dD][mM][pP][ :]*
+*.[mM][dD][mM][pP][ :]*
+*.[hH][pP][rR][oO][fF][ :]*
+*.[cC][oO][rR][eE][ :]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS][ :]*
+[kK][eE][yY][ :]*
+[Ee][Nn][Vv][ :]*
+[cC][oO][rR][eE][ :]*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]..
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]\ 
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]:*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]..
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]\ 
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]:*
+/[sS][pP][eE][cC][tT][eE][rR].
+/[sS][pP][eE][cC][tT][eE][rR]\ 
+/[sS][pP][eE][cC][tT][eE][rR]:*
+/[mM][aA][iI][nN].
+/[mM][aA][iI][nN]\ 
+/[mM][aA][iI][nN]:*
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR].
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR]\ 
+/[sS][eE][rR][vV][eE][rR]/[sS][eE][rR][vV][eE][rR]:*
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN].
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN]\ 
+/[sS][eE][rR][vV][eE][rR]/[mM][aA][iI][nN]:*
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO].
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO]\ 
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[cC][lL][iI][eE][nN][tT]-[gG][oO]:*
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN].
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN]\ 
+/[cC][lL][iI][eE][nN][tT]-[gG][oO]/[mM][aA][iI][nN]:*
+[aA].[oO][uU][tT].
+[aA].[oO][uU][tT]\ 
+[aA].[oO][uU][tT]:*
+[dD][eE][sS][kK][tT][oO][pP].[iI][nN][iI][ :]*
+[tT][hH][uU][mM][bB][sS].[dD][bB][ :]*
+.[dD][sS]_[sS][tT][oO][rR][eE][ :]*
+
 # A Go test source file whose name carries a log
 # segment is source, not a rotated log.
 !*.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+
+# That negation must not un-ignore a secret-bearing
+# name that merely ends in the log-test segment:
+# .env.log_test.go, config.json.log_test.go,
+# archive.zip.log_test.go, capture.pcap.log_test.go and
+# specter-server.log_test.go are copies of an env file,
+# a config, an archive, a capture and a binary under a
+# source-looking suffix, not test source. Every family
+# above is therefore re-asserted after the negation, in
+# the suffix-copy form that reaches a following
+# .log_test.go segment; the secret-name families are
+# re-asserted again after the example negations below.
+# A plain session.log_test.go or server.log_test.go
+# matches none of these and stays trackable, and the
+# checked-in examples are un-ignored by exact path
+# after this block, so the config and env patterns here
+# do not re-ignore them.
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]-*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_[lL][iI][nN][uU][xX]*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_[dD][aA][rR][wW][iI][nN]*
+[sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_[wW][iI][nN][dD][oO][wW][sS]*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]-*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_[lL][iI][nN][uU][xX]*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_[dD][aA][rR][wW][iI][nN]*
+[sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_[wW][iI][nN][dD][oO][wW][sS]*
+[sS][pP][eE][cC][tT][eE][rR]-[lL][iI][nN][uU][xX]-*
+[sS][pP][eE][cC][tT][eE][rR]-[dD][aA][rR][wW][iI][nN]-*
+[sS][pP][eE][cC][tT][eE][rR]-[wW][iI][nN][dD][oO][wW][sS]-*
+[sS][pP][eE][cC][tT][eE][rR]-[fF][rR][eE][eE][bB][sS][dD]-*
+[sS][pP][eE][cC][tT][eE][rR]-[oO][pP][eE][nN][bB][sS][dD]-*
+[sS][pP][eE][cC][tT][eE][rR]-[nN][eE][tT][bB][sS][dD]-*
+[sS][pP][eE][cC][tT][eE][rR]_[lL][iI][nN][uU][xX]-*
+[sS][pP][eE][cC][tT][eE][rR]_[dD][aA][rR][wW][iI][nN]-*
+[sS][pP][eE][cC][tT][eE][rR]_[wW][iI][nN][dD][oO][wW][sS]-*
+*.[eE][xX][eE][._: -]*
+*.[dD][lL][lL][._: -]*
+*.[sS][oO][._: -]*
+*.[dD][yY][lL][iI][bB][._: -]*
+*.[tT][eE][sS][tT].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[oO].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[aA].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[oO][bB][jJ].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[lL][iI][bB].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[pP][dD][bB].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[oO][uU][tT].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[pP][rR][oO][fF].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*.[pP][pP][rR][oO][fF].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[cC][oO][vV][eE][rR][aA][gG][eE]*
+*.[jJ][sS][oO][nN]*
+*.[yY][aA][mM][lL][._: -]*
+*.[yY][mM][lL][._: -]*
+*.[tT][oO][mM][lL][._: -]*
+*.[iI][nN][iI][._: -]*
+*.[cC][fF][gG][._: -]*
+*.[cC][oO][nN][fF][._: -]*
+*.[cC][oO][nN][fF][iI][gG][._: -]*
+*.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS][._: -]*
+*.[xX][mM][lL][._: -]*
+.[Ee][Nn][Vv]*
+[Ee][Nn][Vv].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[Ee][Nn][Vv][ :]*
+*.[Ee][Nn][Vv][._: -]*
+[Ee][Nn][Vv][Rr][Cc]*
+*[aA][pP][iI]-[kK][eE][yY]*
+*[aA][pP][iI]_[kK][eE][yY]*
+*[aA][pP][iI][kK][eE][yY]*
+*.[kK][eE][yY][._: -]*
+*.[pP][eE][mM][._: -]*
+*.[pP]12[._: -]*
+*.[pP][fF][xX][._: -]*
+*.[dD][eE][rR][._: -]*
+*.[pP]8[._: -]*
+*.[aA][sS][cC][._: -]*
+*.[gG][pP][gG][._: -]*
+*.[pP][gG][pP][._: -]*
+*.[kK][eE][yY][sS][tT][oO][rR][eE][._: -]*
+*.[jJ][kK][sS][._: -]*
+*.[kK][dD][bB][xX][._: -]*
+*.[oO][vV][pP][nN][._: -]*
+*.[tT][mM][pP][._: -]*
+*.[tT][eE][mM][pP][._: -]*
+*.[bB][aA][kK][._: -]*
+*.[oO][rR][iI][gG][._: -]*
+*.[oO][lL][dD][._: -]*
+*.[sS][aA][vV][eE][._: -]*
+*.[bB][aA][cC][kK][uU][pP][._: -]*
+*.[bB][kK][pP][._: -]*
+*.[rR][eE][jJ][._: -]*
+*.[sS][wW][pP][._: -]*
+*.[sS][wW][oO][._: -]*
+*.[sS][wW][xX][._: -]*
+*.[zZ][iI][pP][._: -]*
+*.[tT][aA][rR][._: -]*
+*.[tT][gG][zZ][._: -]*
+*.[gG][zZ][._: -]*
+*.[bB][zZ]2[._: -]*
+*.[tT][bB][zZ]2[._: -]*
+*.[xX][zZ][._: -]*
+*.[tT][xX][zZ][._: -]*
+*.[zZ][sS][tT][._: -]*
+*.[lL][zZ]4[._: -]*
+*.[lL][zZ][mM][aA][._: -]*
+*.[7][zZ][._: -]*
+*.[rR][aA][rR][._: -]*
+*.[cC][aA][bB][._: -]*
+*.[jJ][aA][rR][._: -]*
+*.[wW][aA][rR][._: -]*
+*.[iI][sS][oO][._: -]*
+*.[dD][mM][gG][._: -]*
+*.[bB][rR][._: -]*
+*.[tT][bB][zZ][._: -]*
+*.[tT][lL][zZ][._: -]*
+*.[aA][rR][jJ][._: -]*
+*.[aA][cC][eE][._: -]*
+*.[lL][zZ][hH][._: -]*
+*.[sS][iI][tT][._: -]*
+*.[dD][eE][bB][._: -]*
+*.[rR][pP][mM][._: -]*
+*.[mM][sS][iI][._: -]*
+*.[pP][kK][gG][._: -]*
+*.[aA][pP][kK][._: -]*
+*.[aA][aA][bB][._: -]*
+*.[aA][pP][pP][iI][mM][aA][gG][eE][._: -]*
+*.[sS][nN][aA][pP][._: -]*
+*.[fF][lL][aA][tT][pP][aA][kK][._: -]*
+*.[zZ][iI][pP][xX][._: -]*
+[cC][oO][rR][eE][._: -]*
+*.[cC][oO][rR][eE][._: -]*
+[vV][gG][cC][oO][rR][eE][._: -]*
+*.[dD][mM][pP][._: -]*
+*.[mM][dD][mM][pP][._: -]*
+*.[hH][pP][rR][oO][fF][._: -]*
+*.[lL][oO][gG][.: -]*
+*.[lL][oO][gG][0-9]*
+*.[pP][cC][aA][pP][._: -]*
+*.[pP][cC][aA][pP][nN][gG][._: -]*
+*.[cC][aA][pP][._: -]*
+*.[hH][aA][rR][._: -]*
+*.[tT][rR][aA][cC][eE][._: -]*
+*.[eE][tT][lL][._: -]*
 
 # Checked-in examples, with placeholder values only. These
 # negations name the checked-in paths only: an example-named

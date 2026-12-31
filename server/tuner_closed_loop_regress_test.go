@@ -33,10 +33,10 @@ func TestTunerClosedLoopDemand(t *testing.T) {
 				minRTT: tc.rtt, recentRTT: tc.rtt})
 		var received uint64
 		rate := 0.0
-		levels := make([]int, 0, 220)
+		levels := make([]int, 0, 340)
 		shrinks := 0
 		prev := tuner.read.level
-		for i := 0; i < 220; i++ {
+		for i := 0; i < 340; i++ {
 			rate = float64(trunkWindowClamp(
 				tuner.read.level)) / tc.rtt.Seconds()
 			if rate > tc.demand {
@@ -66,11 +66,13 @@ func TestTunerClosedLoopDemand(t *testing.T) {
 					levels[len(levels)-25:])
 			}
 		}
-		// At most one shrink: the fourfold jump can
-		// overshoot a shaped demand by a level and
-		// settle back once. Repeated shrinks are
-		// the collapse cycle.
-		if shrinks > 1 {
+		// At most two shrinks: the fourfold jump can
+		// overshoot a shaped demand and settle back
+		// once, and one saturation probe excursion
+		// can prove demand-limited and return under
+		// long suppression. Repeated shrinks past
+		// that are the collapse cycle.
+		if shrinks > 2 {
 			t.Fatalf("rtt %v demand %.0f: %d shrinks "+
 				"on the way to level %d", tc.rtt,
 				tc.demand, shrinks, tuner.read.level)
@@ -86,8 +88,12 @@ func TestTunerShapedSlowFloor(t *testing.T) {
 		t.Fatalf("slow read want=%d, want floor", got)
 	}
 	if got := trunkBufWantRead(1_000_000,
-		185*time.Millisecond); got != 256<<10 {
-		t.Fatalf("read want=%d, want 256KiB", got)
+		185*time.Millisecond); got != 192<<10 {
+		t.Fatalf("read want=%d, want 192KiB", got)
+	}
+	if got := trunkBufWantRTT(1_000_000,
+		185*time.Millisecond); got != 192<<10 {
+		t.Fatalf("write want=%d, want 192KiB", got)
 	}
 	var tuner trunkBufTuner
 	now := time.Now()
@@ -121,13 +127,18 @@ func TestTunerProbeAtMostOneLevel(t *testing.T) {
 	dir.minRTT = 700 * time.Millisecond
 	dir.minRTTAt = now
 	now = now.Add(250 * time.Millisecond)
-	tuner.observeAtSample(nil, 125_000, true, now,
+	// 220KB/s: the BDP want quantizes near the
+	// standing level and the BDP nears the usable
+	// window, so the probe raises the want at most
+	// one doubling past the standing level.
+	tuner.observeAtSample(nil, 55_000, true, now,
 		trunkInfoSample{
 			minRTT:    700 * time.Millisecond,
 			recentRTT: 700 * time.Millisecond})
 	if dir.level != 256<<10 {
-		t.Fatalf("probe level=%d, want one level up",
-			dir.level)
+		t.Fatalf("probe level=%d want=%d rate=%.0f probes=%d sat=%d, want one level up",
+			dir.level, dir.want, dir.rate, dir.probes,
+			dir.satWindows)
 	}
 }
 

@@ -439,12 +439,14 @@ func TestOverlayACLClassUnverifiable(t *testing.T) {
 	}
 }
 
-// Idle expiry refreshes only when a datagram is
-// actually queued, in either direction: a datagram
-// dropped for a full queue, pacing, or size, or a
-// reply that cannot be queued, does not keep the
-// destination alive past the client's routing entry.
-func TestNATRefreshOnlyQueued(t *testing.T) {
+// Idle expiry refreshes only when a datagram reaches
+// the wire, in either direction: a datagram dropped
+// for a full queue, pacing, or size, queued then
+// dropped past the queue-age bound, or a reply that
+// cannot be queued, does not keep the destination
+// alive past the client's routing entry. Queue
+// acceptance alone refreshes nothing.
+func TestNATRefreshOnlySent(t *testing.T) {
 	addr := encodeAddr(netip.MustParseAddr("192.0.2.1"),
 		53)
 	data := append(append([]byte{}, addr...), 'x')
@@ -463,9 +465,23 @@ func TestNATRefreshOnlyQueued(t *testing.T) {
 			last: time.Now(), rate: 1, burst: 1e9}
 	}
 
-	// Write queue full: no refresh. Queued: refresh.
+	// Write queue full: no refresh. Queued: still no
+	// refresh until the wire write; queued past the
+	// age bound: dropped, refunded, no refresh.
 	nt := newTable(fullBucket())
-	d := &natDest{ready: true,
+	sink, err := net.ListenUDP("udp",
+		&net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Skipf("udp listen unavailable: %v", err)
+	}
+	defer sink.Close()
+	destConn, err := net.DialUDP("udp", nil,
+		sink.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Skipf("udp dial unavailable: %v", err)
+	}
+	defer destConn.Close()
+	d := &natDest{ready: true, conn: destConn,
 		wq: make(chan []byte, 1), done: make(chan struct{})}
 	d.wq <- []byte("filler")
 	d.lastUse.Store(old)
@@ -476,11 +492,51 @@ func TestNATRefreshOnlyQueued(t *testing.T) {
 	}
 	<-d.wq
 	nt.handle(data)
-	if d.lastUse.Load() <= old {
-		t.Fatal("queued datagram did not refresh")
+	if d.lastUse.Load() != old {
+		t.Fatal("queued datagram refreshed before wire")
 	}
+	// Age the queued datagram past the bound: the
+	// writer drops it and refunds its charge.
+	d.wqCustody[0].queuedAt = time.Now().
+		Add(-natQueueMaxAge - time.Second)
+	tokensOf := func() float64 {
+		nt.bucket.mu.Lock()
+		defer nt.bucket.mu.Unlock()
+		return nt.bucket.tokens
+	}
+	tokensBefore := tokensOf()
+	go nt.writeDest(d)
+	deadline := time.Now().Add(2 * time.Second)
+	for tokensOf() <= tokensBefore &&
+		time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tokensOf() <= tokensBefore {
+		t.Fatal("aged datagram charge not refunded")
+	}
+	if d.lastUse.Load() != old {
+		t.Fatal("aged datagram refreshed destination")
+	}
+	_ = sink.SetReadDeadline(
+		time.Now().Add(100 * time.Millisecond))
+	if _, _, err := sink.ReadFromUDP(
+		make([]byte, 64)); err == nil {
+		t.Fatal("aged datagram reached the wire")
+	}
+	// A fresh datagram refreshes at its wire write.
+	nt.handle(data)
+	deadline = time.Now().Add(2 * time.Second)
+	for d.lastUse.Load() <= old &&
+		time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if d.lastUse.Load() <= old {
+		t.Fatal("sent datagram did not refresh")
+	}
+	d.stop()
 
-	// Pending full: no refresh. Pending queued: refresh.
+	// Pending full: no refresh. Pending queued: no
+	// refresh until it is sent.
 	nt = newTable(fullBucket())
 	d = &natDest{done: make(chan struct{}),
 		pending: make([][]byte, 8)}
@@ -492,8 +548,8 @@ func TestNATRefreshOnlyQueued(t *testing.T) {
 	}
 	d.pending = d.pending[:7]
 	nt.handle(data)
-	if d.lastUse.Load() <= old {
-		t.Fatal("pending datagram did not refresh")
+	if d.lastUse.Load() != old {
+		t.Fatal("pending datagram refreshed before wire")
 	}
 
 	// Pacing drop and dead destination: no refresh.
@@ -518,7 +574,7 @@ func TestNATRefreshOnlyQueued(t *testing.T) {
 	}
 
 	// Replies: unqueued and oversize replies do not
-	// refresh; a queued reply does.
+	// refresh; a sent reply does, at its commit.
 	conn, err := net.ListenUDP("udp",
 		&net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
@@ -565,7 +621,7 @@ func TestNATRefreshOnlyQueued(t *testing.T) {
 	}
 	reply([]byte("x"))
 	if d.lastUse.Load() <= old {
-		t.Fatal("queued reply did not refresh")
+		t.Fatal("sent reply did not refresh")
 	}
 }
 

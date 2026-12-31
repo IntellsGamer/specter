@@ -38,7 +38,7 @@ func aclXattrOutcome(err error) int {
 // creation, drops a ticket cache, and makes a config
 // broadly accessible (fatal under strict mode).
 func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
-	return aclBeyondOwner(f, perm, true)
+	return aclBeyondOwner(f, perm, true, false)
 }
 
 // aclBeyondOwner is aclAccessBeyondOwner with the POSIX
@@ -46,9 +46,16 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 // a trusted child, a POSIX write grant cannot replace
 // that child, so posixCounts is false there and only
 // the filesystem class and an NFSv4 ACL, neither of
-// which the sticky bit bounds, can fail the verdict.
+// which the sticky bit bounds, can fail the verdict. In
+// a sticky parent directory the grant verdict still
+// runs, since a named grantee can plant entries beside
+// the final component, but the owning-group and other
+// entries that merely mirror the mode write bits are
+// excused there (stickyParent): the same parent with no
+// ACL record passes on its mode, and a present record
+// must not refuse it for that mode alone.
 func aclBeyondOwner(f *os.File, perm uint16,
-	posixCounts bool) bool {
+	posixCounts, stickyParent bool) bool {
 	var st syscall.Statfs_t
 	if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil {
 		return true
@@ -112,8 +119,9 @@ func aclBeyondOwner(f *os.File, perm uint16,
 	if !ok {
 		return true
 	}
-	return posixACLGrantsFor(buf[:m], perm, stat.Uid,
-		uint32(os.Geteuid()))
+	return posixACLGrantsStickyParent(buf[:m], perm,
+		stat.Uid, uint32(os.Geteuid()), fi.Mode(),
+		stickyParent)
 }
 
 // dirACLAccessBeyondOwnerHeld is aclAccessBeyondOwner
@@ -142,7 +150,7 @@ func aclBeyondOwner(f *os.File, perm uint16,
 // still do, since neither is bounded by the sticky bit.
 func dirACLAccessBeyondOwnerHeld(f *os.File,
 	pathOnly, parent bool, perm uint16,
-	stickyProtected bool) bool {
+	stickyProtected, stickyParent bool) bool {
 	if pathOnly {
 		var st syscall.Statfs_t
 		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||
@@ -167,7 +175,8 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 		}
 		return false
 	}
-	return aclBeyondOwner(f, perm, !stickyProtected)
+	return aclBeyondOwner(f, perm, !stickyProtected,
+		stickyParent)
 }
 
 // openHeldDirAt opens the directory named by name under

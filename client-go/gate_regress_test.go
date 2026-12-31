@@ -208,7 +208,7 @@ func TestAssociateEmptyAndRefund(t *testing.T) {
 	assoc.inBucket.tokens = 1000
 	sentCh := make(chan []byte, 4)
 	var sendCalls atomic.Int32
-	assoc.setSend(func(data []byte) error {
+	assoc.setSend(func(data []byte, _ *dgNote) error {
 		sentCh <- append([]byte(nil), data...)
 		if sendCalls.Add(1) == 1 {
 			return errDatagramTooLarge

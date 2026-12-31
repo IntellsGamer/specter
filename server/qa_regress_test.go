@@ -118,7 +118,8 @@ func TestCrossIPReplayCookieNotFresh(t *testing.T) {
 	}
 	retryTail := func(pkt []byte) []byte {
 		if pkt[16] != udpRETRY {
-			t.Fatal("expected RETRY datagram")
+			t.Fatalf("expected RETRY datagram, type %d len %d",
+				pkt[16], len(pkt))
 		}
 		return append([]byte{}, pkt[25:61]...)
 	}
@@ -158,23 +159,30 @@ func TestCrossIPReplayCookieNotFresh(t *testing.T) {
 	if exists {
 		t.Fatal("appended-cookie replay created a session")
 	}
-	// A properly sealed cookie retry from the replaying
-	// address establishes nothing: the nonce was first
+	// A properly sealed cookie retry from the other
+	// address establishes FS-only: the nonce was first
 	// presented elsewhere, so the cookie is not fresh
-	// there and a consumed cookie without a valid ticket
-	// is single-use.
+	// there — no early acceptance, no early dial, no
+	// ticket — but a valid cookie for the presenting
+	// address proves routability, and an address
+	// change between hello and retry is exactly this
+	// shape. The issuance is consumed by it.
 	pkt1 := buildUDPHelloPkt(t, psk, hello, sid,
 		modeUDPMux, 1, target, commonHelloMin+10, tail)
 	beforeCount := server.count()
 	handleUDPHello(server, attacker, pkt1)
-	if server.count() != beforeCount {
-		t.Fatal("cross-address cookie replay earned a response")
+	if server.count() != beforeCount+1 {
+		t.Fatal("cross-address cookie retry earned no reply")
 	}
-	udpMu.Lock()
-	_, exists = udpSessions[string(sid)]
-	udpMu.Unlock()
-	if exists {
-		t.Fatal("cross-address cookie replay created a session")
+	sess := closeSession(sid)
+	if sess.fsProven {
+		t.Fatal("cross-address cookie retry proved FS early")
+	}
+	sess.close()
+	select {
+	case <-sess.runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cross-address session actor did not exit")
 	}
 
 	// The address that first presents a hello keeps the

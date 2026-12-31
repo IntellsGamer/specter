@@ -77,12 +77,15 @@ func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
 }
 
 // setWindowClamp sets TCP_WINDOW_CLAMP, the ceiling the
-// advertised receive window may grow to. It tracks the
-// read level on every resize, growth and shrink alike,
-// so the window the peer may fill always matches the
-// buffer the tuner has proven: SO_RCVBUF alone locks
-// out receive autotuning and leaves the advertised
-// window at its initial value.
+// advertised receive window may grow to, and reads it
+// back: a setsockopt success the kernel then adjusted
+// would leave the advertised window at a size the tuner
+// does not claim. It tracks the read level on every
+// resize, growth and shrink alike, so the window the
+// peer may fill always matches the buffer the tuner
+// has proven: SO_RCVBUF alone locks out receive
+// autotuning and leaves the advertised window at its
+// initial value.
 func setWindowClamp(c net.Conn, clamp int) bool {
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
@@ -93,9 +96,14 @@ func setWindowClamp(c net.Conn, clamp int) bool {
 		return false
 	}
 	var setErr error
+	got := 0
 	_ = raw.Control(func(fd uintptr) {
 		setErr = unix.SetsockoptInt(int(fd),
 			unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, clamp)
+		if setErr == nil {
+			got, setErr = unix.GetsockoptInt(int(fd),
+				unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP)
+		}
 	})
-	return setErr == nil
+	return setErr == nil && got == clamp
 }

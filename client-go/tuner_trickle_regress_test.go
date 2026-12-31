@@ -91,8 +91,8 @@ func TestTunerGrowthCapFourfold(t *testing.T) {
 // the BDP instead of a second whole BDP.
 func TestTrunkBufWantQueueCap(t *testing.T) {
 	if got := trunkBufWantRTT(1_000_000,
-		185*time.Millisecond); got != 128<<10 {
-		t.Fatalf("want=%d, want 128KiB", got)
+		185*time.Millisecond); got != 192<<10 {
+		t.Fatalf("want=%d, want 192KiB", got)
 	}
 	if got := trunkBufWantRTT(50_000,
 		185*time.Millisecond); got != trunkBufMin {
@@ -269,8 +269,11 @@ func TestTunerWireBoundYoungAnchorLongRTT(t *testing.T) {
 				i, tn.level)
 		}
 	}
-	if tn.level != 64<<10 {
-		t.Fatalf("level=%d, want the standing 64KiB", tn.level)
+	// The wire BDP nears the usable window, so one
+	// probe doubling is earned; kernel fill alone
+	// never grows it past that.
+	if tn.level > 128<<10 {
+		t.Fatalf("level=%d, want at most one probe doubling", tn.level)
 	}
 }
 

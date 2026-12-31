@@ -644,6 +644,28 @@ func migrationOwnerError(ownerSID, currentSID string,
 // absent reading could hide a grant.
 func posixACLGrantsFor(buf []byte, perm uint16,
 	ownerUID, euid uint32) bool {
+	return posixACLGrantsStickyParent(buf, perm,
+		ownerUID, euid, 0, false)
+}
+
+// posixACLGrantsStickyParent is posixACLGrantsFor judged
+// for the parent directory of the final component when
+// that directory is sticky. The owning-group and other
+// entries there mirror the group and other mode bits:
+// when the matching mode write bit is present, the
+// sticky bit bounds replacement of a trusted child entry
+// exactly as it bounds the mode write itself, so counting
+// the mirrored entry would refuse a sticky parent for its
+// mode alone whenever an ACL record is present, while the
+// same parent with no ACL record passes. Only the write
+// bit is excused, and only where the mode carries it: a
+// group or other write entry the mode does not mirror is
+// a grant beyond the mode, and a named-user or
+// named-group write grant still counts, since a grantee
+// can plant entries beside the final component.
+func posixACLGrantsStickyParent(buf []byte, perm uint16,
+	ownerUID, euid uint32, mode os.FileMode,
+	stickyParent bool) bool {
 	if len(buf) < 4 || (len(buf)-4)%8 != 0 ||
 		binary.LittleEndian.Uint32(buf[0:4]) != 2 {
 		return true
@@ -712,7 +734,17 @@ func posixACLGrantsFor(buf []byte, perm uint16,
 			// Owning group, named group, other.
 			// The mask is not applied: see the
 			// latent-grant note above.
-			if e.perm&perm != 0 {
+			granted := e.perm & perm
+			if stickyParent && e.tag != 0x08 {
+				mirrored := os.FileMode(0o002)
+				if e.tag == 0x04 {
+					mirrored = 0o020
+				}
+				if mode.Perm()&mirrored != 0 {
+					granted &^= 0o2
+				}
+			}
+			if granted != 0 {
 				return true
 			}
 		}

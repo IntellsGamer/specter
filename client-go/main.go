@@ -104,6 +104,7 @@ const (
 	muxMaxFrame      = 8192
 	muxMaxStreams    = 256
 	muxInitWin       = 1 << 20
+	muxMinWin        = 64 << 10
 	muxMaxWin        = 16 << 20
 	muxMaxCredit     = 32 << 20
 	muxTrunkQueueCap = 64 << 20
@@ -205,6 +206,21 @@ func logf(level int, format string, args ...any) {
 	if level <= logLevel {
 		log.Printf(format, args...)
 	}
+}
+
+// warnConfigf prints a startup configuration warning
+// regardless of SPECTER_LOG. The level governs routine
+// operational logging; a warning that the config is
+// accessible beyond its owner, that a hostname leaks to
+// the local resolver, that an environment variable was
+// ignored, that a migration could not be written, or
+// that the SOCKS listener is unauthenticated on a
+// non-loopback address names a state the operator has
+// to act on, and SPECTER_LOG=error must not silence it.
+// The server prints its configuration warnings the same
+// way.
+func warnConfigf(format string, args ...any) {
+	log.Printf(format, args...)
 }
 
 type Config struct {
@@ -625,6 +641,20 @@ func serverUnset(s string) bool {
 		s == "REPLACE_ME" || s == "203.0.113.10"
 }
 
+// serverIPPlaceholder reports whether a server_ip value
+// is the dummy config's documentation-range placeholder
+// address, in either its plain or IPv4-mapped spelling.
+// Copied into server_ip it is still a placeholder, not a
+// dial target: it must not complete a placeholder server
+// or override a real one. Other documentation-range
+// addresses are ordinary IP literals here; only the
+// placeholder the dummy and the example carry is unset.
+func serverIPPlaceholder(s string) bool {
+	ip := net.ParseIP(s)
+	return ip != nil &&
+		ip.Equal(net.ParseIP("203.0.113.10"))
+}
+
 // configMissingParts reports which of the effective
 // server and PSK are still unset placeholders, so the
 // first-run message can name the one the user has not
@@ -633,7 +663,9 @@ func serverUnset(s string) bool {
 // real server_ip is complete: the dial target is the
 // server_ip, and the placeholder name is never used.
 func configMissingParts(server, serverIP, psk string) (bool, bool) {
-	return serverUnset(server) && serverIP == "",
+	return serverUnset(server) &&
+			(serverIP == "" ||
+				serverIPPlaceholder(serverIP)),
 		strings.TrimSpace(psk) == "" ||
 			strings.HasPrefix(strings.TrimSpace(psk), "REPLACE")
 }
@@ -848,7 +880,8 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 			return invalid()
 		}
 		if s != "" && (strings.Contains(s, "%") ||
-			net.ParseIP(s) == nil) {
+			net.ParseIP(s) == nil ||
+			serverIPPlaceholder(s)) {
 			return invalid()
 		}
 		return raw, nil
@@ -1216,7 +1249,7 @@ func unknownSpecterEnv(environ []string) []string {
 
 func loadConfig() {
 	for _, name := range unknownSpecterEnv(os.Environ()) {
-		logf(logWarn,
+		warnConfigf(
 			"warning: unknown environment variable %s ignored",
 			name)
 	}
@@ -1321,7 +1354,7 @@ func loadConfig() {
 			if fatal {
 				log.Fatal(msg)
 			}
-			logf(logWarn, "warning: %s", msg)
+			warnConfigf("warning: %s", msg)
 		}
 	} else if !os.IsNotExist(err) {
 		log.Fatalf("config %s: %v", cfgPath, err)
@@ -1436,6 +1469,9 @@ func loadConfig() {
 			net.ParseIP(cfg.ServerIP) == nil) {
 		log.Fatal("server_ip must be an IP literal")
 	}
+	if serverIPPlaceholder(cfg.ServerIP) {
+		log.Fatal("server_ip is the placeholder address 203.0.113.10; fill in the real server address")
+	}
 	serverMissing, pskMissing := configMissingParts(
 		cfg.Server, cfg.ServerIP, cfg.Psk)
 	if serverMissing || pskMissing {
@@ -1472,13 +1508,13 @@ func loadConfig() {
 	}
 	psk = b
 	if net.ParseIP(cfg.Server) == nil && cfg.ServerIP == "" {
-		logf(logWarn, "server %q is a hostname: it resolves via the local resolver (leak/poison risk); prefer an IP literal or set server_ip", cfg.Server)
+		warnConfigf("server %q is a hostname: it resolves via the local resolver (leak/poison risk); prefer an IP literal or set server_ip", cfg.Server)
 	}
 	// The config parsed and validated; fill in any missing keys
 	// on disk so the file shows the full effective configuration.
 	if configData != nil {
 		if migrated, err := migrateConfigFile(cfgPath, configData); err != nil {
-			logf(logWarn, "warning: could not update config %s with missing keys: %v", cfgPath, err)
+			warnConfigf("warning: could not update config %s with missing keys: %v", cfgPath, err)
 		} else if migrated {
 			logf(logInfo, "config %s updated: missing keys filled with defaults", cfgPath)
 		}
@@ -1520,7 +1556,9 @@ var ticketMem = map[string][]byte{}
 // again; a fresh ticket for the key clears it. It
 // expires once the evicted ticket could no longer be
 // fresh (issued at most five seconds in the future,
-// fresh for 120 seconds), so a tombstone whose persist
+// fresh for 120 seconds, both judged in whole seconds,
+// so the last fresh instant can fall just under 126
+// seconds after the eviction), so a tombstone whose persist
 // keeps failing does not retry forever, and a fresh
 // ticket another process saved for the key after the
 // eviction is not blocked or merged away indefinitely.
@@ -1537,7 +1575,60 @@ var ticketDeleted = map[string]time.Time{}
 // fresh at the eviction could carry otherwise.
 var ticketDeletedBound = map[string]int64{}
 
-const ticketTombstoneTTL = 125 * time.Second
+// ticketDeletedHashes is the identity set of each
+// tombstone: hashes of the exact tickets evicted for
+// the key. Issued-at alone cannot tell two distinct
+// tickets minted in the same second apart (a ticket
+// bound to a changed client address differs only in
+// its MAC), and a bound-only tombstone deleted the
+// distinct ticket a concurrent hello had just cached,
+// blocked it from loading, and let a delayed save
+// overwrite it. With identities recorded, the
+// tombstone blocks only the tickets actually evicted;
+// the issued-at bound remains the fallback for a
+// tombstone recorded with no identity, and the point
+// past which a fresh mint clears the tombstone.
+var ticketDeletedHashes = map[string]map[[32]byte]struct{}{}
+
+// ticketTombstoneInfo is one tombstone as the persist
+// merge consumes it: the issued-at bound and the
+// evicted identities, when recorded.
+type ticketTombstoneInfo struct {
+	bound  int64
+	hashes map[[32]byte]struct{}
+}
+
+// ticketIdentityHash is one ticket's identity for
+// eviction and ordering: the hash of its exact bytes.
+func ticketIdentityHash(t []byte) [32]byte {
+	return sha256.Sum256(t)
+}
+
+// ticketOrderCompare orders two tickets by issued-at,
+// then by identity hash. Two distinct tickets minted
+// in the same second have no recoverable mint order,
+// and ordering them by identity makes concurrent saves
+// and merges converge on the same one instead of the
+// last writer winning by arrival.
+func ticketOrderCompare(a, b []byte) int {
+	if ia, ib := ticketIssuedAt(a), ticketIssuedAt(b); ia != ib {
+		if ia < ib {
+			return -1
+		}
+		return 1
+	}
+	ha, hb := ticketIdentityHash(a), ticketIdentityHash(b)
+	return bytes.Compare(ha[:], hb[:])
+}
+
+// ticketTombstoneTTL outlives the evicted ticket's
+// whole freshness window at its boundary: a ticket
+// issued five whole seconds in the future stays fresh
+// while now-issued is at most 120 whole seconds, which
+// can end just under 126 seconds after the eviction
+// instant, so a 125-second tombstone could be pruned
+// while the evicted ticket was still presentable.
+const ticketTombstoneTTL = 126 * time.Second
 
 // ticketIssuedAt is a ticket's issued-at field, in
 // seconds since the Unix epoch.
@@ -1555,6 +1646,7 @@ func pruneTicketTombstonesLocked(now time.Time) {
 		if !now.Before(until) {
 			delete(ticketDeleted, k)
 			delete(ticketDeletedBound, k)
+			delete(ticketDeletedHashes, k)
 		}
 	}
 	for k := range ticketDeletedBound {
@@ -1562,6 +1654,64 @@ func pruneTicketTombstonesLocked(now time.Time) {
 			delete(ticketDeletedBound, k)
 		}
 	}
+	for k := range ticketDeletedHashes {
+		if _, ok := ticketDeleted[k]; !ok {
+			delete(ticketDeletedHashes, k)
+		}
+	}
+}
+
+// clearTicketTombstoneLocked drops one tombstone and
+// its bound and identities. Caller holds ticketMu.
+func clearTicketTombstoneLocked(key string) {
+	delete(ticketDeleted, key)
+	delete(ticketDeletedBound, key)
+	delete(ticketDeletedHashes, key)
+}
+
+// recordTicketTombstoneLocked records an eviction:
+// the bound only ever moves forward, identities
+// accumulate (bounded; past the bound the tombstone
+// falls back to bound-only blocking rather than
+// growing without limit), and the expiry extends to
+// cover the latest eviction. A nil identity records a
+// bound-only tombstone. Caller holds ticketMu.
+func recordTicketTombstoneLocked(key string,
+	bound int64, identity []byte, now time.Time) {
+	if until := now.Add(ticketTombstoneTTL); until.After(
+		ticketDeleted[key]) {
+		ticketDeleted[key] = until
+	}
+	if bound > ticketDeletedBound[key] {
+		ticketDeletedBound[key] = bound
+	}
+	if identity == nil {
+		delete(ticketDeletedHashes, key)
+		return
+	}
+	hashes := ticketDeletedHashes[key]
+	if _, boundOnly := hashes[[32]byte{}]; boundOnly {
+		return
+	}
+	if hashes == nil {
+		hashes = map[[32]byte]struct{}{}
+		ticketDeletedHashes[key] = hashes
+	}
+	if len(hashes) >= 64 {
+		// Past the identity bound the tombstone
+		// blocks by issued-at alone: bounded memory
+		// over same-second distinction, at a rate
+		// of evictions no handshake flow reaches
+		// inside one tombstone window. The zero
+		// hash marks that fallback so a later
+		// eviction cannot revive identity mode
+		// with only its own identity recorded.
+		ticketDeletedHashes[key] = map[[32]byte]struct{}{
+			{}: {},
+		}
+		return
+	}
+	hashes[ticketIdentityHash(identity)] = struct{}{}
 }
 
 var ticketDirty bool
@@ -1713,23 +1863,44 @@ func decodeTicketEntry(value string) ([]byte, bool) {
 	return raw, true
 }
 
-// ticketTombstoneBlocksLocked reports whether a live
-// tombstone for key blocks a ticket issued at issued:
-// at or before the tombstone's issued-at bound it is
-// the evicted ticket or an older one, and past the
-// bound it is a fresher ticket the tombstone does not
-// cover. Caller holds ticketMu.
-func ticketTombstoneBlocksLocked(key string,
-	issued int64) bool {
-	until, deleted := ticketDeleted[key]
-	if !deleted {
-		return false
-	}
+// ticketTombstoneBoundLocked is a tombstone's
+// issued-at bound, derived from its expiry when none
+// was recorded. Caller holds ticketMu.
+func ticketTombstoneBoundLocked(key string) int64 {
 	bound, ok := ticketDeletedBound[key]
 	if !ok {
-		bound = until.Unix() - 120
+		// The expiry is the eviction instant plus
+		// ticketTombstoneTTL; the latest issued-at
+		// fresh at that instant is five whole
+		// seconds past it.
+		bound = ticketDeleted[key].Unix() -
+			int64(ticketTombstoneTTL/time.Second) + 5
 	}
-	return issued <= bound
+	return bound
+}
+
+// ticketTombstoneBlocksLocked reports whether a live
+// tombstone for key blocks this exact ticket. With
+// identities recorded only an evicted ticket is
+// blocked, whenever it was issued: a distinct ticket
+// minted in the same second was not refused and
+// stands. A bound-only tombstone blocks at or before
+// its issued-at bound, and past the bound a ticket is
+// a fresher mint the tombstone does not cover.
+// Caller holds ticketMu.
+func ticketTombstoneBlocksLocked(key string,
+	t []byte) bool {
+	if _, deleted := ticketDeleted[key]; !deleted {
+		return false
+	}
+	if hashes := ticketDeletedHashes[key]; len(hashes) > 0 {
+		if _, boundOnly := hashes[[32]byte{}]; !boundOnly {
+			_, blocked := hashes[ticketIdentityHash(t)]
+			return blocked
+		}
+	}
+	return ticketIssuedAt(t) <=
+		ticketTombstoneBoundLocked(key)
 }
 
 func loadTicket(transport, mode byte) []byte {
@@ -1738,8 +1909,7 @@ func loadTicket(transport, mode byte) []byte {
 	pruneTicketTombstonesLocked(time.Now())
 	if t, ok := ticketMem[key]; ok {
 		if ticketFresh(t) &&
-			!ticketTombstoneBlocksLocked(key,
-				ticketIssuedAt(t)) {
+			!ticketTombstoneBlocksLocked(key, t) {
 			ticketMu.Unlock()
 			return append([]byte(nil), t...)
 		}
@@ -1769,15 +1939,19 @@ func loadTicket(transport, mode byte) []byte {
 	ticketMu.Lock()
 	defer ticketMu.Unlock()
 	pruneTicketTombstonesLocked(time.Now())
-	if ticketTombstoneBlocksLocked(key,
-		ticketIssuedAt(raw)) {
+	if ticketTombstoneBlocksLocked(key, raw) {
 		return make([]byte, 24)
 	}
-	if _, deleted := ticketDeleted[key]; deleted {
+	if _, deleted := ticketDeleted[key]; deleted &&
+		ticketIssuedAt(raw) >
+			ticketTombstoneBoundLocked(key) {
 		// Issued past the tombstone's bound: a fresh
-		// ticket for the key clears the tombstone.
-		delete(ticketDeleted, key)
-		delete(ticketDeletedBound, key)
+		// ticket for the key clears the tombstone. A
+		// distinct ticket at or before the bound
+		// stands beside it instead: clearing here
+		// would let the merge resurrect the evicted
+		// ticket from the cache file.
+		clearTicketTombstoneLocked(key)
 	}
 	// A save may have landed while the file was being read;
 	// the memory entry is newer than the file snapshot and
@@ -1804,20 +1978,27 @@ func saveTicket(t []byte, transport, mode byte) {
 	key := ticketKey(transport, mode)
 	ticketMu.Lock()
 	pruneTicketTombstonesLocked(time.Now())
-	if ticketTombstoneBlocksLocked(key,
-		ticketIssuedAt(t)) {
+	if ticketTombstoneBlocksLocked(key, t) {
 		ticketMu.Unlock()
 		return
 	}
 	if held, ok := ticketMem[key]; ok &&
 		ticketFresh(held) &&
-		ticketIssuedAt(held) > ticketIssuedAt(t) {
+		ticketOrderCompare(held, t) > 0 {
 		ticketMu.Unlock()
 		return
 	}
 	ticketMem[key] = append([]byte(nil), t...)
-	delete(ticketDeleted, key)
-	delete(ticketDeletedBound, key)
+	if _, deleted := ticketDeleted[key]; deleted &&
+		ticketIssuedAt(t) >
+			ticketTombstoneBoundLocked(key) {
+		// A fresh mint past the bound clears the
+		// tombstone; a distinct ticket at or before
+		// it stands beside the tombstone, which
+		// still has an evicted ticket to keep out
+		// of the merge.
+		clearTicketTombstoneLocked(key)
+	}
 	ticketDirty = true
 	ticketMu.Unlock()
 	persistTickets()
@@ -1836,14 +2017,15 @@ func forgetTicket(transport, mode byte) {
 // fresh ticket: the reply proves that ticket earned no
 // renewal, so keeping it would replay a bearer token
 // the server has already seen. Only the presented
-// ticket is evicted, by identity and issued-at: a
-// fresher ticket another hello saved while this one was
-// in flight is not the ticket that was refused, and a
-// hello that presented no ticket proves nothing about
-// a ticket cached since. The tombstone bound is the
-// presented ticket's issued-at, so the merge still
-// removes it and anything older from the cache file
-// while a fresher ticket survives. A nil presented
+// ticket is evicted, by exact identity: a distinct
+// ticket another hello saved while this one was in
+// flight is not the ticket that was refused, even one
+// minted in the same second, and a hello that
+// presented no ticket proves nothing about a ticket
+// cached since. The tombstone records the presented
+// ticket's identity and issued-at bound, so the merge
+// still removes that ticket from the cache file
+// without touching a distinct one. A nil presented
 // ticket evicts whatever is held, for callers with no
 // hello identity to guard on.
 func forgetTicketPresented(presented []byte,
@@ -1852,7 +2034,6 @@ func forgetTicketPresented(presented []byte,
 	ticketMu.Lock()
 	now := time.Now()
 	pruneTicketTombstonesLocked(now)
-	bound := now.Unix() + 5
 	if presented != nil {
 		if !ticketFresh(presented) &&
 			bytes.Equal(presented, make([]byte, 24)) {
@@ -1861,35 +2042,27 @@ func forgetTicketPresented(presented []byte,
 			ticketMu.Unlock()
 			return
 		}
-		bound = ticketIssuedAt(presented)
 		if t, ok := ticketMem[key]; ok &&
-			!bytes.Equal(t, presented) &&
-			ticketIssuedAt(t) > bound {
-			// A fresher ticket was saved while the
-			// hello was in flight; it stands. The
-			// tombstone is still recorded at the
-			// presented ticket's bound, so the
-			// merge removes that ticket from the
-			// cache file without touching the
-			// fresher one.
-			ticketDeleted[key] = now.Add(
-				ticketTombstoneTTL)
-			ticketDeletedBound[key] = bound
-			ticketDirty = true
-			ticketMu.Unlock()
-			persistTickets()
-			return
+			bytes.Equal(t, presented) {
+			clear(t)
+			delete(ticketMem, key)
 		}
+		recordTicketTombstoneLocked(key,
+			ticketIssuedAt(presented), presented, now)
+		ticketDirty = true
+		ticketMu.Unlock()
+		persistTickets()
+		return
 	}
+	bound := now.Unix() + 5
+	var identity []byte
 	if t, ok := ticketMem[key]; ok {
-		if presented == nil {
-			bound = ticketIssuedAt(t)
-		}
+		bound = ticketIssuedAt(t)
+		identity = append([]byte(nil), t...)
 		clear(t)
 		delete(ticketMem, key)
 	}
-	ticketDeleted[key] = now.Add(ticketTombstoneTTL)
-	ticketDeletedBound[key] = bound
+	recordTicketTombstoneLocked(key, bound, identity, now)
 	ticketDirty = true
 	ticketMu.Unlock()
 	persistTickets()
@@ -1992,21 +2165,35 @@ func persistTickets() {
 			tombstones := len(ticketDeleted)
 			pruneTicketTombstonesLocked(time.Now())
 			pruned += tombstones - len(ticketDeleted)
-			deleted := make(map[string]int64, len(ticketDeleted))
-			for k, until := range ticketDeleted {
-				if _, ok := snapshot[k]; !ok {
-					bound, ok := ticketDeletedBound[k]
-					if !ok {
-						// A tombstone recorded
-						// without a bound covers
-						// every ticket fresh at
-						// its eviction, five
-						// seconds of future
-						// dating included.
-						bound = until.Unix() - 120
-					}
-					deleted[k] = bound
+			deleted := make(map[string]ticketTombstoneInfo,
+				len(ticketDeleted))
+			for k := range ticketDeleted {
+				hashes := ticketDeletedHashes[k]
+				if _, ok := snapshot[k]; ok &&
+					len(hashes) == 0 {
+					// A bound-only tombstone beside
+					// a held ticket has nothing to
+					// remove the merge would not
+					// overwrite anyway. With
+					// identities recorded it still
+					// rides along: the held ticket
+					// may be a distinct same-second
+					// ticket, and the file may still
+					// hold the evicted one.
+					continue
 				}
+				info := ticketTombstoneInfo{
+					bound: ticketTombstoneBoundLocked(k),
+				}
+				if len(hashes) > 0 {
+					info.hashes = make(
+						map[[32]byte]struct{},
+						len(hashes))
+					for h := range hashes {
+						info.hashes[h] = struct{}{}
+					}
+				}
+				deleted[k] = info
 			}
 			if pruned > 0 {
 				ticketPrunePending = true
@@ -2233,7 +2420,7 @@ func ticketTarget() (string, bool) {
 // anyone else is refused untouched), and the restricted
 // replacement holds only fresh entries.
 func writeTicketFile(snapshot map[string][]byte,
-	deleted map[string]int64) bool {
+	deleted map[string]ticketTombstoneInfo) bool {
 	for attempt := 0; attempt < 3; attempt++ {
 		// A parent chain someone else can replace
 		// entries in refuses the save outright, before
@@ -2298,7 +2485,7 @@ func writeTicketFile(snapshot map[string][]byte,
 }
 
 func writeTicketFileLocked(snapshot map[string][]byte,
-	deleted map[string]int64,
+	deleted map[string]ticketTombstoneInfo,
 	target string, bound parentIdentity) bool {
 	// Rechecked under the lock: a parent that became
 	// replaceable since the pre-lock check refuses the
@@ -2357,27 +2544,42 @@ func writeTicketFileLocked(snapshot map[string][]byte,
 		return false
 	}
 	for k, v := range snapshot {
-		// A stored entry issued after this snapshot's
+		// A stored entry ordering after this snapshot's
 		// ticket is the fresher one, saved by another
 		// process since: the merge keeps it instead
 		// of overwriting it with the older ticket
-		// this process holds.
+		// this process holds. Distinct tickets minted
+		// in the same second order by identity, so
+		// two processes merging the same pair keep
+		// the same one.
 		if stored, ok := decodeTicketEntry(m[k]); ok &&
-			ticketIssuedAt(stored) > ticketIssuedAt(v) {
+			ticketOrderCompare(stored, v) > 0 {
 			continue
 		}
 		m[k] = base64.StdEncoding.EncodeToString(v)
 	}
-	// Evicted keys leave the merged cache even when the
-	// file still holds them: the merge must not
+	// Evicted tickets leave the merged cache even when
+	// the file still holds them: the merge must not
 	// resurrect a ticket an authenticated reply refused
-	// to renew. The tombstone is bound by issued-at: a
-	// stored entry issued after the bound is a fresher
-	// ticket another process saved after the eviction,
-	// and it survives the merge.
-	for k, bound := range deleted {
-		if stored, ok := decodeTicketEntry(m[k]); ok &&
-			ticketIssuedAt(stored) > bound {
+	// to renew. With identities recorded only the
+	// evicted ticket is removed; a distinct ticket,
+	// even one minted in the same second, survives.
+	// A bound-only tombstone removes entries issued at
+	// or before its bound, and a stored entry issued
+	// after the bound is a fresher ticket another
+	// process saved after the eviction.
+	for k, info := range deleted {
+		stored, ok := decodeTicketEntry(m[k])
+		if ok && len(info.hashes) > 0 {
+			if _, boundOnly := info.hashes[[32]byte{}]; !boundOnly {
+				if _, evicted := info.hashes[ticketIdentityHash(stored)]; !evicted {
+					continue
+				}
+				delete(m, k)
+				continue
+			}
+		}
+		if ok && ticketIssuedAt(stored) > info.bound {
 			continue
 		}
 		delete(m, k)
@@ -3837,33 +4039,46 @@ type muxStream struct {
 	trunk *muxTrunk
 	id    uint32
 
-	mu           sync.Mutex
-	changed      chan struct{}
-	inQ          [][]byte
-	inBytes      int
-	readBuf      []byte
-	recvFIN      bool
-	dead         bool
-	outQ         [][]byte
-	outBytes     int
-	outFIN       bool
-	finSent      bool
-	finFlushed   bool // FIN batch actually written to the trunk socket
-	credit       int64
-	recvTgt      int64
-	growthRead   int64 // totalRead at the last window growth
-	growthAt     time.Time
-	consumed     int64 // bytes delivered since last WIN grant
-	grantTmr     *time.Timer
-	totalRead    int64
-	totalWritten int64
-	openRes      chan byte
-	openDone     bool
-	synSent      bool
-	deficit      int
-	sentFrames   int // DATA/FIN frames written; 0 = new stream
-	lastRead     atomic.Int64
-	lastWrite    atomic.Int64
+	mu         sync.Mutex
+	changed    chan struct{}
+	inQ        [][]byte
+	inBytes    int
+	readBuf    []byte
+	recvFIN    bool
+	dead       bool
+	outQ       [][]byte
+	outBytes   int
+	outFIN     bool
+	finSent    bool
+	finFlushed bool // FIN batch actually written to the trunk socket
+	credit     int64
+	recvTgt    int64
+	growthRead int64 // totalRead at the last window growth
+	growthAt   time.Time
+	// decayTarget is the receive window a trickle or
+	// fair-share decay is shrinking toward by
+	// withholding earned credit; zero means no decay
+	// in progress. receivedSince and lastAssess pace
+	// the assessment, recvRate is its last measured
+	// received rate, and decayCarry carries the
+	// fractional half-byte of bulk withholding across
+	// grants so tiny reads cannot evade it.
+	decayTarget   int64
+	decayCarry    int64
+	receivedSince int64
+	lastAssess    time.Time
+	recvRate      float64
+	consumed      int64 // bytes delivered since last WIN grant
+	grantTmr      *time.Timer
+	totalRead     int64
+	totalWritten  int64
+	openRes       chan byte
+	openDone      bool
+	synSent       bool
+	deficit       int
+	sentFrames    int // DATA/FIN frames written; 0 = new stream
+	lastRead      atomic.Int64
+	lastWrite     atomic.Int64
 	// Bulk-rate sampling for pool selection, updated by bulkStreams.
 	bulkPrevTotal   int64
 	bulkPrevWritten int64
@@ -3873,6 +4088,193 @@ type muxStream struct {
 func (s *muxStream) notifyLocked() {
 	close(s.changed)
 	s.changed = make(chan struct{})
+}
+
+// fairRecvTgt is one stream's fair share of the trunk
+// queue budget: the budget less a headroom reserve,
+// divided by the live stream count with a floor of
+// four, capped at the maximum window and floored at
+// the minimum. The divisor floor keeps a lone stream
+// from promising itself the whole budget, and the
+// reserve keeps the sum of fair windows inside the
+// queue cap, so a sender obeying its credit is never
+// reset for trunk queue overflow by windows this
+// client granted: four streams at the old fixed
+// quarter share promised exactly the whole 64MiB cap,
+// and the next in-credit DATA frame past a full queue
+// killed its stream.
+func (t *muxTrunk) fairRecvTgt() int64 {
+	n := t.liveStreams.Load()
+	if n < 4 {
+		n = 4
+	}
+	fair := (int64(muxTrunkQueueCap) -
+		int64(muxTrunkQueueCap)/16) / n
+	if fair > muxMaxWin {
+		fair = muxMaxWin
+	}
+	if fair < muxMinWin {
+		fair = muxMinWin
+	}
+	return fair
+}
+
+// grantLocked turns earned-but-ungranted credit
+// (s.consumed) into the WIN grant to send, applying
+// decay withholding and autotune growth. Caller holds
+// s.mu and has decided a grant is due; the returned
+// grant may be smaller than the earned credit, never
+// larger except by a growth step. Promised credit is
+// never revoked: decay withholds only earned credit,
+// shrinking recvTgt by the withheld amount, so the
+// sender's usable window stays queued bytes plus
+// credit already granted and unused.
+func (s *muxStream) grantLocked(now time.Time) int64 {
+	grant := s.consumed
+	s.consumed = 0
+	if s.recvFIN {
+		// The sender is done: withholding credit
+		// from a closing stream only delays its
+		// teardown.
+		s.decayTarget = 0
+		s.decayCarry = 0
+		return grant
+	}
+	fair := s.trunk.fairRecvTgt()
+	// Assessment, at most once a second: a window far
+	// above the fair share, or one whose sender uses
+	// only a small slice of it per second, decays
+	// toward the lower of half the window and the
+	// fair share. The target only moves down while
+	// decay runs, so the promised sum shrinks
+	// monotonically; renewed activity does not disarm
+	// it, and the rate floor shapes a newly set target
+	// only, keeping an active stream a window far
+	// above its BDP.
+	if s.lastAssess.IsZero() {
+		s.lastAssess = now
+		s.receivedSince = 0
+	} else if elapsed := now.Sub(s.lastAssess); elapsed >= time.Second {
+		s.recvRate = float64(s.receivedSince) /
+			elapsed.Seconds()
+		var desired int64
+		switch {
+		case s.recvTgt > muxMinWin &&
+			s.recvRate < float64(s.recvTgt)/2:
+			desired = s.recvTgt / 2
+			floor := int64(2 * s.recvRate)
+			if rtt := s.trunk.pingMinRTT(); rtt > 0 {
+				if bdp := int64(4 * s.recvRate *
+					rtt.Seconds()); bdp > floor {
+					floor = bdp
+				}
+			}
+			if desired < floor {
+				desired = floor
+			}
+			if desired > fair {
+				desired = fair
+			}
+		case s.recvTgt > fair:
+			desired = fair
+		}
+		if desired > 0 {
+			if desired < muxMinWin {
+				desired = muxMinWin
+			}
+			if desired < s.recvTgt &&
+				(s.decayTarget == 0 ||
+					desired < s.decayTarget) {
+				s.decayTarget = desired
+			}
+		}
+		s.receivedSince = 0
+		s.lastAssess = now
+	}
+	if s.decayTarget > 0 && s.recvTgt > s.decayTarget &&
+		grant > 0 {
+		withhold := s.recvTgt - s.decayTarget
+		if withhold > grant {
+			withhold = grant
+		}
+		// A trickle sender's whole earned grant is
+		// withheld toward the target. A bulk sender
+		// on a long path reads as a trickle against
+		// its autotuned window, and withholding
+		// every earned byte would drain its credit
+		// and stall it at the capped rate; half,
+		// carried fractionally across grants so
+		// tiny reads cannot evade it, shrinks the
+		// window while credit keeps flowing.
+		if s.recvRate >= 32<<10 {
+			earned := grant + s.decayCarry
+			if half := earned / 2; withhold > half {
+				withhold = half
+			}
+			s.decayCarry = earned % 2
+		} else {
+			s.decayCarry = 0
+		}
+		if s.recvTgt-withhold < int64(s.inBytes) {
+			withhold = s.recvTgt - int64(s.inBytes)
+		}
+		if withhold > 0 {
+			s.recvTgt -= withhold
+			grant -= withhold
+		}
+		if s.recvTgt <= s.decayTarget {
+			s.decayTarget = 0
+			s.decayCarry = 0
+			// Regrowth needs fresh sustained
+			// demand, not activity accumulated
+			// while shrinking.
+			s.growthRead = s.totalRead
+			s.growthAt = now
+			s.receivedSince = 0
+			s.lastAssess = now
+		}
+	}
+	// Autotune growth: the queue drained while bulk is
+	// flowing, so the application is keeping up and
+	// the window paces the sender. Growth needs half
+	// the current target drained since the last
+	// growth, so the target at most doubles per
+	// half-target of reads. It is capped at the fair
+	// share and at a few BDPs of the measured read
+	// rate (a window far above rate*RTT only promises
+	// credit the sender cannot clock; a
+	// window-limited stream reads at recvTgt/RTT, so
+	// the BDP cap sits above the doubling step and
+	// never binds its growth), and never runs while
+	// decay does: regrowth between withholding grants
+	// would undo the monotonic shrink.
+	if s.decayTarget == 0 &&
+		len(s.inQ) == 0 && len(s.readBuf) == 0 &&
+		s.recvTgt < muxMaxWin &&
+		s.totalRead-s.growthRead >= s.recvTgt/2 &&
+		s.trunk.queued.Load() < muxTrunkQueueCap {
+		capTgt := fair
+		if rtt := s.trunk.pingMinRTT(); rtt > 0 &&
+			!s.growthAt.IsZero() {
+			if dt := now.Sub(s.growthAt).Seconds(); dt > 0 {
+				rate := float64(s.totalRead-s.growthRead) / dt
+				if bdpCap := int64(4 * rate * rtt.Seconds()); bdpCap >= muxInitWin && bdpCap < capTgt {
+					capTgt = bdpCap
+				}
+			}
+		}
+		newTgt := s.recvTgt * 2
+		if newTgt > capTgt {
+			newTgt = capTgt
+		}
+		if newTgt > s.recvTgt {
+			grant += newTgt - s.recvTgt
+			s.recvTgt = newTgt
+			s.growthRead = s.totalRead
+			s.growthAt = now
+		}
+	}
+	return grant
 }
 
 func (s *muxStream) Read(p []byte) (int, error) {
@@ -3913,69 +4315,16 @@ func (s *muxStream) Read(p []byte) (int, error) {
 			// small bursts waits on credit return each cycle, so
 			// a large quantum turns into burst-then-stall. WIN
 			// overhead stays proportional (~0.5% of download).
+			// grantLocked applies decay withholding and
+			// autotune growth to the earned credit.
 			if s.consumed >= 16<<10 || (len(s.inQ) == 0 && len(s.readBuf) == 0 && s.consumed >= 8<<10) {
-				grant = s.consumed
-				s.consumed = 0
-				// Autotune: the queue drained while
-				// bulk is flowing, so the application
-				// is keeping up and the window, not
-				// the reader, is what paces the
-				// sender. Growth needs half the
-				// current target drained since the
-				// last growth, so the target at most
-				// doubles per half-target of reads
-				// and a drained queue alone cannot
-				// run it to the ceiling in a few
-				// grants.
-				if len(s.inQ) == 0 && len(s.readBuf) == 0 &&
-					s.recvTgt < muxMaxWin &&
-					s.totalRead-s.growthRead >= s.recvTgt/2 &&
-					s.trunk.queued.Load() < muxTrunkQueueCap {
-					// Cap the target at a fair share
-					// of the trunk queue budget and
-					// at a few BDPs of the measured
-					// read rate: a window far above
-					// rate*RTT only promises credit
-					// the sender cannot clock, and
-					// the peer then decays it by
-					// withholding grants, which
-					// stalls the bulk stream the
-					// window was grown for. A
-					// window-limited stream reads at
-					// recvTgt/RTT, so the BDP cap
-					// sits above the doubling step
-					// and never binds its growth.
-					capTgt := int64(muxMaxWin)
-					if fair := int64(muxTrunkQueueCap) / 4; fair < capTgt {
-						capTgt = fair
-					}
-					if rtt := s.trunk.pingMinRTT(); rtt > 0 &&
-						!s.growthAt.IsZero() {
-						if dt := time.Since(s.growthAt).Seconds(); dt > 0 {
-							rate := float64(s.totalRead-s.growthRead) / dt
-							if bdpCap := int64(4 * rate * rtt.Seconds()); bdpCap >= muxInitWin && bdpCap < capTgt {
-								capTgt = bdpCap
-							}
-						}
-					}
-					newTgt := s.recvTgt * 2
-					if newTgt > capTgt {
-						newTgt = capTgt
-					}
-					if newTgt > s.recvTgt {
-						grant += newTgt - s.recvTgt
-						s.recvTgt = newTgt
-						s.growthRead = s.totalRead
-						s.growthAt = time.Now()
-					}
-				}
+				grant = s.grantLocked(time.Now())
 			}
-			if grant == 0 && s.consumed > 0 && s.grantTmr == nil && !s.dead {
+			if s.consumed > 0 && s.grantTmr == nil && !s.dead {
 				s.grantTmr = time.AfterFunc(2*time.Millisecond, func() {
 					s.mu.Lock()
 					s.grantTmr = nil
-					g := s.consumed
-					s.consumed = 0
+					g := s.grantLocked(time.Now())
 					dead := s.dead
 					s.mu.Unlock()
 					if g > 0 && !dead {
@@ -4156,6 +4505,7 @@ func (s *muxStream) pushInbound(data []byte, fin bool) bool {
 			s.inQ = append(s.inQ, append([]byte(nil), data...))
 		}
 		s.inBytes += len(data)
+		s.receivedSince += int64(len(data))
 		s.trunk.queued.Add(int64(len(data)))
 	}
 	if fin {
@@ -4185,6 +4535,11 @@ type ctrlItem struct {
 	// queue, retry queue), so no custody stops its clock.
 	fromRetry  bool
 	retrySince time.Time
+	// dgNote is the admission custody of an ASSOCIATE
+	// datagram frame, settled at emission: dropped
+	// and rolled back past the queue-age bound,
+	// refreshed at the wire send.
+	dgNote *dgNote
 }
 
 type winEntry struct {
@@ -4207,10 +4562,15 @@ type muxTrunk struct {
 	rrCursor uint32
 	nextID   uint32
 
-	queued     atomic.Int64
-	control    chan ctrlItem
-	controlMu  sync.Mutex // serializes reserve check + enqueue
-	rstPending map[uint32]ctrlItem
+	queued atomic.Int64
+	// liveStreams counts registered streams without
+	// taking the trunk lock on the grant path, where
+	// the stream lock is already held: the fair share
+	// of the trunk queue budget divides by it.
+	liveStreams atomic.Int64
+	control     chan ctrlItem
+	controlMu   sync.Mutex // serializes reserve check + enqueue
+	rstPending  map[uint32]ctrlItem
 	// rstPendingOrder is the park order of rstPending,
 	// so the writer takes a bounded prefix in FIFO order
 	// and the rest stay parked under the cap instead of
@@ -4270,11 +4630,32 @@ type muxTrunk struct {
 	// batch ahead of interactive streams on resume.
 	writeBufLevel atomic.Int64
 	writeLastAt   time.Time
-	bufGrows      atomic.Int64
-	bufShrinks    atomic.Int64
-	bufApplyFails atomic.Int64
-	batchRatePeak float64
-	batchRateAt   time.Time
+	// Tuner mirrors for the periodic trunk log: the
+	// write counters beside the read level, clamp,
+	// and counters, so a collapsed trunk shows which
+	// direction is pinned and why (no probe, probe
+	// and shrink, baseline expiry, or a dipping or
+	// missing wire counter).
+	bufGrows        atomic.Int64
+	bufShrinks      atomic.Int64
+	bufApplyFails   atomic.Int64
+	bufProbes       atomic.Int64
+	bufExpiries     atomic.Int64
+	bufReseedBlock  atomic.Int64
+	bufWireDips     atomic.Int64
+	bufWireMissing  atomic.Int64
+	readBufLevel    atomic.Int64
+	readBufClamp    atomic.Int64
+	readBufGrows    atomic.Int64
+	readBufShrinks  atomic.Int64
+	readBufFails    atomic.Int64
+	readBufProbes   atomic.Int64
+	readBufExpiries atomic.Int64
+	readBufReseed   atomic.Int64
+	readBufDips     atomic.Int64
+	readBufMissing  atomic.Int64
+	batchRatePeak   float64
+	batchRateAt     time.Time
 
 	dgMu     sync.Mutex
 	dgSinks  map[dgSink]bool
@@ -4998,6 +5379,7 @@ func (t *muxTrunk) removeStream(s *muxStream) {
 	t.mu.Lock()
 	if cur, ok := t.streams[s.id]; ok && cur == s {
 		delete(t.streams, s.id)
+		t.liveStreams.Add(-1)
 		for i, id := range t.order {
 			if id == s.id {
 				t.order = append(t.order[:i], t.order[i+1:]...)
@@ -5218,24 +5600,66 @@ func trunkBufWant(rate float64) int {
 }
 
 // trunkBufWantRTT adds the propagation delay to the sizing,
-// capped so the effective buffer holds the BDP plus about
-// 50ms of queue, not two whole BDPs: the request is half of
-// rate*(minRTT+50ms) because Linux doubles the request into
-// the effective buffer, and platforms that do not double
-// report the shortfall through the apply readback, which
-// raises the sizing factor there. Rate alone self-caps on a
-// long path, and a full-BDP request overshoots into a queue
-// the next low window then shrinks away, so the level
-// oscillates; the queue cap plus the jump and saturation
-// probe below still prove growth at any RTT, while a
-// demand-limited rate on a genuinely slow path, whose
-// min-RTT excludes its own queueing, stays near the floor
-// because its BDP is small: 50KB/s at 185ms is a 9KiB BDP,
-// under the floor. This is the write sizing, where the
-// effective buffer is what the peer's window and the local
-// queue share.
+// capped so the usable window holds the BDP plus about
+// 50ms of queue, not two whole BDPs. Both directions
+// divide by the usable-window ratio: five quarters where
+// the kernel doubles the request and the advertised
+// window is clamped to five quarters of the read level,
+// one where the whole request is the usable window. A
+// write level sized by the doubled effective buffer
+// (dividing by two) admits a rate whose next want
+// quantizes a level down, the smaller level admits
+// less, and the coupled read/write pair oscillates or
+// collapses toward the floor even though each direction
+// looks stable alone. Rate alone self-caps on a long
+// path, and a full-BDP request overshoots into a queue
+// the next low window then shrinks away; the queue cap
+// plus the jump and saturation probe below still prove
+// growth at any RTT, while a demand-limited rate on a
+// genuinely slow path, whose min-RTT excludes its own
+// queueing, stays near the floor because its BDP is
+// small: 50KB/s at 185ms is a 9KiB BDP, under the floor.
 func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
 	return trunkBufWantFactor(rate, minRTT, 2)
+}
+
+// trunkBaselineBand is how far a recent sample may sit
+// above the propagation baseline and still confirm it.
+// A quarter of the baseline is a confirmation band of
+// 175ms on a 700ms route, wide enough to confirm a
+// route that lengthened by 150ms forever; a tenth,
+// with a 25ms floor for short paths, still absorbs
+// the queue allowance the sizing itself holds.
+func trunkBaselineBand(baseline time.Duration) time.Duration {
+	if band := baseline / 10; band > 25*time.Millisecond {
+		return band
+	}
+	return 25 * time.Millisecond
+}
+
+// trunkUsableRatio is the usable window per unit of
+// request level for a platform factor: five quarters
+// where the kernel doubles the request, the whole
+// request where it does not.
+func trunkUsableRatio(factor int) float64 {
+	if factor >= 2 {
+		return 1.25
+	}
+	return 1
+}
+
+// trunkBufLevels are the request levels, in finer than
+// doubling steps so a BDP want just past a level does
+// not double the usable window (and the queue behind
+// it) on a long path. The probe and jump still move
+// in doublings where the evidence carries them; the
+// finer steps are where a proven rate settles.
+var trunkBufLevels = []int{
+	16 << 10, 20 << 10, 24 << 10, 32 << 10, 40 << 10,
+	48 << 10, 64 << 10, 80 << 10, 96 << 10, 128 << 10,
+	160 << 10, 192 << 10, 256 << 10, 320 << 10,
+	384 << 10, 512 << 10, 640 << 10, 768 << 10,
+	1 << 20,
 }
 
 // trunkBufWantRead sizes the read request by the usable
@@ -5255,18 +5679,17 @@ func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
 // usable window and the divisor is one.
 func trunkBufWantRead(rate float64, minRTT time.Duration,
 	factor int) int {
-	if factor >= 2 {
-		return trunkBufWantDiv(rate, minRTT, 1.25)
-	}
-	return trunkBufWantDiv(rate, minRTT, 1)
+	return trunkBufWantDiv(rate, minRTT,
+		trunkUsableRatio(factor))
 }
 
+// trunkBufWantFactor is the write sizing, by the same
+// usable-window ratio as the read sizing; see
+// trunkBufWantRTT.
 func trunkBufWantFactor(rate float64, minRTT time.Duration,
 	factor int) int {
-	if factor < 1 {
-		factor = 1
-	}
-	return trunkBufWantDiv(rate, minRTT, float64(factor))
+	return trunkBufWantDiv(rate, minRTT,
+		trunkUsableRatio(factor))
 }
 
 func trunkBufWantDiv(rate float64, minRTT time.Duration,
@@ -5279,8 +5702,7 @@ func trunkBufWantDiv(rate float64, minRTT time.Duration,
 		want = int(rate * (minRTT + 50*time.Millisecond).Seconds() /
 			div)
 	}
-	for _, level := range []int{16 << 10, 32 << 10, 64 << 10,
-		128 << 10, 256 << 10, 512 << 10, 1 << 20} {
+	for _, level := range trunkBufLevels {
 		if want <= level {
 			return level
 		}
@@ -5299,7 +5721,7 @@ func trunkBufWantDiv(rate float64, minRTT time.Duration,
 func trunkBufIdleDecayLevel(level int, idle time.Duration) int {
 	for steps := int(idle / (30 * time.Second)); steps > 0 &&
 		level > trunkBufMin; steps-- {
-		level /= 2
+		level = trunkBufLevelDown(level / 2)
 	}
 	if level < trunkBufMin && level > 0 {
 		level = trunkBufMin
@@ -5394,6 +5816,42 @@ type trunkBufTuner struct {
 	// or hold expiry to a value the path has moved
 	// past.
 	recentMin time.Duration
+	// lifeMinRTT is the smallest lifetime-minimum
+	// sample ever reported, from platform TCP info or
+	// the PING/PONG probe minimum. After the baseline
+	// expires upward on a lengthened route, the same
+	// lifetime minimum keeps being reported, and only
+	// a sample below every previous one, or a recent
+	// sample confirming the lower value, may pull the
+	// baseline back down.
+	lifeMinRTT time.Duration
+	// satWindows counts consecutive mature windows
+	// whose BDP sits within a quarter of the usable
+	// window without reaching the strong saturation
+	// mark. A depressed rate a few percent under the
+	// window cap never reaches the strong mark, so
+	// persistence at the weak mark is its evidence.
+	satWindows int
+	// probeFromLevel and probeRate record a probe
+	// growth and the rate it was tried at. A shrink
+	// back to that level at about that rate is the
+	// probe's negative result, and suppresses the
+	// next probe far longer than an ordinary shrink:
+	// a demand-limited BDP near the usable window
+	// looks exactly like a depressed capped rate
+	// until probed, and re-probing it on the short
+	// cooldown is a grow/shrink cycle at constant
+	// demand.
+	probeFromLevel int
+	probeRate      float64
+	// provenAt and provenLevel anchor idle decay to
+	// the last window that proved the standing level,
+	// not to the last byte: a trickle spaced just
+	// past the idle-gap restart would otherwise reset
+	// the decay clock forever and keep a level no
+	// bulk window has proven since.
+	provenAt    time.Time
+	provenLevel int
 	// probeMinRTT supplies the trunk's PING/PONG minimum
 	// RTT when platform TCP info reports none, and
 	// probeRecentRTT its latest PING/PONG round trip.
@@ -5445,12 +5903,24 @@ type trunkBufTuner struct {
 	applyRetryAt time.Time
 	applyBackoff time.Duration
 	// rate is the last proven window rate, for batch
-	// sizing; grows, shrinks, and applyFails count
-	// resize outcomes for instrumentation.
-	rate       float64
-	grows      int
-	shrinks    int
-	applyFails int
+	// sizing, and want the level it sized; clampLevel
+	// is the window clamp last verified on the socket.
+	// The counters record resize and evidence outcomes
+	// so a collapsed trunk's mode is visible in the
+	// trunk log: whether it never probes, probes and
+	// shrinks, loses its baseline to expiry, or is
+	// held by a dipping or missing wire counter.
+	rate          float64
+	want          int
+	clampLevel    int
+	grows         int
+	shrinks       int
+	probes        int
+	applyFails    int
+	expiries      int
+	reseedBlocked int
+	wireDips      int
+	wireMissing   int
 }
 
 const (
@@ -5462,8 +5932,7 @@ const (
 // tuner level, the floor when it is below every level.
 func trunkBufLevelDown(size int) int {
 	level := trunkBufMin
-	for _, l := range []int{32 << 10, 64 << 10, 128 << 10,
-		256 << 10, 512 << 10, 1 << 20} {
+	for _, l := range trunkBufLevels {
 		if size >= l {
 			level = l
 		}
@@ -5503,12 +5972,23 @@ func (b *trunkBufTuner) applyAt(c net.Conn, level int,
 	if c == nil {
 		b.synced = true
 		b.applyRetryAt, b.applyBackoff = time.Time{}, 0
+		if !b.write {
+			b.clampLevel = trunkWindowClamp(level)
+		}
 		return level
 	}
 	if now.Before(b.applyRetryAt) {
 		return b.level
 	}
 	fail := func() int {
+		// A partway failure may leave the buffer
+		// and clamp mismatched despite the rollback
+		// attempt, so the standing level is no
+		// longer known to match the socket: mark it
+		// unsynced and the next window close past
+		// the backoff re-applies the standing pair
+		// even when the want equals the level.
+		b.synced = false
 		b.applyFails++
 		if b.applyBackoff < time.Second {
 			b.applyBackoff = time.Second
@@ -5524,6 +6004,9 @@ func (b *trunkBufTuner) applyAt(c net.Conn, level int,
 	succeed := func(got int) int {
 		b.synced = true
 		b.applyRetryAt, b.applyBackoff = time.Time{}, 0
+		if !b.write {
+			b.clampLevel = trunkWindowClamp(got)
+		}
 		return got
 	}
 	tc, ok := c.(*net.TCPConn)
@@ -5653,22 +6136,33 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// would dilute the rate and read as a low
 		// window the path never proved, and the
 		// resumed burst fills the kernel buffer
-		// like the first one did. A short gap keeps
-		// the level; a long one decays it (buffer
-		// and window clamp together) before the
-		// resumed burst can queue behind it, and
-		// the stale rate, expiry candidate, and
-		// baseline confirmation clock restart with
-		// the window, so a queued first sample
-		// after the gap cannot expire the baseline.
-		// Low windows counted before the gap say
-		// nothing about the path after it.
+		// like the first one did. Decay runs from
+		// the last window that proved the level,
+		// not from the last byte: traffic spaced
+		// just past this restart threshold, a
+		// trickle every couple of seconds, would
+		// otherwise reset the decay clock on every
+		// burst and hold a level no bulk window has
+		// proven since, and resetting the baseline
+		// confirmation clock the same way would
+		// keep a stale baseline from ever expiring.
+		// The warmup window still cannot expire the
+		// baseline, so a queued first sample after
+		// the gap is safe without restarting that
+		// clock. Low windows counted before the gap
+		// say nothing about the path after it.
 		if !b.last.IsZero() && b.level > trunkBufMin {
+			anchor, anchorLevel := b.last, b.level
+			if !b.provenAt.IsZero() && b.provenLevel > 0 {
+				anchor, anchorLevel =
+					b.provenAt, b.provenLevel
+			}
 			if decayed := trunkBufIdleDecayLevel(
-				b.level, now.Sub(b.last)); decayed < b.level {
+				anchorLevel, now.Sub(anchor)); decayed < b.level {
 				if got := b.applyAt(c, decayed, now); got < b.level {
 					b.level = got
 					b.shrinks++
+					b.satWindows = 0
 				}
 			}
 		}
@@ -5679,15 +6173,17 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		b.wireSeen = false
 		b.rate = 0
 		b.recentMin = 0
-		if b.minRTT > 0 {
-			b.minRTTAt = now
-		}
+		b.satWindows = 0
 		if b.minRTT == 0 && b.probeMinRTT != nil {
 			// Seed the baseline from the probe so
 			// the warmup window can scale to the
 			// path RTT before any platform sample.
 			if probe := b.probeMinRTT(); probe > 0 {
 				b.minRTT, b.minRTTAt = probe, now
+				if b.lifeMinRTT == 0 ||
+					probe < b.lifeMinRTT {
+					b.lifeMinRTT = probe
+				}
 			}
 		}
 	}
@@ -5722,8 +6218,10 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			b.level = got
 		}
 	}
+	queried := false
 	if sample.minRTT == 0 && c != nil {
 		sample = trunkTCPInfo(c)
+		queried = true
 	}
 	if sample.minRTT == 0 && b.probeMinRTT != nil {
 		sample.minRTT = b.probeMinRTT()
@@ -5732,21 +6230,35 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		}
 	}
 	// Expiry is gated on an unloaded window, one whose
-	// measured BDP fits inside the standing level: a
+	// measured BDP fits inside the usable window: a
 	// loaded recent sample carries the queue this
 	// buffer itself holds (about 50ms at the sizing
 	// cap, more after a probe), which on a baseline
-	// under 200ms already exceeds the 25% confirmation
+	// under 200ms already exceeds the confirmation
 	// band, so expiring under load ratchets the
 	// baseline up to the queued RTT, the larger
 	// baseline sizes a larger queue, and the queue
-	// confirms the next step. A stale-low baseline is
+	// confirms the next step. The usable window, not
+	// the request level, is the mark: a BDP between
+	// the level and the usable window is exactly what
+	// the standing window admits without queue, and
+	// judging it loaded pinned a lengthened route's
+	// baseline below the route for as long as bulk
+	// kept the window full. A stale-low baseline is
 	// the safe direction meanwhile: sizing stays
 	// smaller and the saturation probe still grows a
 	// capped buffer, and expiry proceeds on the first
 	// unloaded window after the deadline.
+	factor := b.factor
+	if factor < 1 {
+		// Unmeasured: assume the Linux doubling
+		// until an apply readback reports the
+		// platform factor.
+		factor = 2
+	}
 	loaded := b.minRTT > 0 &&
-		rate*b.minRTT.Seconds() > float64(b.level)
+		rate*b.minRTT.Seconds() >
+			trunkUsableRatio(factor)*float64(b.level)
 	// A small excess over the baseline at a bulk rate
 	// is queue-shaped even when a probe excursion has
 	// enlarged the level enough for the BDP to fit
@@ -5758,10 +6270,45 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		return !loaded &&
 			(rate < 32<<10 || excess > 100*time.Millisecond)
 	}
-	if sample.minRTT > 0 &&
-		(b.minRTT == 0 || sample.minRTT < b.minRTT) {
-		b.minRTT, b.minRTTAt, b.recentMin = sample.minRTT, now, 0
-	} else if sample.minRTT > b.minRTT+b.minRTT/4 &&
+	// A lower minimum sample pulls the baseline down
+	// only when it is evidence about the current
+	// route: either it is below every lifetime minimum
+	// reported before (the route is shorter than it
+	// has ever been), or a recent sample confirms a
+	// value near it. The unconditional accept this
+	// replaces undid every upward expiry on the next
+	// window, because the lifetime minimum keeps
+	// reporting the old route forever: the baseline
+	// expired to the lengthened route, reseeded to
+	// the stale minimum at once, and BDP sizing stayed
+	// pinned to the old path at the floor. A rejected
+	// reseed falls through to the recent-sample logic
+	// below, which is what confirms or expires the
+	// standing baseline.
+	acceptedLower := false
+	if sample.minRTT > 0 {
+		newLifeLow := b.lifeMinRTT == 0 ||
+			sample.minRTT < b.lifeMinRTT
+		if newLifeLow {
+			b.lifeMinRTT = sample.minRTT
+		}
+		recentConfirms := sample.recentRTT > 0 &&
+			sample.recentRTT <=
+				sample.minRTT+sample.minRTT/4
+		if b.minRTT == 0 ||
+			(sample.minRTT < b.minRTT &&
+				(newLifeLow || recentConfirms)) {
+			b.minRTT, b.minRTTAt, b.recentMin =
+				sample.minRTT, now, 0
+			acceptedLower = true
+		} else if sample.minRTT < b.minRTT {
+			b.reseedBlocked++
+		}
+	}
+	if acceptedLower {
+		// Baseline just seeded from current evidence.
+	} else if sample.minRTT >
+		b.minRTT+trunkBaselineBand(b.minRTT) &&
 		b.minRTT > 0 && b.warm &&
 		expiryOK(sample.minRTT-b.minRTT) &&
 		now.Sub(b.minRTTAt) > 30*time.Second {
@@ -5769,6 +6316,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// stale baseline (a current-sample platform
 		// such as Darwin): re-seed from it.
 		b.minRTT, b.minRTTAt, b.recentMin = sample.minRTT, now, 0
+		b.expiries++
 	} else if sample.recentRTT > 0 && b.minRTT > 0 {
 		// Only a recent sample confirms the baseline.
 		// The platform minimum is a lifetime minimum
@@ -5780,7 +6328,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// sample has confirmed for 30 seconds expires
 		// to the smallest recent sample seen since
 		// confirmation stopped.
-		if sample.recentRTT <= b.minRTT+b.minRTT/4 {
+		if sample.recentRTT <=
+			b.minRTT+trunkBaselineBand(b.minRTT) {
 			b.minRTTAt, b.recentMin = now, 0
 		} else {
 			if b.recentMin == 0 ||
@@ -5803,14 +6352,21 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				now.Sub(b.minRTTAt) > 30*time.Second {
 				b.minRTT, b.minRTTAt = sample.recentRTT, now
 				b.recentMin = 0
+				b.expiries++
 			}
 		}
 	} else if sample.minRTT > 0 &&
-		sample.minRTT <= b.minRTT+b.minRTT/4 &&
+		sample.minRTT <=
+			b.minRTT+trunkBaselineBand(b.minRTT) &&
+		sample.minRTT >=
+			b.minRTT-trunkBaselineBand(b.minRTT) &&
 		sample.recentRTT == 0 {
-		// No recent sample on this platform: the
-		// minimum itself is the only confirmation
-		// available.
+		// No recent sample on this platform: a
+		// minimum near the baseline confirms it. A
+		// minimum far below it is the stale lifetime
+		// value a rejected reseed just refused, and
+		// confirming from it would restart the expiry
+		// clock on the old route.
 		b.minRTTAt = now
 	}
 	// Bound the measured rate by wire movement: bytes
@@ -5830,16 +6386,25 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// restarting the understatement every window. A
 	// counter that moved backwards (an estimate
 	// subtracting queued bytes, as on Darwin and
-	// Windows, dips when a burst queues) neither
-	// bounds this window nor rebases the anchor:
-	// rebasing to the dip would make the recovery read
-	// as a false rate jump next window.
+	// Windows, dips when a burst queues) or went
+	// missing cannot prove growth: its wire bound is
+	// zero, and leaving the window unbounded counted
+	// kernel fill as path rate and grew the buffer on
+	// fill alone. Such a window also does not count
+	// as low, since the bound says nothing about
+	// demand; the anchor is kept, so the recovery
+	// window is bounded by the whole delta over the
+	// whole span instead of reading as a false rate
+	// jump. Growth proof is required whenever the
+	// sample came from the socket query or a counter
+	// was seen before; a supplied sizing simulation
+	// with neither keeps the app-rate proof.
 	wire, wireOK := sample.received, sample.receivedOK
 	if b.write {
 		wire, wireOK = sample.acked, sample.ackedOK
 	}
-	wireAnchored := false
 	wireYoung := false
+	wireProof := true
 	if wireOK {
 		switch {
 		case !b.wireSeen:
@@ -5847,10 +6412,12 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			// this window has no wire bound, so it
 			// cannot prove growth.
 			b.wireBase, b.wireAt, b.wireSeen = wire, now, true
-			wireAnchored = true
 			wireYoung = true
+			wireProof = false
 		case wire < b.wireBase:
 			// Estimate dip: keep the anchor.
+			b.wireDips++
+			wireProof = false
 		case now.After(b.wireAt):
 			age := now.Sub(b.wireAt)
 			span := age
@@ -5866,25 +6433,21 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			if age >= b.minRTT {
 				b.wireBase, b.wireAt = wire, now
 			}
+		default:
+			wireProof = false
 		}
+	} else if queried || b.wireSeen {
+		b.wireMissing++
+		wireProof = false
 	}
 	b.rate = rate
-	factor := b.factor
-	if factor < 1 {
-		// Unmeasured: assume the Linux doubling
-		// until an apply readback reports the
-		// platform factor, instead of sizing the
-		// first growth as if the request were the
-		// effective buffer.
-		factor = 2
-	}
+	// Both directions size by the usable window; see
+	// trunkBufWantRTT.
 	want := trunkBufWantFactor(rate, b.minRTT, factor)
 	if !b.write {
-		// The read level is sized by its clamped
-		// usable window, the write level by its
-		// effective buffer; see trunkBufWantRead.
 		want = trunkBufWantRead(rate, b.minRTT, factor)
 	}
+	b.want = want
 	// Jump and probe growth past the BDP want needs
 	// saturation evidence, not merely a fast rate: the
 	// usable window is roughly five quarters of the
@@ -5907,12 +6470,38 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// it on the next window is the same cycle with a
 	// longer period. BDP-want growth itself is never
 	// suppressed; it is sized by the measured rate.
-	satRatio := 1.15
-	if b.factor == 1 {
-		satRatio = 0.92
+	// The strong mark is a BDP past 92% of the usable
+	// window. A rate depressed a few percent under the
+	// window cap, by loss, scheduling, or a peer that
+	// clocks slightly under its clamp, never reaches
+	// it: at 85% of the cap the BDP sits near the
+	// request level, the want quantizes back to the
+	// standing level, and the direction is pinned at
+	// whatever level it reached, the floor included.
+	// Persistence is the missing evidence there: a
+	// BDP within a quarter of the usable window on
+	// consecutive mature windows earns the probe, but
+	// not the fourfold jump, and a demand-limited
+	// rate that proves the probe unneeded shrinks
+	// back under suppression instead of cycling.
+	// Young-anchor windows hold the count, neither
+	// advancing nor clearing it, because their bound
+	// understates the rate by construction; only a
+	// mature window speaks, and a warmup window
+	// proves nothing either way.
+	bdp := rate * b.minRTT.Seconds()
+	usable := trunkUsableRatio(factor) * float64(b.level)
+	saturated := b.minRTT == 0 || bdp > 0.92*usable
+	weakSaturated := b.minRTT > 0 && !saturated &&
+		bdp > 0.75*usable && want <= b.level
+	if b.warm && !wireYoung {
+		if weakSaturated {
+			b.satWindows++
+		} else {
+			b.satWindows = 0
+		}
 	}
-	saturated := b.minRTT == 0 ||
-		rate*b.minRTT.Seconds() > satRatio*float64(b.level)
+	probeSaturated := saturated || b.satWindows >= 3
 	probeSuppressed := now.Before(b.probeSuppressUntil) &&
 		rate <= b.probeSuppressRate*1.25
 	if !now.Before(b.probeSuppressUntil) {
@@ -5948,15 +6537,21 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// returns the buffer if the next windows do not
 	// prove the probe, and the shrink suppresses an
 	// immediate re-probe at the same rate.
-	if saturated && !probeSuppressed &&
+	probeRaised := false
+	if probeSaturated && !probeSuppressed &&
 		b.minRTT >= 100*time.Millisecond &&
-		want < b.level*2 {
+		want < b.level*2 &&
+		(saturated || want <= b.level) {
 		want *= 2
 		if want > b.level*2 {
 			want = b.level * 2
 		}
 		if want > trunkBufMax {
 			want = trunkBufMax
+		}
+		if b.warm && want > b.level {
+			probeRaised = true
+			b.probes++
 		}
 	}
 	// The jump and the probe stack on the same evidence,
@@ -6001,33 +6596,49 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		return
 	}
 	switch {
-	case want > b.level && !wireAnchored:
+	case want > b.level && !wireProof:
+		// No wire proof this window: a first counter
+		// reading, a dip, or a missing counter. The
+		// app rate may be kernel fill, so it cannot
+		// prove growth, and it does not count as a
+		// low window either. The level and the low
+		// count stand until a bounded window speaks.
+	case want > b.level:
 		// A young-anchor bound understates the rate,
 		// so a want above the level despite it is
 		// proven growth and is not gated. A failed
 		// resize retries after its backoff instead
 		// of on every window.
+		b.provenAt, b.provenLevel = now, b.level
 		if !now.Before(b.applyRetryAt) {
 			if got := b.applyAt(c, want, now); got > b.level {
+				if probeRaised {
+					b.probeFromLevel = b.level
+					b.probeRate = rate
+				}
 				b.level = got
 				b.grows++
+				b.satWindows = 0
+				b.provenAt, b.provenLevel = now, got
 			}
 		}
 		b.lowWindows = 0
-	case want < b.level && wireYoung &&
-		b.minRTT >= 800*time.Millisecond:
-		// At a path RTT of 800ms or more, four
-		// consecutive windows close on a young
-		// anchor before one closes mature, and the
-		// young bound understates a steady rate by
-		// the anchor age over the RTT. Counting
-		// those windows as low shrank a proven
-		// level on arithmetic, not on the path.
+	case want < b.level && wireYoung:
+		// A young anchor understates a steady rate by
+		// the anchor age over the RTT, at any RTT:
+		// counting those windows as low shrank a
+		// proven level on arithmetic, not on the
+		// path, and at a long RTT four young windows
+		// close before one mature window can speak.
 		// The young bound gates growth only here;
 		// shrink waits for a mature anchor, whose
-		// span measures the rate it judges. The
-		// low count stands, neither grown nor
-		// cleared, until a mature window speaks.
+		// span measures the rate it judges. The low
+		// count stands, neither grown nor cleared,
+		// until a mature window speaks.
+	case want < b.level && !wireProof:
+		// A dip or missing counter bounds nothing
+		// about demand, so it neither shrinks nor
+		// clears the low count.
 	case want < b.level:
 		b.lowWindows++
 		if b.lowWindows >= 4 &&
@@ -6046,15 +6657,40 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			}
 			if got := b.applyAt(c, target, now); got < b.level {
 				b.level = got
+				// A shrink back to the level a
+				// probe grew from, at about the
+				// probe's rate, is the probe's
+				// negative result: suppress far
+				// longer than an ordinary shrink
+				// so constant demand does not
+				// cycle. A rate well above the
+				// recorded one still bypasses.
+				suppress := 30 * time.Second
+				if b.probeFromLevel > 0 &&
+					got <= b.probeFromLevel &&
+					rate <= b.probeRate*1.25 {
+					suppress = 5 * time.Minute
+					b.probeFromLevel = 0
+					b.probeRate = 0
+				}
 				b.probeSuppressUntil =
-					now.Add(30 * time.Second)
+					now.Add(suppress)
 				b.probeSuppressRate = rate
 				b.shrinks++
+				b.satWindows = 0
+				b.provenAt, b.provenLevel = now, got
 			}
 			b.lowWindows = 0
 		}
 	default:
+		// The standing level is proven by this
+		// window: decay runs from here. An unproven
+		// window (dip or missing counter) does not
+		// refresh the decay anchor.
 		b.lowWindows = 0
+		if wireProof {
+			b.provenAt, b.provenLevel = now, b.level
+		}
 	}
 }
 
@@ -6618,6 +7254,11 @@ func (t *muxTrunk) writerLoop() {
 		// before this batch's data, so a SYN always precedes
 		// its stream's DATA in carrier sequence order.
 		ctrlBatch = t.filterStaleItems(ctrlBatch)
+		// ASSOCIATE datagrams past the queue-age bound,
+		// or whose routing entry no longer stands, drop
+		// here with their admission rolled back instead
+		// of reaching the wire stale.
+		ctrlBatch = t.prepareDGItems(ctrlBatch, time.Now())
 		batch = t.filterStaleItems(batch)
 		if len(batch) == 0 {
 			finStreams = nil
@@ -6766,6 +7407,17 @@ func (t *muxTrunk) writerLoop() {
 									item.frame[4] == muxWIN {
 									winOwed = true
 								}
+								if off < queued {
+									t.commitDGItems(
+										[]ctrlItem{item},
+										time.Now())
+								} else {
+									// Shed past the
+									// queued prefix:
+									// the admission
+									// rolls back.
+									item.dgNote.undo()
+								}
 								off += len(item.frame) + 2
 							}
 							t.requeueWinFrames(droppableFrames, queued)
@@ -6778,8 +7430,12 @@ func (t *muxTrunk) writerLoop() {
 							t.kill()
 							return
 						}
-					} else if hasWin(droppableFrames) {
-						winOwed = false
+					} else {
+						t.commitDGItems(droppableFrames,
+							time.Now())
+						if hasWin(droppableFrames) {
+							winOwed = false
+						}
 					}
 				}
 			}
@@ -6869,12 +7525,20 @@ func (t *muxTrunk) writerLoop() {
 				t.kill()
 				return
 			}
+			t.commitDGItems(items, time.Now())
 			tuner.observe(t.conn, len(wire))
 			t.writeLastAt = time.Now()
 			t.writeBufLevel.Store(int64(tuner.level))
 			t.bufGrows.Store(int64(tuner.grows))
 			t.bufShrinks.Store(int64(tuner.shrinks))
 			t.bufApplyFails.Store(int64(tuner.applyFails))
+			t.bufProbes.Store(int64(tuner.probes))
+			t.bufExpiries.Store(int64(tuner.expiries))
+			t.bufReseedBlock.Store(
+				int64(tuner.reseedBlocked))
+			t.bufWireDips.Store(int64(tuner.wireDips))
+			t.bufWireMissing.Store(
+				int64(tuner.wireMissing))
 		}
 		for _, s := range finStreams {
 			s.mu.Lock()
@@ -6955,10 +7619,18 @@ func (t *muxTrunk) keepaliveLoop() {
 		}
 		t.lastPing.Store(now.UnixNano())
 		t.rttMu.Lock()
-		logf(logInfo, "mux trunk RTT last=%v min=%v ema=%v streams=%d queued=%d bufLevel=%d bufGrow=%d bufShrink=%d bufApplyFail=%d",
+		logf(logInfo, "mux trunk RTT last=%v min=%v ema=%v streams=%d queued=%d bufLevel=%d bufGrow=%d bufShrink=%d bufApplyFail=%d bufProbe=%d bufExpiry=%d bufReseedBlock=%d bufWireDip=%d bufWireMissing=%d readBufLevel=%d readBufClamp=%d readBufGrow=%d readBufShrink=%d readBufFail=%d readBufProbe=%d readBufExpiry=%d readBufReseedBlock=%d readBufWireDip=%d readBufWireMissing=%d",
 			t.rttLast, t.rttMin, t.rttEMA, t.streamCount(), t.queued.Load(),
 			t.writeBufLevel.Load(), t.bufGrows.Load(),
-			t.bufShrinks.Load(), t.bufApplyFails.Load())
+			t.bufShrinks.Load(), t.bufApplyFails.Load(),
+			t.bufProbes.Load(), t.bufExpiries.Load(),
+			t.bufReseedBlock.Load(), t.bufWireDips.Load(),
+			t.bufWireMissing.Load(), t.readBufLevel.Load(),
+			t.readBufClamp.Load(), t.readBufGrows.Load(),
+			t.readBufShrinks.Load(), t.readBufFails.Load(),
+			t.readBufProbes.Load(), t.readBufExpiries.Load(),
+			t.readBufReseed.Load(), t.readBufDips.Load(),
+			t.readBufMissing.Load())
 		t.rttMu.Unlock()
 	}
 }
@@ -7059,6 +7731,18 @@ func (t *muxTrunk) readLoop() {
 		}
 		t.recvSeq++
 		readTuner.observe(t.conn, ln+2)
+		t.readBufLevel.Store(int64(readTuner.level))
+		t.readBufClamp.Store(int64(readTuner.clampLevel))
+		t.readBufGrows.Store(int64(readTuner.grows))
+		t.readBufShrinks.Store(int64(readTuner.shrinks))
+		t.readBufFails.Store(int64(readTuner.applyFails))
+		t.readBufProbes.Store(int64(readTuner.probes))
+		t.readBufExpiries.Store(int64(readTuner.expiries))
+		t.readBufReseed.Store(
+			int64(readTuner.reseedBlocked))
+		t.readBufDips.Store(int64(readTuner.wireDips))
+		t.readBufMissing.Store(
+			int64(readTuner.wireMissing))
 		if typ != recData || len(frame) < muxFrameHdr {
 			logf(logWarn, "mux trunk bad record type %d", typ)
 			return
@@ -7327,7 +8011,12 @@ func (t *muxTrunk) unregisterDG(sink dgSink) {
 }
 
 const (
-	dgDestCap = 1024
+	// dgDestCap matches the server NAT table's
+	// destination cap for the trunk: admissions past
+	// it could only strand at the server while their
+	// routing entries blocked conflicting destinations
+	// here for the full entry expiry.
+	dgDestCap = 64
 	// The routing entry outlives the server NAT
 	// destination's 120-second idle expiry by a few
 	// seconds: a reply queued at the server just
@@ -7335,7 +8024,78 @@ const (
 	// there, and the entry must still be live when
 	// the queued reply reaches the client.
 	dgDestExpiry = 125 * time.Second
+	// dgQueueMaxAge bounds how long an admitted
+	// datagram may wait in the writer queues before
+	// it reaches the wire. The routing entry refreshes
+	// at admission so a reply can never arrive ahead
+	// of it, but the server refreshes its destination
+	// when the datagram is accepted there: a datagram
+	// queued past the five-second margin between the
+	// two expiries would leave the server destination
+	// live after the routing entry expired, and a
+	// reply to it could then be delivered to another
+	// association that claimed the destination. Past
+	// the bound the datagram is dropped at emission
+	// and its admission rolled back, so no refresh
+	// stands for a datagram that never went out; at
+	// emission inside the bound the entry refreshes
+	// again, aligning its expiry with the wire send.
+	dgQueueMaxAge = 5 * time.Second
 )
+
+// dgNote is custody of one admitted ASSOCIATE
+// destination record, travelling with its datagram
+// through the writer queues: the writer drops the
+// datagram and rolls the record back when it waited
+// past dgQueueMaxAge or its entry no longer stands,
+// and refreshes the entry when the datagram reaches
+// the wire.
+type dgNote struct {
+	trunk      *muxTrunk
+	key        string
+	sink       dgSink
+	notedAt    time.Time
+	prev       dgDestEntry
+	existed    bool
+	evictedKey string
+	evicted    dgDestEntry
+}
+
+// undo rolls the admission back when the datagram
+// fails to send or is dropped at emission, restoring
+// any entry the admission refreshed and any entry it
+// evicted at the cap.
+func (n *dgNote) undo() {
+	if n == nil {
+		return
+	}
+	t := n.trunk
+	t.dgMu.Lock()
+	defer t.dgMu.Unlock()
+	cur, present := t.dgByDest[n.key]
+	if !present || cur.sink != n.sink ||
+		!cur.seen.Equal(n.notedAt) {
+		return
+	}
+	if n.existed {
+		t.dgByDest[n.key] = n.prev
+	} else {
+		delete(t.dgByDest, n.key)
+	}
+	// The entry evicted at the cap returns with the
+	// rollback, unless another association has since
+	// claimed that destination: the failed datagram
+	// must not strand the evicted destination's
+	// replies, and the rollback must not overwrite a
+	// live entry. A sink torn down since admission
+	// has no current entry above, so nothing returns
+	// for it here.
+	if n.evictedKey != "" {
+		if _, present := t.dgByDest[n.evictedKey]; !present {
+			t.dgByDest[n.evictedKey] = n.evicted
+		}
+	}
+}
 
 // canonicalDGDest renders one datagram address as the
 // key replies are matched by. IP literals canonicalize
@@ -7420,17 +8180,26 @@ func validDGDomain(host string) bool {
 // rather than forwarded into a reply the client would
 // have to drop or misdeliver; it succeeds once the
 // conflicting destination expires or its association
-// ends. The returned undo rolls the record back when
-// the datagram then fails to send, restoring any entry
-// the admission refreshed and any entry the admission
-// evicted at the cap. A sink that is not registered on
-// the trunk — never attached, already torn down, or
-// drained by trunk death — is refused: recording a
+// ends. The returned custody rolls the record back
+// when the datagram then fails to send or is dropped
+// at emission past the queue-age bound, and refreshes
+// it at the wire send. A sink that is not registered
+// on the trunk — never attached, already torn down,
+// or drained by trunk death — is refused: recording a
 // destination for it would block conflicting
 // destinations and route replies to an association
 // that no longer exists.
 func (t *muxTrunk) noteDest(sink dgSink,
 	addr []byte) (bool, func()) {
+	admitted, note := t.noteDestCustody(sink, addr)
+	if !admitted {
+		return false, nil
+	}
+	return true, note.undo
+}
+
+func (t *muxTrunk) noteDestCustody(sink dgSink,
+	addr []byte) (bool, *dgNote) {
 	key, domain, port, ok := canonicalDGDest(addr)
 	if !ok {
 		return false, nil
@@ -7483,35 +8252,63 @@ func (t *muxTrunk) noteDest(sink dgSink,
 	}
 	t.dgByDest[key] = dgDestEntry{
 		sink: sink, seen: now, domain: domain, port: port}
-	undo := func() {
-		t.dgMu.Lock()
-		defer t.dgMu.Unlock()
-		cur, present := t.dgByDest[key]
-		if !present || cur.sink != sink ||
-			!cur.seen.Equal(now) {
-			return
-		}
-		if existed {
-			t.dgByDest[key] = prev
-		} else {
-			delete(t.dgByDest, key)
-		}
-		// The entry evicted at the cap returns with
-		// the rollback, unless another association
-		// has since claimed that destination: the
-		// failed datagram must not strand the
-		// evicted destination's replies, and the
-		// rollback must not overwrite a live entry.
-		// A sink torn down since admission has no
-		// current entry above, so nothing returns
-		// for it here.
-		if evictedKey != "" {
-			if _, present := t.dgByDest[evictedKey]; !present {
-				t.dgByDest[evictedKey] = evicted
-			}
-		}
+	return true, &dgNote{
+		trunk: t, key: key, sink: sink, notedAt: now,
+		prev: prev, existed: existed,
+		evictedKey: evictedKey, evicted: evicted,
 	}
-	return true, undo
+}
+
+// prepareDGItems drops admitted datagrams that waited
+// past the queue-age bound, rolling their admission
+// back so no refresh stands for a datagram that never
+// went out, and datagrams whose routing entry no
+// longer stands for their sink (expired and claimed
+// by another association, or torn down): sending one
+// would elicit a reply the client would deliver to
+// the wrong association or drop after the server
+// refreshed its destination.
+func (t *muxTrunk) prepareDGItems(items []ctrlItem,
+	now time.Time) []ctrlItem {
+	kept := items[:0]
+	for _, item := range items {
+		if item.dgNote == nil {
+			kept = append(kept, item)
+			continue
+		}
+		if now.Sub(item.dgNote.notedAt) > dgQueueMaxAge {
+			item.dgNote.undo()
+			continue
+		}
+		t.dgMu.Lock()
+		entry, present := t.dgByDest[item.dgNote.key]
+		t.dgMu.Unlock()
+		if !present || entry.sink != item.dgNote.sink {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+// commitDGItems refreshes the routing entry of each
+// admitted datagram in a batch that reached the wire,
+// aligning its expiry with the send the server
+// accepts rather than the earlier admission.
+func (t *muxTrunk) commitDGItems(items []ctrlItem,
+	now time.Time) {
+	for _, item := range items {
+		if item.dgNote == nil {
+			continue
+		}
+		t.dgMu.Lock()
+		if entry, present := t.dgByDest[item.dgNote.key]; present &&
+			entry.sink == item.dgNote.sink {
+			entry.seen = now
+			t.dgByDest[item.dgNote.key] = entry
+		}
+		t.dgMu.Unlock()
+	}
 }
 
 // deliverDG reports whether the datagram address parsed
@@ -7531,6 +8328,11 @@ func (t *muxTrunk) noteDest(sink dgSink,
 // Delivery refreshes the matched destination, so reply
 // traffic alone keeps the routing entry live on the
 // same terms the server keeps the NAT destination.
+// When an exact match and a domain destination at the
+// port both match, only the exact entry refreshes:
+// the reply is that destination's, and refreshing the
+// domain entry on traffic it did not earn would hold
+// its port block past its own traffic.
 func (t *muxTrunk) deliverDG(data []byte) bool {
 	_, _, _, n, err := parseAddr(data)
 	if err != nil || n >= len(data) {
@@ -7563,7 +8365,11 @@ func (t *muxTrunk) deliverDG(data []byte) bool {
 		for s := range candidates {
 			sink = s
 		}
+		_, exact := t.dgByDest[key]
 		for _, k := range matched {
+			if exact && k != key {
+				continue
+			}
 			if entry := t.dgByDest[k]; entry.sink == sink {
 				entry.seen = now
 				t.dgByDest[k] = entry
@@ -7874,6 +8680,7 @@ func (t *muxTrunk) openStream(target []byte, wait bool) (*muxStream, error) {
 		recvTgt: muxInitWin, openRes: make(chan byte, 1),
 	}
 	t.streams[id] = s
+	t.liveStreams.Add(1)
 	t.order = append(t.order, id)
 	t.mu.Unlock()
 	if !t.sendControlFor(muxFrame(id, muxSYN, 0, target), s) {
@@ -13032,11 +13839,12 @@ type dgAssoc struct {
 	controlIP  net.IP
 	mu         sync.Mutex
 	clientAddr *net.UDPAddr
-	send       func([]byte) error
+	send       func([]byte, *dgNote) error
 	// noteDest admits a destination on a shared mux
-	// trunk before sending and returns its rollback;
+	// trunk before sending and returns its custody,
+	// which travels with the datagram to emission;
 	// nil on carriers the association owns outright.
-	noteDest  func([]byte) (bool, func())
+	noteDest  func([]byte) (bool, *dgNote)
 	closed    atomic.Bool
 	outBucket *tokenBucket
 	inBucket  *tokenBucket
@@ -13075,8 +13883,8 @@ func (a *dgAssoc) deliverDG(data []byte) {
 	_, _ = a.relay.WriteToUDP(out, dst)
 }
 
-func (a *dgAssoc) setSend(send func([]byte) error,
-	noteDest func([]byte) (bool, func())) {
+func (a *dgAssoc) setSend(send func([]byte, *dgNote) error,
+	noteDest func([]byte) (bool, *dgNote)) {
 	a.mu.Lock()
 	a.send = send
 	a.noteDest = noteDest
@@ -13132,21 +13940,20 @@ func (a *dgAssoc) run() {
 		// pacing tokens refunded and nothing pinned,
 		// instead of forwarded into a reply that could
 		// only be dropped or misdelivered.
-		var undoNote func()
+		var dgCustody *dgNote
 		if note != nil {
-			admitted, undo := note(payload[:an])
+			admitted, custody := note(payload[:an])
 			if !admitted {
 				if a.outBucket != nil {
 					a.outBucket.refund(len(payload))
 				}
 				continue
 			}
-			undoNote = undo
+			dgCustody = custody
 		}
-		if err := send(append([]byte(nil), payload...)); err != nil {
-			if undoNote != nil {
-				undoNote()
-			}
+		if err := send(append([]byte(nil), payload...),
+			dgCustody); err != nil {
+			dgCustody.undo()
 			if !errors.Is(err, errDatagramTooLarge) && !errors.Is(err, errDatagramDropped) {
 				a.carrierDead()
 				return
@@ -13177,8 +13984,8 @@ var errDatagramDropped = errors.New("datagram dropped")
 
 type carrierResult struct {
 	teardown func()
-	send     func([]byte) error
-	note     func([]byte) (bool, func())
+	send     func([]byte, *dgNote) error
+	note     func([]byte) (bool, *dgNote)
 }
 
 type dgSinkFuncs struct {
@@ -13269,7 +14076,10 @@ func setupCarrierKind(assoc *dgAssoc, kind string, onDead func()) (carrierResult
 		}
 		u.setDGHandler(assoc.deliverDG)
 		u.setOnDead(onDead)
-		return carrierResult{teardown: func() { _ = u.Close() }, send: u.sendDG}, nil
+		return carrierResult{teardown: func() { _ = u.Close() },
+			send: func(data []byte, _ *dgNote) error {
+				return u.sendDG(data)
+			}}, nil
 	}
 	if cfg.Mux == "off" {
 		s, err := establishSingle(nil)
@@ -13289,7 +14099,7 @@ func setupCarrierKind(assoc *dgAssoc, kind string, onDead func()) (carrierResult
 		}()
 		return carrierResult{
 			teardown: func() { _ = s.Close() },
-			send: func(data []byte) error {
+			send: func(data []byte, _ *dgNote) error {
 				if len(data) > singleMaxData {
 					return errDatagramTooLarge
 				}
@@ -13315,20 +14125,23 @@ func setupCarrierKind(assoc *dgAssoc, kind string, onDead func()) (carrierResult
 	}
 	return carrierResult{
 		teardown: func() { t.unregisterDG(sink) },
-		send: func(data []byte) error {
+		send: func(data []byte, note *dgNote) error {
 			if len(data) > muxMaxFrame-muxFrameHdr {
 				return errDatagramTooLarge
 			}
 			if t.dead.Load() {
 				return errors.New("trunk dead")
 			}
-			if !t.sendControl(muxFrame(0, muxUDPDG, 0, data)) {
+			if !t.sendControlItem(ctrlItem{
+				frame:  muxFrame(0, muxUDPDG, 0, data),
+				dgNote: note,
+			}) {
 				return errDatagramDropped
 			}
 			return nil
 		},
-		note: func(addr []byte) (bool, func()) {
-			return t.noteDest(sink, addr)
+		note: func(addr []byte) (bool, *dgNote) {
+			return t.noteDestCustody(sink, addr)
 		},
 	}, nil
 }
@@ -13631,7 +14444,7 @@ func main() {
 		if !cfg.AllowInsecureBind {
 			log.Fatalf("socks_listen %s is not loopback and no socks_user is set; set socks_user/socks_pass or allow_insecure_bind", cfg.SocksListen)
 		}
-		logf(logWarn, "warning: SOCKS listening on non-loopback %s without authentication", cfg.SocksListen)
+		warnConfigf("warning: SOCKS listening on non-loopback %s without authentication", cfg.SocksListen)
 	}
 	ln, err := net.Listen("tcp", cfg.SocksListen)
 	if err != nil {

@@ -35,14 +35,16 @@ func TestNonceCacheFullTriState(t *testing.T) {
 		[]byte{2}, []byte("id"), ip); state != nonceUnknownFull {
 		t.Fatalf("cookie full state=%v", state)
 	}
-	// A recorded issuance still resolves fresh from its
-	// address and seen from any other, cache full or not.
+	// A recorded issuance presented from another
+	// address is issued-other-IP, distinct from
+	// consumed: it establishes FS-only once, and the
+	// next presentation reads consumed.
 	nc2 := &nonceCacheT{m: map[[32]byte]nonceRecord{}}
 	if !nc2.recordRetryIssued([]byte{3}, []byte("id"), ip) {
 		t.Fatal("issuance not recorded")
 	}
 	if state := nc2.checkAndRecordCookieState([]byte{3},
-		[]byte("id"), netip.MustParseAddr("127.0.0.2")); state != nonceSeen {
+		[]byte("id"), netip.MustParseAddr("127.0.0.2")); state != nonceIssuedOtherIP {
 		t.Fatalf("other-address cookie state=%v", state)
 	}
 	if state := nc2.checkAndRecordCookieState([]byte{3},

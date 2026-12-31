@@ -56,7 +56,14 @@ placeholder PSK: both are recognized as unset, the client refuses
 to dial the placeholder address even after only the PSK has been
 edited (the message then names the server as the missing piece,
 and vice versa), and a complete environment
-configuration can bypass the dummy instead. If the directory is
+configuration can bypass the dummy instead. The placeholder
+address copied into `server_ip` is refused the same way in the
+Go client, in its plain and IPv4-mapped spellings: it neither
+completes a placeholder `server` nor overrides a real one. The
+Python client treats any non-empty `server_ip` as completing
+the config and dials it, placeholder included, so do not carry
+that value across clients. Other documentation-range addresses
+are ordinary literals in both. If the directory is
 replaceable beyond its owner (group/other-writable without sticky
 protection, or the Windows equivalent), the dummy is refused rather
 than left swappable: create the config manually in a private
@@ -1060,7 +1067,17 @@ sticky execute-only ancestor, such as mode 1733, is judged by
 its mode bits and filesystem class alone: its POSIX ACL
 cannot be read through the search-only handle, so a named
 grant there is not separately judged, the sticky bit bounding
-replacement of the trusted child entry in the meantime,
+replacement of the trusted child entry in the meantime. The
+immediate parent is stricter: a sticky execute-only parent
+with the group write bit set, such as mode 1733, fails closed
+as unreadable, because that bit is the ACL mask a named write
+grant would be effective through and a named grantee there
+can plant entries beside the file, which the sticky bit does
+not bound; a sticky execute-only parent without the group
+write bit, such as mode 1711, passes on its mode, since no
+named write grant is effective through a mask with no write
+bit. The remedy for the refused parent is a readable parent
+directory or no group write bit,
 an ancestor on a filesystem whose ACLs do not map onto the
 POSIX mask and other mode bits, or of an unknown type, fails
 the check closed whatever its mode bits show, openable
@@ -1119,7 +1136,12 @@ is overridden. Setting both `psk` and `psk_file` non-empty
 is invalid as a pair and is preserved verbatim the same way
 when an environment PSK source makes the pair inert and a
 rewrite otherwise runs; valid present values, by contrast,
-may be written back in decoded form. An
+may be written back in decoded form. A placeholder PSK is an
+invalid value on these terms, not an unset one: effective, it
+is fatal and no migration runs; made inert by an environment
+or credential PSK source, it is preserved verbatim if a
+migration rewrite otherwise runs, and removing that source
+makes it fatal again rather than migrated away. An
 existing config file that is missing keys is auto-migrated
 once, after the whole configuration validates: the missing keys
 are filled with their defaults and the file is rewritten
@@ -1433,9 +1455,13 @@ behavior and do not apply to it — it always runs legacy AIMD.
 Config, ticket, path-safety, and wire-format rules are
 shared in intent, with the differences stated where they
 apply below: the macOS ACL entry and rights modeling, the
-sticky-ancestor POSIX ACL grant, POSIX ACL record
-completeness, ticket merge and retry timing, and cache
-eviction order are not identical between the two clients,
+sticky-directory POSIX ACL grant (mode-equivalent entries
+included), POSIX ACL record completeness, the accepted
+`server` spellings, the placeholder `server_ip`, the all-zero
+PSK, ticket cache key canonicalization, ticket merge and
+retry timing, the eviction tombstone lifetime, which
+warnings `SPECTER_LOG=error` silences, and cache eviction
+order are not identical between the two clients,
 and neither client should be read as a byte-for-byte
 reference for the other in those corners. Packaged frozen (for
 example as a one-file executable), the default config and
@@ -1474,8 +1500,11 @@ complete environment: the placeholder server address
 `config.example.json`) and the placeholder PSK are treated as
 unset and are never dialed or used as a credential — with no
 environment replacement the client stops and asks for the config
-to be filled in, rather than connecting to the placeholder. Both clients read the same file the same
-way: a `null` defaulted key means unset, and an explicit zero,
+to be filled in, rather than connecting to the placeholder. The
+placeholder address in `server_ip` is refused as a value in the
+Go client rather than treated as unset, and the Python client
+accepts and dials it, as noted above. Both clients read the same file the same
+way in the respects that follow: a `null` defaulted key means unset, and an explicit zero,
 empty string, or wrong type for a key whose default is neither
 zero nor empty is fatal in both, never silently replaced by a
 different effective value. The config read is bounded at 1 MiB in both clients. A
@@ -1564,9 +1593,18 @@ ancestors, the parents of every symlink traversed, and
 link-target ancestors — that is group/other-writable, a
 sticky writable directory passing only when both its owner
 and the child entry's owner are trusted — the sticky bit
-bounds mode-bit deletion and replacement, and with it the
-owning-group and other ACL entries that merely mirror those
-mode bits in an ancestor holding a trusted child. A symlink
+bounds mode-bit deletion and replacement, and with it, in
+the Go client on Linux and at the server, the owning-group
+and other ACL entries that merely mirror those mode write
+bits, in the parent directory as in an ancestor holding a
+trusted child: a sticky parent at mode 1777 passes with no
+ACL record and with a record whose group and other entries
+mirror that mode, and only a write entry the mode does not
+mirror, or a named grant, counts there. The Python client
+excuses no mirrored entry: a group or other ACL write entry
+counts in a sticky parent and ancestor alike, so the same
+1777 parent with a present ACL record is broadly accessible
+there and not in the Go client. A symlink
 owned by another user inside a trusted, non-writable parent
 cannot be repointed by its owner and does not broaden the
 Go client's chain; the same link inside a sticky writable
@@ -1628,7 +1666,16 @@ once, after it parses and validates: every missing key that has a
 default is filled with that default and the file is rewritten
 atomically as pretty JSON, preserving the values already present,
 so the defaults are visible in the file. `server` and `psk` have
-no defaults and are never filled in. A complete file is left
+no defaults and are never filled in. Migration runs only once
+the effective config is complete: a file still carrying
+placeholder `server` or `psk` values, with no environment
+replacement, stops at the fill-in message and is not migrated
+on that start, the dummy included. When a complete
+environment bypasses those placeholders, migration fills the
+missing defaults and preserves the placeholder values verbatim
+in the file; removing the environment replacement returns the
+file to the fill-in message rather than to a migrated default
+server or PSK. A complete file is left
 untouched, apart from canonicalizing enum values to their
 trimmed lowercase form in the same rewrite. The filled `mux`
 default is `"auto"` from both clients; it reads as mux in the
@@ -1749,22 +1796,29 @@ escaping above a share root), reserved device names (`CON`,
 with extensions or alternate-data-stream suffixes) and a link
 swapped to a pipe or device are likewise refused. Both
 clients keep a ticket cache (`.specter-tickets.json` beside the
-config, in the same key form so they share entries) keyed by
+config) keyed by
 the effective server endpoint — the pinned
 `server_ip` when one is set, the configured `server` otherwise,
 with the port — plus transport, mode, and PSK fingerprint, so
 changing `server_ip`, `server`, or `port` never presents a ticket
-issued by a different endpoint. The host part of the key is
-canonicalized identically in both clients, so equivalent
-spellings share one entry: DNS names compare case-insensitively
-with one trailing root dot stripped (`Example.COM.` is
-`example.com`), and IP literals take their canonical text form,
-with an IPv4-mapped IPv6 address equivalent to the IPv4 address.
-A zone suffix on `server` (the field that accepts one;
-`server_ip` refuses one) stays part of the endpoint
-identity and is not stripped. Canonicalization is
-cache-key equivalence only; the ticket itself still binds the
-exact client address and mode, never a hostname. The cache
+issued by a different endpoint. The key form is the same, but
+the host part is canonicalized only in the Go client: there,
+equivalent spellings share one entry, DNS names comparing
+case-insensitively with one trailing root dot stripped
+(`Example.COM.` is `example.com`) and IP literals taking their
+canonical text form, with an IPv4-mapped IPv6 address
+equivalent to the IPv4 address. The Python client keys by the
+host spelling as written, so equivalent spellings split into
+separate entries there, and an entry the Go client saved under
+the canonical spelling is found by the Python client only when
+the configured spelling already is that canonical form; the
+reverse holds for a non-canonical spelling the Python client
+saved. A zone suffix on `server` (the field that accepts one
+in the Go client; `server_ip` refuses one in both) stays part
+of the endpoint identity and is not stripped in either.
+Canonicalization is cache-key equivalence only; the ticket
+itself still binds the exact client address and mode, never a
+hostname. The cache
 is written the same restricted way — and the
 restriction is verified before ticket bytes land, so a volume
 that cannot carry it refuses the save — merged under a
@@ -1779,9 +1833,15 @@ instead of publishing or cleaning up into that directory.
 Expired tickets are never
 presented, persisted or merged forward in either client; a
 cache readable beyond its owner is not presented from, and
-the next save replaces it with a restricted file holding only
-fresh entries; a dangling cache symlink is left untouched
-rather than written through. A cache that cannot be read for
+its entries are dropped rather than merged forward. The next
+save replaces such a cache with a restricted file holding
+only fresh entries only when replacement is otherwise
+allowed — the cache is the caller's own single-link regular
+file under a parent chain that passes the checks below; a
+foreign-owned or hardlinked broad cache, a dangling cache
+symlink, and a cache under a replaceable parent are left
+untouched instead, and the save stays dirty and retries. A
+dangling cache symlink is never written through. A cache that cannot be read for
 the merge is likewise left untouched, with one exception in
 both clients: a corrupt, oversized, or `null` cache that is a
 regular file owned by the current user with a single link has
@@ -1800,10 +1860,14 @@ client only the presented ticket is evicted, by identity and
 issued-at, so a fresher ticket a concurrent hello cached
 meanwhile stands, a cold hello evicts nothing, and a delayed
 save of an older ticket neither overwrites a fresher cached
-one nor resurrects an evicted one. In both
-clients that eviction tombstone expires after 125 seconds —
-past the point where the evicted ticket could still be fresh
-— so a fresh ticket another process saved for the same key is not
+one nor resurrects an evicted one. That eviction tombstone
+expires after 126 seconds in the Go client — past the last
+instant the evicted ticket could still be fresh, which whole-
+second freshness judging can place just under 126 seconds
+after the eviction — and after 125 seconds in the Python
+client, which can therefore prune it up to about a second
+before that last fresh instant at the boundary. Either way a
+fresh ticket another process saved for the same key is not
 blocked indefinitely, and a fresh ticket for the key clears
 the tombstone at once. The merge itself is issued-at aware
 in the Go client: a stored entry issued after the saving
@@ -1917,7 +1981,7 @@ config passed by explicit path may be named arbitrarily, so
 `prod.json` alike stay out, suffix copies included, as does
 the same config copied or converted under another
 configuration format (`*.yaml`, `*.yml`, `*.toml`, `*.ini`,
-`*.cfg`, `*.conf`, `*.config`, `*.properties`, suffix copies
+`*.cfg`, `*.conf`, `*.config`, `*.properties`, `*.xml`, suffix copies
 such as `config.yaml.copy` and `config.ini2` included, while a
 longer extension that merely starts with those letters, such as
 `main.init.go`, stays trackable); any file whose
@@ -1925,7 +1989,8 @@ name contains `specter-tickets`, which covers the ticket cache
 `.specter-tickets.json`, its `.specter-tickets.lock` lock file,
 their temporaries, and every backup or copy of them under any
 suffix or prefix; any file whose name contains
-`psk`, `secret`, `token`, `password`, or `passwd` in any
+`psk`, `secret`, `token`, `password`, `passwd`, `api-key`,
+`api_key`, or `apikey` in any
 letter case, and key files (`*.key`, `*.pem`, `*.p12`,
 `*.pfx`, `*.der`, `*.p8`, `*.asc`, `*.gpg`, `*.pgp`,
 `*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, suffix copies
@@ -1945,8 +2010,11 @@ backups (`.config-*`, `.specter-server.json.tmp-*`,
 built binaries including release-style names with hyphen or
 underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
-`specter-client-*`, `specter-server_*`, `specter-client_*`
-— so `specter-client_linux_amd64` stays out — `*.exe`,
+`specter-client-*`, `specter-server_*`, `specter-client_*`,
+and the bare platform forms `specter-linux-*`,
+`specter-darwin-*`, `specter-windows-*` and their kin
+— so `specter-client_linux_amd64` and `specter-linux-amd64`
+stay out — `*.exe`,
 `*.dll`, `*.so`, `*.dylib`), the plain names a bare build
 leaves behind (`specter` at the root, `server/server`,
 `client-go/client-go`, `main`, `a.out`), test binaries and
@@ -1963,10 +2031,20 @@ included, plus the renamed `*.zipx`, numbered
 split-archive parts such as `config.7z.001`, and suffix
 copies of any of them such as `archive.zip.copy`), since
 an archive of a config
-directory carries the PSK and tickets inside it. Logs and
+directory carries the PSK and tickets inside it. Trailing-dot,
+trailing-space, and alternate-data-stream spellings of these
+names stay out as well — `archive.zip` with a trailing space,
+`specter-server` with a trailing dot, and
+`capture.pcap:stream` name the same contents under Win32
+normalization and stream naming. Logs and
 traffic captures (`*.log`, `*.pcap`, and friends, suffix and
 rotation copies included, but not a Go test source such as
-`server.log_test.go`) stay out on the same terms. The
+`server.log_test.go` or `session.log_test.go`) stay out on the
+same terms; the log-test un-ignore is re-asserted against
+every family above, so `.env.log_test.go`,
+`config.json.log_test.go`, `archive.zip.log_test.go`,
+`capture.pcap.log_test.go`, and `specter-server.log_test.go`
+stay ignored as copies under a source-looking suffix. The
 checked-in examples (`client/config.example.json` and
 `server/env.example`) are explicitly un-ignored by path —
 verified with `git check-ignore`, which reports neither as
@@ -1976,7 +2054,8 @@ filled-in copy carries a real PSK.
 Still check before committing a config or PSK file placed under a
 name none of them cover.
 
-`server` is a bare host in one canonical spelling: an IP
+`server` is a bare host in one canonical spelling in the Go
+client: an IP
 literal — an IPv6 literal may carry a zone suffix naming an
 interface in plain characters, and a zone is valid only
 there — or a DNS name of letter-digit-hyphen labels with at
@@ -1985,13 +2064,26 @@ most one trailing root dot, punycode-encoded when non-ASCII.
 suffix and no DNS name, in both clients; a zone belongs in
 `server`, where it stays part of the endpoint identity.
 Bracketed, `host:port`, URL, userinfo, and path
-spellings are invalid, as are the ambiguous numeric forms some
+spellings are invalid in the Go client, as are the ambiguous numeric forms some
 resolvers read as an IPv4 address (a single number, fewer than
 four parts, hex or leading-zero parts, a name of numeric labels
 only that is not the canonical dotted quad): carrying an
 ambiguous spelling into the dial address or the ticket key
 would name a different endpoint than the one written, and an
-invalid value is invalid even when an override masks it.
+invalid value is invalid even when an override masks it. The
+Python client's `server` check is narrower: it refuses
+whitespace, control characters, brackets, slashes, and a name
+over 253 characters, but accepts spellings the Go client
+refuses — underscores, empty or hyphen-edged labels, a colon
+or `@`, the ambiguous numeric forms above, and a zone suffix
+on a non-IPv6 value among them — and carries the spelling as
+written into resolution and its ticket key, so a value only
+the Python client accepts can name a different endpoint, or
+no endpoint, in the Go client. Write `server` in the Go
+client's spelling when one file serves both. The all-zero PSK
+differs the same way: the Go client refuses it as a publicly
+known value, the Python client accepts it as 64 hex
+characters.
 If `server` is a hostname it is resolved by your local resolver, which
 leaks the name and can be poisoned; the client warns about this at
 startup. Prefer an IP literal, or set `server_ip` to pin the address.
@@ -2098,7 +2190,16 @@ v2ray outbound example:
 The server and both clients log to stderr.
 `SPECTER_LOG=error|warn|info|debug` (clients default `info` so the
 console shows access logs; server defaults `warn`). Nothing secret
-(no keys, no PSKs) is ever logged.
+(no keys, no PSKs) is ever logged. Startup configuration
+warnings print even at `error` in the server and the Go
+client — a config or PSK file accessible beyond its owner,
+private blocking off, an unknown environment variable, a
+hostname `server` leaking to the local resolver, a migration
+that could not be written, an unauthenticated non-loopback
+SOCKS listener — since each names a state the operator has to
+act on; routine operational warnings still follow the level.
+The Python client's warnings follow the level, `error`
+included, so those same states are silent there at `error`.
 
 - `warn`: configuration warnings (world-readable PSK file,
   private blocking off), failed connects, carrier failures. Repeated

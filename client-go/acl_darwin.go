@@ -41,7 +41,7 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 
 func dirACLAccessBeyondOwnerHeld(f *os.File,
 	pathOnly, parent bool, perm uint16,
-	stickyProtected bool) bool {
+	stickyProtected, stickyParent bool) bool {
 	// A search-only handle is tried like any other:
 	// fgetattrlist needs no read access to the
 	// directory contents, and a failure fails closed

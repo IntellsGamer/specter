@@ -178,8 +178,12 @@ func TestNonceBloomTombstonePartition(t *testing.T) {
 	}
 	nc.recordRetryIssued([]byte{2}, []byte("id"), ip)
 	if state := nc.checkAndRecordCookieState(
-		[]byte{2}, []byte("id"), other); state != nonceSeen {
+		[]byte{2}, []byte("id"), other); state != nonceIssuedOtherIP {
 		t.Fatalf("other-address cookie state=%v", state)
+	}
+	if state := nc.checkAndRecordCookieState(
+		[]byte{2}, []byte("id"), other); state != nonceSeen {
+		t.Fatalf("consumed other-address cookie state=%v", state)
 	}
 	nc2 := fullNonceCache()
 	nc2.recordRetryIssued([]byte{3}, []byte("id"), ip)

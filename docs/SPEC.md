@@ -277,13 +277,19 @@ Changing the pinned address, the configured address, or the port
 therefore selects a different cache entry: a ticket issued by one
 endpoint is never presented to another, even when both are reached
 under the same configured name or share a PSK. The host part of
-the key is canonicalized identically in both reference clients,
-so equivalent spellings of one endpoint share an entry: DNS
+the key is canonicalized only in the Go reference client, so
+equivalent spellings of one endpoint share an entry there: DNS
 names compare case-insensitively with one trailing root dot
 stripped, IP literals take their canonical text form, and an
-IPv4-mapped IPv6 address is equivalent to the IPv4 address. A
+IPv4-mapped IPv6 address is equivalent to the IPv4 address.
+The Python reference client keys by the host spelling as
+written, so equivalent spellings split into separate entries
+there, and the two clients share an entry only when the
+configured spelling already is the Go client's canonical
+form. A
 zone suffix on the configured server address remains part of
-the endpoint identity as written and is not stripped; the
+the endpoint identity as written and is not stripped in
+either; the
 pinned address (`server_ip`) accepts no zone suffix in
 either reference client.
 Canonicalization is cache-key equivalence only; it does not make
@@ -375,7 +381,7 @@ still requiring a fresh nonce for early acceptance. Treat a ticket
 as a short-lived routability hint, never as a credential.
 A client that persists tickets to disk (both reference clients
 keep `.specter-tickets.json` beside the config, in the same
-key form) treats the cache
+key form, with the host canonicalization split above) treats the cache
 file as credential-adjacent: it is created restricted to the
 owner, with the restriction verified before ticket bytes are
 written, merged under a lock so concurrent client processes
@@ -397,30 +403,50 @@ a cached ticket as the server does on receipt: a ticket older
 than 120 seconds, dated more than 5 seconds in the future, with
 nonzero reserved bytes, or all zero is treated as absent and is
 not persisted or merged forward. A cache file accessible beyond
-its owner is not presented from; the next save replaces it
-with a restricted file holding only fresh entries. An
+its owner is not presented from, and its entries are dropped
+rather than merged forward. The next save replaces such a
+cache with a restricted file holding only fresh entries only
+when replacement is otherwise allowed — the cache is the
+caller's own single-link regular file under a parent chain
+that passes the replacement checks; a foreign-owned or
+hardlinked broad cache, a dangling cache symlink, and a cache
+under a replaceable parent are left untouched instead, with
+the save staying dirty and retrying. An
 authenticated reply that carries no fresh ticket evicts the
 ticket that hello presented, persisted so the merge cannot
 resurrect it; in the Go reference client the eviction is by
-the presented ticket's identity and issued-at, so a fresher
-ticket a concurrent hello cached meanwhile stands, a cold
+the presented ticket's exact identity, so a distinct ticket
+a concurrent hello cached meanwhile stands even when both
+were minted in the same second (a ticket bound to a changed
+client address differs only in its MAC), a cold
 hello that presented no ticket evicts nothing, and a delayed
 save of an older ticket neither overwrites a fresher cached
-one nor resurrects an evicted one past its tombstone bound.
-In both clients that eviction tombstone expires after
-125 seconds, past the point where the evicted ticket could
-still be fresh (issued at most 5 seconds in the future, fresh
-for 120 seconds), so a fresh ticket another process saved for
+one nor resurrects an evicted one. Tickets order by
+issued-at, then by identity hash, so distinct same-second
+tickets converge on the same one across saves and merges
+instead of the last writer winning by arrival.
+That eviction tombstone expires after 126 seconds in the Go
+reference client, past the last instant the evicted ticket
+could still be fresh (issued at most 5 seconds in the future,
+fresh for 120 seconds, both judged in whole seconds, so that
+instant can fall just under 126 seconds after the eviction),
+and after 125 seconds in the Python reference client, which
+can therefore prune it up to about a second before that last
+fresh instant at the boundary. Either way, a fresh ticket another process saved for
 the same key is not blocked or merged away indefinitely, and
 a fresh ticket for the key clears the tombstone at once. In
-the Go reference client the merge is issued-at aware: a
-stored entry issued after the saving process's ticket for
+the Go reference client the merge is order aware: a
+stored entry ordering after the saving process's ticket for
 the same key is kept rather than overwritten by the older
-one, and a tombstone deletes only a stored entry issued at
-or before its bound (the evicted ticket's issued-at, or the
-latest issued-at a ticket fresh at the eviction could
-carry), so a fresher ticket another process saved after the
-eviction survives the merge and presentation; its failed
+one, and a tombstone deletes only the exact evicted ticket
+when its identity was recorded — a distinct ticket, even
+one minted in the same second, survives the merge and
+presentation beside the tombstone, which only a ticket
+issued past its bound (the evicted ticket's issued-at, or
+the latest issued-at a ticket fresh at the eviction could
+carry) clears; a tombstone recorded with no identity
+deletes a stored entry issued at or before its bound.
+Its failed
 persists also retry against the dirty work's deadline,
 timed to land while the tickets are still fresh, with one
 persist call bounded so a steady stream of saves cannot
@@ -561,7 +587,13 @@ IP that now presents the cookie. A cookie presented from any
 other IP or port does not verify and, without a valid ticket,
 establishes nothing. The cookie is single-use: a cookie-form
 hello whose nonce record is already consumed, without a valid
-ticket, is dropped with no session state; beside a valid
+ticket, is dropped with no session state. A nonce record that
+is still only a RETRY issuance, but bound to a different IP
+than the one presenting a valid cookie for that address, is
+not a consumed record: the presentation consumes it and
+establishes an FS session with no early dial and no ticket
+minted, with the peer validated by the cookie, and a second
+presentation then reads consumed. Beside a valid
 ticket it establishes on the ticket's terms, with the peer
 unvalidated, since the routability proof was already spent by
 the first presentation and a replay must not lift the
@@ -1399,8 +1431,22 @@ stale counters from before the gap — the assessment window
 restarts — while a decay already running keeps withholding,
 and idle reclaim bounds the reservation while the stream sits
 quiet. This admission
-accounting is server-side; the client's autotuned receive window
-has no equivalent reservation to decay.
+accounting is server-side. The client's autotuned receive
+window has no reservation budget, but its grants follow the
+same decay and fair-share discipline against its trunk queue
+cap: growth is capped at a fair share of that cap (the cap
+less a headroom reserve, divided by the live stream count
+with a floor of four, so the sum of fair windows stays
+inside the cap), and a window above its fair share, or one
+whose sender uses only a small slice of it, decays toward
+the lower of half the window and the fair share by
+withholding earned-but-ungranted credit — in full for a
+trickle sender, half for a bulk sender, carried fractionally
+across grants — with the same rate/BDP floor, monotonic
+target, and promised-credit floor as the server. Without
+it, four streams at a fixed quarter share promised exactly
+the whole trunk queue cap and the next in-credit DATA frame
+past a full queue reset its stream.
 Under admission pressure the server reclaims only
 earned-but-ungranted credit and outbound queue space above queued
 bytes, from the requesting trunk and same-address trunks only
@@ -2742,7 +2788,18 @@ spacing. A trigger suppressed by the spacing, the count, or
 a live different candidate is consumed if it is a control
 datagram (its counter is recorded, so replaying it after the
 suppression lifts buys no challenge); a reliable-sequence
-trigger is not consumed that way. A datagram that did issue
+trigger is not consumed that way. The exception is an RST
+or an ASSOCIATE datagram suppressed from an address that is
+not the standing candidate: consuming it would lose the
+close or the datagram for good, since the peer does not
+resend either, so the exact trigger is instead recorded
+un-consumed in a bounded, expiring record (the reference
+server holds eight for twenty seconds, no high-water mark
+or seen set advanced) and earns its deferred challenge
+when the candidate slot frees, ahead of a new trigger; it
+is consumed and stashed only then, and applied once on
+proof like any other stashed trigger. A proven migration
+discards other addresses' records. A datagram that did issue
 a challenge is remembered: replaying it from another
 address, or after the candidate window closes, buys no
 second challenge, but the same candidate re-presenting its
@@ -3111,7 +3168,16 @@ association never sent to its source. The client's routing
 entry expires 125 seconds after its last traffic, a few
 seconds past the server destination expiry below, so a reply
 queued at the server just before that expiry still finds its
-entry when it reaches the client. Single-mode and
+entry when it reaches the client. Admission records the
+destination before sending, so a reply can never arrive ahead
+of its entry, but the entry refreshes again at the wire send:
+a datagram that waits in the writer queues past five seconds —
+the margin between the two expiries — drops at emission with
+its admission rolled back, since the server would otherwise
+refresh its destination long after admission and hold it past
+the routing entry for another association to claim, and a
+queued-then-dropped datagram leaves no refresh standing.
+Single-mode and
 udp-dgram associations each own their session and NAT table
 and need no such admission.
 
@@ -3129,12 +3195,17 @@ per-datagram error reply. At most 64 destinations per table are
 held; a destination expires 120 seconds after its last traffic
 in either direction, and the expiry deadline is that instant
 itself, not a fresh window from whenever the reply pump last
-woke. Only a datagram actually queued — outbound toward the
-destination, or as a reply toward the client — refreshes that
-instant: a datagram dropped for a cap, pacing, size, or a full
-queue never reaches the peer, and refreshing on it would keep
-the destination alive past the client's routing entry, so
-later replies would arrive with no entry to route them by.
+woke. Only a datagram that reaches the wire — outbound toward
+the destination, or as a reply toward the client — refreshes
+that instant: queue acceptance is not traffic the peer can
+observe, and a datagram dropped for a cap, pacing, size, or a
+full queue, or queued then dropped, never reaches the peer;
+refreshing on it would keep the destination alive past the
+client's routing entry, so later replies would arrive with no
+entry to route them by. A datagram or reply that waits in a
+queue past five seconds drops instead of going out stale, on
+the same margin as the client, and expiry does not reap a
+destination under a queued write still inside that bound.
 Replies
 carry the source as an IP-literal address in the same
 encoding, unmapped; a domain destination's replies are addressed

@@ -56,6 +56,61 @@ func newDGTrunk(t *testing.T,
 	return trunk
 }
 
+// An admitted datagram that waited in the writer
+// queues past the queue-age bound drops at emission
+// with its admission rolled back: no refresh stands,
+// so the destination is free for another association
+// and the server never sees a datagram whose reply
+// could outlive the routing entry. Inside the bound,
+// emission refreshes the entry to the wire send.
+func TestDGQueueAgeDropNoRefresh(t *testing.T) {
+	a, b := &recordingDGSink{}, &recordingDGSink{}
+	trunk := newDGTrunk(t, a, b)
+	addr := dgIPv4Addr("203.0.113.7", 53)
+	admitted, note := trunk.noteDestCustody(a, addr)
+	if !admitted {
+		t.Fatal("admission refused")
+	}
+	item := ctrlItem{
+		frame:  muxFrame(0, muxUDPDG, 0, addr),
+		dgNote: note,
+	}
+	late := note.notedAt.Add(dgQueueMaxAge + time.Second)
+	if kept := trunk.prepareDGItems(
+		[]ctrlItem{item}, late); len(kept) != 0 {
+		t.Fatal("stale datagram kept at emission")
+	}
+	if len(trunk.dgByDest) != 0 {
+		t.Fatal("stale datagram left a routing entry")
+	}
+	// The destination is free again immediately.
+	if admitted, _ := trunk.noteDest(b, addr); !admitted {
+		t.Fatal("destination still blocked after rollback")
+	}
+
+	// Inside the bound the datagram stands and the
+	// wire send refreshes the entry past admission.
+	admitted, note2 := trunk.noteDestCustody(b, addr)
+	if !admitted {
+		t.Fatal("readmission refused")
+	}
+	item2 := ctrlItem{
+		frame:  muxFrame(0, muxUDPDG, 0, addr),
+		dgNote: note2,
+	}
+	sendAt := note2.notedAt.Add(2 * time.Second)
+	kept := trunk.prepareDGItems([]ctrlItem{item2}, sendAt)
+	if len(kept) != 1 {
+		t.Fatal("fresh datagram dropped at emission")
+	}
+	trunk.commitDGItems(kept, sendAt)
+	entry := trunk.dgByDest[note2.key]
+	if !entry.seen.Equal(sendAt) {
+		t.Fatalf("entry seen %v, want wire send %v",
+			entry.seen, sendAt)
+	}
+}
+
 // A domain destination and an IP destination at the
 // same port on one mux trunk cannot both be admitted:
 // the domain's replies carry its resolved IP, which may
@@ -348,7 +403,7 @@ func TestMuxDGEvictionUndo(t *testing.T) {
 	}
 	// Free one cap slot so the claim itself is admitted.
 	otherKey, _, _, _ := canonicalDGDest(
-		dgIPv4Addr("192.0.2.1", 2000))
+		dgIPv4Addr("192.0.2.1", 1001))
 	delete(trunk.dgByDest, otherKey)
 	if admitted, _ := trunk.noteDest(b,
 		dgIPv4Addr("192.0.2.1", 1000)); !admitted {
@@ -369,15 +424,18 @@ func resetTicketPruneState(t *testing.T) {
 	oldPending, oldBackoff := ticketPrunePending,
 		ticketPruneBackoff
 	oldBound := ticketDeletedBound
+	oldHashes := ticketDeletedHashes
 	ticketPrunePending = false
 	ticketPruneBackoff = 0
 	ticketDeletedBound = map[string]int64{}
+	ticketDeletedHashes = map[string]map[[32]byte]struct{}{}
 	ticketMu.Unlock()
 	t.Cleanup(func() {
 		ticketMu.Lock()
 		ticketPrunePending = oldPending
 		ticketPruneBackoff = oldBackoff
 		ticketDeletedBound = oldBound
+		ticketDeletedHashes = oldHashes
 		ticketMu.Unlock()
 	})
 }
@@ -530,6 +588,86 @@ func TestTicketSaveForgetGuards(t *testing.T) {
 	if got := loadTicket(1, 2); !bytes.Equal(got, fresh) {
 		t.Fatalf("fresh mint past tombstone bound "+
 			"not cached: %x", got)
+	}
+}
+
+// Two distinct tickets minted in the same second are
+// told apart by identity, not issued-at: evicting one
+// leaves the other cached, loadable, and merged, a
+// delayed save of the evicted one resurrects nothing,
+// and same-second saves converge on the identity order
+// instead of the last writer winning.
+func TestTicketSameSecondDistinctIdentity(t *testing.T) {
+	setupTicketCache(t)
+	resetTicketPruneState(t)
+	a := freshTicket(0x81)
+	b := freshTicket(0x82)
+	if ticketIssuedAt(a) != ticketIssuedAt(b) {
+		t.Fatal("test tickets not same-second")
+	}
+	// Saves converge: whichever order the pair is
+	// saved in, the identity-order winner stands.
+	winner, loser := a, b
+	if ticketOrderCompare(b, a) > 0 {
+		winner, loser = b, a
+	}
+	saveTicket(loser, 1, 2)
+	saveTicket(winner, 1, 2)
+	if got := loadTicket(1, 2); !bytes.Equal(got, winner) {
+		t.Fatalf("same-second save winner = %x, want %x",
+			got, winner)
+	}
+	saveTicket(loser, 1, 2)
+	if got := loadTicket(1, 2); !bytes.Equal(got, winner) {
+		t.Fatalf("delayed same-second save overwrote: %x",
+			got)
+	}
+
+	// Evicting the loser leaves the distinct winner
+	// standing beside the tombstone, in memory and in
+	// the merged cache file.
+	forgetTicketPresented(loser, 1, 2)
+	if got := loadTicket(1, 2); !bytes.Equal(got, winner) {
+		t.Fatalf("distinct same-second ticket evicted: %x",
+			got)
+	}
+	key := ticketKey(1, 2)
+	persistable := true
+	if broad, err := parentChainBroadlyAccessible(
+		ticketFile()); err != nil || broad {
+		persistable = false
+	}
+	if persistable {
+		if stored := readTicketFile(t)[key]; stored !=
+			base64.StdEncoding.EncodeToString(winner) {
+			t.Fatalf("merged cache holds %q, want winner",
+				stored)
+		}
+	}
+	// A delayed save of the evicted ticket resurrects
+	// nothing and does not displace the winner.
+	saveTicket(loser, 1, 2)
+	if got := loadTicket(1, 2); !bytes.Equal(got, winner) {
+		t.Fatalf("evicted same-second ticket resurrected: %x",
+			got)
+	}
+	// Evicting the winner then leaves nothing: the
+	// tombstone holds both identities.
+	forgetTicketPresented(winner, 1, 2)
+	if got := loadTicket(1, 2); !bytes.Equal(got,
+		make([]byte, 24)) {
+		t.Fatalf("winner not evicted: %x", got)
+	}
+	if persistable {
+		if _, present := readTicketFile(t)[key]; present {
+			t.Fatal("evicted ticket merged back into cache file")
+		}
+	}
+	saveTicket(a, 1, 2)
+	saveTicket(b, 1, 2)
+	if got := loadTicket(1, 2); !bytes.Equal(got,
+		make([]byte, 24)) {
+		t.Fatalf("evicted identity resurrected: %x", got)
 	}
 }
 

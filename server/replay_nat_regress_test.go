@@ -80,6 +80,53 @@ func TestInvalidCookieValidTicketPreservesIssuance(t *testing.T) {
 	}
 }
 
+// A cookie presented from an address other than the one
+// the RETRY issuance was bound to (the client address
+// changed mid-handshake) is not a consumed cookie: it
+// reads issued-to-another-address, which establishes an
+// FS session with no early dial, and the presentation
+// consumes the record so a second one reads consumed.
+// The overflow tombstone form reads the same way.
+func TestCookieIssuedOtherIPVerdict(t *testing.T) {
+	ip1 := netip.MustParseAddr("127.0.0.1")
+	ip2 := netip.MustParseAddr("127.0.0.2")
+	nc := &nonceCacheT{m: map[[32]byte]nonceRecord{}}
+	nonce, id := []byte{0x54}, []byte("id")
+	if !nc.recordRetryIssued(nonce, id, ip1) {
+		t.Fatal("issuance not recorded")
+	}
+	if got := nc.checkAndRecordCookieState(
+		nonce, id, ip2); got != nonceIssuedOtherIP {
+		t.Fatalf("cookie from new address = %v, "+
+			"want issued-other-IP", got)
+	}
+	if got := nc.checkAndRecordCookieState(
+		nonce, id, ip2); got != nonceSeen {
+		t.Fatalf("second presentation = %v, want seen", got)
+	}
+	if got := nc.checkAndRecordCookieState(
+		nonce, id, ip1); got != nonceSeen {
+		t.Fatalf("first address after consumption = %v, "+
+			"want seen", got)
+	}
+
+	// Tombstone form: issuance overflowed, cookie
+	// presented from the other address.
+	nc2 := fullNonceCache()
+	nonce2 := []byte{0x55}
+	nc2.recordRetryIssued(nonce2, id, ip1)
+	if got := nc2.checkAndRecordCookieState(
+		nonce2, id, ip2); got != nonceIssuedOtherIP {
+		t.Fatalf("tombstone cookie from new address = %v, "+
+			"want issued-other-IP", got)
+	}
+	if got := nc2.checkAndRecordCookieState(
+		nonce2, id, ip2); got != nonceSeen {
+		t.Fatalf("tombstone second presentation = %v, "+
+			"want seen", got)
+	}
+}
+
 func regressMigSession(t *testing.T) (*udpSession, *net.UDPConn) {
 	t.Helper()
 	s, conn := testUDPSession(t)
@@ -206,6 +253,178 @@ func TestMigrationControlTriggerIdentity(t *testing.T) {
 	ack(11, other)
 	if s.challengeTries != 2 {
 		t.Fatal("control trigger rechallenged from wrong address")
+	}
+}
+
+// A genuine RST/UDPDG trigger suppressed by another
+// address's standing candidate is not consumed: no
+// high-water mark or seen set advances, the exact
+// trigger is recorded, and when the candidate expires
+// it earns the deferred challenge and is applied once
+// on proof.
+func TestSuppressedNonCandidateTriggerPromoted(t *testing.T) {
+	s, conn := regressMigSession(t)
+	defer conn.Close()
+	s.conn = &captureWriter{}
+	s.mode = modeUDPDgram
+	s.nat = &natTable{
+		dests:    map[string]*natDest{},
+		clientIP: s.clientIP,
+		maxData:  1218,
+		bucket:   regressBucket(),
+		send:     func([]byte, []byte) bool { return true },
+	}
+	// The destination writes to a real socket: the
+	// stashed RST closes the table right after delivery
+	// and drains its write queue, so the delivered
+	// payload is observed on the wire, not in the queue.
+	listener, err := net.ListenUDP("udp",
+		&net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Skipf("udp listen unavailable: %v", err)
+	}
+	defer listener.Close()
+	destConn, err := net.DialUDP("udp", nil,
+		listener.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Skipf("udp dial unavailable: %v", err)
+	}
+	defer destConn.Close()
+	dest := &natDest{ready: true, conn: destConn,
+		wq: make(chan []byte, 8), done: make(chan struct{})}
+	s.nat.dests[natDestKey("192.0.2.1", 53)] = dest
+	go s.nat.writeDest(dest)
+	defer dest.stop()
+	candA := &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: 10}
+	candB := &net.UDPAddr{IP: net.ParseIP("127.0.0.3"), Port: 10}
+	s.candidateAddr = candA
+	s.candidateNonce = make([]byte, 16)
+	s.candidateExpiry = time.Now().Add(10 * time.Second)
+	s.lastChallenge = time.Now().Add(-2 * time.Second)
+
+	addr := encodeAddr(netip.MustParseAddr("192.0.2.1"), 53)
+	dgData := append(append([]byte{}, addr...),
+		make([]byte, 100)...)
+	dgData[len(dgData)-1] = 'b'
+	dgSeq := uint64(udpUDPDG)<<56 | 5
+	dgPkt := sealClientDatagram(s, udpUDPDG, dgSeq, dgData)
+	s.handleMigration(udpEvent{pkt: dgPkt, addr: candB},
+		udpUDPDG, dgSeq, dgPkt[25:])
+	// Padded RST, as a real client sends it, so the
+	// deferred challenge fits the trigger length.
+	rstSeq := uint64(udpRST)<<56 | 7
+	pt := make([]byte, 100)
+	pt[1] = 1
+	wire := append([]byte{}, s.sid...)
+	wire = append(wire, udpRST)
+	var sb [8]byte
+	for i := 0; i < 8; i++ {
+		sb[i] = byte(rstSeq >> (56 - 8*i))
+	}
+	wire = append(wire, sb[:]...)
+	rstPkt := s.sk.c2s.aead.Seal(wire,
+		nonceFor(&s.sk.c2s, rstSeq), pt,
+		s.sk.ad(0, udpRST, rstSeq))
+	s.handleMigration(udpEvent{pkt: rstPkt, addr: candB},
+		udpRST, rstSeq, rstPkt[25:])
+
+	if len(s.migSuppressed) != 2 {
+		t.Fatalf("suppressed records = %d, want 2",
+			len(s.migSuppressed))
+	}
+	if s.lastCtrlSeq[udpUDPDG] != 0 ||
+		s.lastCtrlSeq[udpRST] != 0 {
+		t.Fatalf("suppression advanced high-water: %v",
+			s.lastCtrlSeq)
+	}
+	if s.dgramSeen[dgSeq] {
+		t.Fatal("suppression marked datagram seen")
+	}
+	if s.candidateAddr != candA || s.candidateRST ||
+		len(s.candidateUDPDG) != 0 {
+		t.Fatal("suppressed trigger touched candidate A stash")
+	}
+
+	// A expires; the tick promotes B's trigger.
+	s.candidateExpiry = time.Now().Add(-time.Second)
+	s.tick()
+	if s.candidateAddr == nil ||
+		migAddrKey(s.candidateAddr) != migAddrKey(candB) {
+		t.Fatalf("candidate after expiry = %v, want B",
+			s.candidateAddr)
+	}
+	if len(s.migSuppressed) != 0 ||
+		len(s.candidateUDPDG) != 1 || !s.candidateRST {
+		t.Fatalf("promotion stash: records=%d dg=%d rst=%v",
+			len(s.migSuppressed),
+			len(s.candidateUDPDG), s.candidateRST)
+	}
+	if s.lastCtrlSeq[udpUDPDG] != 5 ||
+		s.lastCtrlSeq[udpRST] != 7 || !s.dgramSeen[dgSeq] {
+		t.Fatal("promotion did not consume the triggers")
+	}
+
+	// B proves the path and the datagram is delivered
+	// once. The stashed RST is held back here because
+	// its close drains the destination queue before
+	// the writer can put the payload on the wire; the
+	// RST application is asserted in its own scenario
+	// below.
+	s.candidateRST = false
+	respSeq := uint64(udpPATHRESP)<<56 | 1
+	resp := sealClientDatagram(s, udpPATHRESP, respSeq,
+		s.candidateNonce)
+	s.handleMigration(udpEvent{pkt: resp, addr: candB},
+		udpPATHRESP, respSeq, resp[25:])
+	_ = listener.SetReadDeadline(
+		time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := listener.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("suppressed datagram not delivered "+
+			"on proof: %v", err)
+	}
+	if n != 100 || buf[99] != 'b' {
+		t.Fatalf("delivered payload %q", buf[:n])
+	}
+	_ = listener.SetReadDeadline(
+		time.Now().Add(200 * time.Millisecond))
+	if n, _, err := listener.ReadFromUDP(buf); err == nil {
+		t.Fatalf("datagram delivered twice: %q", buf[:n])
+	}
+
+	// RST alone: suppressed under A, promoted at
+	// expiry, applied on B's proof.
+	s2, conn2 := regressMigSession(t)
+	defer conn2.Close()
+	s2.conn = &captureWriter{}
+	s2.candidateAddr = candA
+	s2.candidateNonce = make([]byte, 16)
+	s2.candidateExpiry = time.Now().Add(10 * time.Second)
+	s2.lastChallenge = time.Now().Add(-2 * time.Second)
+	rstPkt2 := s2.sk.c2s.aead.Seal(
+		append(append(append([]byte{}, s2.sid...),
+			udpRST), sb[:]...),
+		nonceFor(&s2.sk.c2s, rstSeq), pt,
+		s2.sk.ad(0, udpRST, rstSeq))
+	s2.handleMigration(udpEvent{pkt: rstPkt2, addr: candB},
+		udpRST, rstSeq, rstPkt2[25:])
+	if len(s2.migSuppressed) != 1 || s2.candidateRST {
+		t.Fatal("RST not recorded suppressed")
+	}
+	s2.candidateExpiry = time.Now().Add(-time.Second)
+	s2.tick()
+	if s2.candidateAddr == nil ||
+		migAddrKey(s2.candidateAddr) != migAddrKey(candB) ||
+		!s2.candidateRST {
+		t.Fatal("RST not promoted at candidate expiry")
+	}
+	resp2 := sealClientDatagram(s2, udpPATHRESP, respSeq,
+		s2.candidateNonce)
+	s2.handleMigration(udpEvent{pkt: resp2, addr: candB},
+		udpPATHRESP, respSeq, resp2[25:])
+	if !s2.closedFlag.Load() {
+		t.Fatal("suppressed RST not applied on proof")
 	}
 }
 

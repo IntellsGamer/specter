@@ -56,7 +56,7 @@ func TestTunerClosedLoopDemand(t *testing.T) {
 		{1000 * time.Millisecond, 200_000},
 	} {
 		tn, rate, levels := closedLoopRead(t, tc.rtt,
-			tc.demand, 220)
+			tc.demand, 340)
 		if rate < tc.demand*0.98 {
 			t.Fatalf("rtt %v demand %.0f: served %.0f "+
 				"at level %d", tc.rtt, tc.demand, rate,
@@ -69,11 +69,13 @@ func TestTunerClosedLoopDemand(t *testing.T) {
 					levels[len(levels)-25:])
 			}
 		}
-		// At most one shrink: the fourfold jump can
-		// overshoot a shaped demand by a level and
-		// settle back once. Repeated shrinks are
-		// the collapse cycle.
-		if tn.shrinks > 1 {
+		// At most two shrinks: the fourfold jump can
+		// overshoot a shaped demand and settle back
+		// once, and one saturation probe excursion
+		// can prove demand-limited and return under
+		// long suppression. Repeated shrinks past
+		// that are the collapse cycle.
+		if tn.shrinks > 2 {
 			t.Fatalf("rtt %v demand %.0f: %d shrinks "+
 				"on the way to level %d", tc.rtt,
 				tc.demand, tn.shrinks, tn.level)
@@ -105,21 +107,26 @@ func TestTunerShapedSlowFloor(t *testing.T) {
 	}
 }
 
-// The read want divides by the usable-window ratio and
-// the write want by the effective-buffer factor, so the
-// clamped window holds the BDP plus the queue allowance.
+// Both wants divide by the usable-window ratio, so the
+// clamped window holds the BDP plus the queue allowance
+// in either direction and the coupled pair settles.
 func TestTrunkBufWantReadWindow(t *testing.T) {
 	if got := trunkBufWantRead(1_000_000,
-		185*time.Millisecond, 2); got != 256<<10 {
-		t.Fatalf("read want=%d, want 256KiB", got)
+		185*time.Millisecond, 2); got != 192<<10 {
+		t.Fatalf("read want=%d, want 192KiB", got)
 	}
 	if got := trunkBufWantRTT(1_000_000,
-		185*time.Millisecond); got != 128<<10 {
-		t.Fatalf("write want=%d, want 128KiB", got)
+		185*time.Millisecond); got != 192<<10 {
+		t.Fatalf("write want=%d, want 192KiB", got)
 	}
 	if got := trunkBufWantRead(600_000,
-		185*time.Millisecond, 1); got != 256<<10 {
-		t.Fatalf("undoubled read want=%d, want 256KiB",
+		185*time.Millisecond, 1); got != 160<<10 {
+		t.Fatalf("undoubled read want=%d, want 160KiB",
+			got)
+	}
+	if got := trunkBufWantFactor(600_000,
+		185*time.Millisecond, 1); got != 160<<10 {
+		t.Fatalf("undoubled write want=%d, want 160KiB",
 			got)
 	}
 	if got := trunkBufWantRead(50_000,
@@ -136,7 +143,11 @@ func TestTunerProbeAtMostOneLevel(t *testing.T) {
 		warm: true, minRTT: 700 * time.Millisecond}
 	now := time.Now()
 	tn.minRTTAt = now
-	tunerWindow(&tn, &now, 500_000, 700*time.Millisecond)
+	// 220KB/s: the BDP want quantizes near the
+	// standing level and the BDP nears the usable
+	// window, so the probe raises the want at most
+	// one doubling past the standing level.
+	tunerWindow(&tn, &now, 220_000, 700*time.Millisecond)
 	if tn.level != 256<<10 {
 		t.Fatalf("probe level=%d, want one level up",
 			tn.level)

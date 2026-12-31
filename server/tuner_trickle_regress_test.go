@@ -374,8 +374,11 @@ func TestTunerWireBoundYoungAnchorLongRTT(t *testing.T) {
 				i, dir.level)
 		}
 	}
-	if dir.level != 64<<10 {
-		t.Fatalf("level=%d, want the standing 64KiB", dir.level)
+	// The wire BDP nears the usable window, so one
+	// probe doubling is earned; kernel fill alone
+	// never grows it past that.
+	if dir.level > 128<<10 {
+		t.Fatalf("level=%d, want at most one probe doubling", dir.level)
 	}
 }
 

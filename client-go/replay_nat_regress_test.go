@@ -4,7 +4,87 @@ import (
 	"crypto/cipher"
 	"sync"
 	"testing"
+	"time"
 )
+
+// N trickle streams holding maximum windows decay to
+// their fair share of the trunk queue budget by
+// withholding earned credit: the promised sum stays
+// inside the queue cap, and in-credit DATA after the
+// decay is accepted instead of killing its stream.
+// Growth is capped at the same fair share.
+func TestClientGrantDecayFairShare(t *testing.T) {
+	const n = 8
+	trunk := &muxTrunk{
+		streams:    map[uint32]*muxStream{},
+		winPending: map[uint32]winEntry{},
+	}
+	trunk.liveStreams.Store(n)
+	fair := trunk.fairRecvTgt()
+	if fair*n >= muxTrunkQueueCap {
+		t.Fatalf("fair share sum %d reaches queue cap %d",
+			fair*n, muxTrunkQueueCap)
+	}
+	now := time.Now()
+	var streams []*muxStream
+	for i := 0; i < n; i++ {
+		s := &muxStream{
+			trunk: trunk, id: uint32(i + 1),
+			changed:    make(chan struct{}),
+			recvTgt:    muxMaxWin,
+			lastAssess: now.Add(-2 * time.Second),
+		}
+		streams = append(streams, s)
+		// Trickle consumption: each grant withholds
+		// in full toward the fair target.
+		for s.recvTgt > fair {
+			s.mu.Lock()
+			s.consumed = 256 << 10
+			grant := s.grantLocked(now)
+			s.mu.Unlock()
+			if grant != 0 {
+				t.Fatalf("trickle grant %d not withheld",
+					grant)
+			}
+		}
+		if s.recvTgt != fair {
+			t.Fatalf("stream %d recvTgt %d, want fair %d",
+				i, s.recvTgt, fair)
+		}
+	}
+	// Every stream's queue full to its fair window
+	// still leaves headroom: the next in-credit DATA
+	// frame is accepted, not a stream kill.
+	var queued int64
+	for _, s := range streams {
+		s.inBytes = int(fair) - 4096
+		queued += int64(s.inBytes)
+	}
+	trunk.queued.Store(queued)
+	if !streams[0].pushInbound(make([]byte, 4096), false) {
+		t.Fatal("in-credit DATA after decay refused")
+	}
+
+	// Growth caps at the fair share, not the maximum
+	// window, while n streams share the trunk.
+	g := &muxStream{
+		trunk: trunk, id: 99,
+		changed:   make(chan struct{}),
+		recvTgt:   muxInitWin,
+		totalRead: muxInitWin,
+	}
+	for g.recvTgt < fair {
+		g.mu.Lock()
+		g.consumed = 16 << 10
+		g.totalRead += g.recvTgt
+		g.grantLocked(now)
+		g.mu.Unlock()
+	}
+	if g.recvTgt != fair {
+		t.Fatalf("growth recvTgt %d, want fair cap %d",
+			g.recvTgt, fair)
+	}
+}
 
 // DATA sequenced after a parked FIN is not accepted,
 // credited, or parked; the gap fill ahead of the FIN
