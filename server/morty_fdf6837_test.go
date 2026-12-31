@@ -281,6 +281,11 @@ func TestAckStatusRstWriteErrorServesNoTurn(t *testing.T) {
 
 	s.conn = &captureWriter{}
 	refillExemptAfter(s, 2*time.Second)
+	// Clear the waiting ACK first: while it waits, a
+	// STATUS defers at the ACK gate and never reaches
+	// the write this test fails.
+	s.sendACK()
+	refillExemptAfter(s, 2*time.Second)
 	s.sendStatus(statusOK)
 	if !s.statusServedTurn {
 		t.Fatal("sent STATUS did not serve a turn")

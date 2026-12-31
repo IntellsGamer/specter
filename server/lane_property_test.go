@@ -11,17 +11,25 @@ import (
 )
 
 // laneTickLanes runs one simulated scheduler tick in the
-// production tick order: essential retry flush, shed WIN
-// re-grant and writer gather, deferred ACK and STATUS
-// retries, served-turn sync, then gated retransmission
-// attempts in urgent-first sequence order under the
-// per-tick retransmit burst budget. Simulated time
-// advances only through refillExemptAfter between ticks,
-// so a lane retry here stands for the tick retry whose
-// deadline the simulated refill has reached; traces
-// whose step is shorter than the standalone retry
-// deadline cap use laneTickLanesRetry to space those
-// retries out instead of retrying every step.
+// production order. The tick itself runs the essential
+// retry flush, the shed WIN re-grant, deferred ACK and
+// STATUS retries, served-turn sync, and gated
+// retransmission attempts in urgent-first sequence
+// order under the per-tick retransmit burst budget.
+// The writer gather and its chunk reach the session
+// after the tick, through the writer goroutine, so the
+// gathered chunk is queued only once the tick pass has
+// run: queueing it inside the tick, ahead of the
+// standalone retries and the retransmission pass,
+// masked ordering faults where a lane spent the refill
+// in the tick and the WIN chunk shed behind it.
+// Simulated time advances only through
+// refillExemptAfter between ticks, so a lane retry here
+// stands for the tick retry whose deadline the
+// simulated refill has reached; traces whose step is
+// shorter than the standalone retry deadline cap use
+// laneTickLanesRetry to space those retries out
+// instead of retrying every step.
 func laneTickLanes(s *udpSession, trunk *muxTrunk,
 	retx ...*udpPkt) bool {
 	return laneTickLanesRetry(s, trunk, true, retx...)
@@ -29,31 +37,8 @@ func laneTickLanes(s *udpSession, trunk *muxTrunk,
 
 func laneTickLanesRetry(s *udpSession, trunk *muxTrunk,
 	retryStandalone bool, retx ...*udpPkt) bool {
-	winSent := false
 	s.flushEssentialRetry()
 	s.flushShedWin()
-	if trunk != nil {
-		frames := trunk.writer.gatherCtrl()
-		if len(frames) > 0 {
-			var chunk muxCtrlChunk
-			chunk.parked = true
-			for _, f := range frames {
-				var lb [2]byte
-				binary.BigEndian.PutUint16(lb[:],
-					uint16(len(f.frame)))
-				chunk.data = append(chunk.data, lb[:]...)
-				chunk.data = append(chunk.data, f.frame...)
-				chunk.ids = append(chunk.ids, essentialIdentity{
-					stream: f.stream, pending: f.pending,
-					queue: f.queue, gen: f.gen,
-				})
-			}
-			before := s.urgentPkts
-			s.queueMuxCtrlChunk(chunk)
-			winSent = payloadHasWin(chunk.data) &&
-				s.urgentPkts > before
-		}
-	}
 	if retryStandalone && s.ackWaiting {
 		s.sendACK()
 	}
@@ -80,6 +65,34 @@ func laneTickLanesRetry(s *udpSession, trunk *muxTrunk,
 		}
 		if s.retransmit(pkt) {
 			burstBytes += len(pkt.wire)
+		}
+	}
+	winSent := false
+	if trunk != nil {
+		frames := trunk.writer.gatherCtrl()
+		if len(frames) > 0 {
+			var chunk muxCtrlChunk
+			chunk.parked = true
+			for _, f := range frames {
+				var lb [2]byte
+				binary.BigEndian.PutUint16(lb[:],
+					uint16(len(f.frame)))
+				chunk.data = append(chunk.data, lb[:]...)
+				chunk.data = append(chunk.data, f.frame...)
+				chunk.ids = append(chunk.ids, essentialIdentity{
+					stream: f.stream, pending: f.pending,
+					queue: f.queue, gen: f.gen,
+				})
+				if f.winGathered {
+					chunk.winGathered++
+					chunk.winGatheredCredit +=
+						int64(f.winCredit)
+				}
+			}
+			before := s.urgentPkts
+			s.queueMuxCtrlChunk(chunk)
+			winSent = payloadHasWin(chunk.data) &&
+				s.urgentPkts > before
 		}
 	}
 	return winSent

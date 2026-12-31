@@ -227,10 +227,13 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	}
 	u.sendAck()
 	u.mu.Lock()
-	if u.tokens != burst-ackDatagramBytes ||
-		u.exemptTokens != burst-ackDatagramBytes {
-		t.Fatalf("ACK charge at floor: tokens=%v exempt=%v, want %v",
-			u.tokens, u.exemptTokens, burst-ackDatagramBytes)
+	// The charge is the actual sealed length: bucket
+	// padding with jitter seals the 67-byte ACK to 128
+	// or 192 bytes.
+	if u.tokens != u.exemptTokens ||
+		(u.tokens != burst-128 && u.tokens != burst-192) {
+		t.Fatalf("ACK charge at floor: tokens=%v exempt=%v, want burst-128 or burst-192",
+			u.tokens, u.exemptTokens)
 	}
 	u.mu.Unlock()
 	for i := 0; i < 100; i++ {
@@ -268,7 +271,9 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	v.mu.Unlock()
 	v.sendAck()
 	v.mu.Lock()
-	if v.ackPending || v.exemptTokens != reserve-ackDatagramBytes {
+	if v.ackPending ||
+		(v.exemptTokens != reserve-128 &&
+			v.exemptTokens != reserve-192) {
 		t.Fatalf("ACK did not send after WIN cleared: pending=%v exempt=%v",
 			v.ackPending, v.exemptTokens)
 	}
@@ -280,9 +285,9 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	// longer only while a waiting gate's actual deficit
 	// refills, and the 5ms floor at a faster rate.
 	w := floorRateSession(t, now)
-	if cap := w.ackDeferCapLocked(0, 0, false, false); cap < 300*time.Millisecond ||
-		cap > 330*time.Millisecond {
-		t.Fatalf("ACK deferral cap at floor = %v, want near 314ms", cap)
+	if cap := w.ackDeferCapLocked(0, 0, false, false); cap < 450*time.Millisecond ||
+		cap > 490*time.Millisecond {
+		t.Fatalf("ACK deferral cap at floor = %v, want near 471ms", cap)
 	}
 	w.exemptTokens = reserve
 	if cap := w.ackDeferCapLocked(burst, 0, true, false); cap < 1400*time.Millisecond ||
@@ -291,8 +296,8 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	}
 	w.bwEst = 81920 // pacing rate 102400 with the probe gain
 	w.tokens, w.exemptTokens = 1<<20, 1<<20
-	if cap := w.ackDeferCapLocked(0, 0, false, false); cap != 5*time.Millisecond {
-		t.Fatalf("ACK deferral cap at 102400 B/s = %v, want 5ms", cap)
+	if cap := w.ackDeferCapLocked(0, 0, false, false); cap != 5625*time.Microsecond {
+		t.Fatalf("ACK deferral cap at 102400 B/s = %v, want 5.625ms", cap)
 	}
 	w.kill(errors.New("test done"))
 	u.kill(errors.New("test done"))

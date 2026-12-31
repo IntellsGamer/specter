@@ -357,6 +357,18 @@ func TestRecordStrictness(t *testing.T) {
 	if err := read(mkWire(pt)); err != nil {
 		t.Fatalf("valid record rejected: %v", err)
 	}
+	// A full record carrying zero padding is accepted:
+	// the pad bound is the same for full and partial
+	// records, even though the reference sender does
+	// not pad full records.
+	pt = make([]byte, 3+50+512)
+	pt[0] = recData
+	binary.BigEndian.PutUint16(pt[1:3], 50)
+	rr = newRecordReader(bufio.NewReader(bytes.NewReader(mkWire(pt))), sk, &sk.c2s, 50)
+	typ, data, err := rr.read()
+	if err != nil || typ != recData || len(data) != 50 {
+		t.Fatalf("padded full record: typ=%d len=%d err=%v", typ, len(data), err)
+	}
 }
 
 func TestWriterBatchCapAndSynackOrder(t *testing.T) {

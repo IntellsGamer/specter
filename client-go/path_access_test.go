@@ -321,6 +321,27 @@ func TestPosixACLGrants(t *testing.T) {
 	if !posixACLGrants([]byte{1, 2, 3}, 0o4) {
 		t.Fatal("malformed ACL did not fail closed")
 	}
+	// An entry type the parser does not model, a
+	// repeated singleton entry, and permission bits
+	// outside rwx are malformed readings, not grants
+	// that can be bounded here.
+	for name, buf := range map[string][]byte{
+		"unknown tag": build([3]uint16{0x40, 0, 0}),
+		"unknown tag with perm": build(
+			[3]uint16{0x40, 0o4, 0}),
+		"repeated mask": build(
+			[3]uint16{0x10, 0, 0},
+			[3]uint16{0x10, 0o7, 0}),
+		"repeated other": build(
+			[3]uint16{0x20, 0, 0},
+			[3]uint16{0x20, 0o4, 0}),
+		"perm bits outside rwx": build(
+			[3]uint16{0x01, 0o10, 0}),
+	} {
+		if !posixACLGrants(buf, 0o7) {
+			t.Errorf("%s did not fail closed", name)
+		}
+	}
 }
 
 // An environment PSK does not exempt a present config

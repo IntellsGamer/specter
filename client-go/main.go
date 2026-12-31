@@ -2367,8 +2367,12 @@ func establishSingle(target []byte) (*singleConn, error) {
 		_ = c.Close()
 		return nil, fmt.Errorf("handshake reply padding: %w", err)
 	}
-	// Early acceptance is bounded strictly by hello+3s (earlyUntil set
-	// at construction); a slow reply does not extend it.
+	// Early acceptance is bounded by hello+3s and at
+	// most reply+2s, whichever is tighter; a slow reply
+	// does not extend it.
+	if until := time.Now().Add(2 * time.Second); until.Before(s.earlyUntil) {
+		s.earlyUntil = until
+	}
 	if earlyAccepted {
 		// FS proof right after the reply: an empty DATA record under
 		// FS keys, so a download-only session is not held at the
@@ -6583,10 +6587,15 @@ func (u *udpSession) ackDataLocked() []byte {
 	return append(d, byte(u.lastEchoTs>>24), byte(u.lastEchoTs>>16), byte(u.lastEchoTs>>8), byte(u.lastEchoTs))
 }
 
-// ackDatagramBytes is the sealed size of an ACK datagram:
-// header, length prefix, 24-byte ACK payload, tag, and
-// padding to the next 64-byte bucket.
-const ackDatagramBytes = 128
+// ackDatagramBytes is the worst-case sealed size of an
+// ACK datagram: header, length prefix, 24-byte ACK
+// payload, and tag total 67 bytes, and bucket padding
+// with jitter seals it to 128 or 192 bytes. Deferral
+// and share-interval math use the worst case so a
+// jitter-padded ACK never spends past the level the
+// gate admitted; the charge after sending uses the
+// actual sealed length.
+const ackDatagramBytes = 192
 
 // dataWindowLocked is the new-data window the sender loop
 // selects against: min(cwnd, rwnd, inflight cap), with the
@@ -9109,8 +9118,12 @@ handshake:
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	u.flipped = true
-	// Early acceptance stays bounded by hello+3s (earlyUntil set at
-	// construction); a slow reply does not extend it.
+	// Early acceptance is bounded by hello+3s and at
+	// most reply+2s, whichever is tighter; a slow reply
+	// does not extend it.
+	if until := time.Now().Add(2 * time.Second); until.Before(u.earlyUntil) {
+		u.earlyUntil = until
+	}
 	u.lastRecv = time.Now()
 	// Re-seal unacked early packets under FS keys; sender retransmits
 	// them. First-sent age is kept for the retry budget.

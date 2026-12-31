@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -191,5 +192,104 @@ func TestCheckAutoConfigLinkParentReplaceable(t *testing.T) {
 	}
 	if _, err := checkAutoConfig(entry); err == nil {
 		t.Fatal("group-writable target parent accepted")
+	}
+}
+
+// A malformed POSIX ACL record fails closed: an absent
+// record grants nothing, but a present empty, truncated,
+// unknown-tag, repeated-singleton or out-of-rwx record
+// is not a clearance.
+func TestACLGrantsBytesMalformed(t *testing.T) {
+	mk := func(entries ...[2]uint16) []byte {
+		buf := []byte{2, 0, 0, 0}
+		for _, e := range entries {
+			buf = append(buf, byte(e[0]), byte(e[0]>>8),
+				byte(e[1]), byte(e[1]>>8), 0, 0, 0, 0)
+		}
+		return buf
+	}
+	if aclGrantsBytes(nil, 0o7) {
+		t.Fatal("absent ACL counted as a grant")
+	}
+	for name, buf := range map[string][]byte{
+		"empty":          {},
+		"sentinel":       {0},
+		"truncated":      {2, 0, 0, 0, 1, 0},
+		"unknown tag":    mk([2]uint16{0x40, 0}),
+		"repeated mask":  mk([2]uint16{0x10, 0}, [2]uint16{0x10, 0o7}),
+		"repeated other": mk([2]uint16{0x20, 0}, [2]uint16{0x20, 0o4}),
+		"perm outside":   mk([2]uint16{0x01, 0o10}),
+	} {
+		if !aclGrantsBytes(buf, 0o7) {
+			t.Errorf("%s ACL did not fail closed", name)
+		}
+	}
+}
+
+// A migration temp file moved to another name before the
+// rename is refused and emptied by descriptor, so its
+// content does not survive wherever it went, and no
+// orphan temp file is left in the config directory. A
+// rewrite that fails while preserving the ACL likewise
+// removes its temp file.
+func TestRewriteMovedTempScrubbedNoOrphan(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "specter-server.json")
+	if err := os.WriteFile(p, []byte(`{"psk":"x"}`),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ok := identityOf(fi)
+	if !ok {
+		t.Skip("file identity unavailable")
+	}
+	moved := filepath.Join(dir, "moved.tmp")
+	verify := func() bool {
+		matches, _ := filepath.Glob(
+			filepath.Join(dir, ".specter-server.json.tmp-*"))
+		if len(matches) == 1 {
+			_ = os.Rename(matches[0], moved)
+		}
+		return true
+	}
+	if err := rewriteConfigFile(p,
+		[]byte(`{"psk":"secret"}`), 0o600, id, nil,
+		verify); err == nil {
+		t.Fatal("moved temp file was published")
+	}
+	if st, err := os.Stat(moved); err != nil ||
+		st.Size() != 0 {
+		t.Fatalf("moved temp not emptied: %v %v", st, err)
+	}
+	if err := rewriteConfigFile(p,
+		[]byte(`{"psk":"secret"}`), 0o600, id,
+		[]byte{0}, nil); err == nil {
+		t.Fatal("unapplicable ACL was preserved")
+	}
+	matches, _ := filepath.Glob(
+		filepath.Join(dir, ".specter-server.json.tmp-*"))
+	if len(matches) != 0 {
+		t.Fatalf("orphan temp files left: %v", matches)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil || string(data) != `{"psk":"x"}` {
+		t.Fatalf("original config changed: %q %v", data, err)
+	}
+}
+
+// A FIFO at a directory path refuses the directory check
+// instead of blocking its open until a writer appears.
+func TestCheckDirFIFORefused(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	if _, writable := checkDir(fifo); !writable {
+		t.Fatal("FIFO directory check did not fail closed")
 	}
 }

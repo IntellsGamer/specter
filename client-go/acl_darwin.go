@@ -106,8 +106,12 @@ func darwinACLAccessBeyondOwner(f *os.File, perm uint16,
 // same handle as above.
 func openHeldDirAt(parentFd int, name string) (
 	*os.File, bool, error) {
+	// O_NONBLOCK beside O_DIRECTORY: a FIFO swapped
+	// in for the directory between the entry check
+	// and this open must refuse, never block.
 	flags := os.O_RDONLY | syscall.O_DIRECTORY |
-		syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+		syscall.O_NONBLOCK | syscall.O_NOFOLLOW |
+		syscall.O_CLOEXEC
 	var fd int
 	var err error
 	if parentFd < 0 {

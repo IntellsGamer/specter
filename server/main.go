@@ -704,21 +704,64 @@ func aclGrantsIdentity(path string, id fileIdentity, perm uint16) bool {
 	return aclGrantsFile(f, perm)
 }
 
+// aclGrantsBytes parses one POSIX access ACL record. A
+// malformed record fails closed: a wrong version or
+// length, permission bits outside rwx, an entry type
+// this parser does not model, or a repeated singleton
+// entry (owner, owning group, mask, other) whose second
+// reading could contradict the first.
 func aclGrantsBytes(buf []byte, perm uint16) bool {
-	if len(buf) < 4 {
+	if buf == nil {
+		// No ACL record at all, as readACLFile reports
+		// an absent ACL; a present empty record below
+		// is malformed instead.
 		return false
+	}
+	if len(buf) < 4 || (len(buf)-4)%8 != 0 ||
+		binary.LittleEndian.Uint32(buf[0:4]) != 2 {
+		return true
 	}
 	type entry struct{ tag, perm uint16 }
 	var entries []entry
 	mask := uint16(0o7)
 	hasMask := false
+	seen := map[uint16]bool{}
 	for off := 4; off+8 <= len(buf); off += 8 {
 		tag := binary.LittleEndian.Uint16(buf[off:])
 		p := binary.LittleEndian.Uint16(buf[off+2:])
+		if p&^0o7 != 0 {
+			return true
+		}
+		switch tag {
+		case 0x01, 0x02, 0x04, 0x08, 0x10, 0x20:
+		default:
+			return true
+		}
+		if tag != 0x02 && tag != 0x08 {
+			if seen[tag] {
+				return true
+			}
+			seen[tag] = true
+		}
 		entries = append(entries, entry{tag, p})
 		if tag == 0x10 { // ACL_MASK
 			mask, hasMask = p, true
 		}
+	}
+	// A repeated named entry for one user or group is
+	// a second reading that could contradict the first.
+	named := map[uint64]bool{}
+	for off := 4; off+8 <= len(buf); off += 8 {
+		tag := binary.LittleEndian.Uint16(buf[off:])
+		if tag != 0x02 && tag != 0x08 {
+			continue
+		}
+		key := uint64(tag)<<32 |
+			uint64(binary.LittleEndian.Uint32(buf[off+4:]))
+		if named[key] {
+			return true
+		}
+		named[key] = true
 	}
 	for _, e := range entries {
 		switch e.tag {
@@ -753,7 +796,9 @@ func readACLBytesFile(f *os.File) ([]byte, error) {
 		return nil, err
 	}
 	if n <= 0 {
-		return nil, nil
+		// A zero-length ACL xattr is not an absent
+		// ACL; it cannot be parsed into a verdict.
+		return nil, errors.New("empty ACL record")
 	}
 	buf := make([]byte, n)
 	m, err := unix.Fgetxattr(int(f.Fd()),
@@ -764,7 +809,28 @@ func readACLBytesFile(f *os.File) ([]byte, error) {
 		}
 		return nil, err
 	}
+	if m <= 0 {
+		return nil, errors.New("empty ACL record")
+	}
 	return buf[:m], nil
+}
+
+// nfs4ACLPresent reports whether the open file carries
+// an NFSv4 ACL, which the POSIX ACL xattr does not
+// describe whatever the filesystem type reports: an
+// overlay whose upper filesystem carries one surfaces it
+// here even though the overlay type itself is mapped.
+// An unreadable answer counts as present, so callers
+// fail closed rather than clearing the file on a
+// synthesized or absent POSIX ACL.
+func nfs4ACLPresent(f *os.File) bool {
+	_, err := unix.Fgetxattr(int(f.Fd()),
+		"system.nfs4_acl", nil)
+	if err == nil {
+		return true
+	}
+	return !errors.Is(err, syscall.ENODATA) &&
+		!errors.Is(err, syscall.EOPNOTSUPP)
 }
 
 func aclGrantsFile(f *os.File, perm uint16) bool {
@@ -781,20 +847,21 @@ func aclGrantsFile(f *os.File, perm uint16) bool {
 	if !ok || class == fsACLUnverifiable {
 		return true
 	}
+	if nfs4ACLPresent(f) {
+		return true
+	}
 	buf, err := readACLBytesFile(f)
 	if err != nil {
 		return !(class == fsACLModeOnly &&
 			errors.Is(err, syscall.EOPNOTSUPP))
-	}
-	if len(buf) < 4 {
-		return false
 	}
 	return aclGrantsBytes(buf, perm)
 }
 
 func readACLFile(f *os.File) []byte {
 	class, ok := fileACLClass(f)
-	if !ok || class == fsACLUnverifiable {
+	if !ok || class == fsACLUnverifiable ||
+		nfs4ACLPresent(f) {
 		// A sentinel that cannot be applied, so migration
 		// aborts instead of silently dropping an ACL it
 		// cannot read.
@@ -972,7 +1039,16 @@ func fileACLUnmapped(f *os.File) bool {
 // on the descriptor.
 func openDirForCheck(dir string) (*os.File, os.FileInfo,
 	bool, error) {
-	f, err := os.Open(dir)
+	// O_DIRECTORY with O_NONBLOCK: a FIFO at the
+	// directory path refuses instead of blocking the
+	// open until a writer appears.
+	fd0, err := unix.Open(dir,
+		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|
+			unix.O_CLOEXEC, 0)
+	var f *os.File
+	if err == nil {
+		f = os.NewFile(uintptr(fd0), dir)
+	}
 	if err == nil {
 		fi, serr := f.Stat()
 		if serr != nil {
@@ -982,7 +1058,8 @@ func openDirForCheck(dir string) (*os.File, os.FileInfo,
 		return f, fi, true, nil
 	}
 	fd, oerr := unix.Open(dir,
-		unix.O_PATH|unix.O_CLOEXEC, 0)
+		unix.O_PATH|unix.O_DIRECTORY|unix.O_NONBLOCK|
+			unix.O_CLOEXEC, 0)
 	if oerr != nil {
 		return nil, nil, false, err
 	}
@@ -1048,7 +1125,21 @@ func checkDir(dir string) (os.FileInfo, bool) {
 	if !aclReadable {
 		// Execute-only: the mode bits bound any POSIX
 		// ACL grant, and an unverifiable filesystem
-		// already failed closed above.
+		// already failed closed above. A mapped
+		// filesystem that can also carry an NFSv4 ACL
+		// the POSIX record does not describe —
+		// overlayfs over such an upper, CephFS,
+		// Lustre — cannot be cleared this way, since
+		// the NFSv4 presence check needs a readable
+		// handle.
+		typ, err := fileFSType(f)
+		if err != nil {
+			return fi, true
+		}
+		switch typ {
+		case 0x794C7630, 0x00C36400, 0x0BD00BD0:
+			return fi, true
+		}
 		return fi, false
 	}
 	return fi, aclGrantsFile(f, 0o2)
@@ -1056,12 +1147,17 @@ func checkDir(dir string) (os.FileInfo, bool) {
 
 // rewriteConfigFile atomically replaces path with data,
 // preserving the existing file mode, owner, and access ACL.
-// The temporary file takes its final mode, owner, and ACL
-// before any content is written, so the content never sits
-// under wider access than the file it replaces, and the
-// rename does not silently drop an ACL or change the owner.
-// verify, when set, runs immediately before the rename and
-// must still hold for the replacement to proceed.
+// The temporary file takes its final owner and ACL before
+// its mode is widened to the final mode and before any
+// content is written, so the content never sits under
+// wider access than the file it replaces: widening first
+// would unmask an inherited default ACL's named entries,
+// and a grantee opening the empty temp file then would
+// keep that access to the content written afterwards.
+// The rename does not silently drop an ACL or change the
+// owner. verify, when set, runs immediately before the
+// rename and must still hold for the replacement to
+// proceed.
 func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdentity, acl []byte, verify func() bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".specter-server.json.tmp-*")
@@ -1069,43 +1165,57 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 		return err
 	}
 	tmpName := tmp.Name()
-	// The temp file's identity comes from its own
-	// descriptor. Cleanup removes the pathname only
-	// while it still names that inode and only before
-	// the rename: an unconditional pathname removal
-	// after a successful rename, or after the name was
-	// swapped, deletes a file this rewrite never made.
-	tfi, err := tmp.Stat()
-	if err != nil {
-		tmp.Close()
-		return err
-	}
-	tmpID, tmpIDOK := identityOf(tfi)
-	if !tmpIDOK {
-		tmp.Close()
-		return errors.New("preserve config identity: temp file identity unavailable")
-	}
+	// Cleanup is armed before anything else can fail,
+	// so no failure path leaves an orphan temp file
+	// behind. The descriptor stays open through the
+	// rename: an unpublished temp file is emptied by
+	// descriptor either way, so one swapped or moved
+	// before cleanup does not survive with its bytes
+	// wherever it went, and the pathname is removed
+	// only while it still names the created inode and
+	// only before the rename, never a replacement
+	// swapped in under the same name.
 	renamed := false
+	var tmpID fileIdentity
+	tmpIDOK := false
 	defer func() {
-		if renamed {
-			return
+		if !renamed {
+			_ = tmp.Truncate(0)
+			_ = tmp.Sync()
+			if tmpIDOK {
+				if fi, err := os.Lstat(tmpName); err == nil {
+					if fid, ok := identityOf(fi); ok &&
+						fid.dev == tmpID.dev &&
+						fid.ino == tmpID.ino {
+						os.Remove(tmpName)
+					}
+				}
+			}
 		}
-		fi, err := os.Lstat(tmpName)
-		if err != nil {
-			return
-		}
-		if fid, ok := identityOf(fi); ok &&
-			fid.dev == tmpID.dev && fid.ino == tmpID.ino {
-			os.Remove(tmpName)
-		}
+		_ = tmp.Close()
 	}()
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
+	// The temp file's identity comes from its own
+	// descriptor, with a raw fstat behind the first
+	// reading so a transient failure does not abandon
+	// the created file unidentified.
+	if tfi, err := tmp.Stat(); err == nil {
+		tmpID, tmpIDOK = identityOf(tfi)
+	}
+	if !tmpIDOK {
+		var st unix.Stat_t
+		if err := unix.Fstat(int(tmp.Fd()), &st); err == nil {
+			tmpID = fileIdentity{
+				dev: uint64(st.Dev), ino: uint64(st.Ino),
+				uid: st.Uid, gid: st.Gid,
+			}
+			tmpIDOK = true
+		}
+	}
+	if !tmpIDOK {
+		return errors.New("preserve config identity: temp file identity unavailable")
 	}
 	if euid := os.Geteuid(); int(id.uid) != euid {
 		if err := tmp.Chown(int(id.uid), int(id.gid)); err != nil {
-			tmp.Close()
 			return fmt.Errorf("preserve config owner: %w", err)
 		}
 	} else if err := tmp.Chown(-1, int(id.gid)); err != nil {
@@ -1116,32 +1226,47 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 		// different group than it did before, widening who
 		// can read the migrated file.
 		if aclHasGroupEntry(acl) || mode&0o070 != 0 {
-			tmp.Close()
 			return fmt.Errorf("preserve config group: %w", err)
 		}
 	}
 	if tfi, err := tmp.Stat(); err != nil {
-		tmp.Close()
 		return fmt.Errorf("preserve config group: %w", err)
 	} else if tid, ok := identityOf(tfi); !ok ||
 		tid.dev != tmpID.dev || tid.ino != tmpID.ino ||
 		(tid.gid != id.gid &&
 			(aclHasGroupEntry(acl) || mode&0o070 != 0)) {
-		tmp.Close()
 		return errors.New("preserve config group: group changed")
+	}
+	// An inherited NFSv4 ACL, surfaced through an
+	// overlay upper filesystem or a directory default,
+	// is not the original file's ACL and is not
+	// described by the POSIX record below: strip it
+	// while the temp file is still owner-only, and
+	// refuse the rewrite when it cannot be stripped
+	// rather than publishing under grants the original
+	// did not carry.
+	if nfs4ACLPresent(tmp) {
+		_ = unix.Fremovexattr(int(tmp.Fd()),
+			"system.nfs4_acl")
+		if nfs4ACLPresent(tmp) {
+			return errors.New(
+				"clear inherited config ACL: NFSv4 ACL " +
+					"cannot be removed")
+		}
 	}
 	if acl != nil {
 		if err := unix.Fsetxattr(int(tmp.Fd()),
 			"system.posix_acl_access", acl, 0); err != nil {
-			tmp.Close()
 			return fmt.Errorf("preserve config ACL: %w", err)
 		}
 	} else {
 		// No access ACL on the original: strip any access
 		// ACL the temp file inherited from the directory's
-		// default ACL, whose named entries the mode chmod
-		// only masks. The migrated file must not gain
-		// readers the original did not have.
+		// default ACL, whose named entries the creation
+		// mode only masks. This happens before the mode
+		// is widened below, while the mask still keeps
+		// those entries ineffective. The migrated file
+		// must not gain readers the original did not have.
 		if err := unix.Fremovexattr(int(tmp.Fd()),
 			"system.posix_acl_access"); err != nil &&
 			!errors.Is(err, syscall.ENODATA) {
@@ -1150,29 +1275,57 @@ func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdenti
 			class, ok := fileACLClass(tmp)
 			if !ok || class != fsACLModeOnly ||
 				!errors.Is(err, syscall.EOPNOTSUPP) {
-				tmp.Close()
 				return fmt.Errorf("clear inherited config ACL: %w", err)
 			}
 		}
 	}
+	// Only now widen to the final mode: the inherited
+	// ACL is gone or replaced by the original's, so
+	// the chmod cannot unmask a grant the original
+	// file did not carry. Re-applying the original ACL
+	// afterwards restores its mask entry, which the
+	// chmod rewrites from the group mode bits.
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if acl != nil {
+		if err := unix.Fsetxattr(int(tmp.Fd()),
+			"system.posix_acl_access", acl, 0); err != nil {
+			return fmt.Errorf("preserve config ACL: %w", err)
+		}
+	}
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
 		return err
 	}
 	if verify != nil && !verify() {
 		return errors.New("config file changed since it was read")
 	}
+	// The temp entry must still name the file that was
+	// written; a swapped or moved entry is refused
+	// instead of renamed into place, and the cleanup
+	// above empties the created file by descriptor.
+	if fi, err := os.Lstat(tmpName); err != nil {
+		return err
+	} else if fid, ok := identityOf(fi); !ok ||
+		fid.dev != tmpID.dev || fid.ino != tmpID.ino ||
+		!fi.Mode().IsRegular() {
+		return errors.New("temp file changed since it was written")
+	}
 	// Open the directory before the rename so the sync
 	// afterwards names the directory the rename was
 	// issued against, not a pathname swapped since.
-	d, derr := os.Open(dir)
+	// O_DIRECTORY with O_NONBLOCK keeps a FIFO swapped
+	// in for the directory from blocking the open.
+	dfd, derr := unix.Open(dir,
+		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|
+			unix.O_CLOEXEC, 0)
+	var d *os.File
+	if derr == nil {
+		d = os.NewFile(uintptr(dfd), dir)
+	}
 	if err := os.Rename(tmpName, path); err != nil {
 		if derr == nil {
 			d.Close()
@@ -3946,7 +4099,10 @@ func (r *recordReader) read() (byte, []byte, error) {
 		return 0, nil, errBadRecord
 	}
 	pad := pt[3+dlen:]
-	if len(pad) > 512 || (dlen == r.maxData && len(pad) != 0) {
+	// Zero padding up to 512 bytes is accepted on any
+	// record, full records included; the reference
+	// sender simply does not pad full records.
+	if len(pad) > 512 {
 		return 0, nil, errBadRecord
 	}
 	for _, b := range pad {
@@ -4544,6 +4700,15 @@ type outItem struct {
 	data   int // payload bytes counted against queue cap / global queued
 	synack bool
 	onSent func()
+	// winGathered marks a WIN frame built from pending
+	// writer credit at gather time, and winCredit is
+	// the credit it carries. The writer counts such
+	// frames until custody passes to the session
+	// actor or the frame is dropped, so waiting-credit
+	// checks see credit that has left the pending map
+	// but has not reached the actor yet.
+	winGathered bool
+	winCredit   uint32
 	// Incarnation identity for essential control frames,
 	// carried through gather and the actor shed path so a
 	// frame gathered for one incarnation can never be
@@ -4699,6 +4864,12 @@ type muxWriter struct {
 	mu         sync.Mutex
 	control    []controlFrame
 	winPending map[uint32]uint32
+	// winGathered and winGatheredCredit count WIN
+	// frames built from pending credit that the writer
+	// still holds, in a gathered batch or a chunk
+	// waiting for the session actor. Guarded by mu.
+	winGathered       int
+	winGatheredCredit int64
 	// winQueue and synackQueue are the incarnation identity
 	// of the pending WIN credit and SYNACK marker under each
 	// sid. The credit/marker maps alone cannot tell a reused
@@ -5075,12 +5246,38 @@ func (w *muxWriter) protectFrameLocked(f outItem) {
 	}
 }
 
+// releaseWinGathered drops n gathered WIN frames
+// carrying credit from the writer's waiting-credit
+// count, at the point custody passes to the session
+// actor or the frames are dropped.
+func (w *muxWriter) releaseWinGathered(n int, credit int64) {
+	if n <= 0 {
+		return
+	}
+	w.mu.Lock()
+	w.winGathered -= n
+	if w.winGathered < 0 {
+		w.winGathered = 0
+	}
+	w.winGatheredCredit -= credit
+	if w.winGatheredCredit < 0 {
+		w.winGatheredCredit = 0
+	}
+	w.mu.Unlock()
+}
+
 func (w *muxWriter) releaseFrames(frames []outItem) {
+	n, credit := 0, int64(0)
 	for _, f := range frames {
+		if f.winGathered {
+			n++
+			credit += int64(f.winCredit)
+		}
 		if len(f.frame) >= 8 {
 			w.releaseParkedGen(binary.BigEndian.Uint32(f.frame[0:4]), f.gen)
 		}
 	}
+	w.releaseWinGathered(n, credit)
 }
 
 func (w *muxWriter) releaseChunkParked(chunk muxCtrlChunk) {
@@ -5928,12 +6125,15 @@ func (w *muxWriter) gather() []outItem {
 			if total+wl > batchCap && len(frames) > 0 || used+wl > share {
 				continue
 			}
-			item := outItem{frame: frame, queue: q, gen: q.gen}
+			item := outItem{frame: frame, queue: q, gen: q.gen,
+				winGathered: true, winCredit: c}
 			w.protectFrameLocked(item)
 			frames = append(frames, item)
 			total += wl
 			used += wl
 			w.winCursor = sid
+			w.winGathered++
+			w.winGatheredCredit += int64(c)
 			w.clearWinLocked(sid)
 		}
 	}
@@ -6522,11 +6722,14 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 		if total+wl > batchCap && len(frames) > 0 {
 			continue
 		}
-		item := outItem{frame: frame, queue: q, gen: q.gen}
+		item := outItem{frame: frame, queue: q, gen: q.gen,
+			winGathered: true, winCredit: c}
 		w.protectFrameLocked(item)
 		frames = append(frames, item)
 		total += wl
 		w.winCursor = sid
+		w.winGathered++
+		w.winGatheredCredit += int64(c)
 		w.clearWinLocked(sid)
 	}
 	return frames
@@ -6614,6 +6817,7 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 	}
 	var kept []byte
 	var keptIDs []essentialIdentity
+	droppedWin, droppedWinCredit := 0, int64(0)
 	for i, f := range frames {
 		var id essentialIdentity
 		if i < len(chunk.ids) {
@@ -6623,6 +6827,12 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 			if chunk.parked && len(f) >= 8 {
 				w.releaseParkedGen(binary.BigEndian.Uint32(f[0:4]), id.gen)
 			}
+			if len(f) >= 12 && f[4] == muxWIN &&
+				droppedWin < chunk.winGathered {
+				droppedWin++
+				droppedWinCredit += int64(
+					binary.BigEndian.Uint32(f[8:12]))
+			}
 			continue
 		}
 		var lb [2]byte
@@ -6631,7 +6841,13 @@ func (w *muxWriter) revalidateChunk(chunk muxCtrlChunk) muxCtrlChunk {
 		kept = append(kept, f...)
 		keptIDs = append(keptIDs, id)
 	}
-	return muxCtrlChunk{data: kept, ids: keptIDs, parked: chunk.parked}
+	w.releaseWinGathered(droppedWin, droppedWinCredit)
+	return muxCtrlChunk{
+		data: kept, ids: keptIDs, parked: chunk.parked,
+		winGathered: chunk.winGathered - droppedWin,
+		winGatheredCredit: chunk.winGatheredCredit -
+			droppedWinCredit,
+	}
 }
 
 func (w *muxWriter) run() {
@@ -6645,6 +6861,12 @@ func (w *muxWriter) run() {
 	// while the batch waited must not receive the old stream's
 	// DATA or FIN.
 	var pendingData *muxCtrlChunk
+	defer func() {
+		if pendingData != nil {
+			w.releaseWinGathered(pendingData.winGathered,
+				pendingData.winGatheredCredit)
+		}
+	}()
 	var pendingOnSent []func()
 	var lastCtrlGather time.Time
 	for {
@@ -6748,6 +6970,8 @@ func (w *muxWriter) run() {
 			var ctrlChunk, dataChunk []byte
 			var ctrlIDs, dataIDs []essentialIdentity
 			var ctrlOnSent, dataOnSent []func()
+			ctrlWin, dataWin := 0, 0
+			var ctrlWinCredit, dataWinCredit int64
 			for _, f := range frames {
 				var lb [2]byte
 				binary.BigEndian.PutUint16(lb[:], uint16(len(f.frame)))
@@ -6758,6 +6982,10 @@ func (w *muxWriter) run() {
 					ctrlChunk = append(ctrlChunk, lb[:]...)
 					ctrlChunk = append(ctrlChunk, f.frame...)
 					ctrlIDs = append(ctrlIDs, id)
+					if f.winGathered {
+						ctrlWin++
+						ctrlWinCredit += int64(f.winCredit)
+					}
 					if f.onSent != nil {
 						ctrlOnSent = append(ctrlOnSent, f.onSent)
 					}
@@ -6765,6 +6993,10 @@ func (w *muxWriter) run() {
 					dataChunk = append(dataChunk, lb[:]...)
 					dataChunk = append(dataChunk, f.frame...)
 					dataIDs = append(dataIDs, id)
+					if f.winGathered {
+						dataWin++
+						dataWinCredit += int64(f.winCredit)
+					}
 					if f.onSent != nil {
 						dataOnSent = append(dataOnSent, f.onSent)
 					}
@@ -6772,8 +7004,14 @@ func (w *muxWriter) run() {
 			}
 			if len(ctrlChunk) > 0 {
 				select {
-				case w.trunk.udpCtrlOut <- muxCtrlChunk{data: ctrlChunk, ids: ctrlIDs, parked: true}:
+				case w.trunk.udpCtrlOut <- muxCtrlChunk{
+					data: ctrlChunk, ids: ctrlIDs, parked: true,
+					winGathered:       ctrlWin,
+					winGatheredCredit: ctrlWinCredit,
+				}:
 				case <-w.trunk.dead:
+					w.releaseWinGathered(ctrlWin, ctrlWinCredit)
+					w.releaseWinGathered(dataWin, dataWinCredit)
 					return
 				}
 				for _, cb := range ctrlOnSent {
@@ -6781,11 +7019,16 @@ func (w *muxWriter) run() {
 				}
 			}
 			if len(dataChunk) > 0 && pendingData == nil {
-				pendingData = &muxCtrlChunk{data: dataChunk, ids: dataIDs, parked: true}
+				pendingData = &muxCtrlChunk{
+					data: dataChunk, ids: dataIDs, parked: true,
+					winGathered:       dataWin,
+					winGatheredCredit: dataWinCredit,
+				}
 				pendingOnSent = dataOnSent
 			} else if len(dataChunk) > 0 {
 				w.releaseChunkParked(muxCtrlChunk{
 					data: dataChunk, ids: dataIDs, parked: true})
+				w.releaseWinGathered(dataWin, dataWinCredit)
 			}
 			if pendingData != nil {
 				select {
@@ -9359,6 +9602,7 @@ type udpSession struct {
 	fsProven     bool
 	fsProvenAtom atomic.Bool
 	helloTime    time.Time
+	replyTime    time.Time
 	lastSeen     time.Time
 	lastActivity atomic.Int64
 
@@ -9986,7 +10230,8 @@ func (s *udpSession) droppableRetxGateMax() float64 {
 
 // winWaiting reports whether WIN credit is waiting for
 // the exempt refill: held shed credit, pending writer
-// credit, or a WIN frame in the writer control queue.
+// credit, a gathered WIN frame the writer still holds,
+// or a WIN frame in the writer control queue.
 // PING/PONG keepalives do not count: they are droppable
 // and their send does not serve credit return.
 func (s *udpSession) winWaiting() bool {
@@ -9996,6 +10241,9 @@ func (s *udpSession) winWaiting() bool {
 	if s.mux != nil {
 		s.mux.writer.mu.Lock()
 		defer s.mux.writer.mu.Unlock()
+		if s.mux.writer.winGathered > 0 {
+			return true
+		}
 		for _, credit := range s.mux.writer.winPending {
 			if credit > 0 {
 				return true
@@ -10478,21 +10726,48 @@ func (s *udpSession) owedWinReserve() float64 {
 
 // owedWinStandaloneReserve caps a waiting ACK or
 // STATUS reserve against the packet carrying the owed
-// WIN first turn at the level that packet can reach
-// under the bucket cap. Both standalone needs can sit
-// at the cap while essential frames wait, so leaving
-// either affordable in full made even a smallest owed
-// packet unreachable, and ACK and STATUS supply
-// re-armed each other's reserve before the owed
-// packet could take the turn a serve released. The
-// cap is one packet per owed episode: the standalone
-// lane refills to its need behind it.
+// WIN first turn. The packet may spend the reserve
+// down to the standalone charge floor, and no lower:
+// both standalone needs can sit at the bucket cap
+// while essential frames wait, and standalone sends
+// leave the bucket one smallest packet below that
+// cap, so a reserve capped only at the cap minus the
+// packet wire length still put a smallest owed packet
+// above the level those sends leave behind. Sending
+// the owed packet ends the episode, so the cap covers
+// one packet and the standalone lane refills to its
+// need behind it.
 func (s *udpSession) owedWinStandaloneReserve(
 	reserve float64, wireLen int, owed bool) float64 {
 	if owed {
-		if cap := s.urgentTokenCap() -
-			float64(wireLen); reserve > cap {
+		cap := s.urgentTokenCap() - float64(wireLen)
+		if floor := s.ackChargeFloor(); cap > floor {
+			cap = floor
+		}
+		if reserve > cap {
 			return cap
+		}
+	}
+	return reserve
+}
+
+// flushStandaloneReserve caps a waiting ACK or STATUS
+// reserve against an essential retry flush packet
+// while the flush is owed a turn, on the same terms
+// as the owed WIN packet: the flush may spend the
+// reserve down to the standalone charge floor for
+// the one admission that clears the debt. Without
+// the cap, alternating ACK and STATUS supply keeps
+// one full standalone need in the flush reserve at
+// all times, the flush budget at the bucket cap is
+// below one smallest packet, and the retry queue
+// waits behind standalone sends that each leave the
+// bucket below the flush gate.
+func (s *udpSession) flushStandaloneReserve(
+	reserve float64, fromRetry bool) float64 {
+	if fromRetry && s.essentialFlushDebt {
+		if floor := s.ackChargeFloor(); reserve > floor {
+			return floor
 		}
 	}
 	return reserve
@@ -10666,8 +10941,8 @@ func (s *udpSession) consumeControlTurns() {
 }
 
 // winWaitingCredit totals the WIN credit currently waiting:
-// held shed credit, pending writer credit, and WIN frames
-// in the writer control queue. It is the snapshot a served
+// held shed credit, pending and gathered writer credit,
+// and WIN frames in the writer control queue. It is the snapshot a served
 // WIN turn is measured against, so credit arriving after
 // the turn was served makes it stale.
 func (s *udpSession) winWaitingCredit() int64 {
@@ -10678,6 +10953,7 @@ func (s *udpSession) winWaitingCredit() int64 {
 	if s.mux != nil {
 		s.mux.writer.mu.Lock()
 		defer s.mux.writer.mu.Unlock()
+		total += s.mux.writer.winGatheredCredit
 		for _, credit := range s.mux.writer.winPending {
 			total += int64(credit)
 		}
@@ -11055,10 +11331,17 @@ func (s *udpSession) sendACKMode(migration bool) {
 	}
 	if !charged {
 		s.ackWaiting = true
-		// A newly waiting ACK has not served a turn; a
-		// stale served flag from an earlier episode must
-		// not release its reserve.
-		s.ackServedTurn = false
+		// An unspent served turn stands across this
+		// deferral: the turn was earned against a
+		// competing lane that is still waiting, and
+		// clearing it when the next ACK in a supply
+		// defers re-armed the full reserve before
+		// that lane could spend the turn, so
+		// alternating ACK and STATUS supply kept a
+		// full standalone reserve in every gated
+		// lane's gate indefinitely. A turn with no
+		// competing lane left is cleared by
+		// syncControlTurns.
 		wait := time.Duration(deficit / s.urgentRefillRate() *
 			float64(time.Second))
 		if wait < 10*time.Millisecond {
@@ -11090,14 +11373,17 @@ func (s *udpSession) sendACKMode(migration bool) {
 		if !attempted {
 			s.refundExemptGate(len(wire))
 		}
-		// A write error keeps the charge but serves no
-		// turn: the datagram never reached the wire, so
-		// no lane was alternated with. A served flag
-		// earned by an earlier datagram does not
-		// survive the failed attempt, or it releases
-		// the reserve of the ACK now waiting.
-		s.ackWaiting = true
+		// A write error keeps the charge but serves
+		// no turn: the datagram never reached the
+		// wire, so no lane was alternated with, and
+		// a served flag earned earlier does not
+		// survive the failed attempt to release the
+		// reserve of the datagram now waiting. A
+		// gate deferral above is different: no
+		// attempt was made, and the unspent turn
+		// stands across it.
 		s.ackServedTurn = false
+		s.ackWaiting = true
 		if s.ackDeadline.IsZero() {
 			s.ackDeadline = time.Now().Add(25 * time.Millisecond)
 		}
@@ -11145,15 +11431,20 @@ func (s *udpSession) sendStatus(code byte) {
 		if !attempted {
 			s.refundExemptGate(len(wire))
 		}
+		// A failed write serves no turn and clears
+		// an earlier served flag, as with ACK; a
+		// gate deferral keeps it.
+		s.statusServedTurn = false
 		s.deferStatus(code, float64(len(wire)))
 	}
 }
 
 // deferStatus arms the tick retry for a STATUS that could
-// not send, at the refill time for its deficit.
+// not send, at the refill time for its deficit. An
+// unspent served turn stands across the deferral, as
+// with a deferred ACK.
 func (s *udpSession) deferStatus(code byte, deficit float64) {
 	s.statusWaiting = true
-	s.statusServedTurn = false
 	s.statusPendingCode = code
 	wait := time.Duration(deficit / s.urgentRefillRate() *
 		float64(time.Second))
@@ -12599,11 +12890,21 @@ func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool)
 		// for that WIN send to progress at all.
 		reserve = s.winGate()
 	}
-	if hasWin && s.shedWinFirstTurn() {
-		// Held shed credit is distinct from the WIN
-		// frame this retransmission carries: leave its
-		// smallest first-transmission gate affordable
-		// instead of refreshing the hold past it.
+	if hasWin && s.winFirstTurnOwed() && s.winWaiting() {
+		// Waiting WIN credit is distinct from the WIN
+		// frame this retransmission carries, whether
+		// it is held shed credit, pending writer
+		// credit after a re-grant, or a gathered
+		// frame: leave its smallest
+		// first-transmission gate affordable instead
+		// of refreshing the hold past it. Checking
+		// held shed credit alone opened the gate in
+		// the interval between re-grant and the WIN
+		// chunk reaching the session, and a pool of
+		// WIN-carrying retransmissions spent the
+		// share and aggregate refill in that interval
+		// on every tick while the owed packet shed
+		// behind it.
 		gate := float64(udpMaxDatagram + paddedWireLen(24))
 		if s.essentialWaiting {
 			gate = droppableReserveWaiting() +
@@ -12750,11 +13051,14 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 	// Share alternation: after one droppable
 	// retransmission against waiting WIN credit, further
 	// retransmissions leave a smallest WIN packet's share
-	// charge affordable. A small retransmission supply
-	// otherwise skimmed each share refill increment and
-	// the WIN packet shed forever behind the hold.
+	// charge affordable, including retransmissions that
+	// carry a WIN frame of their own. The waiting credit
+	// is a distinct first transmission, and at a share
+	// burst of one maximum datagram a maximum-size
+	// WIN-carrying pool packet spending the full burst
+	// through the ordinary gate left the owed packet
+	// below its share charge on every refill cycle.
 	shareWinGate := dropCharge > 0 && !protected &&
-		(!hasWin || len(s.shedWin) > 0) &&
 		s.winWaiting() && s.shareRetxServed &&
 		!s.shareFirstServed &&
 		s.droppableTokens-float64(dropCharge) <
@@ -13039,7 +13343,41 @@ func (s *udpSession) releaseSendSegment(seg sendSegment) {
 // Each segment holds a parked reference for its generation,
 // so sid churn behind a withheld ACK cannot evict the
 // generation and fail the parked DATA/FIN tail closed.
+// releaseGatheredChunk ends the writer's gathered-WIN
+// count for a chunk the session actor has taken
+// custody of. From here the credit is visible through
+// the actor's own queues: queued packets, held shed
+// credit, or send-buffer segments.
+func (s *udpSession) releaseGatheredChunk(chunk muxCtrlChunk) {
+	if s.mux == nil {
+		return
+	}
+	if chunk.winGathered > 0 {
+		s.mux.writer.releaseWinGathered(chunk.winGathered,
+			chunk.winGatheredCredit)
+		return
+	}
+	// An untagged chunk carrying WIN frames still
+	// ends the gathered count for those frames: WIN
+	// frames enter the actor only from a writer
+	// gather, which counted them when pending credit
+	// left the writer map.
+	frames, rest, ok := splitMuxFrames(chunk.data)
+	if !ok || len(rest) > 0 {
+		return
+	}
+	n, credit := 0, int64(0)
+	for _, f := range frames {
+		if len(f) >= 12 && f[4] == muxWIN {
+			n++
+			credit += int64(binary.BigEndian.Uint32(f[8:12]))
+		}
+	}
+	s.mux.writer.releaseWinGathered(n, credit)
+}
+
 func (s *udpSession) appendMuxChunk(chunk muxCtrlChunk) {
+	s.releaseGatheredChunk(chunk)
 	if s.sendSegBytes != len(s.sendBuf) {
 		// Bytes entered the buffer without segment tracking;
 		// cover them as one committed segment so frame
@@ -13168,6 +13506,18 @@ func (s *udpSession) consumeSendSegments(n int) {
 	}
 }
 
+// earlyExpired reports whether the early-data window
+// has closed: 3 seconds from the hello and at most
+// 2 seconds after the reply was sent, whichever bound
+// is tighter.
+func (s *udpSession) earlyExpired(now time.Time) bool {
+	if now.Sub(s.helloTime) > 3*time.Second {
+		return true
+	}
+	return !s.replyTime.IsZero() &&
+		now.Sub(s.replyTime) > 2*time.Second
+}
+
 func (s *udpSession) trySend() {
 	now := time.Now()
 	s.ageCCOnIdle(now)
@@ -13222,11 +13572,18 @@ func (s *udpSession) trySend() {
 		}
 		early := !s.fsProven
 		if early {
+			// Early acceptance covers DATA only: a FIN
+			// sealed under the early keys is not acted
+			// on by the peer, so it waits for FS proof
+			// instead of consuming the FIN sequence.
+			if fin {
+				return
+			}
 			// Early s2c only when the hello was accepted for early
 			// dial (fresh nonce plus ticket or cookie).
 			if !s.canDialEarly || s.earlyDgramsOut >= earlyMaxDgrams ||
 				s.earlyBytesOut+chunkLen > earlyMaxBytes ||
-				now.Sub(s.helloTime) > 3*time.Second {
+				s.earlyExpired(now) {
 				return // pause until FS proof
 			}
 		}
@@ -13706,6 +14063,12 @@ type muxCtrlChunk struct {
 	data   []byte
 	ids    []essentialIdentity
 	parked bool
+	// winGathered and winGatheredCredit are the
+	// gathered WIN frames this chunk carries, counted
+	// in the writer's waiting-credit total until the
+	// session actor takes custody of the chunk.
+	winGathered       int
+	winGatheredCredit int64
 }
 
 // sendSegment is one length-prefixed mux frame inside the
@@ -14163,10 +14526,12 @@ func (s *udpSession) flushEssentialRetry() {
 		s.droppableRetxGateMax() > reserve {
 		reserve = s.droppableRetxGateMax()
 	}
-	if r := s.ackReserveEssential(); r > reserve {
+	if r := s.flushStandaloneReserve(
+		s.ackReserveEssential(), true); r > reserve {
 		reserve = r
 	}
-	if r := s.statusReserveEssential(); r > reserve {
+	if r := s.flushStandaloneReserve(
+		s.statusReserveEssential(), true); r > reserve {
 		reserve = r
 	}
 	if r := s.protectedRetxReserve(); r > reserve {
@@ -14423,6 +14788,8 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 	if mc.parked && s.mux != nil {
 		defer s.mux.writer.releaseChunkParked(mc)
 	}
+	s.releaseGatheredChunk(mc)
+	mc.winGathered, mc.winGatheredCredit = 0, 0
 	chunk := mc.data
 	if s.finSent {
 		// The peer's cumulative ACK stops at the FIN; a control
@@ -14598,6 +14965,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				ackRes = s.ackReserveEssential()
 				statusRes = s.statusReserveEssential()
 			}
+			ackRes = s.flushStandaloneReserve(ackRes, fromRetry)
+			statusRes = s.flushStandaloneReserve(
+				statusRes, fromRetry)
 			if ackRes > reserve {
 				reserve = ackRes
 			}
@@ -14696,6 +15066,9 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				ackRes = s.ackReserveEssential()
 				statusRes = s.statusReserveEssential()
 			}
+			ackRes = s.flushStandaloneReserve(ackRes, fromRetry)
+			statusRes = s.flushStandaloneReserve(
+				statusRes, fromRetry)
 			if ackRes > mixedReserve {
 				mixedReserve = ackRes
 			}
@@ -14824,6 +15197,10 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				ackResE = s.ackReserveEssential()
 				statusResE = s.statusReserveEssential()
 			}
+			ackResE = s.flushStandaloneReserve(
+				ackResE, fromRetry)
+			statusResE = s.flushStandaloneReserve(
+				statusResE, fromRetry)
 			if ackResE > essentialReserve {
 				essentialReserve = ackResE
 			}
@@ -15127,15 +15504,32 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// the essential deadline depends on.
 		if len(payload) > 0 && muxCtrlDroppable(payload) &&
 			(frame[4] == muxWIN || frame[4] == muxPING || frame[4] == muxPONG) &&
-			(s.essentialWaiting || len(s.shedWin) > 0) {
+			(s.essentialWaiting || len(s.shedWin) > 0 ||
+				s.winFirstTurnOwed()) {
 			reserve := float64(udpMaxDatagram)
 			if s.essentialWaiting {
 				reserve = droppableReserveWaiting()
 			}
-			if r := s.ackReserve(); r > reserve {
+			// The packing reserve is bounded so the
+			// budget split can emit a smallest packet:
+			// a waiting ACK and STATUS together reserve
+			// the whole bucket cap, and an uncapped
+			// packing reserve made the available budget
+			// zero, so frames packed to a maximum-size
+			// packet that shed whole instead of
+			// splitting. An owed WIN packet packs
+			// against the capped standalone reserve its
+			// gate actually faces.
+			owedPack := s.owedWinPacket(payload) ||
+				(frame[4] == muxWIN && s.winFirstTurnOwed())
+			if r := s.owedWinStandaloneReserve(
+				s.ackReserve(), paddedWireLen(24),
+				owedPack); r > reserve {
 				reserve = r
 			}
-			if r := s.statusReserve(); r > reserve {
+			if r := s.owedWinStandaloneReserve(
+				s.statusReserve(), paddedWireLen(24),
+				owedPack); r > reserve {
 				reserve = r
 			}
 			if !s.winFirstTurnOwed() {
@@ -15145,6 +15539,10 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			}
 			if r := s.protectedRetxReserve(); r > reserve {
 				reserve = r
+			}
+			if cap := s.urgentTokenCap() -
+				float64(paddedWireLen(24)); reserve > cap {
+				reserve = cap
 			}
 			avail := s.droppableTokens
 			if a := s.urgentTokens - reserve; a < avail {
@@ -15206,9 +15604,9 @@ func (s *udpSession) proveFS() {
 	s.sk.earlyC2S.zeroize()
 	s.sk.earlyS2C.zeroize()
 	s.sk.hello.zeroize()
-	// Re-seal still-unacked early packets under the FS key and resend,
-	// in seq order. Early FIN is not accepted by clients, so an early
-	// FIN is always re-sent here under FS keys.
+	// Re-seal still-unacked early DATA packets under the
+	// FS key and resend, in seq order. FIN waits for FS
+	// proof, so no early packet carries it.
 	var seqs []uint64
 	for seq, pkt := range s.unacked {
 		if pkt.early {
@@ -15347,7 +15745,7 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		// bounds. Byte accounting counts stream bytes, excluding the
 		// 24-byte acknowledgement prefix, and is charged after dedup
 		// in the DATA branch so replays do not burn the budget.
-		if typ != udpDATA || !s.earlyAccept || time.Since(s.helloTime) > 3*time.Second ||
+		if typ != udpDATA || !s.earlyAccept || s.earlyExpired(time.Now()) ||
 			len(data) < 24 ||
 			s.earlyDgramsIn >= earlyMaxDgrams || s.earlyBytesIn+len(data)-24 > earlyMaxBytes {
 			statInc("udp_early_drop")
@@ -16270,6 +16668,18 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	if len(pkt) < udpHelloMinLen || len(pkt) > udpMaxDatagram {
 		return
 	}
+	if pkt[0] != wireVer {
+		// Silent on the wire, logged rate-limited for
+		// the operator, as on the TCP path. A peer
+		// speaking the same wire version with
+		// different hello framing fails parsing or
+		// authentication below and is not
+		// distinguishable as a version mismatch.
+		logRL("udp_hs_version", logWarn, time.Minute,
+			"udp hello with wire version %#x rejected (this server speaks %#x; both ends must run the same 4.x wire version)", pkt[0], wireVer)
+		statInc("udp_hello_reject")
+		return
+	}
 	helloPadLen, padOK := decodeHelloPadLen(pkt)
 	helloLen := helloFixedLen + helloPadLen + helloTagLen
 	if !padOK || helloLen+25 > len(pkt) {
@@ -16524,6 +16934,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	udpSessions[sidKey] = s
 	udpMu.Unlock()
 
+	s.replyTime = time.Now()
 	if udpGlobalBucket.tryTake(len(replyDgram)) {
 		if _, err := conn.WriteToUDP(replyDgram, addr); err == nil {
 			s.bytesSent.Add(int64(len(replyDgram)))

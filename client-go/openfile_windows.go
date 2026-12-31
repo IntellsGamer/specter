@@ -587,9 +587,11 @@ type heldTemp struct {
 	// scrub is a reopened handle held from creation,
 	// so cleanup can empty the created file even after
 	// its name was swapped or moved and path cleanup
-	// can no longer reach it by name. It is closed
-	// across publish, whose opens it would otherwise
-	// block, and reopened to scrub on publish failure.
+	// can no longer reach it by name. It stays open
+	// across publish: its full sharing mode admits the
+	// publish opens, and reopening by name after a
+	// failed publish could no longer reach a temp
+	// file that was moved during the attempt.
 	scrub     *os.File
 	name      string
 	info      os.FileInfo
@@ -1317,16 +1319,14 @@ func verifyHeldParent(t *heldTemp, target string,
 }
 
 // publishWin runs a publish with the scrub handle
-// closed, so its sharing mode cannot block the publish
-// opens or the replace itself, and empties the created
-// file by reopened verified identity when the publish
-// fails, so a temp swapped or moved during the attempt
-// does not keep its bytes.
+// held open, so a temp file swapped or moved during
+// the attempt can still be emptied by handle when the
+// publish fails: reopening by name afterwards would
+// find the swapped entry or nothing at all, and the
+// moved file would keep its bytes wherever it went.
+// The scrub handle's full sharing mode admits the
+// publish opens and the replace itself.
 func (t *heldTemp) publishWin(fn func() error) error {
-	if t.scrub != nil {
-		_ = t.scrub.Close()
-		t.scrub = nil
-	}
 	err := fn()
 	if err != nil && !t.published {
 		t.scrubCreated()
@@ -1787,6 +1787,13 @@ func aceSID(ace *windows.ACCESS_ALLOWED_ACE) (string, bool) {
 			return "", false
 		}
 		flags := *(*uint32)(unsafe.Add(base, sidOffset))
+		if flags&^0x3 != 0 {
+			// Flag bits beyond the two GUID-presence
+			// bits change where the SID sits in ways
+			// this parser does not model; the trustee
+			// stays unidentified rather than misparsed.
+			return "", false
+		}
 		sidOffset += 4
 		if flags&0x1 != 0 {
 			sidOffset += 16

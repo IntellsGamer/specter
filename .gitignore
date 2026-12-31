@@ -7,3 +7,6 @@ client/config.json
 config.json
 client-go/config.json
 server/config.json
+specter-server.json
+.specter-tickets.json
+.specter-tickets.lock

@@ -168,12 +168,13 @@ func TestStaleWinDoesNotLaunderEssentialBarrier(t *testing.T) {
 // A maximum-size mixed packet carrying the owed WIN turn
 // (1152-byte share charge, mostly WIN frames with one
 // essential frame) with an older small droppable
-// retransmission gated behind it: when the packet sheds
-// its WIN frames at the share gate, the small essential
-// remainder must not send ahead of the owed turn on
-// every cycle, pinning the aggregate bucket below both
-// the owed packet gate and the older retransmission
-// gate while the share bucket refills past both.
+// retransmission gated behind it: the packet splits to
+// the available budget so a smallest WIN packet sends
+// on the owed turn, and the small essential remainder
+// must not send ahead of it on every cycle, pinning the
+// aggregate bucket below both the owed packet gate and
+// the older retransmission gate while the share bucket
+// refills past both.
 func TestMaxMixedOwedOlderSmallRetxProgress(t *testing.T) {
 	s, _, q, b := twoDroppableRetxSetup(t)
 	// Drain the essential retry queue so no barrier
@@ -215,15 +216,21 @@ func TestMaxMixedOwedOlderSmallRetxProgress(t *testing.T) {
 	s.urgentLast = time.Now()
 	s.droppableTokens = 128
 	s.droppableLast = time.Now()
-	// The first shed owed packet queues its essential
-	// remainder behind the owed turn instead of sending
-	// it ahead of the gated retransmissions.
+	// The packed owed packet splits to the available
+	// budget: a smallest WIN packet sends on the owed
+	// turn and the essential remainder queues behind
+	// it in retry instead of sending ahead of the
+	// gated retransmissions.
 	refillExemptAfter(s, 150*time.Millisecond)
 	before := s.urgentPkts
 	s.queueMuxCtrlChunk(mixedChunk(400))
-	if s.urgentPkts != before || len(s.essentialRetry) != 1 {
-		t.Fatalf("essential remainder sent ahead of owed WIN turn: pkts %d -> %d retry=%d",
+	if s.urgentPkts != before+1 || len(s.essentialRetry) != 1 {
+		t.Fatalf("packed owed packet did not split WIN-first: pkts %d -> %d retry=%d",
 			before, s.urgentPkts, len(s.essentialRetry))
+	}
+	if pkt := s.unacked[s.nextSeq-1]; pkt == nil ||
+		!payloadHasWin(pkt.data) {
+		t.Fatal("split packet did not carry the owed WIN frames")
 	}
 	smallSent, maxSent := false, false
 	for cycle := 1; cycle < 100 && !(smallSent && maxSent); cycle++ {

@@ -354,15 +354,23 @@ func ownerInsecure(ownerSID, currentSID string) bool {
 // group alike. Only allow entries that apply to the object
 // itself count; deny entries are not netted against them,
 // so the result is conservative. An unidentified trustee is
-// treated as insecure rather than assumed narrow.
+// treated as insecure rather than assumed narrow. Entry
+// types that grant nothing themselves are the deny, audit
+// and alarm entries and the system entries that label or
+// restrict rather than grant; a type outside that set and
+// the allow set, the reserved compound entry included, has
+// unknown semantics, so a relevant mask on one is treated
+// as a grant to an unidentified trustee.
 func aceGrantsInsecureAccess(aceType, aceFlags byte,
 	mask uint32, sid, currentSID string, kind int) bool {
 	switch aceType {
-	case 0, // ACCESS_ALLOWED_ACE_TYPE
-		5,  // ACCESS_ALLOWED_OBJECT_ACE_TYPE
-		9,  // ACCESS_ALLOWED_CALLBACK_ACE_TYPE
-		11: // ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
-	default:
+	case 1, 2, 3, // deny, audit, alarm
+		6, 7, 8, // deny/audit/alarm object
+		10,     // deny callback
+		12, 13, // deny/audit callback object
+		14, 15, 16, // alarm callback, audit/alarm callback object
+		17, 18, 19, // mandatory label, resource attribute, scoped policy
+		20, 21: // process trust label, access filter
 		return false
 	}
 	if aceFlags&0x08 != 0 { // INHERIT_ONLY_ACE
@@ -430,6 +438,17 @@ func aceGrantsInsecureAccess(aceType, aceFlags byte,
 	}
 	if mask&bits == 0 {
 		return false
+	}
+	switch aceType {
+	case 0, // ACCESS_ALLOWED_ACE_TYPE
+		5,  // ACCESS_ALLOWED_OBJECT_ACE_TYPE
+		9,  // ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+		11: // ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+	default:
+		// Unknown semantics, compound entry included:
+		// the trustee layout is not the one the SID was
+		// read from, so no trustee reading clears it.
+		return true
 	}
 	return sid == "" || !trustedSID(sid, currentSID)
 }
@@ -529,7 +548,11 @@ func migrationOwnerError(ownerSID, currentSID string,
 // beyond the owner: a named user or group, the owning
 // group, or others. Named and group entries are bounded
 // by the mask entry when one is present; the other entry
-// is not. A malformed ACL fails closed.
+// is not. A malformed ACL fails closed: a wrong version
+// or length, permission bits outside rwx, an entry type
+// this parser does not model, or a repeated singleton
+// entry (owner, owning group, mask, other) whose second
+// reading could contradict the first.
 func posixACLGrants(buf []byte, perm uint16) bool {
 	if len(buf) < 4 || (len(buf)-4)%8 != 0 ||
 		binary.LittleEndian.Uint32(buf[0:4]) != 2 {
@@ -539,13 +562,43 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 	var entries []entry
 	mask := uint16(0o7)
 	hasMask := false
+	seen := map[uint16]bool{}
 	for off := 4; off+8 <= len(buf); off += 8 {
 		tag := binary.LittleEndian.Uint16(buf[off:])
 		p := binary.LittleEndian.Uint16(buf[off+2:])
+		if p&^0o7 != 0 {
+			return true
+		}
+		switch tag {
+		case 0x01, 0x02, 0x04, 0x08, 0x10, 0x20:
+		default:
+			return true
+		}
+		if tag != 0x02 && tag != 0x08 {
+			if seen[tag] {
+				return true
+			}
+			seen[tag] = true
+		}
 		entries = append(entries, entry{tag, p})
 		if tag == 0x10 { // ACL_MASK
 			mask, hasMask = p, true
 		}
+	}
+	// A repeated named entry for one user or group is
+	// a second reading that could contradict the first.
+	named := map[uint64]bool{}
+	for off := 4; off+8 <= len(buf); off += 8 {
+		tag := binary.LittleEndian.Uint16(buf[off:])
+		if tag != 0x02 && tag != 0x08 {
+			continue
+		}
+		key := uint64(tag)<<32 |
+			uint64(binary.LittleEndian.Uint32(buf[off+4:]))
+		if named[key] {
+			return true
+		}
+		named[key] = true
 	}
 	for _, e := range entries {
 		switch e.tag {
@@ -584,15 +637,18 @@ func posixACLGrants(buf []byte, perm uint16) bool {
 func darwinACLGrants(buf []byte, perm uint16,
 	isDir, parent bool) bool {
 	const (
-		headerSize  = 44
-		aceSize     = 24
-		magic       = 0x012cc16d
-		noACL       = 0xffffffff
-		kindMask    = 0xf0000000
-		kindPermit  = 0x10000000
-		kindDeny    = 0x20000000
-		kindAudit   = 0x30000000
-		kindAlarm   = 0x40000000
+		headerSize = 44
+		aceSize    = 24
+		magic      = 0x012cc16d
+		noACL      = 0xffffffff
+		// The entry kind is the low nibble of the
+		// flags word: permit, deny, audit and alarm
+		// are small values there, not high bits.
+		kindMask    = 0xf
+		kindPermit  = 1
+		kindDeny    = 2
+		kindAudit   = 3
+		kindAlarm   = 4
 		onlyInherit = 1 << 8
 	)
 	if len(buf) < headerSize ||
@@ -628,13 +684,23 @@ func darwinACLGrants(buf []byte, perm uint16,
 		rightWriteExtAttrs   = 1 << 10
 		rightWriteSecurity   = 1 << 12
 		rightTakeOwnership   = 1 << 13
+		// Generic rights expand to the specific
+		// rights above, so a generic grant counts
+		// for every perm it covers even when no
+		// specific bit is set beside it.
+		rightGenericAll     = 1 << 21
+		rightGenericExecute = 1 << 22
+		rightGenericWrite   = 1 << 23
+		rightGenericRead    = 1 << 24
 	)
 	var rights uint32
 	if perm&0o4 != 0 {
-		rights |= rightReadData
+		rights |= rightReadData | rightGenericAll |
+			rightGenericRead
 	}
 	if perm&0o1 != 0 {
-		rights |= rightExecute
+		rights |= rightExecute | rightGenericAll |
+			rightGenericExecute
 	}
 	if perm&0o2 != 0 {
 		switch {
@@ -642,15 +708,22 @@ func darwinACLGrants(buf []byte, perm uint16,
 			rights |= rightWriteData | rightAppendData |
 				rightDelete | rightWriteAttributes |
 				rightWriteExtAttrs | rightWriteSecurity |
-				rightTakeOwnership
+				rightTakeOwnership | rightGenericAll |
+				rightGenericWrite
 		case parent:
 			rights |= rightWriteData | rightAppendData |
 				rightDeleteChild | rightDelete |
 				rightWriteAttributes | rightWriteExtAttrs |
-				rightWriteSecurity | rightTakeOwnership
+				rightWriteSecurity | rightTakeOwnership |
+				rightGenericAll | rightGenericWrite
 		default:
+			// Generic write expands to add-file and
+			// attribute writes, which do not replace
+			// an existing child; generic all covers
+			// delete and re-ACL rights as well.
 			rights |= rightDeleteChild | rightDelete |
-				rightWriteSecurity | rightTakeOwnership
+				rightWriteSecurity | rightTakeOwnership |
+				rightGenericAll
 		}
 	}
 	for i := 0; i < int(count); i++ {
@@ -670,8 +743,16 @@ func darwinACLGrants(buf []byte, perm uint16,
 			string(ace[0:16]) == string(owner) {
 			continue
 		}
-		if binary.LittleEndian.Uint32(ace[20:24])&
-			rights != 0 {
+		granted := binary.LittleEndian.Uint32(ace[20:24])
+		// Rights bits outside the modeled set —
+		// specific rights, read-attribute and
+		// synchronize bits, and the generic rights —
+		// have an effect this parser cannot bound.
+		const knownRights = 0x3ffe | 1<<20 | 0x1e00000
+		if granted&^knownRights != 0 {
+			return true
+		}
+		if granted&rights != 0 {
 			return true
 		}
 	}

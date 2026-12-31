@@ -225,8 +225,10 @@ func TestTwoDroppableRetxPackedWinTurn(t *testing.T) {
 // Real-path ACK/STATUS cross floors with the essential
 // flush: ACK and STATUS defer through their production
 // gates, the flush leaves their cross-floored needs
-// affordable instead of spending the increment, and each
-// sends in turn before the flush drains the retry.
+// affordable until a standalone lane serves, then takes
+// its owed turn against the capped reserve so
+// alternating supply cannot re-arm the full reserve
+// ahead of it indefinitely.
 func TestFlushCrossNeedRealPath(t *testing.T) {
 	s, _, _ := slowExemptSession(t)
 	s.conn = &captureWriter{}
@@ -250,27 +252,28 @@ func TestFlushCrossNeedRealPath(t *testing.T) {
 			s.urgentTokens, len(s.essentialRetry))
 	}
 	// Refill to the cap: the ACK sends at its cross
-	// need, and the flush still leaves the STATUS need.
+	// need, leaving the bucket at the standalone serve
+	// level. The flush is owed the next turn and
+	// admits its packet against the capped STATUS
+	// reserve, spending to the charge floor: leaving
+	// the full STATUS need instead lets alternating
+	// ACK supply re-arm the full reserve ahead of the
+	// flush on every cycle.
 	refillExemptAfter(s, 2*time.Second)
 	s.sendACK()
 	if s.ackWaiting {
 		t.Fatal("ACK did not send at its cross need")
 	}
-	tokens = s.urgentTokens
 	s.flushEssentialRetry()
-	if s.urgentTokens < tokens || len(s.essentialRetry) != 1 {
-		t.Fatalf("flush spent STATUS need: tokens=%v retry=%d",
+	if len(s.essentialRetry) != 0 ||
+		s.urgentTokens < s.ackChargeFloor()-1 {
+		t.Fatalf("flush did not take its owed turn: tokens=%v retry=%d",
 			s.urgentTokens, len(s.essentialRetry))
 	}
-	refillExemptAfter(s, 200*time.Millisecond)
+	refillExemptAfter(s, 2*time.Second)
 	s.sendStatus(statusOK)
 	if s.statusWaiting {
-		t.Fatal("STATUS did not send after the ACK")
-	}
-	s.flushEssentialRetry()
-	if len(s.essentialRetry) != 0 {
-		t.Fatalf("essential retry did not drain: %d left",
-			len(s.essentialRetry))
+		t.Fatal("STATUS did not send after the flush")
 	}
 }
 

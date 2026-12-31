@@ -20,8 +20,13 @@ versa, and the `udp-mux` mode
 added in 4.1.0 likewise needs a 4.1.0+ server (an older server
 silently rejects it and the client fails honestly, with no fallback).
 A version mismatch therefore looks like a handshake timeout on the
-client; the server logs the rejected wire version, rate-limited,
-so the operator can tell it apart from a blocked port.
+client. When the hello's wire-version byte itself differs, the
+server logs the rejected version, rate-limited, on both TCP and
+UDP, so the operator can tell it apart from a blocked port. A
+4.0.x/4.1.0 mismatch speaks the same wire version with different
+hello framing, so it fails parsing or authentication silently and
+cannot be logged as a version mismatch; it looks like a timeout
+in the server log as well.
 
 **Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases):
 
@@ -231,7 +236,11 @@ Early keys have no forward secrecy, so they are bounded hard:
   nothing without the PSK, and even with the PSK it only skips the
   RETRY round trip, from the same egress IP (NAT-mates share that
   binding), for the same mode, for 120 s. It is not a credential;
-  cookies are likewise bound to address, mode and target. A
+  a cookie is bound to the client address and port, the hello
+  nonce and ephemeral, the session id, the mode, and the target,
+  and expires 60 s after issue; it allows the early dial only
+  with a fresh nonce, and never authorizes delivery of the
+  client's early data or pre-proof mux SYN dialing. A
   **replayed** hello never re-dials the target and early data is never
   re-delivered: within the nonce-cache window (130 s) the nonce is not
   fresh, and after it the captured ticket has expired (120 s validity,
@@ -243,9 +252,11 @@ Early keys have no forward secrecy, so they are bounded hard:
   will early-dial (caps below; no early data delivered, and the
   attacker still cannot read or inject FS traffic). A cold client
   with no ticket pays one extra RTT once, then steady-state 0-RTT.
-  Early acceptance covers data only — early ACK/status/datagram/reset
-  frames are not acted on.
-- Caps: at most 16 KiB / 64 datagrams / 3 s of early data each direction,
+  Early acceptance covers data only — early ACK/status/datagram/reset/
+  FIN/mux-control frames are not acted on, and a FIN waits for
+  forward-secret proof instead of being sealed under early keys.
+- Caps: at most 16 KiB / 64 datagrams of early data each direction,
+  within 3 s of the hello and at most 2 s after the reply,
   then the sender pauses until forward-secret keys are proven. No FS
   proof within 5 s of the hello kills the session, so an attacker dropping
   FS packets cannot pin a session on early keys.
@@ -431,8 +442,9 @@ and a maximum-size packet cannot be passed forever by
 small lanes fitting their lower gates while sustained
 rates stay refill-bound. Credit owed a WIN first turn
 is distinct from a WIN frame a protected packet itself
-carries, held shed credit and re-granted pending
-credit alike, and that owed packet interleaves ahead
+carries, held shed credit, re-granted pending credit,
+and credit the writer has gathered into a batch it
+still holds alike, and that owed packet interleaves ahead
 of the next protected turn instead of waiting out the
 ration: it needs one smallest packet of share credit
 past the balance a protected turn leaves, so a
@@ -443,10 +455,27 @@ when no credit waits for it, on a sent FIN, or at the
 full urgent bound, where no WIN packet can queue
 until acknowledgements drain volume. A waiting ACK or
 STATUS reserve against that one owed packet is capped
-at the level it can reach under the bucket cap, since
-both standalone needs can sit at the cap while
-essential frames wait and re-arm each other ahead of
-it. Only a
+at the standalone charge floor, since both standalone
+needs can sit at the bucket cap while essential frames
+wait and alternating supply re-arms each reserve ahead
+of it: the owed packet may spend the reserve down to
+that floor, the level a standalone serve leaves, for
+one packet. The same one-packet cap applies to the
+essential flush packet that clears flush debt, whose
+budget is otherwise the bucket minus the full
+standalone reserve. A served ACK or STATUS turn
+survives deferral of the next supply datagram on
+either standalone lane until a gated lane spends it
+or the competing lane drains, so alternating supply
+cannot re-arm the full reserve ahead of the flush or
+the owed packet on every cycle. A WIN-carrying
+retransmission is not exempt from the ordinary share
+and reserve gates while distinct WIN credit is owed
+and waiting, including after shed credit re-grants to
+the writer and before its chunk reaches the session:
+at a share burst of one maximum packet it would
+otherwise spend the whole share bucket in the tick
+and the owed chunk would shed behind it every tick. Only a
 WIN packet attempted on the wire serves
 the WIN turn and only a retransmission serves the
 retransmission turn; a PING/PONG or data send, and a packet
@@ -500,10 +529,13 @@ as a superseded incarnation at emission, queues behind the
 owed turn instead of sending on the exemptions, so a stale
 WIN frame cannot launder essential frames past the barrier
 on every repeat while the gated retransmission waits. While
-essential frames or held WIN
-credit wait, packed droppable frames are split to the budget
+essential frames, held WIN credit, or an owed WIN turn
+wait, packed droppable frames are split to the budget
 currently available instead of filling a maximum-size packet
-that then sheds whole for want of the full share charge, and
+that then sheds whole for want of the full share charge;
+the packing reserve is bounded so the split can always
+emit a smallest packet, and an owed packed WIN packet
+splits against the capped reserve above, and
 pending WIN credit rotates across stream ids so a share smaller
 than the pending set does not always serve the same streams
 first. A packet carrying WIN/PING/PONG,
@@ -547,14 +579,17 @@ packets that reach the wire; a failed write rolls them back
 with the packet. Bucket debt is clamped to the floors for
 the current rate, so debt sized for a higher estimate does
 not stall the lanes after the estimate collapses. The client
-ACK (128 bytes) is charged in full to both the pacing and
-exempt buckets, into debt down to each bucket's debt floor;
-an ACK whose charge would spend a bucket below a waiting
-lane's own gate (essential retransmissions included) or below
-a debt floor is deferred and coalesced, bounded by the true
-refill time for the actual deficit, by one ACK per half the
-exempt refill rate, and by five such share intervals from
-when the ACK first became due (about 1.57 s at the floor
+ACK seals to 128 or 192 bytes (bucket padding with jitter on
+a 67-byte total) and is charged in full at its actual sealed
+length to both the pacing and exempt buckets, into debt down
+to each bucket's debt floor; deferral and share-interval math
+use the 192-byte worst case. An ACK whose charge would spend
+a bucket below a waiting lane's own gate (essential
+retransmissions included) or below a debt floor is deferred
+and coalesced, bounded by the true refill time for the actual
+deficit, by one ACK per half the exempt refill rate (about
+471 ms at the floor rate), and by five such share intervals
+from when the ACK first became due (about 2.35 s at the floor
 rate), with the ready time recomputed on every attempt so a
 stale bound expires instead of holding the ACK. An ACK stream
 therefore cannot escape the aggregate budget, pin a waiting
@@ -734,22 +769,49 @@ once, after the whole configuration validates: the missing keys
 are filled with their defaults and the file is rewritten
 atomically as pretty JSON, preserving existing values, the file
 mode, the owner, and the access ACL. The temporary file takes
-its final mode, owner, and ACL before any content is written,
-so the content never sits under wider access than the file it
-replaces; if preserving the owner or ACL fails, the rewrite is
+its final owner and ACL before its mode is widened to the
+final mode and before any content is written — widening first
+would unmask an inherited default ACL's named entries, and a
+grantee opening the empty temporary file then would keep that
+access to the content written afterwards — so the content
+never sits under wider access than the file it replaces; an
+inherited NFSv4 ACL (surfaced through an overlay upper
+filesystem, for example) is stripped first or the rewrite is
+refused. If preserving the owner or ACL fails, the rewrite is
 aborted and startup warns and continues with in-memory defaults
 (group preservation is best-effort when the process is not a
 member of the file's group). A complete file is left untouched,
 and a file that fails to parse or validate is never rewritten.
 Migration rechecks the file's identity and contents immediately
 before the rename and refuses to overwrite a file that changed
-since it was read, and an aborted rewrite removes its
-temporary file only while that pathname still names the
-temporary inode it created, never a replacement swapped in
-under the same name. There is no portable atomic
-compare-and-rename, so a change inside that final window can
-still be lost — a bounded residual, narrowed to the moment
-before the rename.
+since it was read, and an aborted rewrite empties its
+temporary file by descriptor and removes its pathname only
+while that pathname still names the temporary inode it
+created, never a replacement swapped in under the same name;
+a temporary file moved to another name before cleanup is
+emptied the same way, so its content does not survive there.
+There is no portable atomic compare-and-rename, so a change
+inside that final window can still be lost — a bounded
+residual, narrowed to the moment before the rename.
+
+When a config or PSK file is refused or warned about as
+accessible beyond its owner, the fix is to restrict the file
+and its parent directory, not to bypass the check: set the
+file to mode 0600 and its parent to 0700 (`chmod 600` /
+`chmod 700`), remove ACL grants beyond the owner (`setfacl -b`
+on Linux, `chmod -N` on macOS, `icacls <file> /inheritance:r
+/grant:r <user>:F` on Windows), and make sure the owner is the
+account that runs the server or client. A file on a filesystem
+whose ACLs cannot be verified — NFS, SMB, FUSE, exFAT, a macOS
+volume with ignore-ownership enabled or a non-APFS/HFS volume,
+or an unknown filesystem type — cannot be fixed by mode bits
+alone: move it to a known local filesystem (APFS/HFS without
+ignore-ownership on macOS) or supply the PSK as a systemd
+credential instead. A leftover migration temporary file
+(`.specter-server.json.tmp-*` beside a server config,
+`.config-*.tmp` beside a client config) after a crash holds a
+copy of the config, PSK included: delete it, and rotate the
+PSK if the directory it sat in was accessible to anyone else.
 
 ```bash
 export SPECTER_PSK="$(openssl rand -hex 32)"   # 64 hex chars, keep secret!
@@ -924,15 +986,17 @@ non-APFS/HFS macOS volume fails closed, and both clients
 traverse execute-only ancestors search-only; a filesystem whose
 ACLs mode bits cannot bound, such as NFS/CIFS, FUSE,
 virtiofs, 9p, ZFS, NTFS or a filesystem with a synthesized
-mode, an unknown filesystem type in the Go client, and an
-ACL that cannot be read or an unsupported ACL interface
-outside a filesystem with no ACL mechanism at all fail
-closed), an owner other than you or root, and every
-traversed directory — the parent, ancestors, the
-parents of every symlink traversed, and link-target
-ancestors — that is group/other-writable, a sticky writable
-directory passing only when both its owner and the child
-entry's owner are trusted; on Windows, the owner and the
+mode, an unknown filesystem type in either client, a present
+NFSv4 ACL the POSIX record does not describe (including one
+an overlay upper filesystem surfaces), and an ACL that cannot
+be read or an unsupported ACL interface outside a filesystem
+with no ACL mechanism at all fail closed), an owner other
+than you or root, and every traversed directory — the parent,
+ancestors, the parents of every symlink traversed, and
+link-target ancestors — that is group/other-writable, a
+sticky writable directory passing only when both its owner
+and the child entry's owner are trusted; on Windows, the
+owner and the
 DACL — read, write, delete, `WRITE_DAC` and `WRITE_OWNER`
 grants to anyone but you or a privileged principal (Everyone,
 Users, Authenticated Users, a specific other user, or no DACL
@@ -946,7 +1010,11 @@ substitute a different file for the check, and a check that
 cannot be made is fatal under strict mode rather than a
 silent pass. An environment
 variable set to an empty value is fatal in both clients, never a
-silent fallback to the file.
+silent fallback to the file. Remediation for a broad-access
+warning is the same as for the server, above: restrict the
+file and its parent directory to the owner, remove ACL grants
+beyond the owner, and move the config off a filesystem whose
+ACLs cannot be verified rather than disabling strict mode.
 
 An existing config file that is missing keys is auto-migrated
 once, after it parses and validates: every missing key that has a
@@ -962,7 +1030,16 @@ value masked by an environment override is never rewritten into
 a different value: the Go client's migration refuses and leaves
 the file byte-identical with a warning, and the Python client
 carries the present value through unchanged if it rewrites for
-missing keys.
+missing keys — except a SOCKS credential over 255 bytes, which
+the one-byte SOCKS5 length field can never carry: both
+clients' migrations refuse to carry it forward and leave the
+file untouched, and it is fatal whenever it is the effective
+value. Strictness otherwise scopes the same way in both
+clients and the server: duplicate and unknown keys are fatal
+whether or not an override masks them, an invalid value is
+fatal when effective, and a masked invalid value stays in the
+file, fatal on a later start without the override, rather
+than being silently repaired into a different setting.
 
 The two clients differ on null, zero, and empty forms of a
 defaulted key. The Go client treats all three as unset: `null`,
@@ -1075,8 +1152,10 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 the same 8.4× semantics change from 3.x described in the UDP section.
 Keep your real `config.json` out of version control: it contains the
 PSK. The repo `.gitignore` covers `config.json` at the root and in
-`client/`, `client-go/`, and `server/`; check before committing a
-config placed anywhere else.
+`client/`, `client-go/`, and `server/`, plus `specter-server.json`
+and the ticket cache `.specter-tickets.json` with its
+`.specter-tickets.lock` lock file at any level; check before
+committing a config placed anywhere else.
 
 If `server` is a hostname it is resolved by your local resolver, which
 leaks the name and can be poisoned; the client warns about this at

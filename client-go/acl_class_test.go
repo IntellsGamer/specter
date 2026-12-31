@@ -168,12 +168,19 @@ func TestDarwinACLGrants(t *testing.T) {
 		return buf
 	}
 	const (
-		permit      = 0x10000000
-		deny        = 0x20000000
-		onlyInherit = 1 << 8
-		readData    = 1 << 1
-		addFile     = 1 << 2
-		deleteChild = 1 << 6
+		// The kind is the low nibble of the flags
+		// word, and generic rights sit at bits 21-24
+		// of the rights word.
+		permit         = 1
+		deny           = 2
+		onlyInherit    = 1 << 8
+		readData       = 1 << 1
+		addFile        = 1 << 2
+		deleteChild    = 1 << 6
+		genericAll     = 1 << 21
+		genericExecute = 1 << 22
+		genericWrite   = 1 << 23
+		genericRead    = 1 << 24
 	)
 	noACL := build()
 	noACL[36], noACL[37], noACL[38], noACL[39] =
@@ -208,8 +215,32 @@ func TestDarwinACLGrants(t *testing.T) {
 		{"delete child ancestor", build(
 			[3]uint32{2, permit, deleteChild}),
 			0o2, true, false, true},
+		{"generic read", build([3]uint32{2, permit,
+			genericRead}), 0o4, false, true, true},
+		{"generic read, write perm", build(
+			[3]uint32{2, permit, genericRead}),
+			0o2, false, true, false},
+		{"generic write parent", build(
+			[3]uint32{2, permit, genericWrite}),
+			0o2, true, true, true},
+		{"generic write ancestor", build(
+			[3]uint32{2, permit, genericWrite}),
+			0o2, true, false, false},
+		{"generic all ancestor", build(
+			[3]uint32{2, permit, genericAll}),
+			0o2, true, false, true},
+		{"generic execute", build([3]uint32{2,
+			permit, genericExecute}),
+			0o1, false, true, true},
+		{"generic deny", build([3]uint32{2, deny,
+			genericAll}), 0o7, false, true, false},
 		{"unknown kind", build([3]uint32{2, 0,
 			readData}), 0o7, false, true, true},
+		{"high-bit kind", build([3]uint32{2,
+			0x10000000, readData}),
+			0o7, false, true, true},
+		{"unknown right", build([3]uint32{2, permit,
+			1 << 25}), 0o7, false, true, true},
 		{"malformed", []byte{1, 2, 3},
 			0o7, false, true, true},
 	}

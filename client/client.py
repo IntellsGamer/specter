@@ -1550,13 +1550,18 @@ def _win_create_temp_with_security(directory, prefix,
             # unpublished temp file can be removed by
             # handle; a DACL without it retries without,
             # and cleanup falls back to the identity-
-            # checked path. No sharing, CREATE_NEW.
+            # checked path. Sharing is full so a scrub
+            # handle can be reopened and publish can
+            # verify the file while it is held; the
+            # security descriptor applied at creation,
+            # not the sharing mode, keeps other accounts
+            # out. CREATE_NEW.
             for access in (0x80000000 | 0x40000000 | 0x10000,
                            0x80000000 | 0x40000000):
                 try:
                     handle = _win_create_file(
                         tmp_path, access,
-                        share=0, disposition=1,
+                        share=0x1 | 0x2 | 0x4, disposition=1,
                         flags=create_flags | 0x02000000,
                         security=sd_value)
                     return handle, tmp_path
@@ -1581,6 +1586,54 @@ def _win_handle_identity(handle):
             (info.index_high << 32) | info.index_low, 0, 0)
 
 
+def _win_reopen_scrub(tmp_path, tmp_ident):
+    """Reopen a created temp file by name with full
+    sharing, verified against the created identity, as
+    the scrub handle cleanup empties the file through
+    even after its name was swapped or moved. Returns
+    the handle, or None when the reopen cannot be
+    verified, in which case cleanup falls back to the
+    identity-checked path."""
+    try:
+        # GENERIC_READ | GENERIC_WRITE | DELETE,
+        # OPEN_EXISTING, reparse point and backup
+        # semantics so the entry itself is opened.
+        handle = _win_create_file(
+            tmp_path, 0x80000000 | 0x40000000 | 0x10000,
+            share=0x1 | 0x2 | 0x4, disposition=3,
+            flags=0x00200000 | 0x02000000)
+    except OSError:
+        return None
+    try:
+        _win_validate_regular(handle, tmp_path)
+        if _win_handle_identity(handle)[:2] \
+                != tuple(tmp_ident[:2]):
+            raise OSError("temp file changed")
+    except OSError:
+        _win_close(handle)
+        return None
+    return handle
+
+
+def _win_scrub_handle(handle):
+    """Empty the file a scrub handle names, clearing a
+    read-only attribute first, so a temp file moved to
+    another name before cleanup does not survive there
+    with its bytes."""
+    import ctypes
+    if not handle:
+        return
+    kernel32, _advapi32, _user32 = _win_dlls()
+    try:
+        _win_set_basic_attrs(handle, _WIN_ATTR_NORMAL)
+    except OSError:
+        pass
+    if kernel32.SetFilePointer(
+            ctypes.c_void_p(handle), 0, None, 0) \
+            != 0xFFFFFFFF:
+        kernel32.SetEndOfFile(ctypes.c_void_p(handle))
+
+
 def _win_create_migrated_temp(target, ident,
                              parent_ident=None):
     """Create the migration temp file carrying the verified
@@ -1592,8 +1645,8 @@ def _win_create_migrated_temp(target, ident,
     carry that owner, and silently changing it is worse
     than leaving the file unmigrated for the caller to
     warn about. Returns (fd, tmp_path, basic_attrs,
-    tmp_ident); any failure raises OSError and leaves the
-    original untouched."""
+    tmp_ident, scrub_handle); any failure raises OSError
+    and leaves the original untouched."""
     import ctypes
     import msvcrt
     kernel32, advapi32, _user32 = _win_dlls()
@@ -1646,6 +1699,7 @@ def _win_create_migrated_temp(target, ident,
                 parent, ".config-", sd.value, create_flags,
                 expected_parent=parent_ident)
             tmp_ident = None
+            scrub = None
             try:
                 tmp_ident = _win_handle_identity(handle)
                 if sparse:
@@ -1676,12 +1730,18 @@ def _win_create_migrated_temp(target, ident,
                     raise OSError(
                         "config file access cannot be "
                         "preserved; not rewriting")
+                scrub = _win_reopen_scrub(tmp_path, tmp_ident)
                 fd = msvcrt.open_osfhandle(
                     handle,
                     os.O_RDWR | getattr(os, "O_BINARY", 0))
                 handle = None
-                return fd, tmp_path, basic_attrs, tmp_ident
+                return fd, tmp_path, basic_attrs, tmp_ident, \
+                    scrub
             except BaseException:
+                if scrub is not None:
+                    _win_scrub_handle(scrub)
+                    _win_delete_handle(scrub)
+                    _win_close(scrub)
                 if handle is not None:
                     _win_delete_handle(handle)
                     _win_close(handle)
@@ -1910,8 +1970,31 @@ def _posix_acl_broad(data, write_only):
         raise OSError("cannot parse file ACL")
     entries = []
     mask = None
+    seen = set()
+    named = set()
     for offset in range(4, len(data), 8):
-        tag, perm = struct.unpack_from("<HH", data, offset)
+        tag, perm, ident = struct.unpack_from(
+            "<HHI", data, offset)
+        if perm & ~0o7:
+            raise OSError("cannot parse file ACL")
+        if tag not in (0x01, 0x02, 0x04, 0x08, 0x10, 0x20):
+            # An entry type this parser does not model
+            # has an effect that cannot be bounded here,
+            # whatever its permission bits show.
+            raise OSError("cannot parse file ACL")
+        if tag not in (0x02, 0x08):
+            # A repeated singleton entry (owner, owning
+            # group, mask, other) is a second reading
+            # that could contradict the first.
+            if tag in seen:
+                raise OSError("cannot parse file ACL")
+            seen.add(tag)
+        else:
+            # A repeated named entry for one user or
+            # group is the same contradiction.
+            if (tag, ident) in named:
+                raise OSError("cannot parse file ACL")
+            named.add((tag, ident))
         entries.append((tag, perm))
         if tag == 0x10:  # ACL_MASK
             mask = perm
@@ -1919,14 +2002,6 @@ def _posix_acl_broad(data, write_only):
         if tag == 0x01:  # ACL_USER_OBJ, the owner
             continue
         if tag == 0x10:  # the mask itself grants nothing
-            continue
-        if tag not in (0x02, 0x04, 0x08, 0x20):
-            # An entry type this parser does not model
-            # grants nothing when its permission bits are
-            # empty; with bits set its effect cannot be
-            # bounded here.
-            if perm & 0o7:
-                raise OSError("cannot parse file ACL")
             continue
         effective = perm
         if mask is not None and tag != 0x20:  # ACL_OTHER
@@ -1939,31 +2014,42 @@ def _posix_acl_broad(data, write_only):
     return False
 
 
-# Filesystem types whose ACLs do not map onto the POSIX
-# mask and other mode bits: a grant there can allow access
-# a private-looking mode denies, and the POSIX ACL xattr
-# does not describe it. Network and host-shared
-# filesystems carry the server or host ACL model, a
-# userspace filesystem carries whatever model its daemon
-# implements, and a filesystem with no owner or ACL
-# storage synthesizes the mode from mount options, so a
-# private-looking mode there proves nothing either.
-_ACL_UNMAPPED_FS_TYPES = frozenset((
-    0x6969,      # NFS
-    0xFF534D42,  # CIFS
-    0xFE534D42,  # SMB2
-    0x517B,      # SMB
-    0x65735546,  # FUSE
-    0x76697274,  # virtiofs
-    0x01021997,  # 9p
-    0x2FC12FC1,  # ZFS
-    0x5346544E,  # NTFS
-    0x2011BAB0,  # exFAT
-    0x4D44,      # MSDOS/VFAT
-    0x5346414F,  # AFS
-    0x73757245,  # Coda
-    0x00C0FFEE,  # hostfs
-    0x482B,      # HFS+
+# Filesystem ACL classes for the Linux statfs type,
+# mirroring the Go clients. A mapped filesystem describes
+# every ACL grant through the POSIX access ACL xattr
+# bounded by the mask and other mode bits. A mode-only
+# filesystem has no ACL grants beyond its mode bits.
+# Everything else is unverifiable: its ACLs either do not
+# map onto the POSIX mask and other bits (a grant there
+# can allow access a private-looking mode denies, and the
+# POSIX ACL xattr does not describe it), or the type is
+# not known to map, so a clean mode cannot prove the file
+# is private and the verdict fails closed. Network and
+# host-shared filesystems carry the server or host ACL
+# model, a userspace filesystem carries whatever model
+# its daemon implements, and a filesystem with no owner
+# or ACL storage synthesizes the mode from mount options,
+# so a private-looking mode there proves nothing either.
+_ACL_MAPPED_FS_TYPES = frozenset((
+    0xEF53,      # ext2/ext3/ext4
+    0x58465342,  # XFS
+    0x9123683E,  # Btrfs
+    0x01021994,  # tmpfs
+    0xF2F52010,  # F2FS
+    0x794C7630,  # overlayfs: the ACL xattr passes
+    # through to the upper filesystem, and an upper that
+    # cannot answer it, or that carries an NFSv4 ACL the
+    # overlay surfaces, fails closed below
+    0x3153464A,  # JFS
+    0x52654973,  # ReiserFS
+    0x3434,      # NILFS2
+    0x24051905,  # UBIFS
+    0x72B6,      # JFFS2
+    0x7461636F,  # OCFS2
+    0x01161970,  # GFS2
+    0x00C36400,  # CephFS
+    0x0BD00BD0,  # Lustre
+    0xCA451A4E,  # bcachefs
 ))
 # Filesystem types with no ACL mechanism at all, where
 # the mode bits are the whole access model and an
@@ -1971,6 +2057,11 @@ _ACL_UNMAPPED_FS_TYPES = frozenset((
 # verdict instead of failing it closed.
 _ACL_MODE_ONLY_FS_TYPES = frozenset((
     0x858458F6,  # ramfs
+    0x73717368,  # SquashFS
+    0xE0F5E1E2,  # EROFS
+    0x28CD3D45,  # cramfs
+    0x7275,      # romfs
+    0x9660,      # ISO9660
 ))
 _statfs_funcs = None
 _statfs_unavailable = False
@@ -2036,15 +2127,36 @@ def _unix_fs_type(fd=None, path=None):
     return word & 0xFFFFFFFF
 
 
+# Mapped filesystem types that can also carry an NFSv4
+# ACL the POSIX record does not describe: overlayfs over
+# such an upper filesystem, CephFS and Lustre. A readable
+# handle answers the NFSv4 presence check; an
+# execute-only directory cannot, so it is not cleared by
+# mode bits alone.
+_ACL_NFS4_CAPABLE_FS_TYPES = frozenset((
+    0x794C7630,  # overlayfs
+    0x00C36400,  # CephFS
+    0x0BD00BD0,  # Lustre
+))
+
+
 def _unix_acl_unmapped(fd=None, path=None):
     """True when the filesystem's ACLs cannot be bounded
     by mode bits, or its type cannot be verified on a
-    platform where the check applies."""
+    platform where the check applies. A type known to
+    map its ACLs, and a mode-only type, are the only
+    clearances; an unlisted type is not known to map,
+    and a mapped type that can carry an NFSv4 ACL is
+    not cleared for an execute-only directory whose
+    ACL cannot be read."""
     try:
-        return _unix_fs_type(fd=fd, path=path) \
-            in _ACL_UNMAPPED_FS_TYPES
+        fs_type = _unix_fs_type(fd=fd, path=path)
     except OSError:
         return True
+    if fs_type in _ACL_NFS4_CAPABLE_FS_TYPES:
+        return True
+    return fs_type not in _ACL_MAPPED_FS_TYPES \
+        and fs_type not in _ACL_MODE_ONLY_FS_TYPES
 
 
 # Extended ACL permission values on Darwin. Read and
@@ -2060,6 +2172,13 @@ _DARWIN_ACL_WRITE_ATTRS = 256
 _DARWIN_ACL_WRITE_EXTATTRS = 1024
 _DARWIN_ACL_WRITE_SECURITY = 4096
 _DARWIN_ACL_CHANGE_OWNER = 8192
+# Generic rights expand to the specific rights above, so
+# a generic grant counts for every access it covers even
+# when no specific permission is set beside it.
+_DARWIN_ACL_GENERIC_ALL = 1 << 21
+_DARWIN_ACL_GENERIC_EXECUTE = 1 << 22
+_DARWIN_ACL_GENERIC_WRITE = 1 << 23
+_DARWIN_ACL_GENERIC_READ = 1 << 24
 _darwin_acl_lib = None
 _darwin_acl_unavailable = False
 
@@ -2077,7 +2196,9 @@ def _darwin_acl_allow_broad(perms, write_only):
                     _DARWIN_ACL_WRITE_ATTRS,
                     _DARWIN_ACL_WRITE_EXTATTRS,
                     _DARWIN_ACL_WRITE_SECURITY,
-                    _DARWIN_ACL_CHANGE_OWNER)
+                    _DARWIN_ACL_CHANGE_OWNER,
+                    _DARWIN_ACL_GENERIC_ALL,
+                    _DARWIN_ACL_GENERIC_WRITE)
     else:
         relevant = (_DARWIN_ACL_READ, _DARWIN_ACL_WRITE,
                     _DARWIN_ACL_EXECUTE, _DARWIN_ACL_DELETE,
@@ -2086,8 +2207,34 @@ def _darwin_acl_allow_broad(perms, write_only):
                     _DARWIN_ACL_WRITE_ATTRS,
                     _DARWIN_ACL_WRITE_EXTATTRS,
                     _DARWIN_ACL_WRITE_SECURITY,
-                    _DARWIN_ACL_CHANGE_OWNER)
+                    _DARWIN_ACL_CHANGE_OWNER,
+                    _DARWIN_ACL_GENERIC_ALL,
+                    _DARWIN_ACL_GENERIC_EXECUTE,
+                    _DARWIN_ACL_GENERIC_WRITE,
+                    _DARWIN_ACL_GENERIC_READ)
     return any(perm in perms for perm in relevant)
+
+
+def _darwin_volume_carries_acls(ctypes, lib, fd):
+    """True only for a local APFS or HFS volume without
+    ignore-ownership. On any other volume an absent
+    extended ACL proves nothing: a foreign filesystem
+    synthesizes ownership and mode from mount options,
+    ignore-ownership makes every local account the
+    owner in effect, and a network volume carries the
+    server ACL model, so a private-looking mode and a
+    missing ACL there can still leave the file readable
+    by everyone. The statfs record is read from the
+    held fd; its flags word sits at offset 64 and the
+    filesystem type name at offset 72."""
+    buf = ctypes.create_string_buffer(4096)
+    if lib.fstatfs(fd, buf) != 0:
+        return False
+    flags = struct.unpack_from("<I", buf.raw, 64)[0]
+    kind = buf.raw[72:88].split(b"\x00", 1)[0]
+    return kind in (b"apfs", b"hfs") \
+        and flags & 0x1000 \
+        and not flags & 0x200000
 
 
 def _darwin_acl_broad(fd, write_only, st=None):
@@ -2124,6 +2271,7 @@ def _darwin_acl_broad(fd, write_only, st=None):
                     candidate.acl_get_qualifier
                     candidate.acl_free
                     candidate.mbr_uid_to_uuid
+                    candidate.fstatfs
                 except (OSError, AttributeError):
                     continue
                 lib = candidate
@@ -2157,11 +2305,18 @@ def _darwin_acl_broad(fd, write_only, st=None):
             lib.mbr_uid_to_uuid.restype = ctypes.c_int
             lib.mbr_uid_to_uuid.argtypes = [ctypes.c_uint32,
                                             vp]
+            lib.fstatfs.restype = ctypes.c_int
+            lib.fstatfs.argtypes = [ctypes.c_int, vp]
             _darwin_acl_lib = (ctypes, lib)
         except (ImportError, OSError, AttributeError):
             _darwin_acl_unavailable = True
             raise OSError("cannot read file ACL")
     ctypes, lib = _darwin_acl_lib
+    if not _darwin_volume_carries_acls(ctypes, lib, fd):
+        # A volume that does not carry macOS ACLs with
+        # ownership intact fails closed before the ACL
+        # is even read: no ACL there is not privacy.
+        raise OSError("cannot read file ACL")
 
     def fail():
         err = ctypes.get_errno()
@@ -2206,6 +2361,12 @@ def _darwin_acl_broad(fd, write_only, st=None):
                 fail()
             if tag.value == 2:  # ACL_EXTENDED_DENY
                 continue
+            if tag.value != 1:  # ACL_EXTENDED_ALLOW
+                # An entry type this parser does not
+                # model has an effect that cannot be
+                # bounded here, whatever permissions
+                # it carries.
+                raise OSError("cannot parse file ACL")
             flagset = ctypes.c_void_p()
             if lib.acl_get_flagset_np(
                     entry, ctypes.byref(flagset)) != 0 \
@@ -2233,19 +2394,18 @@ def _darwin_acl_broad(fd, write_only, st=None):
                          _DARWIN_ACL_WRITE_ATTRS,
                          _DARWIN_ACL_WRITE_EXTATTRS,
                          _DARWIN_ACL_WRITE_SECURITY,
-                         _DARWIN_ACL_CHANGE_OWNER):
+                         _DARWIN_ACL_CHANGE_OWNER,
+                         _DARWIN_ACL_GENERIC_ALL,
+                         _DARWIN_ACL_GENERIC_EXECUTE,
+                         _DARWIN_ACL_GENERIC_WRITE,
+                         _DARWIN_ACL_GENERIC_READ):
                 granted = lib.acl_get_perm_np(permset, perm)
                 if granted < 0:
                     fail()
                 if granted:
                     perms.add(perm)
             if not _darwin_acl_allow_broad(perms, write_only):
-                # An entry type this parser does not model
-                # grants nothing when none of its relevant
-                # permissions are set.
                 continue
-            if tag.value != 1:  # ACL_EXTENDED_ALLOW
-                raise OSError("cannot parse file ACL")
             qualifier = lib.acl_get_qualifier(entry)
             if not qualifier:
                 return True  # unidentified trustee
@@ -2283,7 +2443,8 @@ def _unix_acl_broad(fd, write_only, st=None):
         fs_type = _unix_fs_type(fd=fd)
     except OSError:
         return True
-    if fs_type in _ACL_UNMAPPED_FS_TYPES:
+    if fs_type not in _ACL_MAPPED_FS_TYPES \
+            and fs_type not in _ACL_MODE_ONLY_FS_TYPES:
         return True
     getxattr = getattr(os, "getxattr", None)
     if getxattr is None:
@@ -2354,7 +2515,12 @@ def _unix_open_dir(name, dir_fd=None, follow=False):
     judged without listing it; the held fd still binds
     the directory identity and serves as the dir_fd for
     the next component."""
+    # O_NONBLOCK beside O_DIRECTORY: a FIFO swapped in
+    # for the directory between the entry check and this
+    # open must refuse, never block, on a platform whose
+    # directory flag is missing as much as one with it.
     base = (getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
             | getattr(os, "O_CLOEXEC", 0))
     if not follow:
         base |= getattr(os, "O_NOFOLLOW", 0)
@@ -2882,6 +3048,21 @@ def _migrate_config(path, cfg):
             if cfg.get(k) is None}
     if not fill:
         return False
+    for key in ("socks_user", "socks_pass"):
+        value = cfg.get(key)
+        if value is None:
+            continue
+        # A credential over the one-byte SOCKS5 length
+        # limit can never be presented; an environment
+        # override may mask it for this start, but the
+        # rewrite must not carry it forward as a migrated
+        # value. The file is left untouched instead.
+        if not isinstance(value, str) \
+                or _has_surrogate(value) \
+                or len(value.encode("utf-8")) > 255:
+            raise OSError(
+                "config %s exceeds 255 bytes; not rewriting"
+                % key)
     merged = dict(cfg)
     merged.update(fill)
     try:
@@ -2948,9 +3129,11 @@ def _migrate_config(path, cfg):
     parent_fd = None
     final_name = None
     published = []
+    scrub_fd = None
+    scrub_handle = None
     try:
         if os.name == "nt":
-            fd, tmp, basic_attrs, tmp_ident = \
+            fd, tmp, basic_attrs, tmp_ident, scrub_handle = \
                 _win_create_migrated_temp(
                     target, ident, parent_ident)
         else:
@@ -3009,6 +3192,11 @@ def _migrate_config(path, cfg):
                 raise OSError(
                     "config temp file cannot be restricted "
                     "to the owner")
+            # A duplicate descriptor held from creation,
+            # so cleanup can empty the created file even
+            # after its entry was swapped or moved and
+            # unlink by name can no longer reach it.
+            scrub_fd = os.dup(fd)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = None  # the file object owns it now
             json.dump(merged, f, indent=2, sort_keys=True)
@@ -3119,6 +3307,28 @@ def _migrate_config(path, cfg):
                 os.close(fd)
             except OSError:
                 pass
+        if not published:
+            # Empty the created file by descriptor or
+            # handle either way: a temp entry swapped or
+            # moved before cleanup leaves the created
+            # file somewhere unlink by name cannot reach,
+            # and its PSK bytes must not survive there.
+            if scrub_fd is not None:
+                try:
+                    os.ftruncate(scrub_fd, 0)
+                    os.fsync(scrub_fd)
+                except OSError:
+                    pass
+            if scrub_handle is not None:
+                _win_scrub_handle(scrub_handle)
+                _win_delete_handle(scrub_handle)
+        if scrub_fd is not None:
+            try:
+                os.close(scrub_fd)
+            except OSError:
+                pass
+        if scrub_handle is not None:
+            _win_close(scrub_handle)
         if tmp is not None and not published:
             if os.name == "nt":
                 _win_remove_temp(tmp, tmp_ident)
@@ -3371,6 +3581,7 @@ def _create_dummy_config(target, content):
                      0o600, dir_fd=parent_fd)
         ident = None
         closed = False
+        scrub_fd = None
         try:
             try:
                 st = os.fstat(fd)
@@ -3389,6 +3600,10 @@ def _create_dummy_config(target, content):
                 raise OSError(
                     "dummy config identity could not be "
                     "verified")
+            # A duplicate descriptor held from creation,
+            # so cleanup can empty the created file even
+            # after its entry was swapped or moved.
+            scrub_fd = os.dup(fd)
             os.fchmod(fd, 0o600)
             st = os.fstat(fd)
             geteuid = getattr(os, "geteuid", None)
@@ -3416,7 +3631,10 @@ def _create_dummy_config(target, content):
             # The entry must still name the file that was
             # created and verified; a swapped entry is
             # refused and left alone, never unlinked or
-            # reported as the dummy.
+            # reported as the dummy. The scrub descriptor
+            # stays open across the check so a created
+            # file moved to another name can still be
+            # emptied by descriptor in the cleanup below.
             st = os.stat(walked["name"], dir_fd=parent_fd,
                          follow_symlinks=False)
             if not statmod.S_ISREG(st.st_mode) \
@@ -3425,12 +3643,22 @@ def _create_dummy_config(target, content):
                 raise OSError(
                     "dummy config identity could not be "
                     "verified")
+            if scrub_fd is not None:
+                os.close(scrub_fd)
+                scrub_fd = None
         except BaseException:
             if ident is None and not closed:
                 try:
                     ident = _fd_identity(fd)
                 except OSError:
                     ident = None
+            if scrub_fd is not None:
+                try:
+                    os.ftruncate(scrub_fd, 0)
+                    os.fsync(scrub_fd)
+                except OSError:
+                    pass
+                os.close(scrub_fd)
             if not closed:
                 os.close(fd)
             if ident is not None:

@@ -563,6 +563,46 @@ class ConfigMigrationTest(unittest.TestCase):
         self.assertEqual(seen["temp_mode"], 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
+    def test_migration_socks_credential_over_255_refused(self):
+        # A credential over the one-byte SOCKS5 length
+        # limit can never be presented; migration leaves
+        # the file byte-identical instead of carrying it
+        # forward, even though an environment override
+        # could mask it for one start.
+        old = {"server": "203.0.113.10", "psk": "ab" * 32,
+               "socks_user": "u" * 256,
+               "socks_pass": "secret"}
+        content = json.dumps(old)
+        path = self._write(content)
+        with self.assertRaises(OSError):
+            client._migrate_config(path, dict(old))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
+    @unittest.skipIf(os.name == "nt", "dir_fd rename is Unix")
+    def test_migration_moved_temp_scrubbed(self):
+        # A temp file moved to another name before
+        # publish is emptied by descriptor in cleanup,
+        # so its PSK bytes do not survive wherever it
+        # went, and the original config is untouched.
+        old = {"server": "203.0.113.10", "psk": "ab" * 32}
+        content = json.dumps(old)
+        path = self._write(content)
+        moved = os.path.join(os.path.dirname(path), "moved.tmp")
+
+        def replace(src, dst, **kw):
+            os.rename(src, "moved.tmp",
+                      src_dir_fd=kw.get("src_dir_fd"),
+                      dst_dir_fd=kw.get("dst_dir_fd"))
+            raise OSError("publish failed")
+
+        with mock.patch.object(client.os, "replace", replace):
+            with self.assertRaises(OSError):
+                client._migrate_config(path, dict(old))
+        self.assertEqual(os.path.getsize(moved), 0)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
     def test_migration_concurrent_edit_not_clobbered(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "config.json")
@@ -1493,11 +1533,18 @@ class ConfigMigrationTest(unittest.TestCase):
             broad(b"\x02\x00", False)
         with self.assertRaises(OSError):
             broad(acl([(0x40, 7)]), False)
-        # An unknown entry type with empty permissions
-        # grants nothing; with bits set it cannot be
-        # bounded and raises above.
-        self.assertFalse(broad(
-            acl([(user_obj, 6), (0x40, 0)]), False))
+        # An unknown entry type cannot be bounded here
+        # whatever its permissions show, and neither can
+        # a repeated singleton entry or permission bits
+        # outside rwx.
+        with self.assertRaises(OSError):
+            broad(acl([(user_obj, 6), (0x40, 0)]), False)
+        with self.assertRaises(OSError):
+            broad(acl([(mask, 0), (mask, 7)]), False)
+        with self.assertRaises(OSError):
+            broad(acl([(other, 0), (other, 4)]), False)
+        with self.assertRaises(OSError):
+            broad(acl([(user_obj, 0o10)]), False)
 
     @unittest.skipIf(os.name == "nt", "POSIX ACLs are Unix")
     def test_posix_acl_live_file_broad(self):
@@ -1566,7 +1613,7 @@ class ConfigMigrationTest(unittest.TestCase):
 
                 with mock.patch.object(
                         client, "_unix_fs_type",
-                        return_value=0x1021994), \
+                        return_value=0x01021994), \
                         mock.patch.object(
                             os, "getxattr",
                             side_effect=getxattr):
@@ -1626,6 +1673,27 @@ class ConfigMigrationTest(unittest.TestCase):
                             client._unix_acl_broad(fd, False),
                             broad, hex(fs_type))
 
+                def absent(_fd, name):
+                    raise OSError(errno_mod.ENODATA, "none")
+
+                # An absent ACL clears only a filesystem
+                # known to map its ACLs; an unknown type
+                # fails closed on the same answer.
+                for fs_type, broad in (
+                        (0xEF53, False),      # ext4
+                        (0x794C7630, False),  # overlayfs
+                        (0x12345678, True),   # unknown
+                        (0x7366746E, True)):  # NTFS3
+                    with mock.patch.object(
+                            client, "_unix_fs_type",
+                            return_value=fs_type), \
+                            mock.patch.object(
+                                os, "getxattr",
+                                side_effect=absent):
+                        self.assertEqual(
+                            client._unix_acl_broad(fd, False),
+                            broad, hex(fs_type))
+
                 def nfs4_unreadable(_fd, name):
                     if name == "system.nfs4_acl":
                         raise OSError(
@@ -1676,6 +1744,19 @@ class ConfigMigrationTest(unittest.TestCase):
                                True))
         self.assertFalse(allow(
             {client._DARWIN_ACL_EXECUTE}, True))
+        # Generic rights count for the access they
+        # expand to, even with no specific bit beside
+        # them.
+        self.assertTrue(allow(
+            {client._DARWIN_ACL_GENERIC_READ}, False))
+        self.assertFalse(allow(
+            {client._DARWIN_ACL_GENERIC_READ}, True))
+        self.assertTrue(allow(
+            {client._DARWIN_ACL_GENERIC_WRITE}, True))
+        self.assertTrue(allow(
+            {client._DARWIN_ACL_GENERIC_ALL}, True))
+        self.assertTrue(allow(
+            {client._DARWIN_ACL_GENERIC_EXECUTE}, False))
 
     def test_darwin_acl_entry_loop(self):
         # The entry loop follows the library return
@@ -1739,6 +1820,13 @@ class ConfigMigrationTest(unittest.TestCase):
                 ctypes.memmove(buf, owner, 16)
                 return 0
 
+            def fstatfs(self, fd, buf):
+                record = bytearray(4096)
+                struct.pack_into("<I", record, 64, 0x1000)
+                record[72:76] = b"apfs"
+                ctypes.memmove(buf, bytes(record), 4096)
+                return 0
+
         st = mock.Mock(st_uid=501)
         saved = (client._darwin_acl_lib,
                  client._darwin_acl_unavailable)
@@ -1760,17 +1848,24 @@ class ConfigMigrationTest(unittest.TestCase):
         # state of a config that was never given one:
         # acl_get_fd_np reports it as ENOENT and the
         # verdict is not broad, while any other error
-        # still fails closed. An entry of unknown type
-        # grants nothing with empty permissions and
-        # raises with a relevant grant.
+        # still fails closed. That clearance holds only
+        # on a local APFS/HFS volume without
+        # ignore-ownership; on a foreign, network or
+        # ignore-ownership volume an absent ACL proves
+        # nothing and the verdict fails closed. An entry
+        # of unknown type raises whatever permissions
+        # it carries.
         import ctypes
         import errno as errno_mod
 
         class FakeLib:
-            def __init__(self, err=None, tag=99, perm=0):
+            def __init__(self, err=None, tag=99, perm=0,
+                         fstype=b"apfs", flags=0x1000):
                 self.err = err
                 self.tag = tag
                 self.perm = perm
+                self.fstype = fstype
+                self.flags = flags
                 self.entries = 0
 
             def acl_get_fd_np(self, fd, acl_type):
@@ -1821,6 +1916,15 @@ class ConfigMigrationTest(unittest.TestCase):
             def mbr_uid_to_uuid(self, uid, buf):
                 return 0
 
+            def fstatfs(self, fd, buf):
+                record = bytearray(4096)
+                struct.pack_into(
+                    "<I", record, 64, self.flags)
+                record[72:72 + len(self.fstype)] = \
+                    self.fstype
+                ctypes.memmove(buf, bytes(record), 4096)
+                return 0
+
         st = mock.Mock(st_uid=501)
         saved = (client._darwin_acl_lib,
                  client._darwin_acl_unavailable)
@@ -1830,13 +1934,24 @@ class ConfigMigrationTest(unittest.TestCase):
                 ctypes, FakeLib(err=errno_mod.ENOENT))
             self.assertFalse(
                 client._darwin_acl_broad(3, False, st))
+            for fstype, flags in (
+                    (b"exfat", 0x1000),       # foreign
+                    (b"apfs", 0x1000 | 0x200000),
+                    (b"apfs", 0),             # not local
+                    (b"nfs", 0)):             # network
+                client._darwin_acl_lib = (
+                    ctypes,
+                    FakeLib(err=errno_mod.ENOENT,
+                            fstype=fstype, flags=flags))
+                with self.assertRaises(OSError):
+                    client._darwin_acl_broad(3, False, st)
             client._darwin_acl_lib = (
                 ctypes, FakeLib(err=errno_mod.EIO))
             with self.assertRaises(OSError):
                 client._darwin_acl_broad(3, False, st)
             client._darwin_acl_lib = (ctypes, FakeLib())
-            self.assertFalse(
-                client._darwin_acl_broad(3, False, st))
+            with self.assertRaises(OSError):
+                client._darwin_acl_broad(3, False, st)
             client._darwin_acl_lib = (
                 ctypes,
                 FakeLib(perm=client._DARWIN_ACL_READ))

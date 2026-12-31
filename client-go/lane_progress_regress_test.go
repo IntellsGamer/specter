@@ -301,8 +301,8 @@ func TestAckDeferralBoundedAfterRateCollapse(t *testing.T) {
 	burst := ccExemptBurst(rate, u.cwnd)
 	reserve := ccEssentialReserve(burst)
 	u.tokens, u.exemptTokens, u.droppableTokens = -65536, -32768, -32768
-	if cap := u.ackDeferCapLocked(burst, udpMaxTotal, true, true); cap > 1600*time.Millisecond {
-		t.Fatalf("ACK deferral cap with deep debt = %v, want at most about 1.57s", cap)
+	if cap := u.ackDeferCapLocked(burst, udpMaxTotal, true, true); cap > 2400*time.Millisecond {
+		t.Fatalf("ACK deferral cap with deep debt = %v, want at most about 2.35s", cap)
 	}
 	u.mu.Lock()
 	win := &udpPkt{seq: 1, data: make([]byte, udpMaxChunk),
@@ -322,8 +322,8 @@ func TestAckDeferralBoundedAfterRateCollapse(t *testing.T) {
 		t.Fatalf("deep debt not clamped: tokens=%v exempt=%v droppable=%v",
 			u.tokens, u.exemptTokens, u.droppableTokens)
 	}
-	if u.ackDeferUntil.After(now.Add(1600 * time.Millisecond)) {
-		t.Fatalf("ACK deferral until %v, want within about 1.57s of first due",
+	if u.ackDeferUntil.After(now.Add(2400 * time.Millisecond)) {
+		t.Fatalf("ACK deferral until %v, want within about 2.35s of first due",
 			u.ackDeferUntil)
 	}
 	// A stale ready time past the bound expires: the ACK

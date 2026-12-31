@@ -46,6 +46,20 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 	if class == fsACLUnverifiable {
 		return true
 	}
+	// A present NFSv4 ACL is not described by the
+	// POSIX ACL xattr, whatever the filesystem type
+	// reports: an overlay whose upper filesystem
+	// carries one surfaces it here even though the
+	// overlay type itself is mapped. Its presence
+	// fails closed rather than being cleared by a
+	// synthesized or absent POSIX ACL.
+	if _, err := unix.Fgetxattr(int(f.Fd()),
+		"system.nfs4_acl", nil); err == nil {
+		return true
+	} else if !errors.Is(err, syscall.ENODATA) &&
+		!errors.Is(err, syscall.EOPNOTSUPP) {
+		return true
+	}
 	n, err := unix.Fgetxattr(int(f.Fd()),
 		"system.posix_acl_access", nil)
 	if err != nil {
@@ -77,13 +91,24 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 // have its ACL read; it is judged by its mode bits,
 // which bound POSIX ACL grants through the mask, unless
 // it sits on a filesystem whose ACLs mode bits cannot
-// bound or whose type is unknown.
+// bound or whose type is unknown. A mapped filesystem
+// that can also carry an NFSv4 ACL the POSIX record
+// does not describe — overlayfs over such an upper,
+// CephFS, Lustre — cannot be cleared this way either,
+// since the NFSv4 presence check needs a readable
+// handle.
 func dirACLAccessBeyondOwnerHeld(f *os.File,
 	pathOnly, parent bool, perm uint16) bool {
 	if pathOnly {
 		var st syscall.Statfs_t
 		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||
 			fsACLClass(st.Type) == fsACLUnverifiable {
+			return true
+		}
+		switch st.Type {
+		case 0x794C7630, // overlayfs
+			0x00C36400, // CephFS
+			0x0BD00BD0: // Lustre
 			return true
 		}
 		return false
@@ -100,8 +125,12 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 // identity to that inode.
 func openHeldDirAt(parentFd int, name string) (
 	*os.File, bool, error) {
+	// O_NONBLOCK beside O_DIRECTORY: a FIFO swapped
+	// in for the directory between the entry check
+	// and this open must refuse, never block.
 	flags := os.O_RDONLY | syscall.O_DIRECTORY |
-		syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+		syscall.O_NONBLOCK | syscall.O_NOFOLLOW |
+		syscall.O_CLOEXEC
 	var fd int
 	var err error
 	if parentFd < 0 {

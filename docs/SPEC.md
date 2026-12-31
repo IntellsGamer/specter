@@ -333,7 +333,11 @@ re-sent hello is sealed
 with sequence number 1 under the hello key (Section 5.2); the first
 hello uses sequence number 0. The server verifies the cookie and its
 expiry before allocating state. A valid cookie proves return
-routability for the purposes of Sections 5.3 and 11. The cookie is
+routability for the purposes of Sections 5.3 and 11; it does not
+prove hello freshness, so early dialing on a cookie still
+requires a fresh nonce (Section 5.3), and a cookie never
+authorizes delivery of the client's early DATA or pre-FS-proof
+udp-mux SYN dialing. The cookie is
 bound to the client port as well as the address: if a NAT rebinds the
 source port between the first hello and the retry hello, the cookie
 does not verify, the retry hello is silently rejected, and the client
@@ -518,9 +522,10 @@ routability, not the hello's freshness, so such a presentation
 early-dials, bounded by the early-data caps of Section 5.4, and
 `earlyAccepted` stays 0 so early data is not delivered.
 
-Early acceptance covers DATA only. Early ACK, STATUS, UDPDG, RST
-and MUXCTRL messages are not acted on; MUXCTRL is sealed under FS
-keys only, in both directions.
+Early acceptance covers DATA only. Early ACK, STATUS, UDPDG, RST,
+FIN and MUXCTRL messages are not acted on; MUXCTRL is sealed under
+FS keys only, in both directions, and a sender pauses a FIN until
+FS keys are proven instead of sealing it under early keys.
 
 **Early data has no forward secrecy, stated plainly.** Early and
 hello keys derive from the PSK and public hello fields only, so
@@ -1247,7 +1252,8 @@ Sender rules:
   or essential retry waits unserved, so sustained rates
   remain refill-bound and the bypassed lanes share the
   refill with the drain. Credit owed a WIN first turn,
-  held shed credit and re-granted pending credit alike,
+  held shed credit, re-granted pending credit, and
+  credit gathered into a writer batch still held alike,
   is distinct from a WIN frame a protected packet itself
   carries, and that owed packet interleaves ahead of the
   next protected turn instead of waiting out the ration:
@@ -1260,9 +1266,28 @@ Sender rules:
   bound, where no WIN packet can queue until
   acknowledgements drain volume. A waiting ACK or STATUS
   reserve against that one owed packet is capped at the
-  level it can reach under the bucket cap, since both
-  standalone needs can sit at the cap while essential
-  frames wait and re-arm each other ahead of it. The
+  standalone charge floor, since both standalone needs
+  can sit at the bucket cap while essential frames wait
+  and alternating supply re-arms each reserve ahead of
+  it: the owed packet may spend the reserve down to
+  that floor, the level a standalone serve leaves, for
+  one packet. The same one-packet cap applies to the
+  essential flush packet that clears flush debt, whose
+  budget is otherwise the bucket minus the full
+  standalone reserve. A served ACK or STATUS turn
+  survives deferral of the next supply datagram on
+  either standalone lane until a gated lane spends it
+  or the competing lane drains, so alternating supply
+  cannot re-arm the full reserve ahead of the flush or
+  the owed packet on every cycle. A WIN-carrying
+  retransmission is not exempt from the ordinary share
+  and reserve gates while distinct WIN credit is owed
+  and waiting, including after shed credit re-grants to
+  the writer and before its chunk reaches the session:
+  at a share burst of one maximum packet it would
+  otherwise spend the whole share bucket in the tick
+  and the owed chunk would shed behind it every tick.
+  The
   ACK/STATUS
   served turn is owned by the gated lanes it releases
   (WIN credit and retransmissions): every other lane
@@ -1352,10 +1377,13 @@ Sender rules:
   on every repeat while the gated retransmission waits.
   A keepalive-only packet
   likewise sheds behind waiting WIN credit instead of skimming
-  the share bucket ahead of it. While essential frames or held
-  WIN credit wait, packed droppable frames are split to the
-  budget currently available (the lesser of the share tokens
-  and the aggregate tokens above the waiting lanes' reserve)
+  the share bucket ahead of it. While essential frames, held
+  WIN credit, or an owed WIN turn wait, packed droppable
+  frames are split to the budget currently available (the
+  lesser of the share tokens and the aggregate tokens above
+  the waiting lanes' reserve, bounded so the split can
+  always emit a smallest packet; an owed packed WIN packet
+  splits against the capped reserve above)
   instead of filling a maximum-size packet that then sheds
   whole for want of the full share charge, so waiting credit
   progresses in the packets the refill can actually afford;
@@ -1490,13 +1518,23 @@ Sender rules:
     at ×0.85 per window), clamped to the pacing ceiling. Fast
     retransmit loss does not decay the estimate; RTO loss trims it
     ×0.85.
-  - Inflight cap: `estimatedRate * (minRTT + queue)` plus a floor,
-    where `queue` is 25 ms on short-baseline paths and 0 when
-    minRTT exceeds 25 ms, the floor is 10 ms of estimated rate
-    clamped to [1–2 datagrams, 16 KiB], the cap never goes below
-    4 datagrams (4800 bytes) and never above the 2 MiB
-    unacknowledged cap. Before any estimate exists the cap is
-    32 KiB, bounding slow start's first flight.
+  - Inflight cap (reference server): `estimatedRate * (minRTT +
+    queue)` plus a floor, where `queue` is 25 ms on
+    short-baseline paths and 0 when minRTT exceeds 25 ms, the
+    floor is 10 ms of estimated rate clamped to [1–2 datagrams,
+    16 KiB], the cap never goes below 4 datagrams (4800 bytes)
+    and never above the 2 MiB unacknowledged cap. Before any
+    estimate exists the cap is 32 KiB, bounding slow start's
+    first flight. The reference client computes its cap
+    differently: before any estimate exists it applies no
+    inflight cap; while queueing, the cap is
+    `estimatedRate * (minRTT + 25 ms)` (with a floor of 90% of
+    `estimatedRate * srtt` when minRTT is at most 25 ms) plus
+    two maximum chunks with prefixes (2448 bytes); while not
+    queueing, it is `estimatedRate * max(srtt, minRTT) * 1.25`
+    plus 4096 bytes; either form is clamped to 64 MiB before
+    the added floor. Congestion control is implementation-defined
+    on the wire, so the two formulas need not match.
   - Pacing: estimated rate times a gain — server 2.89 while no
     queueing is observed (startup probing), 1.25 normally, 1.0 while
     queueing stands; client 1.25 probing, 0.9 while queueing — so
@@ -1720,9 +1758,11 @@ Sender rules:
     the barrier-held WIN packet cannot serve a turn, so
     reserving for it would deadlock both; once the essential
     packet sends, the WIN packet reserves against the next
-    essential packet normally. The client standalone
-    ACK is 128 bytes on the wire and is charged in full to
-    both the pacing bucket and the exempt bucket, into debt
+    essential packet normally. The client standalone ACK
+    seals to 128 or 192 bytes on the wire (bucket padding
+    with jitter on a 67-byte total) and is charged in full
+    at its actual sealed length to both the pacing bucket
+    and the exempt bucket, into debt
     down to each bucket's debt floor (the pacing debt floor
     and the essential reserve below empty respectively), so
     an ACK stream cannot escape the aggregate budget past the
@@ -1734,14 +1774,14 @@ Sender rules:
     overdraw level, or a window-admissible data packet's wire
     size — or below either debt floor is deferred and
     coalesced. Data the send window cannot admit yet, such as
-    data held by a closed rwnd, is not contention. The
-    deferral bound is the true refill time for the actual
-    deficit at the bucket refill rates and at least one ACK
-    datagram per half the exempt refill rate (about 314 ms at
-    the floor rate, 5 ms at a 102400 B/s pacing rate), capped
-    at five such share intervals from when the ACK first
-    became due (about 1.57 s at the floor rate, the time the
-    exempt refill needs to replace one maximum datagram). The
+    data held by a closed rwnd, is not contention. Deferral
+    and share-interval math use the 192-byte worst-case sealed
+    length. The deferral bound is the true refill time for the
+    actual deficit at the bucket refill rates and at least one
+    ACK datagram per half the exempt refill rate (about 471 ms
+    at the floor rate, 5.625 ms at a 102400 B/s pacing rate),
+    capped at five such share intervals from when the ACK
+    first became due (about 2.35 s at the floor rate). The
     ready time is recomputed on every attempt and anchored at
     the first-due time plus the cap, so a bound computed for a
     deficit that has since shrunk expires instead of holding
@@ -2095,7 +2135,11 @@ Invalid input is handled without protocol error messages:
 
 - A hello with a wire version other than 0x05, an invalid
   transport/mode combination, a bad tag, or an invalid ephemeral is
-  silently dropped (UDP) or the connection is closed (TCP).
+  silently dropped (UDP) or the connection is closed (TCP). The
+  reference server logs a differing wire-version byte rate-limited
+  on both transports; a same-version framing mismatch (Section 15)
+  fails parsing or authentication and is not distinguishable as a
+  version mismatch in the log.
 - A record or datagram that fails AEAD decryption, exceeds size caps,
   has non-zero padding, or violates frame rules closes the connection
   or session, or resets the affected stream where Section 7 defines
@@ -2185,7 +2229,10 @@ handshake with PSK-independent size distributions (Section 3.1)
 was added in 4.1.0 under the same wire
 version byte: a 4.1.0 client and a pre-4.1.0 server (or vice versa)
 do not interoperate, because the padded hello/reply framing differs;
-both ends must be 4.1.0 or later. The udp-mux mode (0x05) was added in 4.1.0: a
+both ends must be 4.1.0 or later. That mismatch is silent on the
+wire and in the server log: it presents as a handshake timeout,
+not as a logged version rejection, because the version byte
+matches and only framing or authentication fails. The udp-mux mode (0x05) was added in 4.1.0: a
 pre-4.1.0 server treats it as an invalid combination and silently
 drops the hello, and the client must fail that connection honestly
 rather than falling back to another mode on its own.

@@ -154,6 +154,29 @@ func TestAceGrantsInsecureAccessKinds(t *testing.T) {
 			t.Errorf("kind %d: GENERIC_READ flagged", kind)
 		}
 	}
+	// A compound entry and any other type outside the
+	// allow and known non-granting sets has unknown
+	// semantics: a relevant mask counts whatever
+	// trustee reading accompanies it, while an entry
+	// with no relevant mask and the known label and
+	// audit entries grant nothing.
+	for _, aceType := range []byte{4, 22, 99, 255} {
+		if !aceGrantsInsecureAccess(aceType, 0,
+			0x10000000, me, me, aceAccessFile) {
+			t.Errorf("unknown ACE type %d passed", aceType)
+		}
+		if aceGrantsInsecureAccess(aceType, 0, 0,
+			other, me, aceAccessFile) {
+			t.Errorf("empty ACE type %d flagged", aceType)
+		}
+	}
+	for _, aceType := range []byte{2, 3, 17, 18, 21} {
+		if aceGrantsInsecureAccess(aceType, 0,
+			0x10000000, other, me, aceAccessFile) {
+			t.Errorf("non-granting ACE type %d flagged",
+				aceType)
+		}
+	}
 }
 
 // Attribute states a replacement cannot reproduce refuse
