@@ -235,35 +235,193 @@ var configDefaults = map[string]string{
 	"udp_cc":              `"delay"`,
 }
 
+var errDuplicateConfigKey = errors.New("duplicate config key")
+
+// parseConfigFields decodes a config object preserving each
+// value's original JSON, rejecting a non-object document,
+// duplicate keys, and trailing data. Duplicate keys are
+// rejected rather than resolved last-wins so the value the
+// loader reads and the value migration carries can never
+// diverge.
+func parseConfigFields(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("config is not a JSON object")
+	}
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, errors.New("config key is not a string")
+		}
+		if _, dup := fields[key]; dup {
+			return nil, fmt.Errorf("%w %q", errDuplicateConfigKey, key)
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		fields[key] = raw
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if dec.More() {
+		return nil, errors.New("trailing data after config object")
+	}
+	return fields, nil
+}
+
+// normalizeConfigValue validates one present config value
+// against the same domain the loader accepts, without any
+// environment override, and returns the JSON the migrated
+// file should carry. Null, empty, and zero forms of a
+// defaulted key normalize to the effective default, and
+// enum values normalize to the loader's canonical form.
+// Any other invalid value is an error: migration must
+// preserve it untouched rather than rewrite it into a
+// different value, including when an environment override
+// masked it at load.
+func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, error) {
+	invalid := func() (json.RawMessage, error) {
+		// The value itself is not echoed: it may be a
+		// malformed credential field.
+		return nil, fmt.Errorf("config key %q has an invalid value", key)
+	}
+	if string(raw) == "null" {
+		if def, ok := configDefaults[key]; ok {
+			return json.RawMessage(def), nil
+		}
+		return invalid()
+	}
+	switch key {
+	case "server", "psk", "socks_user", "socks_pass":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return invalid()
+		}
+		return raw, nil
+	case "transport", "mux", "udp_cc":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return invalid()
+		}
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			return json.RawMessage(configDefaults[key]), nil
+		}
+		if key == "mux" && s == "auto" {
+			s = "on" // legacy alias the loader maps to on
+		}
+		valid := map[string][]string{
+			"transport": {"tcp", "udp", "auto"},
+			"mux":       {"on", "off"},
+			"udp_cc":    {"delay", "aimd"},
+		}[key]
+		for _, v := range valid {
+			if s == v {
+				return json.RawMessage(strconv.Quote(s)), nil
+			}
+		}
+		return invalid()
+	case "socks_listen":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return invalid()
+		}
+		if s == "" {
+			return json.RawMessage(configDefaults[key]), nil
+		}
+		if _, _, err := net.SplitHostPort(s); err != nil {
+			return invalid()
+		}
+		return raw, nil
+	case "server_ip":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return invalid()
+		}
+		if s != "" && net.ParseIP(s) == nil {
+			return invalid()
+		}
+		return raw, nil
+	case "early_reply", "allow_insecure_bind":
+		if string(raw) == "true" || string(raw) == "false" {
+			return raw, nil
+		}
+		return invalid()
+	case "port", "mux_trunks", "idle_timeout_sec":
+		n, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil {
+			return invalid()
+		}
+		if n == 0 {
+			return json.RawMessage(configDefaults[key]), nil
+		}
+		ranges := map[string][2]int64{
+			"port":             {1, 65535},
+			"mux_trunks":       {1, 8},
+			"idle_timeout_sec": {10, 86400},
+		}[key]
+		if n < ranges[0] || n > ranges[1] {
+			return invalid()
+		}
+		return raw, nil
+	case "udp_mbps":
+		f, err := strconv.ParseFloat(string(raw), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return invalid()
+		}
+		if f == 0 {
+			return json.RawMessage(configDefaults[key]), nil
+		}
+		if f < 1 || f > 10000 {
+			return invalid()
+		}
+		return raw, nil
+	}
+	return nil, fmt.Errorf("unknown config key %q", key)
+}
+
 // migrateConfigFile rewrites the config file once, filling every
-// missing defaulted key with its built-in default. Values already
-// in the file are carried over as their original JSON. A complete
-// file is left untouched, and a file that does not parse is never
-// overwritten. It reports whether the file was rewritten.
+// missing defaulted key with its built-in default and
+// normalizing null, empty, and zero forms to the effective
+// default. Valid values already in the file are carried over
+// as their original JSON. A complete file is left untouched,
+// and a file that does not parse or carries an invalid value
+// is never overwritten. It reports whether the file was
+// rewritten.
 func migrateConfigFile(path string, data []byte) (bool, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	fields, err := parseConfigFields(data)
+	if err != nil {
 		return false, err
 	}
-	if fields == nil {
-		fields = map[string]json.RawMessage{}
+	changed := false
+	for key, raw := range fields {
+		normalized, err := normalizeConfigValue(key, raw)
+		if err != nil {
+			return false, err
+		}
+		if string(normalized) != string(raw) {
+			fields[key] = normalized
+			changed = true
+		}
 	}
-	missing := false
 	for key, def := range configDefaults {
-		raw, ok := fields[key]
-		// A present null or zero value reads as the default
-		// at load; normalize it in the file so the effective
-		// value is what the file shows.
-		if ok && (string(raw) == "null" || string(raw) == "0" ||
-			string(raw) == `""`) && def != `""` && def != "false" {
-			ok = false
-		}
-		if !ok {
+		if _, ok := fields[key]; !ok {
 			fields[key] = json.RawMessage(def)
-			missing = true
+			changed = true
 		}
 	}
-	if !missing {
+	if !changed {
 		return false, nil
 	}
 	out, err := json.MarshalIndent(fields, "", "  ")
@@ -274,31 +432,42 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	// Rewrite the resolved target so a symlinked config stays a
 	// symlink, and refuse when the file changed since it was
 	// read so a concurrent edit is never clobbered with stale
-	// contents. The mode is preserved; ACLs and ownership of
-	// the original inode are not carried over by the rename.
+	// contents. The identity and contents are rechecked
+	// immediately before the rename to narrow the window in
+	// which a concurrent edit or a swapped path could be
+	// clobbered; a portable atomic compare-and-rename does
+	// not exist, so a change inside that final window can
+	// still be lost. The rewritten file is owner-only: it
+	// contains the PSK, so group and world access and the
+	// original inode's ACLs and ownership are not carried
+	// over by the rename.
 	target := path
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		target = resolved
+	}
+	before, err := os.Lstat(target)
+	if err != nil || !before.Mode().IsRegular() {
+		return false, errors.New("config is not a regular file; not rewriting")
 	}
 	if cur, err := os.ReadFile(target); err != nil ||
 		!bytes.Equal(cur, data) {
 		return false, errors.New("config changed since it was read; not rewriting")
 	}
-	mode := os.FileMode(0600)
-	if st, err := os.Stat(target); err == nil {
-		mode = st.Mode().Perm()
-	}
+	mode := before.Mode().Perm()&0600 | 0400
 	tmp, err := os.CreateTemp(filepath.Dir(target), ".config-*.tmp")
 	if err != nil {
 		return false, err
 	}
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(out); err != nil {
+	// Restrict the temp file before any config bytes land
+	// in it, so the PSK never sits in a file broader than
+	// the final owner-only mode.
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return false, err
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
 		return false, err
 	}
@@ -308,6 +477,17 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	}
 	if err := tmp.Close(); err != nil {
 		return false, err
+	}
+	after, err := os.Lstat(target)
+	if err != nil || !after.Mode().IsRegular() ||
+		!os.SameFile(before, after) ||
+		after.Size() != before.Size() ||
+		!after.ModTime().Equal(before.ModTime()) {
+		return false, errors.New("config changed since it was read; not rewriting")
+	}
+	if cur, err := os.ReadFile(target); err != nil ||
+		!bytes.Equal(cur, data) {
+		return false, errors.New("config changed since it was read; not rewriting")
 	}
 	if err := os.Rename(tmpName, target); err != nil {
 		return false, err
@@ -325,6 +505,14 @@ func loadConfig() {
 	var configData []byte
 	if err == nil {
 		configData = data
+		// Duplicate keys are fatal at load, not only refused
+		// by migration: which value was meant is ambiguous,
+		// and an environment override for the duplicated key
+		// does not make the file unambiguous. Other shape
+		// errors keep their existing handling below.
+		if _, err := parseConfigFields(data); errors.Is(err, errDuplicateConfigKey) {
+			log.Fatalf("config %s: %v", cfgPath, err)
+		}
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&cfg); err != nil {
@@ -712,43 +900,20 @@ const (
 	maxHelloTarget = 259
 )
 
-// handshakeProfile holds the per-PSK size and padding shape shared
-// by both peers. Ranges are inclusive: a length drawn for a field
-// lies in [min, min+span]. firstChunk is part of the profile for
-// data chunking; it is not applied to DATA chunking yet.
-type handshakeProfile struct {
-	helloPadMin  int
-	helloPadSpan int
-	replyPadMin  int
-	replyPadSpan int
-	udpHelloMin  int
-	udpHelloSpan int
-	onesPermille int
-	firstChunk   int
-}
-
-func profileForPSK(psk []byte) handshakeProfile {
-	mac := hmac.New(sha256.New, psk)
-	mac.Write([]byte("specter-v4 profile"))
-	seed := mac.Sum(nil)
-	u16 := func(off int) int {
-		return int(binary.BigEndian.Uint16(seed[off : off+2]))
-	}
-	// Ranges are wide and heavily overlapping across PSKs:
-	// narrow per-PSK ranges would let an observer link the
-	// same deployment across client addresses from pad-length
-	// distributions alone.
-	return handshakeProfile{
-		helloPadMin:  16 + int(seed[0])%64,
-		helloPadSpan: 192 + u16(1)%320,
-		replyPadMin:  16 + int(seed[3])%64,
-		replyPadSpan: 192 + u16(4)%320,
-		udpHelloMin:  576 + int(seed[6])%128,
-		udpHelloSpan: 256 + u16(7)%256,
-		onesPermille: 400 + u16(9)%201,
-		firstChunk:   768 + u16(11)%433,
-	}
-}
+// Accepted handshake padding ranges. Lengths and one-bit ratios
+// are drawn per connection from the full range, independent of
+// the PSK, so repeated hellos do not expose a per-deployment
+// distribution an observer could link across client addresses.
+const (
+	helloPadMin = 16
+	helloPadMax = 590
+	replyPadMin = 16
+	replyPadMax = 590
+	udpHelloMin = 576
+	udpHelloMax = 1214
+	padOnesMin  = 400 // one bits per thousand
+	padOnesMax  = 600
+)
 
 // randIntn returns a uniform value in [0, n). n must be positive.
 func randIntn(n int) int {
@@ -767,9 +932,19 @@ func randIntn(n int) int {
 	}
 }
 
-// profileLen draws a uniform length in [min, min+span].
-func profileLen(min, span int) int {
-	return min + randIntn(span+1)
+// drawInRange returns a uniform value in [lo, hi].
+func drawInRange(lo, hi int) int {
+	return lo + randIntn(hi-lo+1)
+}
+
+func helloPadLen() int {
+	return drawInRange(helloPadMin, helloPadMax)
+}
+
+// padOnes draws the one-bit ratio for one pad. A fixed ratio
+// would be measurable from a single hello's padding.
+func padOnes() int {
+	return drawInRange(padOnesMin, padOnesMax)
 }
 
 // shapedPad returns n random bytes whose one-bit ratio sits within
@@ -798,7 +973,7 @@ func shapedPad(n, onesPermille int) []byte {
 	bits := n * 8
 	target := (bits*onesPermille + 500) / 1000
 	// Jitter the target by up to one percent of the bits so the
-	// ratio is near the profile value without being exact.
+	// ratio is near the drawn value without being exact.
 	if jitter := bits / 100; jitter > 0 {
 		target += fastIntn(2*jitter+1) - jitter
 	}
@@ -895,7 +1070,6 @@ type helloState struct {
 	ks        *keySet
 	transport byte
 	mode      byte
-	profile   handshakeProfile
 	// udpHelloTotal is the datagram length drawn for the first UDP
 	// hello; the cookie-retry hello reuses it. Zero until drawn.
 	udpHelloTotal int
@@ -920,24 +1094,13 @@ func makeHello(transport, mode byte) (*helloState, error) {
 		clear(priv)
 		return nil, err
 	}
-	profile := profileForPSK(psk)
-	helloPad := profileLen(profile.helloPadMin, profile.helloPadSpan)
-	if transport == transportUDP {
-		// The hello padding and the datagram total both stay in
-		// their profile ranges, and the total must still leave room
-		// for the tag, sid, header, AEAD tag, a longest-form target
-		// and the appended expiry|cookie. Cap the padding draw to
-		// the part of its range that keeps a feasible total.
-		capPad := profile.udpHelloMin + profile.udpHelloSpan -
-			helloFixedLen - helloTagLen - 16 - 9 - 16 - 36 - 2 - maxHelloTarget
-		if capPad < profile.helloPadMin {
-			capPad = profile.helloPadMin
-		}
-		if hi := profile.helloPadMin + profile.helloPadSpan; capPad < hi {
-			helloPad = profile.helloPadMin +
-				randIntn(capPad-profile.helloPadMin+1)
-		}
-	}
+	// The padding length is drawn from the full accepted
+	// range, independent of the PSK. The widest draw still
+	// leaves room in a udpHelloMax datagram for the tag,
+	// sid, header, AEAD tag, a longest-form target and the
+	// appended expiry|cookie, so no cap is needed:
+	// 79+590+16+16+9+16+36+2+259 = 1023 <= 1214.
+	helloPad := helloPadLen()
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		clear(priv)
@@ -962,7 +1125,7 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	helloC = append(helloC, nonce...)
 	helloC = append(helloC, pub...)
 	helloC = append(helloC, loadTicket(transport, mode)...)
-	helloC = append(helloC, shapedPad(helloPad, profile.onesPermille)...)
+	helloC = append(helloC, shapedPad(helloPad, padOnes())...)
 	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("specter-v4 client-hello"))
 	mac.Write(helloC)
@@ -970,7 +1133,7 @@ func makeHello(transport, mode byte) (*helloState, error) {
 	ks := &keySet{}
 	ks.earlyC2S, ks.earlyS2C, ks.hello, ks.earlyC2SIV, ks.earlyS2CIV, ks.helloIV, ks.earlyRaw =
 		earlyKeys(helloC, nonce)
-	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode, profile: profile}, nil
+	return &helloState{helloC: helloC, tag: tag, priv: priv, nonce: nonce, ks: ks, transport: transport, mode: mode}, nil
 }
 
 // discard clears the ephemeral private key. Callers defer it so the key
@@ -1018,12 +1181,12 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	// The pad length is tagged, but its range is still checked
 	// before any pad bytes are consumed: an inflated length
 	// would stall or desync the record stream. On UDP the
-	// amplification cap may cut the draw below the profile
-	// minimum, so only the maximum binds there.
+	// amplification cap may cut the draw below the minimum,
+	// so only the maximum binds there.
 	padLen := replyPadLen(reply)
-	if padLen > h.profile.replyPadMin+h.profile.replyPadSpan ||
-		(h.transport == transportTCP && padLen < h.profile.replyPadMin) {
-		return false, 0, fmt.Errorf("reply pad length %d outside profile range", padLen)
+	if padLen > replyPadMax ||
+		(h.transport == transportTCP && padLen < replyPadMin) {
+		return false, 0, fmt.Errorf("reply pad length %d outside accepted range", padLen)
 	}
 	ephS := reply[1:33]
 	shared, err := curve25519.X25519(h.priv, ephS)
@@ -4061,6 +4224,18 @@ type udpSession struct {
 	// with one essential send instead of starving behind
 	// essential churn or starving it in return.
 	essentialTurnFor uint64
+	// winTurnFor is the waiting WIN packet against which
+	// other droppable-carrying packets have already spent
+	// their one turn. A maximum WIN packet needs both
+	// buckets near full, so small PING/PONG packets in
+	// the first-transmission and retransmission lanes
+	// alternating with each other could skim every refill
+	// increment below its gates indefinitely. One turn
+	// per WIN packet bounds that skim; further droppable
+	// packets send only from surplus above the WIN
+	// packet's allocation, so credit return has a bounded
+	// deadline while keepalives still progress in turn.
+	winTurnFor uint64
 
 	// Delay-based congestion state (see ccSampleLocked).
 	minRTT      time.Duration // min RTT in the current window
@@ -5897,7 +6072,7 @@ func (u *udpSession) dataWindowLocked(now time.Time) (int, bool) {
 func (u *udpSession) ackCompetingLocked(now time.Time,
 	burst, reserve float64) (exemptNeed, dataNeed float64,
 	exempt, data bool) {
-	var barrierSeq, droppableFirstSeq uint64
+	var barrierSeq, droppableFirstSeq, winFirstSeq uint64
 	for _, seq := range u.seqOrder[u.orderHead:] {
 		p := u.unacked[seq]
 		if p == nil || !p.sentAt.IsZero() || !p.urgent {
@@ -5906,10 +6081,20 @@ func (u *udpSession) ackCompetingLocked(now time.Time,
 		if p.essential && barrierSeq == 0 {
 			barrierSeq = seq
 		}
-		if !p.essential && droppableFirstSeq == 0 &&
-			(barrierSeq == 0 || seq < barrierSeq) {
-			droppableFirstSeq = seq
+		if !p.essential && (barrierSeq == 0 || seq < barrierSeq) {
+			if droppableFirstSeq == 0 {
+				droppableFirstSeq = seq
+			}
+			if p.win && winFirstSeq == 0 {
+				winFirstSeq = seq
+			}
 		}
+	}
+	// A queued WIN packet sends ahead of older non-WIN
+	// droppable packets, so it is the droppable packet
+	// whose gate an ACK charge must leave affordable.
+	if winFirstSeq != 0 {
+		droppableFirstSeq = winFirstSeq
 	}
 	window, persist := u.dataWindowLocked(now)
 	inflight := u.inflightByt
@@ -5948,6 +6133,11 @@ func (u *udpSession) ackCompetingLocked(now time.Time,
 				if need := p.wireEstimate() - reserve; need > exemptNeed {
 					exemptNeed = need
 				}
+				if p.dropByt > 0 {
+					if need := droppableNeed(p); need > exemptNeed {
+						exemptNeed = need
+					}
+				}
 			case p.urgent:
 				if seq != droppableFirstSeq {
 					continue
@@ -5975,7 +6165,7 @@ func (u *udpSession) ackCompetingLocked(now time.Time,
 			continue
 		}
 		exempt = true
-		if p.urgent && !p.essential {
+		if p.urgent && p.dropByt > 0 {
 			if need := droppableNeed(p); need > exemptNeed {
 				exemptNeed = need
 			}
@@ -6659,40 +6849,29 @@ func (p *udpPkt) wireEstimate() float64 {
 	return wire
 }
 
-// droppableWireEstimate is the droppable portion of an urgent
-// packet's wire estimate: the whole packet when it carries no
-// essential frame, the droppable payload share when essential
-// and droppable frames are packed together, and zero for
-// essential-only and data packets.
+// droppableWireEstimate is the droppable share estimate of
+// an urgent packet: the whole wire estimate for any packet
+// carrying droppable frames, droppable-only or mixed with
+// essential frames, and zero for essential-only and data
+// packets. Charging a mixed packet only its droppable
+// payload share would let the prefix and padding overhead
+// of a small WIN frame ride the essential lane at a
+// fraction of its wire cost.
 func (p *udpPkt) droppableWireEstimate() float64 {
-	if !p.urgent {
+	if !p.urgent || p.dropByt <= 0 {
 		return 0
 	}
-	if !p.essential {
-		return p.wireEstimate()
-	}
-	if p.dropByt <= 0 || len(p.data) == 0 {
-		return 0
-	}
-	return p.wireEstimate() * float64(p.dropByt) /
-		float64(len(p.data))
+	return p.wireEstimate()
 }
 
 // droppableShareCharge is the droppable share bucket charge
-// for a sealed urgent packet, in the same proportion as
-// droppableWireEstimate.
+// for a sealed urgent packet: the whole sealed length for
+// any packet carrying droppable frames.
 func (p *udpPkt) droppableShareCharge(sealedLen int) float64 {
-	if !p.urgent {
+	if !p.urgent || p.dropByt <= 0 {
 		return 0
 	}
-	if !p.essential {
-		return float64(sealedLen)
-	}
-	if p.dropByt <= 0 || len(p.data) == 0 {
-		return 0
-	}
-	return float64(sealedLen) * float64(p.dropByt) /
-		float64(len(p.data))
+	return float64(sealedLen)
 }
 
 // laneTurns is the alternation state between the exempt
@@ -6705,6 +6884,7 @@ type laneTurns struct {
 	essentialRetxDone      bool
 	essentialDataDone      bool
 	essentialTurnFor       uint64
+	winTurnFor             uint64
 }
 
 func (u *udpSession) laneTurnsLocked() laneTurns {
@@ -6714,6 +6894,7 @@ func (u *udpSession) laneTurnsLocked() laneTurns {
 		essentialRetxDone:      u.essentialRetxDone,
 		essentialDataDone:      u.essentialDataDone,
 		essentialTurnFor:       u.essentialTurnFor,
+		winTurnFor:             u.winTurnFor,
 	}
 }
 
@@ -6723,6 +6904,7 @@ func (u *udpSession) setLaneTurnsLocked(t laneTurns) {
 	u.essentialRetxDone = t.essentialRetxDone
 	u.essentialDataDone = t.essentialDataDone
 	u.essentialTurnFor = t.essentialTurnFor
+	u.winTurnFor = t.winTurnFor
 }
 
 // sendTransition is one selected packet's effect on the
@@ -6738,6 +6920,7 @@ type sendTransition struct {
 	essentialLane     int // 1 droppable, 2 retransmit, 3 data
 	essentialFirst    bool
 	essentialTurnFor  uint64
+	winTurnFor        uint64
 	fastRetx          bool
 	persistProbe      bool
 	tailProbe         bool
@@ -6767,6 +6950,9 @@ func (u *udpSession) applySendTransitionLocked(tr sendTransition) {
 		if tr.essentialTurnFor != 0 {
 			u.essentialTurnFor = tr.essentialTurnFor
 		}
+	}
+	if tr.winTurnFor != 0 {
+		u.winTurnFor = tr.winTurnFor
 	}
 }
 
@@ -7004,8 +7190,31 @@ func (u *udpSession) sendLoop() {
 		droppableWaiting, retxWaiting := false, false
 		droppableQueued, droppableRetxWaiting := false, false
 		essentialWaiting, dataWaiting := false, false
-		winFirstWaiting := false
+		// The oldest waiting WIN packet, first
+		// transmission or due retransmission, droppable-
+		// only or mixed, is protected: droppable packets
+		// send in WIN-first order within each lane, and
+		// other droppable-carrying packets get one turn
+		// against it before they must leave its whole
+		// allocation in both buckets. Allocation order
+		// alone let older small PING/PONG retransmissions
+		// and a continuing PING/PONG first-transmission
+		// supply alternate turns with each other, each
+		// skimming refill increments below the near-full
+		// buckets a maximum WIN packet needs, for as long
+		// as the supply lasted.
+		var winSeq uint64
+		var winWire float64
+		var winFirstSeq, winRetxSeq uint64
+		var nonWinFirstSeq, nonWinRetxSeq uint64
 		var droppableFirstSeq, droppableRetxSeq uint64
+		noteWin := func(p *udpPkt) {
+			if p.win && p.dropByt > 0 &&
+				(winSeq == 0 || p.seq < winSeq) {
+				winSeq = p.seq
+				winWire = p.droppableWireEstimate()
+			}
+		}
 		for _, p := range toSend {
 			barrierHeld := barrierSeq != 0 &&
 				p.seq > barrierSeq && p.sentAt.IsZero()
@@ -7021,19 +7230,27 @@ func (u *udpSession) sendLoop() {
 					continue
 				}
 				droppableQueued = true
+				noteWin(p)
 				if p.sentAt.IsZero() {
-					if droppableFirstSeq == 0 ||
-						p.seq < droppableFirstSeq {
-						droppableFirstSeq = p.seq
-					}
 					if p.win {
-						winFirstWaiting = true
+						if winFirstSeq == 0 ||
+							p.seq < winFirstSeq {
+							winFirstSeq = p.seq
+						}
+					} else if nonWinFirstSeq == 0 ||
+						p.seq < nonWinFirstSeq {
+						nonWinFirstSeq = p.seq
 					}
 				} else {
 					droppableRetxWaiting = true
-					if droppableRetxSeq == 0 ||
-						p.seq < droppableRetxSeq {
-						droppableRetxSeq = p.seq
+					if p.win {
+						if winRetxSeq == 0 ||
+							p.seq < winRetxSeq {
+							winRetxSeq = p.seq
+						}
+					} else if nonWinRetxSeq == 0 ||
+						p.seq < nonWinRetxSeq {
+						nonWinRetxSeq = p.seq
 					}
 				}
 				if u.droppableTokens >=
@@ -7042,28 +7259,73 @@ func (u *udpSession) sendLoop() {
 				}
 			case p.urgent && p.essential && p.sentAt.IsZero():
 				essentialWaiting = true
+				// A mixed WIN packet at the barrier can
+				// send next and is protected like a
+				// droppable-only WIN packet. Behind the
+				// barrier it cannot send yet, so it does
+				// not reserve against the barrier packet.
+				if p.seq == barrierSeq {
+					noteWin(p)
+				}
 			case !p.sentAt.IsZero():
 				// Data and essential retransmits alike
 				// spend above the essential reserve
 				// and reserve against essential
-				// control and the droppable floor.
+				// control and the droppable floor. A
+				// mixed retransmission also waits in
+				// the droppable lane: it charges the
+				// share bucket and orders with the
+				// other droppable retransmissions.
 				retxWaiting = true
+				if p.urgent && p.dropByt > 0 {
+					droppableRetxWaiting = true
+					noteWin(p)
+					if p.win {
+						if winRetxSeq == 0 ||
+							p.seq < winRetxSeq {
+							winRetxSeq = p.seq
+						}
+					} else if nonWinRetxSeq == 0 ||
+						p.seq < nonWinRetxSeq {
+						nonWinRetxSeq = p.seq
+					}
+					if u.droppableTokens >=
+						p.droppableWireEstimate() {
+						droppableWaiting = true
+					}
+				}
 			case !p.urgent && p.sentAt.IsZero() && !barrierHeld:
 				dataWaiting = true
 			}
 		}
+		// Droppable lanes send WIN packets ahead of older
+		// non-WIN packets, allocation order within each
+		// class, so a protected WIN packet is never held
+		// behind the small packets its reserve blocks.
+		droppableFirstSeq = nonWinFirstSeq
+		if winFirstSeq != 0 {
+			droppableFirstSeq = winFirstSeq
+		}
+		droppableRetxSeq = nonWinRetxSeq
+		if winRetxSeq != 0 {
+			droppableRetxSeq = winRetxSeq
+		}
 		anyRetxWaiting := retxWaiting || droppableRetxWaiting
-		// The protected packet is the oldest queued
+		// The protected packet is the waiting WIN packet
+		// when one waits, else the oldest queued
 		// droppable packet, first transmission or
 		// retransmission: a turn spent while both wait
 		// counts against both, so the turn does not
 		// reset when the first transmission sends and
 		// the retransmission is still waiting.
-		protectedDroppableSeq := droppableFirstSeq
-		if droppableRetxSeq != 0 &&
-			(protectedDroppableSeq == 0 ||
-				droppableRetxSeq < protectedDroppableSeq) {
-			protectedDroppableSeq = droppableRetxSeq
+		protectedDroppableSeq := winSeq
+		if protectedDroppableSeq == 0 {
+			protectedDroppableSeq = droppableFirstSeq
+			if droppableRetxSeq != 0 &&
+				(protectedDroppableSeq == 0 ||
+					droppableRetxSeq < protectedDroppableSeq) {
+				protectedDroppableSeq = droppableRetxSeq
+			}
 		}
 		if !anyRetxWaiting {
 			u.droppableReserveServed = false
@@ -7110,6 +7372,40 @@ func (u *udpSession) sendLoop() {
 			}
 			return u.exemptTokens-wire >= -essentialReserve
 		}
+		// winGateAllows reports whether a droppable-
+		// carrying packet other than the protected WIN
+		// packet may spend from the buckets while that
+		// WIN packet waits: once per WIN packet as its
+		// turn, and after that only from surplus that
+		// leaves the WIN packet's share charge and its
+		// aggregate gate both affordable. The WIN packet
+		// therefore reaches its gates within one small
+		// packet's refill of the buckets filling, however
+		// large the competing droppable supply is.
+		winGateAllows := func(p *udpPkt, wire float64) bool {
+			if winSeq == 0 || p.seq == winSeq {
+				return true
+			}
+			// The turn is spent only while the WIN
+			// packet cannot send yet; once its gates
+			// are affordable, competing packets send
+			// only from surplus so they cannot push it
+			// back below its gates.
+			winAffordable := u.droppableTokens >= winWire &&
+				u.exemptDroppableAllowedLocked(
+					essentialReserve, exemptBurst, winWire)
+			if u.winTurnFor != winSeq && !winAffordable {
+				return true
+			}
+			if u.droppableTokens-wire < winWire {
+				return false
+			}
+			after := u.exemptTokens - p.wireEstimate()
+			return after >= exemptBurst ||
+				after-winWire >= essentialReserve+
+					ccRetransmitReserve(exemptBurst,
+						essentialReserve)
+		}
 		for _, p := range toSend {
 			essentialFirst := p.urgent && p.sentAt.IsZero() && p.essential
 			exempt := p.urgent || !p.sentAt.IsZero()
@@ -7140,6 +7436,7 @@ func (u *udpSession) sendLoop() {
 				continue
 			}
 			if essentialFirst && protectedDroppableSeq != 0 &&
+				protectedDroppableSeq != p.seq &&
 				u.essentialTurnFor == protectedDroppableSeq {
 				// Essential control has had its turn
 				// against the protected droppable
@@ -7153,9 +7450,9 @@ func (u *udpSession) sendLoop() {
 			}
 			if droppableOnly {
 				// Droppable first transmissions send in
-				// allocation order, and a droppable
-				// retransmit waits behind a queued
-				// droppable first transmission: a small
+				// WIN-first allocation order, and a
+				// droppable retransmit waits behind a
+				// queued droppable first transmission: a small
 				// PING or PONG packet, first or
 				// retransmitted, spending share and
 				// aggregate refill increments ahead of
@@ -7178,25 +7475,36 @@ func (u *udpSession) sendLoop() {
 				// otherwise skim the share bucket on
 				// every cycle and the retransmission
 				// would never become affordable.
+				// The oldest non-WIN packet in each lane
+				// may still take the one turn against a
+				// waiting WIN packet, or send from
+				// surplus above its allocation; the WIN
+				// gate below decides. A WIN packet itself
+				// is never held by the reserve turn or by
+				// older non-WIN packets in either lane.
+				winCandidate := winSeq != 0 && p.seq != winSeq &&
+					((p.sentAt.IsZero() && p.seq == nonWinFirstSeq) ||
+						(!p.sentAt.IsZero() && p.seq == nonWinRetxSeq))
 				if p.sentAt.IsZero() &&
-					(p.seq != droppableFirstSeq ||
-						(u.droppableReserveServed &&
+					((p.seq != droppableFirstSeq && !winCandidate) ||
+						(!p.win && u.droppableReserveServed &&
 							anyRetxWaiting)) {
 					continue
 				}
-				if !p.sentAt.IsZero() &&
+				if !p.sentAt.IsZero() && !p.win &&
 					droppableFirstSeq != 0 &&
-					!u.droppableReserveServed {
+					!u.droppableReserveServed && !winCandidate {
 					continue
 				}
 				// Droppable retransmissions also send in
-				// allocation order: a small PING/PONG
-				// retransmission spending share and
-				// aggregate refill ahead of a maximum WIN
-				// retransmission keeps the WIN packet
-				// below both gates on every cycle.
+				// allocation order within their class: a
+				// small PING/PONG retransmission spending
+				// share and aggregate refill ahead of a
+				// maximum WIN retransmission keeps the
+				// WIN packet below both gates on every
+				// cycle.
 				if !p.sentAt.IsZero() && droppableRetxSeq != 0 &&
-					p.seq != droppableRetxSeq {
+					p.seq != droppableRetxSeq && !winCandidate {
 					continue
 				}
 				// Droppable control leaves the retransmit
@@ -7207,7 +7515,8 @@ func (u *udpSession) sendLoop() {
 				wire := p.droppableWireEstimate()
 				if u.droppableTokens < wire ||
 					!u.exemptDroppableAllowedLocked(
-						essentialReserve, exemptBurst, wire) {
+						essentialReserve, exemptBurst, wire) ||
+					!winGateAllows(p, wire) {
 					continue
 				}
 			} else if mixed && p.sentAt.IsZero() {
@@ -7215,32 +7524,58 @@ func (u *udpSession) sendLoop() {
 				// frames do not carry the droppable
 				// payload past its lanes: the packet is
 				// admitted on the essential aggregate gate
-				// only while the droppable share debt and
-				// the aggregate level after the droppable
-				// portion stay within their overdraw
-				// bounds, and both buckets are charged
-				// below. Essential-only packets are never
-				// gated by the droppable share.
+				// and the droppable share gate for its
+				// whole wire length, and both buckets are
+				// charged below. An overdraw bound instead
+				// of the share gate let a mixed packet
+				// spend a full share bucket it did not
+				// hold, pinning the bucket in debt ahead
+				// of a waiting WIN packet. Essential-only
+				// packets are never gated by the share.
+				// The share burst floor is one maximum
+				// datagram, so the packet always becomes
+				// affordable within one refill.
 				dropWire := p.droppableWireEstimate()
 				if !essentialAllowed(p.wireEstimate()) ||
-					u.droppableTokens-dropWire < -droppableBurst ||
-					u.exemptTokens-dropWire < -essentialReserve {
+					u.droppableTokens < dropWire ||
+					!winGateAllows(p, dropWire) {
 					continue
 				}
 			} else if mixed && !p.sentAt.IsZero() {
-				// A mixed packet retransmission carries its
-				// droppable portion through the same bounded
-				// overdraw as its first transmission:
-				// exempting retransmissions let the share
-				// bucket go unboundedly negative (forgiven
-				// at the debt clamp each pass), so WIN
-				// credit packed with essential frames rode
-				// the essential lane at no share cost on
-				// every retransmission cycle.
+				// A mixed packet retransmission is gated
+				// like a droppable-only retransmission:
+				// the whole wire length against the share
+				// bucket, the aggregate reserves left
+				// behind, and the waiting WIN packet's
+				// allocation. Gating it on the essential
+				// reserve alone, with only its droppable
+				// payload share charged, let WIN credit
+				// packed with essential frames ride the
+				// essential lane at a fraction of its
+				// wire cost on every retransmission cycle
+				// and skim refill increments ahead of a
+				// droppable-only WIN packet. It also
+				// orders with the droppable lane: behind
+				// a queued droppable first transmission
+				// until the reserve is served, and in
+				// allocation order within its class,
+				// except for the one turn against a
+				// waiting WIN packet.
+				winCandidate := winSeq != 0 && p.seq != winSeq &&
+					p.seq == nonWinRetxSeq
+				if !p.win && droppableFirstSeq != 0 &&
+					!u.droppableReserveServed && !winCandidate {
+					continue
+				}
+				if droppableRetxSeq != 0 &&
+					p.seq != droppableRetxSeq && !winCandidate {
+					continue
+				}
 				dropWire := p.droppableWireEstimate()
-				if u.droppableTokens-dropWire < -droppableBurst ||
-					u.exemptTokens-dropWire < -essentialReserve ||
-					!u.exemptAllowedLocked(false, essentialReserve) {
+				if u.droppableTokens < dropWire ||
+					!u.exemptDroppableAllowedLocked(
+						essentialReserve, exemptBurst, dropWire) ||
+					!winGateAllows(p, dropWire) {
 					continue
 				}
 			} else if essentialFirst && !essentialAllowed(p.wireEstimate()) {
@@ -7253,9 +7588,10 @@ func (u *udpSession) sendLoop() {
 				// queued for the next tick, never shed.
 				continue
 			}
-			if !droppableOnly && !essentialFirst &&
+			if !droppableOnly && !essentialFirst && p.dropByt == 0 &&
 				!p.sentAt.IsZero() &&
-				(droppableWaiting || droppableFirstSeq != 0) &&
+				(droppableWaiting || droppableFirstSeq != 0 ||
+					winSeq != 0) &&
 				!u.droppableReserveServed {
 				// Every retransmit, fast, RTO, tail
 				// probe, and essential alike, leaves
@@ -7363,14 +7699,18 @@ func (u *udpSession) sendLoop() {
 			// recorded on the item so a failed write
 			// rolls the turn back with the packet.
 			if droppableOnly && item.first && anyRetxWaiting &&
-				(p.win || !winFirstWaiting) {
+				(p.win || winSeq == 0) {
 				transition.serveDroppable = true
 			}
 			transition.retxSend = !item.first
+			if winSeq != 0 && p.seq != winSeq &&
+				p.urgent && p.dropByt > 0 {
+				transition.winTurnFor = winSeq
+			}
 			if essentialWaiting {
 				switch {
 				case droppableOnly:
-					if p.win || !winFirstWaiting {
+					if p.win || winSeq == 0 {
 						transition.essentialLane = 1
 					}
 				case !item.first:
@@ -7848,7 +8188,7 @@ func (u *udpSession) sendDG(data []byte) error {
 }
 
 // buildHelloDatagram builds the hello datagram at a total length
-// drawn from the profile UDP hello range. The first hello seals
+// drawn from the accepted UDP hello range. The first hello seals
 // under the hello key at seq 0; a cookie-retry hello (same nonce,
 // cookie appended, shorter plaintext) seals at seq 1 so two
 // different plaintexts never share a key+seq, and reuses the total
@@ -7864,21 +8204,18 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 		return append([]byte(nil), h.helloDG0...)
 	}
 	if h.udpHelloTotal == 0 {
-		// Draw from the part of the profile range that fits the
-		// hello, its tag, the sid and header, the AEAD tag, the
-		// target and the appended expiry|cookie. The hello padding
-		// draw is capped so this part is never empty for a
-		// longest-form target.
-		lo := h.profile.udpHelloMin
+		// Draw from the part of the accepted range that
+		// fits the hello, its tag, the sid and header,
+		// the AEAD tag, the target and the appended
+		// expiry|cookie. The widest hello padding draw
+		// keeps that part non-empty even for a
+		// longest-form target. A target longer than the
+		// protocol admits draws above the range rather
+		// than truncating the datagram.
 		need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 + len(target)
-		if need > lo {
-			lo = need
-		}
-		hi := h.profile.udpHelloMin + h.profile.udpHelloSpan
-		if lo > hi {
-			lo = hi
-		}
-		h.udpHelloTotal = lo + randIntn(hi-lo+1)
+		lo := max(udpHelloMin, need)
+		hi := max(udpHelloMax, need)
+		h.udpHelloTotal = drawInRange(lo, hi)
 	}
 	// The total stays the same with or without the appended
 	// expiry|cookie; the plaintext padding absorbs the difference.
@@ -7886,7 +8223,7 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	pt := make([]byte, 0, ptLen)
 	pt = append(pt, byte(len(target)>>8), byte(len(target)))
 	pt = append(pt, target...)
-	pt = append(pt, shapedPad(ptLen-len(pt), h.profile.onesPermille)...)
+	pt = append(pt, shapedPad(ptLen-len(pt), padOnes())...)
 	out := append(append([]byte(nil), h.helloC...), h.tag...)
 	out = append(out, sid...)
 	out = append(out, udpHello)
@@ -7905,32 +8242,22 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	return out
 }
 
-// parseRetry validates a RETRY datagram: 128..1280 bytes, sid
-// match, type 2, zero seq, plausible expiry. The padding after the
-// cookie is shaped random bytes and is not inspected. It returns
-// the expiry||cookie bytes to append to the hello. Callers with a
-// profile and hello length use parseRetryProfile, which also
-// bounds the total to the range the server draws from: RETRY is
-// unauthenticated, so an arbitrary length is a watermark channel
-// and a stall lever.
-func parseRetryProfile(dg, sid []byte, profile handshakeProfile, helloLen int) ([]byte, bool) {
-	lo := profile.udpHelloMin
-	if lo > helloLen {
-		lo = helloLen
-	}
-	if lo < 128 && helloLen >= 128 {
-		lo = 128
-	}
-	hi := profile.udpHelloMin + profile.udpHelloSpan
-	if hi > helloLen {
-		hi = helloLen
-	}
-	if len(dg) < lo || len(dg) > hi {
+// parseRetryForHello validates a RETRY datagram for a hello of
+// helloLen bytes. The total is bounded to the accepted UDP hello
+// range truncated at the hello length: RETRY is unauthenticated,
+// so an arbitrary length is a watermark channel and a stall
+// lever.
+func parseRetryForHello(dg, sid []byte, helloLen int) ([]byte, bool) {
+	if len(dg) < udpHelloMin || len(dg) > min(udpHelloMax, helloLen) {
 		return nil, false
 	}
 	return parseRetry(dg, sid)
 }
 
+// parseRetry validates a RETRY datagram: 128..1280 bytes, sid
+// match, type 2, zero seq, plausible expiry. The padding after the
+// cookie is shaped random bytes and is not inspected. It returns
+// the expiry||cookie bytes to append to the hello.
 func parseRetry(dg, sid []byte) ([]byte, bool) {
 	if len(dg) < 128 || len(dg) > udpMaxTotal ||
 		!bytes.Equal(dg[:16], sid) || dg[16] != udpRetry {
@@ -8019,7 +8346,7 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 		// handshake. A different cookie may replace the current one
 		// only after it has had a fair chance (NAT rebind: the server
 		// answers the new source address with a fresh RETRY).
-		if c, ok := parseRetryProfile(dg, sid, h.profile, len(hello)); ok {
+		if c, ok := parseRetryForHello(dg, sid, len(hello)); ok {
 			accept := retryAccepted < 16 && (cookie == nil ||
 				(!bytes.Equal(c, cookie) && cookieTries >= 2 &&
 					time.Since(cookieSince) > 500*time.Millisecond))

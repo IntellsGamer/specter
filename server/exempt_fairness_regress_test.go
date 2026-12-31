@@ -233,8 +233,12 @@ func TestEssentialRetryTickShareLeavesCompetingProgress(t *testing.T) {
 	if s.urgentTokens < ackExemptFloorWaiting()-1 {
 		t.Fatalf("flush spent the fair reserve: %v", s.urgentTokens)
 	}
-	if !s.retxAllow(time.Now(), udpMaxDatagram) {
-		t.Fatal("maximum retransmission not affordable after flush")
+	// A maximum-size retransmission does not bypass the
+	// waiting WIN gate: it waits for WIN to serve its turn
+	// instead of leaving only the floor reserve, below
+	// both the WIN and essential gates.
+	if s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("maximum retransmission bypassed the waiting WIN gate")
 	}
 
 	// WIN progress serves the turn; the next flush may

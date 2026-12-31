@@ -59,7 +59,7 @@ func TestParseHelloModeTransportPairing(t *testing.T) {
 	cfg.psks = [][]byte{psk}
 	defer func() { cfg.psks = old }()
 	mk := func(transport, mode byte) []byte {
-		return makeTestHello(psk, transport, mode, profileForPSK(psk).helloPadMin)
+		return makeTestHello(psk, transport, mode, commonPadMin)
 	}
 	cases := []struct {
 		transport, mode byte

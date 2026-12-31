@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Unit tests for the Python client's handshake shaping and config
-migration. Run: python3 -m unittest test_client -v (from client/)."""
+"""Unit tests for the Python client's handshake shaping, cached
+hello concurrency and config migration.
+Run: python3 -m unittest test_client -v (from client/)."""
 import hashlib
 import hmac
 import importlib.util
 import json
 import os
+import stat
 import struct
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -21,34 +24,22 @@ _spec.loader.exec_module(client)
 PSK = bytes([0xAB]) * 32
 
 
-class ProfileTest(unittest.TestCase):
-    def test_exact_profile_for_known_psk(self):
-        self.assertEqual(client.profile_for_psk(PSK), {
-            "hello_pad_min": 30, "hello_pad_span": 256,
-            "reply_pad_min": 16, "reply_pad_span": 349,
-            "udp_hello_min": 634, "udp_hello_span": 290,
-            "ones_permille": 483, "first_chunk": 1062,
-        })
+def make_udp_session(target=b"\x03\x04a.b\x00P"):
+    s = client.UDPSession(client.MODE_UDP_STREAM, target)
+    s.nonce = os.urandom(16)
+    s.hello_c, s.hello_tag = client.build_hello(
+        PSK, client.TR_UDP, s.mode, s.nonce, os.urandom(32), bytes(24))
+    s.early = client.derive_early(PSK, s.hello_c, s.nonce)
+    return s
 
-    def test_profile_variance_and_bounds(self):
-        seen = set()
-        for _ in range(64):
-            p = client.profile_for_psk(os.urandom(32))
-            seen.add(tuple(sorted(p.items())))
-            self.assertTrue(16 <= p["hello_pad_min"] <= 79)
-            self.assertTrue(192 <= p["hello_pad_span"] <= 511)
-            self.assertTrue(16 <= p["reply_pad_min"] <= 79)
-            self.assertTrue(192 <= p["reply_pad_span"] <= 511)
-            self.assertTrue(576 <= p["udp_hello_min"] <= 703)
-            self.assertTrue(256 <= p["udp_hello_span"] <= 511)
-            self.assertTrue(400 <= p["ones_permille"] <= 600)
-            self.assertTrue(768 <= p["first_chunk"] <= 1200)
-        self.assertGreaterEqual(len(seen), 60)
+
+def hello_seq(s, dg):
+    off = len(s.hello_c) + client.HELLO_TAG + 16 + 1
+    return struct.unpack(">Q", dg[off:off + 8])[0]
 
 
 class HelloTest(unittest.TestCase):
     def test_hello_padding_shaped_and_tagged(self):
-        profile = client.profile_for_psk(PSK)
         sizes = set()
         for _ in range(32):
             nonce = os.urandom(16)
@@ -57,9 +48,8 @@ class HelloTest(unittest.TestCase):
                 os.urandom(32), bytes(24))
             pad = len(hello_c) - client.HELLO_FIXED
             sizes.add(len(hello_c))
-            self.assertTrue(profile["hello_pad_min"] <= pad
-                            <= profile["hello_pad_min"]
-                            + profile["hello_pad_span"])
+            self.assertTrue(client.HELLO_PAD_MIN <= pad
+                            <= client.HELLO_PAD_MAX)
             masked = (int.from_bytes(hello_c[3:5], "big")
                       ^ int.from_bytes(hello_c[7:9], "big"))
             self.assertEqual(masked, pad)
@@ -69,28 +59,61 @@ class HelloTest(unittest.TestCase):
             padding = hello_c[client.HELLO_FIXED:]
             ones = sum(bin(b).count("1") for b in padding)
             ratio = ones * 1000 // (pad * 8)
-            self.assertTrue(abs(ratio - profile["ones_permille"]) <= 30)
+            self.assertTrue(370 <= ratio <= 630)
         self.assertGreaterEqual(len(sizes), 16)
+
+    def test_hello_padding_not_bound_to_psk(self):
+        # One PSK, many connections: lengths span the full
+        # accepted range instead of a per-PSK sub-range, and the
+        # one-bit ratio varies per connection too.
+        pads = []
+        ratios = []
+        for _ in range(128):
+            hello_c, _ = client.build_hello(
+                PSK, client.TR_TCP, client.MODE_SINGLE, os.urandom(16),
+                os.urandom(32), bytes(24))
+            pad = len(hello_c) - client.HELLO_FIXED
+            pads.append(pad)
+            ones = sum(bin(b).count("1")
+                       for b in hello_c[client.HELLO_FIXED:])
+            ratios.append(ones * 1000 // (pad * 8))
+        self.assertLess(min(pads), 100)
+        self.assertGreater(max(pads), 400)
+        self.assertLess(min(ratios), 460)
+        self.assertGreater(max(ratios), 540)
 
     def test_reply_pad_len_decode(self):
         hello_c, _ = client.build_hello(
             PSK, client.TR_TCP, client.MODE_SINGLE, os.urandom(16),
             os.urandom(32), bytes(24))
-        eph_s = os.urandom(32)
-        masked = 200 ^ int.from_bytes(eph_s[0:2], "big")
-        reply = (bytes((client.WIRE_VER,)) + eph_s + bytes(24)
-                 + b"\x01" + masked.to_bytes(2, "big"))
-        tag = hmac.new(PSK, b"specter-v4 server-hello" + hello_c + reply,
-                       hashlib.sha256).digest()[:16]
-        got_eph, _ticket, early, pad_len = client.verify_reply(
-            PSK, hello_c, b"", reply, tag)
-        self.assertEqual((got_eph, early, pad_len), (eph_s, 1, 200))
+
+        def verify(pad_len, sid=b""):
+            eph_s = os.urandom(32)
+            masked = pad_len ^ int.from_bytes(eph_s[0:2], "big")
+            reply = (bytes((client.WIRE_VER,)) + eph_s + bytes(24)
+                     + b"\x01" + masked.to_bytes(2, "big"))
+            tag = hmac.new(PSK, b"specter-v4 server-hello" + hello_c
+                           + sid + reply, hashlib.sha256).digest()[:16]
+            return client.verify_reply(PSK, hello_c, sid, reply, tag)
+
+        _eph, _ticket, early, pad_len = verify(200)
+        self.assertEqual((early, pad_len), (1, 200))
+        # The full accepted range binds, not a per-PSK sub-range.
+        self.assertEqual(verify(client.REPLY_PAD_MAX)[3],
+                         client.REPLY_PAD_MAX)
+        self.assertEqual(verify(client.REPLY_PAD_MIN)[3],
+                         client.REPLY_PAD_MIN)
+        with self.assertRaises(ValueError):
+            verify(client.REPLY_PAD_MAX + 1)
+        with self.assertRaises(ValueError):
+            verify(client.REPLY_PAD_MIN - 1)
+        # UDP amplification cap may cut below the minimum.
+        self.assertEqual(verify(0, sid=bytes(16))[3], 0)
 
 
 class UDPHelloTest(unittest.TestCase):
     def _session(self, psk, target):
         s = client.UDPSession(client.MODE_UDP_STREAM, target)
-        s.profile = client.profile_for_psk(psk)
         s.nonce = os.urandom(16)
         s.hello_c, s.hello_tag = client.build_hello(
             psk, client.TR_UDP, s.mode, s.nonce, os.urandom(32), bytes(24))
@@ -100,33 +123,26 @@ class UDPHelloTest(unittest.TestCase):
     def test_datagram_total_in_range_cookie_same_total(self):
         target = bytes([3]) + bytes(client.MAX_HELLO_TARGET - 1)
         for _ in range(48):
-            psk = os.urandom(32)
-            profile = client.profile_for_psk(psk)
-            s = self._session(psk, target)
+            s = self._session(os.urandom(32), target)
             pad = len(s.hello_c) - client.HELLO_FIXED
-            self.assertTrue(profile["hello_pad_min"] <= pad
-                            <= profile["hello_pad_min"]
-                            + profile["hello_pad_span"])
+            self.assertTrue(client.HELLO_PAD_MIN <= pad
+                            <= client.HELLO_PAD_MAX)
             first = s._hello_datagram()
-            self.assertTrue(profile["udp_hello_min"] <= len(first)
-                            <= profile["udp_hello_min"]
-                            + profile["udp_hello_span"])
+            self.assertTrue(client.UDP_HELLO_MIN <= len(first)
+                            <= client.UDP_HELLO_MAX)
             s.cookie = (int(time.time()) + 60, os.urandom(32))
             retry = s._hello_datagram()
             self.assertEqual(len(retry), len(first))
 
     def test_retry_variable_totals(self):
-        # Totals are bounded to the profile range truncated at
+        # Totals are bounded to the accepted range truncated at
         # the hello length; arbitrary lengths are rejected.
-        psk = bytes([0xAB]) * 32
-        profile = client.profile_for_psk(psk)
-        lo = profile["udp_hello_min"]
-        hi = lo + profile["udp_hello_span"]
+        lo = client.UDP_HELLO_MIN
+        hi = client.UDP_HELLO_MAX
 
         def session():
             s = client.UDPSession(client.MODE_UDP_STREAM, b"")
             s.peer = ("127.0.0.1", 43117)
-            s.profile = profile
             s.hello_total = hi
             s.last_hello_at = time.monotonic()
             return s
@@ -151,6 +167,170 @@ class UDPHelloTest(unittest.TestCase):
             s._handle_retry(bytes(dg), s.peer, seq, time.monotonic())
             self.assertIsNone(s.cookie,
                               "total %d seq %d accepted" % (total, seq))
+
+
+class HelloConcurrencyTest(unittest.TestCase):
+    def _counting_seal(self):
+        real = client.aead_seal
+        calls = []
+        lock = threading.Lock()
+
+        def seal(key, nonce, pt, ad):
+            with lock:
+                calls.append(nonce)
+            time.sleep(0.02)  # widen any race window
+            return real(key, nonce, pt, ad)
+
+        return calls, mock.patch.object(client, "aead_seal", seal)
+
+    def _run_concurrent(self, fn, n=16):
+        barrier = threading.Barrier(n)
+        results, errors = [], []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(fn())
+            except BaseException as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker) for _ in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertFalse(any(t.is_alive() for t in threads),
+                         "deadlock: worker still running")
+        self.assertEqual(errors, [])
+        return results
+
+    def test_concurrent_first_hello_seals_once(self):
+        s = make_udp_session()
+        calls, patcher = self._counting_seal()
+        with patcher:
+            results = self._run_concurrent(s._hello_datagram)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(set(results)), 1)
+        self.assertEqual(hello_seq(s, results[0]), 0)
+
+    def test_concurrent_cookie_hello_seals_once(self):
+        s = make_udp_session()
+        first = s._hello_datagram()
+        s.cookie = (int(time.time()) + 60, bytes([7]) * 32)
+        calls, patcher = self._counting_seal()
+        with patcher:
+            results = self._run_concurrent(s._hello_datagram)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(set(results)), 1)
+        self.assertEqual(hello_seq(s, results[0]), 1)
+        self.assertEqual(len(results[0]), len(first))
+        # Dropping the cookie returns the original seq-0 bytes.
+        s.cookie = None
+        self.assertEqual(s._hello_datagram(), first)
+
+    def test_cookie_flip_mid_build_does_not_poison_cache(self):
+        # Even if cookie state changed mid-seal, the datagram is
+        # cached under the form it was built for.
+        s = make_udp_session()
+        real_pad = client.shaped_pad
+        flipped = []
+
+        def pad(n, ones):
+            if not flipped:
+                flipped.append(True)
+                s.cookie = (int(time.time()) + 60, bytes([9]) * 32)
+            return real_pad(n, ones)
+
+        with mock.patch.object(client, "shaped_pad", pad):
+            dg0 = s._hello_datagram()
+        self.assertEqual(hello_seq(s, dg0), 0)
+        self.assertIsNone(s._hello_dg1)
+        dg1 = s._hello_datagram()  # cookie now set
+        self.assertEqual(hello_seq(s, dg1), 1)
+        self.assertEqual(len(dg1), len(dg0))
+        s.cookie = None
+        self.assertEqual(s._hello_datagram(), dg0)
+
+    def test_failed_build_caches_nothing_and_retries(self):
+        s = make_udp_session()
+        with mock.patch.object(client, "aead_seal",
+                               side_effect=ValueError("boom")):
+            with self.assertRaises(ValueError):
+                s._hello_datagram()
+        self.assertIsNone(s._hello_dg0)
+        self.assertIsNone(s.hello_total)  # redrawn on retry
+        dg0 = s._hello_datagram()
+        self.assertEqual(hello_seq(s, dg0), 0)
+        total = s.hello_total
+        s.cookie = (int(time.time()) + 60, bytes([3]) * 32)
+        with mock.patch.object(client, "aead_seal",
+                               side_effect=ValueError("boom")):
+            with self.assertRaises(ValueError):
+                s._hello_datagram()
+        self.assertIsNone(s._hello_dg1)
+        self.assertEqual(s.hello_total, total)  # tied to dg0
+        dg1 = s._hello_datagram()
+        self.assertEqual(hello_seq(s, dg1), 1)
+        self.assertEqual(len(dg1), len(dg0))
+
+    def test_concurrent_send_and_retry_wire_order(self):
+        s = make_udp_session()
+        s.peer = ("127.0.0.1", 43117)
+        sent = []
+        sent_lock = threading.Lock()
+
+        class FakeSock:
+            def sendto(self, dg, addr):
+                time.sleep(0.001)
+                with sent_lock:
+                    sent.append(dg)
+                return len(dg)
+
+        s.sock = FakeSock()
+        s._send_hello()  # establishes hello_total
+        s.last_hello_at = time.monotonic() - 1
+        retry = bytearray(b"\xAB" * s.hello_total)
+        retry[0:16] = s.sid
+        retry[16] = client.DG_RETRY
+        retry[17:25] = bytes(8)
+        struct.pack_into(">I", retry, 25, int(time.time()) + 60)
+        calls, patcher = self._counting_seal()
+        with patcher:
+            def work(i):
+                if i == 0:
+                    s._handle_retry(bytes(retry), s.peer, 0,
+                                    time.monotonic())
+                else:
+                    s._send_hello()
+            barrier = threading.Barrier(16)
+            errors = []
+
+            def worker(i):
+                try:
+                    barrier.wait(timeout=5)
+                    work(i)
+                except BaseException as e:  # noqa: BLE001
+                    errors.append(e)
+
+            threads = [threading.Thread(target=worker, args=(i,))
+                       for i in range(16)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertFalse(any(t.is_alive() for t in threads))
+            self.assertEqual(errors, [])
+            s._send_hello()  # ensure the cookie form went out
+        seqs = [hello_seq(s, dg) for dg in sent]
+        self.assertIn(1, seqs)
+        # No seq-0 hello lands after the first cookie hello, each
+        # form is byte-identical, and seq 1 was sealed once.
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(len({dg for dg in sent
+                              if hello_seq(s, dg) == 0}), 1)
+        self.assertEqual(len({dg for dg in sent
+                              if hello_seq(s, dg) == 1}), 1)
+        self.assertEqual(len(calls), 1)
 
 
 class ConfigMigrationTest(unittest.TestCase):
@@ -241,7 +421,6 @@ class ConfigMigrationTest(unittest.TestCase):
 
     def test_hello_retransmit_byte_identical(self):
         s = client.UDPSession(client.MODE_UDP_STREAM, b"\x03\x04a.b\x00P")
-        s.profile = client.profile_for_psk(PSK)
         s.nonce = os.urandom(16)
         s.hello_c, s.hello_tag = client.build_hello(
             PSK, client.TR_UDP, s.mode, s.nonce, os.urandom(32),
@@ -258,6 +437,114 @@ class ConfigMigrationTest(unittest.TestCase):
         s.cookie = None
         self.assertEqual(s._hello_datagram(), first)
 
+    def test_null_values_normalize_once_then_untouched(self):
+        body = {"server": "203.0.113.10", "psk": "ab" * 32,
+                "port": None, "transport": None, "mux": None,
+                "mux_trunks": None, "early_reply": None,
+                "socks_listen": None, "socks_user": None,
+                "socks_pass": None, "allow_insecure_bind": None,
+                "server_ip": None, "idle_timeout_sec": None,
+                "udp_mbps": None, "udp_cc": None}
+        path = self._write(json.dumps(body))
+        with self._clean_env():
+            cfg = client.load_config([path])
+        self.assertEqual(cfg.port, 43117)
+        self.assertEqual(cfg.transport, "auto")
+        self.assertFalse(cfg.allow_insecure_bind)
+        with open(path, encoding="utf-8") as f:
+            fields = json.load(f)
+        for key, default in client._CONFIG_DEFAULTS.items():
+            self.assertEqual(fields[key], default, key)
+        with open(path, "rb") as f:
+            content = f.read()
+        mtime = os.stat(path).st_mtime_ns
+        # Second startup: complete file, no rewrite, no warning
+        # path taken (migration reports nothing to do).
+        self.assertFalse(client._migrate_config(path, fields))
+        with self._clean_env():
+            client.load_config([path])
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), content)
+        self.assertEqual(os.stat(path).st_mtime_ns, mtime)
+
+    def test_invalid_values_fatal_and_file_preserved(self):
+        # Explicit zero, empty or wrong-typed values are errors,
+        # never silently replaced by a default, and the file is
+        # left exactly as written.
+        base = {"server": "203.0.113.10", "psk": "ab" * 32}
+        bad = [
+            {"port": 0}, {"port": False}, {"port": 65536},
+            {"mux_trunks": 0}, {"mux_trunks": False},
+            {"idle_timeout_sec": 0}, {"idle_timeout_sec": False},
+            {"udp_mbps": 0}, {"udp_mbps": False},
+            {"transport": ""}, {"transport": 123},
+            {"mux": ""}, {"mux": "bogus"},
+            {"socks_listen": ""}, {"socks_listen": "no-port"},
+            {"udp_cc": ""}, {"udp_cc": "bogus"},
+            {"early_reply": 0}, {"early_reply": "yes"},
+            {"allow_insecure_bind": 1},
+            {"server_ip": "not-an-ip"},
+            {"socks_user": "alice"},  # pass missing
+            {"socks_pass": "secret"},  # user missing
+            {"server": None}, {"psk": None},
+        ]
+        for extra in bad:
+            with self.subTest(extra=extra):
+                body = dict(base)
+                body.update(extra)
+                content = json.dumps(body)
+                path = self._write(content)
+                with self._clean_env():
+                    with self.assertRaises(SystemExit):
+                        client.load_config([path])
+                with open(path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), content)
+
+    def test_migration_temp_owner_only_and_mode_preserved(self):
+        old = {"server": "203.0.113.10", "psk": "ab" * 32}
+        path = self._write(json.dumps(old))
+        os.chmod(path, 0o640)
+        seen = {}
+        real_replace = os.replace
+
+        def replace(src, dst):
+            seen["temp_mode"] = stat.S_IMODE(os.stat(src).st_mode)
+            return real_replace(src, dst)
+
+        with mock.patch.object(client.os, "replace", replace):
+            self.assertTrue(client._migrate_config(path, dict(old)))
+        # The temp file holding the PSK was owner-only at rename
+        # time; the final file keeps the original mode.
+        self.assertEqual(seen["temp_mode"], 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+
+    def test_migration_concurrent_edit_not_clobbered(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            old = {"server": "203.0.113.10", "psk": "ab" * 32}
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(old))
+            edited = json.dumps({"server": "198.51.100.9",
+                                 "psk": "cd" * 32})
+            real_dump = json.dump
+
+            def dump(obj, f, **kw):
+                # A concurrent edit lands after the stale check,
+                # while the temp file is being written.
+                with open(path, "w", encoding="utf-8") as g:
+                    g.write(edited)
+                st = os.stat(path)
+                os.utime(path, ns=(st.st_atime_ns,
+                                   st.st_mtime_ns + 1000000))
+                return real_dump(obj, f, **kw)
+
+            with mock.patch.object(client.json, "dump", dump):
+                with self.assertRaises(OSError):
+                    client._migrate_config(path, dict(old))
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), edited)
+            self.assertEqual(os.listdir(d), ["config.json"])
+
     def test_parse_error_never_overwritten(self):
         broken = '{"server": '
         path = self._write(broken)
@@ -266,6 +553,21 @@ class ConfigMigrationTest(unittest.TestCase):
                 client.load_config([path])
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), broken)
+
+    def test_duplicate_keys_fatal_and_file_preserved(self):
+        # Duplicate keys are refused, never resolved last-wins,
+        # even when an environment override would mask the
+        # duplicated key; the file is left byte-identical.
+        content = ('{"server": "203.0.113.10", "psk": "%s", '
+                   '"port": 43117, "port": 43118}' % ("ab" * 32))
+        path = self._write(content)
+        with self._clean_env():
+            with mock.patch.dict(os.environ,
+                                 {"SPECTER_PORT": "43119"}):
+                with self.assertRaises(SystemExit):
+                    client.load_config([path])
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), content.encode())
 
 
 if __name__ == "__main__":

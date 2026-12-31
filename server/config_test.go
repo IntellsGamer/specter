@@ -213,6 +213,11 @@ func TestConfigStrictAndErrors(t *testing.T) {
 func TestConfigDiscoveryAndNoCreate(t *testing.T) {
 	binDir := t.TempDir()
 	cwdDir := t.TempDir()
+	for _, d := range []string{binDir, cwdDir} {
+		if err := os.Chmod(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// No file anywhere and no environment PSK: error, and no file
 	// is created unasked.

@@ -27,10 +27,9 @@ func TestHandshakeAndRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prof := profileForPSK(psk)
-	if pad := len(h.helloC) - helloFixedLen; pad < prof.helloPadMin ||
-		pad > prof.helloPadMin+prof.helloPadSpan || len(h.tag) != 16 {
-		t.Fatalf("hello sizes %d %d, pad outside profile range", len(h.helloC), len(h.tag))
+	if pad := len(h.helloC) - helloFixedLen; pad < helloPadMin ||
+		pad > helloPadMax || len(h.tag) != 16 {
+		t.Fatalf("hello sizes %d %d, pad outside accepted range", len(h.helloC), len(h.tag))
 	}
 	if got := int(binary.BigEndian.Uint16(h.helloC[3:5]) ^
 		binary.BigEndian.Uint16(h.helloC[7:9])); got != len(h.helloC)-helloFixedLen {
@@ -413,7 +412,7 @@ finished:
 }
 
 // Cookie-retry hello seals at seq 1, first hello at seq 0, and both
-// datagrams share the total drawn from the profile UDP hello range.
+// datagrams share the total drawn from the accepted UDP hello range.
 func TestCookieHelloSeq(t *testing.T) {
 	setupPSK(t)
 	h, err := makeHello(transportUDP, modeUDPStream)
@@ -423,11 +422,11 @@ func TestCookieHelloSeq(t *testing.T) {
 	sid := bytes.Repeat([]byte{7}, 16)
 	target := []byte{1, 127, 0, 0, 1, 0, 80}
 	helloLen := len(h.helloC) + helloTagLen
-	prof := profileForPSK(psk)
+	need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 + len(target)
 	first := buildHelloDatagram(h, sid, modeUDPStream, target, nil)
-	if len(first) < prof.udpHelloMin || len(first) > prof.udpHelloMin+prof.udpHelloSpan {
-		t.Fatalf("hello len %d outside profile range [%d,%d]",
-			len(first), prof.udpHelloMin, prof.udpHelloMin+prof.udpHelloSpan)
+	if len(first) < max(udpHelloMin, need) || len(first) > udpHelloMax {
+		t.Fatalf("hello len %d outside accepted range [%d,%d]",
+			len(first), max(udpHelloMin, need), udpHelloMax)
 	}
 	seq := binary.BigEndian.Uint64(first[helloLen+16+1 : helloLen+16+9])
 	if seq != 0 {

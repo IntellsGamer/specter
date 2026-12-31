@@ -269,19 +269,24 @@ func TestMixedEssentialChurnAlternatesWithWinRetransmit(t *testing.T) {
 		return win.retries > 0
 	})
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	before := 0
 	for _, p := range mixed {
 		if !p.sentAt.IsZero() && !p.sentAt.After(win.sentAt) {
 			before++
 		}
 	}
+	u.mu.Unlock()
 	if before > 1 {
 		t.Fatalf("%d mixed essential packets sent before WIN retransmission, want at most one turn", before)
 	}
-	if ping.sentAt.IsZero() {
-		t.Fatal("PING first transmission did not progress")
-	}
+	// The WIN retransmission sends ahead of the queued
+	// PING; the PING then progresses within one refill
+	// instead of starving behind the droppable lane.
+	waitFor(t, "PING first transmission", func() bool {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		return !ping.sentAt.IsZero()
+	})
 }
 
 // Bucket debt left by a collapsed rate estimate is clamped

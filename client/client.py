@@ -72,6 +72,13 @@ DATA_PREFIX = 4 + 8 + 8 + 4  # sendTs|ackNext|sack|rwnd
 MAX_UDP_STREAM = 1200  # stream bytes per datagram
 HELLO_FIXED = 79   # hello fixed part, before shaped padding
 HELLO_TAG = 16
+# Accepted handshake padding ranges. Lengths and one-bit ratios are
+# drawn per connection from the full range, independent of the PSK,
+# so repeated hellos do not expose a per-deployment distribution.
+HELLO_PAD_MIN, HELLO_PAD_MAX = 16, 590
+REPLY_PAD_MIN, REPLY_PAD_MAX = 16, 590
+UDP_HELLO_MIN, UDP_HELLO_MAX = 576, 1214
+PAD_ONES_MIN, PAD_ONES_MAX = 400, 600  # one bits per thousand
 REPLY_BODY = 60    # reply body, before tag and shaped padding
 REPLY_FIXED = 76   # reply body + tag, before shaped padding
 MAX_HELLO_TARGET = 259  # longest target form (domain) in a UDP hello
@@ -167,17 +174,34 @@ _CONFIG_DEFAULTS = {
 }
 
 
+def _object_no_duplicates(pairs):
+    """object_pairs_hook that refuses duplicate keys instead of
+    resolving them last-wins: which of two values for one key
+    was meant is ambiguous, so the config is invalid."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate config key %r" % key)
+        obj[key] = value
+    return obj
+
+
 def _migrate_config(path, cfg):
-    """Rewrite the config file once, filling every missing defaulted
-    key with its built-in default and preserving the values already
-    present. A complete file is left untouched. Returns True iff
-    the file was rewritten. The write is atomic (temp file in the
-    same directory, then rename) and keeps the file mode."""
-    missing = {k: v for k, v in _CONFIG_DEFAULTS.items() if k not in cfg}
-    if not missing:
+    """Rewrite the config file once, filling every missing or null
+    defaulted key with its built-in default and preserving the
+    values already present. cfg is the object as parsed from the
+    file, before nulls are dropped for validation, so the
+    changed-since-read check compares like with like and a
+    normalized file is left untouched on later runs. A complete
+    file is left untouched. Returns True iff the file was
+    rewritten. The write is atomic (temp file in the same
+    directory, then rename) and keeps the file mode."""
+    fill = {k: v for k, v in _CONFIG_DEFAULTS.items()
+            if cfg.get(k) is None}
+    if not fill:
         return False
     merged = dict(cfg)
-    merged.update(missing)
+    merged.update(fill)
     # Rewrite the resolved target so a symlinked config stays a
     # symlink, and refuse when the file changed since it was
     # read so a concurrent edit is never clobbered. The mode is
@@ -185,25 +209,51 @@ def _migrate_config(path, cfg):
     target = os.path.realpath(path)
     try:
         with open(target, encoding="utf-8") as f:
-            if json.load(f) != cfg:
+            before = os.fstat(f.fileno())
+            if json.load(f, object_pairs_hook=_object_no_duplicates) != cfg:
                 raise OSError("config changed since it was read; "
                               "not rewriting")
     except ValueError:
         raise OSError("config changed since it was read; not rewriting")
-    try:
-        mode = os.stat(target).st_mode & 0o777
-    except OSError:
-        mode = 0o600
+    mode = before.st_mode & 0o777
+    ident = (before.st_dev, before.st_ino, before.st_mtime_ns,
+             before.st_size)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(target)),
                                prefix=".config-", suffix=".tmp")
     try:
+        # mkstemp creates the temp file owner-only; keep it that
+        # way while it holds the PSK, whatever the final mode is.
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(merged, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, mode)
+        # Re-check identity and the symlink target immediately
+        # before the rename, narrowing the window in which a
+        # concurrent edit or repointed symlink could be clobbered.
+        try:
+            now = os.stat(target)
+        except OSError:
+            now = None
+        if now is None or os.path.realpath(path) != target \
+                or (now.st_dev, now.st_ino, now.st_mtime_ns,
+                    now.st_size) != ident:
+            raise OSError("config changed since it was read; "
+                          "not rewriting")
         os.replace(tmp, target)
+        tmp = None
+        # Restore the original mode only after the rename, so the
+        # PSK is never in a temp file with a wider mode. Failure
+        # leaves the safer owner-only mode in place.
+        if mode != 0o600:
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass
         try:
             dfd = os.open(os.path.dirname(os.path.abspath(target)),
                           os.O_RDONLY)
@@ -214,10 +264,11 @@ def _migrate_config(path, cfg):
         except OSError:
             pass
     except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
     return True
 
@@ -292,6 +343,7 @@ def load_config(argv):
                                 "config.json")
     path = arg_path or default_path
     cfg = {}
+    raw_cfg = {}
     cfg_from_file = False
     if os.path.exists(path):
         try:
@@ -299,9 +351,14 @@ def load_config(argv):
                 # Reject NaN/Infinity literals: they are not
                 # JSON and would migrate back into the file.
                 cfg = json.load(
-                    f, parse_constant=lambda s: (_ for _ in ()).throw(
+                    f, object_pairs_hook=_object_no_duplicates,
+                    parse_constant=lambda s: (_ for _ in ()).throw(
                         ValueError(s)))
-        except (OSError, ValueError):
+        except ValueError as e:
+            if str(e).startswith("duplicate config key"):
+                _fatal("%s in %s." % (e, path))
+            _fatal("cannot parse %s (must be valid JSON)." % path)
+        except OSError:
             _fatal("cannot parse %s (must be valid JSON)." % path)
         cfg_from_file = True
         if not isinstance(cfg, dict):
@@ -309,19 +366,16 @@ def load_config(argv):
         unknown = sorted(set(cfg) - _ALLOWED_KEYS)
         if unknown:
             _fatal("unknown config key(s): %s" % ", ".join(unknown))
-        # A null or zero value for a defaulted key reads as
-        # the default, matching the Go client; migration
-        # normalizes it in the file.
-        for key, default in _CONFIG_DEFAULTS.items():
-            if key in cfg and (cfg[key] is None
-                               or (cfg[key] == 0
-                                   and isinstance(default, (int, float))
-                                   and not isinstance(default, bool)
-                                   and default != 0)
-                               or (cfg[key] == ""
-                                   and isinstance(default, str)
-                                   and default != "")):
-                del cfg[key]
+        raw_cfg = dict(cfg)
+        # A null value for a defaulted key means unset: it reads
+        # as the default and migration writes that default into
+        # the file once. Any other value is taken as written and
+        # validated below, so an explicit zero, empty string or
+        # boolean in a numeric field is an error, never silently
+        # replaced by a different effective value.
+        for key in _CONFIG_DEFAULTS:
+            if cfg.get(key) is None:
+                cfg.pop(key, None)
     elif arg_path:
         _fatal("config file not found: %s" % arg_path)
 
@@ -405,6 +459,7 @@ def load_config(argv):
     c.socks_listen = env.get("SPECTER_SOCKS_LISTEN") or cfg.get(
         "socks_listen", "127.0.0.1:10867")
     _check_type("socks_listen", c.socks_listen, str)
+    parse_listen(c.socks_listen)
     c.socks_user = env.get("SPECTER_SOCKS_USER") or cfg.get("socks_user", "")
     c.socks_pass = env.get("SPECTER_SOCKS_PASS") or cfg.get("socks_pass", "")
     _check_type("socks_user", c.socks_user, str)
@@ -457,7 +512,7 @@ def load_config(argv):
     # file that did not parse never reaches this point.
     if cfg_from_file:
         try:
-            if _migrate_config(path, cfg):
+            if _migrate_config(path, raw_cfg):
                 log("info", "config %s updated: missing keys filled "
                             "with defaults" % path)
         except OSError as e:
@@ -673,32 +728,9 @@ def hkdf(ikm, salt, info, out_len=32):
     return hkdf_expand(hkdf_extract(salt, ikm), info, out_len)
 
 
-def profile_for_psk(psk):
-    """Per-PSK size and padding shape shared by both peers. Ranges
-    are inclusive: a length drawn for a field lies in [min, min+span].
-    first_chunk is part of the profile for data chunking; it is not
-    applied to DATA chunking yet."""
-    seed = hmac.new(psk, b"specter-v4 profile", hashlib.sha256).digest()
-    u16 = lambda off: int.from_bytes(seed[off:off + 2], "big")
-    # Ranges are wide and heavily overlapping across PSKs:
-    # narrow per-PSK ranges would let an observer link the same
-    # deployment across client addresses from pad-length
-    # distributions alone.
-    return {
-        "hello_pad_min": 16 + seed[0] % 64,
-        "hello_pad_span": 192 + u16(1) % 320,
-        "reply_pad_min": 16 + seed[3] % 64,
-        "reply_pad_span": 192 + u16(4) % 320,
-        "udp_hello_min": 576 + seed[6] % 128,
-        "udp_hello_span": 256 + u16(7) % 256,
-        "ones_permille": 400 + u16(9) % 201,
-        "first_chunk": 768 + u16(11) % 433,
-    }
-
-
-def profile_len(minimum, span):
-    """Uniform length in [minimum, minimum+span]."""
-    return minimum + secrets.randbelow(span + 1)
+def _draw(lo, hi):
+    """Uniform integer in [lo, hi], drawn fresh per connection."""
+    return lo + secrets.randbelow(hi - lo + 1)
 
 
 def shaped_pad(n, ones_permille):
@@ -713,7 +745,7 @@ def shaped_pad(n, ones_permille):
     bits = n * 8
     target = (bits * ones_permille + 500) // 1000
     # Jitter the target by up to one percent of the bits so the
-    # ratio is near the profile value without being exact.
+    # ratio is near the drawn value without being exact.
     jitter = bits // 100
     if jitter:
         target += rng.randrange(2 * jitter + 1) - jitter
@@ -758,22 +790,14 @@ def shaped_pad(n, ones_permille):
 
 
 def build_hello(psk, transport, mode, nonce, eph_pub, ticket):
-    profile = profile_for_psk(psk)
-    hello_pad = profile_len(profile["hello_pad_min"],
-                            profile["hello_pad_span"])
-    if transport == TR_UDP:
-        # The hello padding and the datagram total both stay in
-        # their profile ranges, and the total must still leave room
-        # for the tag, sid, header, AEAD tag, a longest-form target
-        # and the appended expiry|cookie. Cap the padding draw to
-        # the part of its range that keeps a feasible total.
-        cap_pad = (profile["udp_hello_min"] + profile["udp_hello_span"]
-                   - HELLO_FIXED - HELLO_TAG - 16 - 9 - 16 - 36 - 2
-                   - MAX_HELLO_TARGET)
-        cap_pad = max(cap_pad, profile["hello_pad_min"])
-        if cap_pad < profile["hello_pad_min"] + profile["hello_pad_span"]:
-            hello_pad = profile["hello_pad_min"] + secrets.randbelow(
-                cap_pad - profile["hello_pad_min"] + 1)
+    # Padding length and one-bit ratio are drawn per connection
+    # from the full accepted range, independent of the PSK. The
+    # widest draw still leaves room in a UDP_HELLO_MAX datagram
+    # for the tag, sid, header, AEAD tag, a longest-form target
+    # and the appended expiry|cookie, so no cap is needed:
+    # 79+590+16+16+9+16+36+2+259 = 1023 <= 1214.
+    hello_pad = _draw(HELLO_PAD_MIN, HELLO_PAD_MAX)
+    ones = _draw(PAD_ONES_MIN, PAD_ONES_MAX)
     # Fixed part: ver|transport|mode, the padding length masked
     # with nonce[0:2], two random bytes, nonce, ephemeral, ticket.
     # Shaped padding follows; the tag and the transcript cover the
@@ -782,7 +806,7 @@ def build_hello(psk, transport, mode, nonce, eph_pub, ticket):
     hello_c = (bytes((WIRE_VER, transport, mode))
                + masked.to_bytes(2, "big") + os.urandom(2) + nonce
                + eph_pub + ticket
-               + shaped_pad(hello_pad, profile["ones_permille"]))
+               + shaped_pad(hello_pad, ones))
     assert len(hello_c) == HELLO_FIXED + hello_pad
     tag = hmac.new(psk, b"specter-v4 client-hello" + hello_c,
                    hashlib.sha256).digest()[:16]
@@ -810,13 +834,12 @@ def verify_reply(psk, hello_c, sid, reply, tag_s):
     # The pad length is tagged, but its range is still checked
     # before any pad bytes are consumed: an inflated length
     # would stall or desync the record stream. On UDP the
-    # amplification cap may cut the draw below the profile
-    # minimum, so only the maximum binds there.
+    # amplification cap may cut the draw below the minimum,
+    # so only the maximum binds there.
     pad_len = reply_pad_len(reply)
-    profile = profile_for_psk(psk)
-    if pad_len > profile["reply_pad_min"] + profile["reply_pad_span"] \
-            or (not sid and pad_len < profile["reply_pad_min"]):
-        raise ValueError("reply pad length outside profile range")
+    if pad_len > REPLY_PAD_MAX \
+            or (not sid and pad_len < REPLY_PAD_MIN):
+        raise ValueError("reply pad length outside accepted range")
     return reply[1:33], reply[33:57], reply[57], pad_len
 
 
@@ -1407,13 +1430,22 @@ class UDPSession:
         self.cookie_deadline = 0.0  # absolute fallback time, first RETRY
         self.last_hello_at = 0.0
         self.hello_started = None
-        self.profile = None  # handshake profile, set in start()
         self.hello_total = None  # drawn hello datagram length
         # Cached sealed hello datagrams, resent byte-identically:
         # rebuilding would seal fresh shaped padding under the
         # same early hello key and seq, reusing the AEAD nonce
         # with different plaintext. _hello_dg1 excludes the
         # appended expiry|cookie, which travels outside the AEAD.
+        # _hello_lock makes building and caching each form
+        # single-flight and keeps cookie transitions atomic with
+        # the datagram they select: the start, send and receive
+        # threads all reach _send_hello concurrently, and the
+        # cookie must not flip mid-seal or between building a
+        # datagram and putting it on the wire. It is re-entrant
+        # because _send_hello holds it across the send while
+        # _hello_datagram takes it to build. Lock order is
+        # self.lock/cond first, then _hello_lock, never reverse.
+        self._hello_lock = threading.RLock()
         self._hello_dg0 = None
         self._hello_dg1 = None
 
@@ -1422,45 +1454,69 @@ class UDPSession:
         # First hello seals under the hello key at seq 0. The cookie-retry
         # hello has a different (shorter) plaintext, so it seals at seq 1:
         # two different plaintexts never share a key+seq pair. Both forms
-        # share the total drawn from the profile UDP hello range; the
-        # plaintext padding absorbs the appended expiry|cookie.
-        if self.cookie and self._hello_dg1 is not None:
-            return (self._hello_dg1
-                    + struct.pack(">I", self.cookie[0]) + self.cookie[1])
-        if not self.cookie and self._hello_dg0 is not None:
-            return self._hello_dg0
-        seq = 1 if self.cookie else 0
-        header = (self.hello_c + self.hello_tag + self.sid
-                  + bytes((DG_HELLO,)) + struct.pack(">Q", seq))
-        if self.hello_total is None:
-            # Draw from the part of the profile range that fits the
-            # hello, its tag, the sid and header, the AEAD tag, the
-            # target and the appended expiry|cookie. The hello
-            # padding draw is capped so this part is never empty
-            # for a longest-form target.
-            lo = self.profile["udp_hello_min"]
-            need = len(header) + 16 + 36 + 2 + len(self.target)
-            lo = max(lo, need)
-            hi = self.profile["udp_hello_min"] \
-                + self.profile["udp_hello_span"]
-            lo = min(lo, hi)
-            self.hello_total = lo + secrets.randbelow(hi - lo + 1)
-        cookie_len = 36 if self.cookie else 0
-        pt_len = self.hello_total - len(header) - 16 - cookie_len
-        pt = (struct.pack(">H", len(self.target)) + self.target
-              + shaped_pad(pt_len - 2 - len(self.target),
-                           self.profile["ones_permille"]))
-        ad = make_ad(TR_UDP, self.mode, 0, DG_HELLO, seq, self.sid)
-        ct = aead_seal(self.early["hello_key"],
-                       make_nonce(self.early["hello_iv"], seq), pt, ad)
-        dg = header + ct
-        if self.cookie:
-            self._hello_dg1 = dg
-            dg += struct.pack(">I", self.cookie[0]) + self.cookie[1]
-        else:
-            self._hello_dg0 = dg
-        assert len(dg) == self.hello_total
-        return dg
+        # share the total drawn per connection from the accepted UDP
+        # hello range; the plaintext padding absorbs the appended
+        # expiry|cookie. The whole build runs under _hello_lock with
+        # the cookie snapshotted once, so concurrent callers seal at
+        # most once per form and a cookie transition cannot store a
+        # datagram under the wrong form.
+        with self._hello_lock:
+            cookie = self.cookie
+            if cookie and self._hello_dg1 is not None:
+                return (self._hello_dg1
+                        + struct.pack(">I", cookie[0]) + cookie[1])
+            if not cookie and self._hello_dg0 is not None:
+                return self._hello_dg0
+            seq = 1 if cookie else 0
+            header = (self.hello_c + self.hello_tag + self.sid
+                      + bytes((DG_HELLO,)) + struct.pack(">Q", seq))
+            drew_total = self.hello_total is None
+            try:
+                if drew_total:
+                    # Draw from the part of the accepted range that
+                    # fits the hello, its tag, the sid and header,
+                    # the AEAD tag, the target and the appended
+                    # expiry|cookie. The widest hello padding draw
+                    # keeps that part non-empty even for a
+                    # longest-form target.
+                    need = len(header) + 16 + 36 + 2 + len(self.target)
+                    lo = max(UDP_HELLO_MIN, need)
+                    if lo > UDP_HELLO_MAX:
+                        raise ValueError("hello does not fit the "
+                                         "accepted datagram range")
+                    self.hello_total = _draw(lo, UDP_HELLO_MAX)
+                cookie_len = 36 if cookie else 0
+                pt_len = self.hello_total - len(header) - 16 - cookie_len
+                pad_len = pt_len - 2 - len(self.target)
+                if pad_len < 0:
+                    raise ValueError("hello total too small for target")
+                pt = (struct.pack(">H", len(self.target)) + self.target
+                      + shaped_pad(pad_len,
+                                   _draw(PAD_ONES_MIN, PAD_ONES_MAX)))
+                ad = make_ad(TR_UDP, self.mode, 0, DG_HELLO, seq,
+                             self.sid)
+                ct = aead_seal(self.early["hello_key"],
+                               make_nonce(self.early["hello_iv"], seq),
+                               pt, ad)
+                dg = header + ct
+                if len(dg) + cookie_len != self.hello_total:
+                    raise ValueError("hello datagram length mismatch")
+            except BaseException:
+                # Nothing was cached or sent, so no nonce was used
+                # on the wire. Drop a total drawn by this attempt
+                # so a retry redraws instead of repeating a total
+                # that cannot be built; a total an earlier form
+                # already used stays, since that form's cached
+                # datagram is tied to it.
+                if drew_total:
+                    self.hello_total = None
+                raise
+            if cookie:
+                self._hello_dg1 = dg
+                dg += struct.pack(">I", cookie[0]) + cookie[1]
+            else:
+                self._hello_dg0 = dg
+            return dg
 
     def start(self):
         fam, sockaddr = resolve_server(socket.SOCK_DGRAM)[0]
@@ -1474,7 +1530,6 @@ class UDPSession:
         self.nonce = os.urandom(16)
         self.eph_priv = bytearray(os.urandom(32))
         eph_pub = x25519_pub(self.eph_priv)
-        self.profile = profile_for_psk(CFG.psk)
         self.hello_c, self.hello_tag = build_hello(
             CFG.psk, TR_UDP, self.mode, self.nonce, eph_pub,
             get_ticket(TR_UDP, self.mode))
@@ -1489,14 +1544,27 @@ class UDPSession:
         return self
 
     def _send_hello(self):
-        try:
-            self.sock.sendto(self._hello_datagram(), self.peer)
-        except OSError:
-            pass
-        self.last_hello_at = time.monotonic()
-        self.last_send_at = self.last_hello_at
-        if self.cookie and not self.cookie_sent_at:
-            self.cookie_sent_at = self.last_hello_at
+        # Build and send under _hello_lock so the wire order
+        # matches cookie transitions: a seq-0 hello built before
+        # a RETRY cannot land after the cookie hello, and the
+        # fallback seq-0 hello cannot be overtaken by a stale
+        # cookie hello. The socket timeout bounds the send.
+        with self._hello_lock:
+            cookie = self.cookie
+            try:
+                self.sock.sendto(self._hello_datagram(), self.peer)
+            except OSError:
+                pass
+            except Exception as e:
+                # A failed build cached and sent nothing; leave
+                # last_hello_at stale so the retransmit loop
+                # retries instead of this thread dying.
+                log("warn", "hello build failed, will retry: %s" % e)
+                return
+            self.last_hello_at = time.monotonic()
+            self.last_send_at = self.last_hello_at
+            if cookie and not self.cookie_sent_at:
+                self.cookie_sent_at = self.last_hello_at
 
     def wait_status(self, timeout=12):
         deadline = time.monotonic() + timeout
@@ -1810,19 +1878,25 @@ class UDPSession:
                         self.dead.set()
                         self.status_event.set()
                         break
-                    if (self.cookie and self.cookie_deadline
-                            and now >= self.cookie_deadline):
-                        # Cookie hello went unanswered by the absolute
-                        # deadline anchored at the first RETRY: the
-                        # cookie may be bogus (RETRY is unauthenticated).
-                        # Drop it and restart from a seq-0 hello. Later
-                        # RETRYs never extend this deadline.
-                        self.cookie = None
-                        self.cookie_sent_at = 0.0
-                        self.cookie_deadline = 0.0
-                        self._send_hello()
-                    elif now - self.last_hello_at >= 0.15:
-                        self._send_hello()
+                    # Cookie state is read and changed under
+                    # _hello_lock, atomically with the hello it
+                    # selects, so a RETRY landing concurrently
+                    # cannot be cleared unseen or overtaken.
+                    with self._hello_lock:
+                        if (self.cookie and self.cookie_deadline
+                                and now >= self.cookie_deadline):
+                            # Cookie hello went unanswered by the
+                            # absolute deadline anchored at the
+                            # first RETRY: the cookie may be bogus
+                            # (RETRY is unauthenticated). Drop it
+                            # and restart from a seq-0 hello. Later
+                            # RETRYs never extend this deadline.
+                            self.cookie = None
+                            self.cookie_sent_at = 0.0
+                            self.cookie_deadline = 0.0
+                            self._send_hello()
+                        elif now - self.last_hello_at >= 0.15:
+                            self._send_hello()
                 # STATUS lost/reordered: re-request periodically until it
                 # arrives (server resends on request).
                 if (self.keys and not self.status_event.is_set()
@@ -2106,18 +2180,15 @@ class UDPSession:
         # by the cookie hello going unanswered (see _send_loop).
         if addr != self.peer or self.reply_event.is_set():
             return
-        # Total bounded to the range the server draws from
-        # (profile range truncated at the hello length): RETRY
-        # is unauthenticated, so an arbitrary length is a
-        # watermark channel and a stall lever. The padding
-        # content after the cookie is not inspected.
-        if seq != 0 or self.profile is None or not self.hello_total:
+        # Total bounded to the accepted hello range truncated at
+        # the hello length: RETRY is unauthenticated, so an
+        # arbitrary length is a watermark channel and a stall
+        # lever. The padding content after the cookie is not
+        # inspected.
+        if seq != 0 or not self.hello_total:
             return
-        lo = min(self.profile["udp_hello_min"], self.hello_total)
-        if lo < 128 <= self.hello_total:
-            lo = 128
-        hi = min(self.profile["udp_hello_min"]
-                 + self.profile["udp_hello_span"], self.hello_total)
+        lo = min(UDP_HELLO_MIN, self.hello_total)
+        hi = min(UDP_HELLO_MAX, self.hello_total)
         if not lo <= len(dg) <= hi:
             return
         expiry = struct.unpack(">I", dg[25:29])[0]
@@ -2127,7 +2198,11 @@ class UDPSession:
         cookie = dg[29:61]
         if cookie == b"\x00" * 32:
             return
-        with self.lock:
+        # Set and send under _hello_lock so the cookie hello is
+        # built and put on the wire atomically with the state
+        # change; a concurrent retransmit either precedes it
+        # entirely or sends the cookie form.
+        with self._hello_lock:
             if self.cookie is not None:
                 # First cookie wins. RETRY is unauthenticated, so a
                 # stream of distinct bogus cookies must not replace
@@ -2137,8 +2212,8 @@ class UDPSession:
             self.cookie = (expiry, cookie)
             self.cookie_sent_at = 0.0
             self.cookie_deadline = now + 1.0
-        if now - self.last_hello_at > 0.05:
-            self._send_hello()
+            if now - self.last_hello_at > 0.05:
+                self._send_hello()
 
     def _recv_loop(self):
         while not self.dead.is_set():

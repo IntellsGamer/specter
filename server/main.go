@@ -270,17 +270,25 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 	if envSet && env == "" {
 		return nil, errors.New("SPECTER_PSK is set but empty")
 	}
-	if file == "" && env == "" {
-		if dir, ok := getenv("CREDENTIALS_DIRECTORY"); ok && strings.TrimSpace(dir) != "" {
-			// A credentials directory without the credential
-			// is a deployment error; falling through to a
-			// config-file PSK would mask it.
-			p := filepath.Join(strings.TrimSpace(dir), "specter-psk")
-			if _, err := os.Stat(p); err != nil {
-				return nil, fmt.Errorf("CREDENTIALS_DIRECTORY is set but %s is missing: %w", p, err)
-			}
-			file = p
+	// A systemd credential is a PSK source in its own right,
+	// with the same precedence rules as the other sources: an
+	// empty directory value is an error rather than an unset
+	// variable, a missing credential never falls through to
+	// the config file, and combining it with an environment
+	// PSK source is an error rather than a silent choice.
+	if dirRaw, ok := getenv("CREDENTIALS_DIRECTORY"); ok {
+		dir := strings.TrimSpace(dirRaw)
+		if dir == "" {
+			return nil, errors.New("CREDENTIALS_DIRECTORY is set but empty")
 		}
+		if file != "" || env != "" {
+			return nil, errors.New("CREDENTIALS_DIRECTORY credential and SPECTER_PSK/SPECTER_PSK_FILE are both set; set only one PSK source")
+		}
+		p := filepath.Join(dir, "specter-psk")
+		if _, err := os.Stat(p); err != nil {
+			return nil, fmt.Errorf("CREDENTIALS_DIRECTORY is set but %s is missing: %w", p, err)
+		}
+		file = p
 	}
 	if file == "" && env == "" && fc != nil {
 		filePSK, filePath := "", ""
@@ -302,12 +310,34 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 	}
 	var raw string
 	if file != "" {
-		if fi, err := os.Stat(file); err == nil && fi.Mode().Perm()&0o077 != 0 {
-			log.Printf("warn: PSK file %s is group/world accessible (mode %o)", file, fi.Mode().Perm())
+		if sfi, err := os.Stat(file); err != nil {
+			return nil, fmt.Errorf("read PSK file: %w", err)
+		} else if !sfi.Mode().IsRegular() {
+			return nil, fmt.Errorf("PSK file %s is not a regular file", file)
 		}
 		f, err := os.Open(file)
 		if err != nil {
 			return nil, fmt.Errorf("read PSK file: %w", err)
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("read PSK file: %w", err)
+		}
+		if !fi.Mode().IsRegular() {
+			f.Close()
+			return nil, fmt.Errorf("PSK file %s is not a regular file", file)
+		}
+		// Anyone who can write the PSK file can replace the
+		// credential; that is refused, not warned about.
+		// Group/world readability stays a warning: some
+		// deployments share the file with a service group.
+		if pathWritableByOthers(file, fi) {
+			f.Close()
+			return nil, fmt.Errorf("PSK file %s is group/world writable (mode %o); chmod 600 it", file, fi.Mode().Perm())
+		}
+		if fi.Mode().Perm()&0o077 != 0 || aclGrants(file, 0o4) {
+			log.Printf("warn: PSK file %s is group/world accessible (mode %o)", file, fi.Mode().Perm())
 		}
 		b, err := io.ReadAll(io.LimitReader(f, 16385))
 		f.Close()
@@ -462,14 +492,113 @@ func (fc *fileConfig) fillMissingDefaults() bool {
 	return missing
 }
 
-// rewriteConfigFile atomically replaces path with the pretty JSON
-// form of fc, preserving the existing file mode.
-func rewriteConfigFile(path string, fc *fileConfig, mode os.FileMode) error {
-	b, err := json.MarshalIndent(fc, "", "  ")
-	if err != nil {
-		return err
+// fileIdentity is the device/inode pair naming one file, used
+// to detect a config path being replaced between read and
+// migration rewrite.
+type fileIdentity struct {
+	dev uint64
+	ino uint64
+	uid uint32
+	gid uint32
+}
+
+func identityOf(fi os.FileInfo) (fileIdentity, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileIdentity{}, false
 	}
-	b = append(b, '\n')
+	return fileIdentity{
+		dev: uint64(st.Dev), ino: uint64(st.Ino),
+		uid: st.Uid, gid: st.Gid,
+	}, true
+}
+
+// aclGrants reports whether the POSIX access ACL on path grants
+// perm (4 read, 2 write) to anyone beyond the owner: a named
+// user or group, the owning group, or others. Mode bits alone
+// do not show named-user/group grants, and the group mode bits
+// show the ACL mask rather than the owning-group entry, so a
+// file can be writable by another account while its mode looks
+// private. Entries are masked by the mask entry when present.
+func aclGrants(path string, perm uint16) bool {
+	buf := make([]byte, 4096)
+	n, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
+	if err != nil || n < 4 {
+		return false
+	}
+	return aclGrantsBytes(buf[:n], perm)
+}
+
+func aclGrantsBytes(buf []byte, perm uint16) bool {
+	if len(buf) < 4 {
+		return false
+	}
+	type entry struct{ tag, perm uint16 }
+	var entries []entry
+	mask := uint16(0o7)
+	hasMask := false
+	for off := 4; off+8 <= len(buf); off += 8 {
+		tag := binary.LittleEndian.Uint16(buf[off:])
+		p := binary.LittleEndian.Uint16(buf[off+2:])
+		entries = append(entries, entry{tag, p})
+		if tag == 0x10 { // ACL_MASK
+			mask, hasMask = p, true
+		}
+	}
+	for _, e := range entries {
+		switch e.tag {
+		case 0x02, 0x04, 0x08, 0x20: // named user, group, named group, other
+			p := e.perm
+			if hasMask && e.tag != 0x20 {
+				p &= mask
+			}
+			if p&perm != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func readACL(path string) []byte {
+	buf := make([]byte, 4096)
+	n, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
+	if err != nil || n <= 0 {
+		return nil
+	}
+	return append([]byte{}, buf[:n]...)
+}
+
+// pathWritableByOthers reports whether group or others can
+// write the file at path, by mode bits or by ACL grant.
+func pathWritableByOthers(path string, fi os.FileInfo) bool {
+	return fi.Mode().Perm()&0o022 != 0 || aclGrants(path, 0o2)
+}
+
+// dirWritableByOthers reports whether group or others can
+// replace entries in dir. A sticky directory still protects
+// files owned by someone else from replacement, so it does
+// not count.
+func dirWritableByOthers(dir string) bool {
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	if fi.Mode()&os.ModeSticky != 0 {
+		return false
+	}
+	return pathWritableByOthers(dir, fi)
+}
+
+// rewriteConfigFile atomically replaces path with data,
+// preserving the existing file mode, owner, and access ACL.
+// The temporary file takes its final mode, owner, and ACL
+// before any content is written, so the content never sits
+// under wider access than the file it replaces, and the
+// rename does not silently drop an ACL or change the owner.
+// verify, when set, runs immediately before the rename and
+// must still hold for the replacement to proceed.
+func rewriteConfigFile(path string, data []byte, mode os.FileMode, id fileIdentity, acl []byte, verify func() bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".specter-server.json.tmp-*")
 	if err != nil {
@@ -481,7 +610,24 @@ func rewriteConfigFile(path string, fc *fileConfig, mode os.FileMode) error {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(b); err != nil {
+	if euid := os.Geteuid(); int(id.uid) != euid {
+		if err := tmp.Chown(int(id.uid), int(id.gid)); err != nil {
+			tmp.Close()
+			return fmt.Errorf("preserve config owner: %w", err)
+		}
+	} else if err := tmp.Chown(-1, int(id.gid)); err != nil {
+		// Group preservation is best-effort when the process
+		// is not a member of the file's group; the mode and
+		// ACL still carry over.
+		_ = err
+	}
+	if acl != nil {
+		if err := syscall.Setxattr(tmpName, "system.posix_acl_access", acl, 0); err != nil {
+			tmp.Close()
+			return fmt.Errorf("preserve config ACL: %w", err)
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -491,6 +637,9 @@ func rewriteConfigFile(path string, fc *fileConfig, mode os.FileMode) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if verify != nil && !verify() {
+		return errors.New("config file changed since it was read")
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return err
@@ -502,6 +651,99 @@ func rewriteConfigFile(path string, fc *fileConfig, mode os.FileMode) error {
 	return nil
 }
 
+// configKeys is the migration write order for config keys.
+var configKeys = []string{
+	"psk", "psk_file", "listen", "transport", "mux",
+	"block_private", "log", "stats_sec", "udp_cc",
+	"udp_mbps", "udp_global_mbps",
+}
+
+// fileValueValid reports whether one decoded config value is
+// semantically valid on its own, independent of any
+// environment override. An invalid value is fatal when
+// effective and preserved verbatim when overridden; it is
+// never rewritten as a default or a zero value, either of
+// which could turn a malformed block_private into false or a
+// malformed udp_global_mbps into off on the next start.
+func fileValueValid(key string, fc *fileConfig) bool {
+	switch key {
+	case "psk":
+		if fc.PSK == nil {
+			return false
+		}
+		s := strings.TrimSpace(*fc.PSK)
+		if s == "" {
+			return true
+		}
+		parts := strings.Split(s, ",")
+		if len(parts) > 64 {
+			return false
+		}
+		for _, part := range parts {
+			b, err := hex.DecodeString(strings.TrimSpace(part))
+			if err != nil || len(b) != 32 {
+				return false
+			}
+		}
+		return true
+	case "psk_file":
+		return fc.PSKFile != nil
+	case "listen":
+		if fc.Listen == nil {
+			return false
+		}
+		_, portStr, err := net.SplitHostPort(strings.TrimSpace(*fc.Listen))
+		if err != nil {
+			return false
+		}
+		port, err := strconv.Atoi(portStr)
+		return err == nil && port >= 1 && port <= 65535
+	case "transport":
+		if fc.Transport == nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(*fc.Transport)) {
+		case "both", "tcp", "udp":
+			return true
+		}
+		return false
+	case "mux":
+		return fc.Mux != nil
+	case "block_private":
+		return fc.BlockPrivate != nil
+	case "log":
+		if fc.Log == nil {
+			return false
+		}
+		_, ok := parseLogLevel(*fc.Log)
+		return ok && strings.TrimSpace(*fc.Log) != ""
+	case "stats_sec":
+		return fc.StatsSec != nil && *fc.StatsSec >= 5 && *fc.StatsSec <= 86400
+	case "udp_cc":
+		if fc.UDPCC == nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(*fc.UDPCC)) {
+		case "delay", "aimd":
+			return true
+		}
+		return false
+	case "udp_mbps":
+		if fc.UDPMbps == nil {
+			return false
+		}
+		f := float64(*fc.UDPMbps)
+		return !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 1 && f <= 10000
+	case "udp_global_mbps":
+		if fc.UDPGlobalMbps == nil {
+			return false
+		}
+		f := float64(*fc.UDPGlobalMbps)
+		return !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && f <= 100000
+	}
+	return false
+}
+
 // loadedConfig is a decoded config file plus the bookkeeping
 // needed to migrate it after the whole configuration validates.
 type loadedConfig struct {
@@ -510,13 +752,82 @@ type loadedConfig struct {
 	mode    os.FileMode
 	missing bool
 	// errs holds per-key decode errors. A key whose value does
-	// not decode (for example "udp_mbps": "NaN") is fatal only
-	// when it is the effective value; an environment override
-	// for that key makes the file value inert.
+	// not decode is fatal only when it is the effective
+	// value; an environment override for that key makes the
+	// file value inert for this start.
 	errs map[string]error
-	// orig is the exact bytes read, so migration can refuse to
-	// overwrite a file that changed since it was read.
+	// invalid holds every key whose value is undecodable or
+	// semantically invalid. Migration preserves those values
+	// verbatim from raw instead of writing the decoded zero
+	// value or a default in their place.
+	invalid map[string]bool
+	raw     map[string]json.RawMessage
+	// orig is the exact bytes read, and id the file they were
+	// read from, so migration can refuse to overwrite a file
+	// that changed or was replaced since it was read.
 	orig []byte
+	id   fileIdentity
+	acl  []byte
+	// noMigrate marks a config whose rewrite target could not
+	// be pinned to the file that was read.
+	noMigrate bool
+}
+
+// unchanged reports whether path still names the same file
+// with the same content that was read.
+func (lc *loadedConfig) unchanged() bool {
+	fi, err := os.Stat(lc.path)
+	if err != nil {
+		return false
+	}
+	if id, ok := identityOf(fi); !ok || id.dev != lc.id.dev || id.ino != lc.id.ino {
+		return false
+	}
+	cur, err := os.ReadFile(lc.path)
+	return err == nil && bytes.Equal(cur, lc.orig)
+}
+
+// migratedBytes renders the config with defaults filled in.
+// Valid present values marshal from their decoded form;
+// invalid present values keep their exact original JSON, so
+// an overridden malformed value survives migration unchanged
+// and stays fatal (never dangerous) once the override goes
+// away.
+func (lc *loadedConfig) migratedBytes() ([]byte, error) {
+	fields := map[string]interface{}{
+		"psk": lc.fc.PSK, "psk_file": lc.fc.PSKFile,
+		"listen": lc.fc.Listen, "transport": lc.fc.Transport,
+		"mux": lc.fc.Mux, "block_private": lc.fc.BlockPrivate,
+		"log": lc.fc.Log, "stats_sec": lc.fc.StatsSec,
+		"udp_cc": lc.fc.UDPCC, "udp_mbps": lc.fc.UDPMbps,
+		"udp_global_mbps": lc.fc.UDPGlobalMbps,
+	}
+	var buf bytes.Buffer
+	buf.WriteString("{\n")
+	for i, key := range configKeys {
+		var val []byte
+		if raw, present := lc.raw[key]; present &&
+			string(raw) != "null" && lc.invalid[key] {
+			val = raw
+		} else {
+			b, err := json.Marshal(fields[key])
+			if err != nil {
+				return nil, err
+			}
+			val = b
+		}
+		kb, _ := json.Marshal(key)
+		buf.WriteString("  ")
+		buf.Write(kb)
+		buf.WriteString(": ")
+		buf.Write(val)
+		if i < len(configKeys)-1 {
+			buf.WriteString(",")
+		}
+		buf.WriteString("\n")
+	}
+	buf.WriteString("}\n")
+	return buf.Bytes(), nil
 }
 
 // migrate rewrites the file once with defaults filled in and
@@ -524,11 +835,10 @@ type loadedConfig struct {
 // read-only directory) warns and startup continues with the
 // in-memory defaults.
 func (lc *loadedConfig) migrate() {
-	if lc == nil || !lc.missing {
+	if lc == nil || !lc.missing || lc.noMigrate {
 		return
 	}
-	if cur, err := os.ReadFile(lc.path); err != nil ||
-		!bytes.Equal(cur, lc.orig) {
+	if !lc.unchanged() {
 		log.Printf("warn: config file %s changed since it was read; not rewriting it with defaults", lc.path)
 		return
 	}
@@ -536,18 +846,12 @@ func (lc *loadedConfig) migrate() {
 	if mode == 0 {
 		mode = 0o600
 	}
-	// A non-finite rate that the environment overrode cannot
-	// marshal as JSON; the rewrite carries the default instead.
-	d := defaultFileConfig()
-	if lc.fc.UDPMbps != nil &&
-		(math.IsNaN(float64(*lc.fc.UDPMbps)) || math.IsInf(float64(*lc.fc.UDPMbps), 0)) {
-		lc.fc.UDPMbps = d.UDPMbps
+	data, err := lc.migratedBytes()
+	if err != nil {
+		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
+		return
 	}
-	if lc.fc.UDPGlobalMbps != nil &&
-		(math.IsNaN(float64(*lc.fc.UDPGlobalMbps)) || math.IsInf(float64(*lc.fc.UDPGlobalMbps), 0)) {
-		lc.fc.UDPGlobalMbps = d.UDPGlobalMbps
-	}
-	if err := rewriteConfigFile(lc.path, lc.fc, mode); err != nil {
+	if err := rewriteConfigFile(lc.path, data, mode, lc.id, lc.acl, lc.unchanged); err != nil {
 		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
 	}
 }
@@ -557,22 +861,62 @@ func (lc *loadedConfig) migrate() {
 // are filled with defaults in memory; the caller migrates the
 // file on disk once validation succeeds.
 func loadFileConfig(path string) (*loadedConfig, error) {
-	fi, err := os.Stat(path)
+	// Stat before opening so a FIFO or device is refused
+	// instead of blocking the open.
+	sfi, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("config file %s: %w", path, err)
 	}
-	if !fi.Mode().IsRegular() {
+	if !sfi.Mode().IsRegular() {
 		return nil, fmt.Errorf("config file %s is not a regular file", path)
-	}
-	// Migration rewrites the resolved target so a symlinked
-	// config stays a symlink.
-	rewritePath := path
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		rewritePath = resolved
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
+	if sid, ok := identityOf(sfi); ok {
+		if fid, ok := identityOf(fi); !ok || sid.dev != fid.dev || sid.ino != fid.ino {
+			f.Close()
+			return nil, fmt.Errorf("config file %s changed while it was being opened", path)
+		}
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("config file %s is not a regular file", path)
+	}
+	// Anyone who can write the config can set
+	// block_private=false or swap the PSK, so a config
+	// writable by group or others (mode bits or ACL grant)
+	// is refused whether it was named explicitly or
+	// auto-discovered.
+	if pathWritableByOthers(path, fi) {
+		f.Close()
+		return nil, fmt.Errorf("config file %s is group/world writable (mode %o); chmod 600 it", path, fi.Mode().Perm())
+	}
+	id, idOK := identityOf(fi)
+	// Migration rewrites the resolved target so a symlinked
+	// config stays a symlink, but only when the resolved
+	// path still names the file that was opened; a target
+	// swapped in between is never rewritten.
+	rewritePath := path
+	noMigrate := !idOK
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		if rfi, err := os.Stat(resolved); err == nil {
+			if rid, ok := identityOf(rfi); ok && rid.dev == id.dev && rid.ino == id.ino {
+				rewritePath = resolved
+			} else {
+				noMigrate = true
+			}
+		} else {
+			noMigrate = true
+		}
+	} else {
+		noMigrate = true
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 65537))
 	f.Close()
@@ -582,6 +926,9 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	if len(b) > 65536 {
 		return nil, fmt.Errorf("config file %s is too large", path)
 	}
+	if err := checkConfigObjectShape(b); err != nil {
+		return nil, fmt.Errorf("config file %s: %w", path, err)
+	}
 	// Decode per key so one undecodable value does not fail
 	// startup when the environment overrides that key. Unknown
 	// keys and trailing data stay hard errors. A null value
@@ -590,9 +937,6 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("config file %s: %w", path, err)
-	}
-	if dec.More() {
-		return nil, fmt.Errorf("config file %s: trailing data after JSON object", path)
 	}
 	if raw == nil {
 		return nil, fmt.Errorf("config file %s: must be a JSON object", path)
@@ -618,17 +962,84 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 			errs[key] = err
 		}
 	}
-	if fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" && fi.Mode().Perm()&0o077 != 0 {
+	if fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" &&
+		(fi.Mode().Perm()&0o077 != 0 || aclGrants(path, 0o4)) {
 		log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o)", path, fi.Mode().Perm())
 	}
-	missing := fc.fillMissingDefaults()
-	if len(errs) > 0 {
-		// The migration rewrite replaces undecodable values
-		// with defaults; it only runs after effective-value
-		// validation succeeds.
-		missing = true
+	// Classify present values before defaults are filled in:
+	// a present null counts as missing, and a present invalid
+	// value is recorded so migration preserves it verbatim
+	// and the caller can tell an overridden invalid value
+	// from a valid one. Invalid values alone do not trigger
+	// a rewrite; only missing keys do.
+	invalid := map[string]bool{}
+	for key, msg := range raw {
+		if string(msg) == "null" {
+			continue
+		}
+		if _, bad := errs[key]; bad || !fileValueValid(key, &fc) {
+			invalid[key] = true
+		}
 	}
-	return &loadedConfig{fc: &fc, path: rewritePath, mode: fi.Mode().Perm(), missing: missing, errs: errs, orig: b}, nil
+	// Both PSK keys set is invalid as a pair even when each
+	// value is well-formed alone.
+	if fc.PSK != nil && fc.PSKFile != nil &&
+		strings.TrimSpace(*fc.PSK) != "" && strings.TrimSpace(*fc.PSKFile) != "" {
+		invalid["psk"] = true
+		invalid["psk_file"] = true
+	}
+	missing := fc.fillMissingDefaults()
+	return &loadedConfig{
+		fc: &fc, path: rewritePath, mode: fi.Mode().Perm(),
+		missing: missing, errs: errs, invalid: invalid, raw: raw,
+		orig: b, id: id, acl: readACL(rewritePath),
+		noMigrate: noMigrate,
+	}, nil
+}
+
+// checkConfigObjectShape rejects duplicate keys and trailing
+// data. Duplicate keys are ambiguous about which value the
+// operator meant, and a decoder that keeps the last one
+// would let an appended block_private=false silently win
+// over the value earlier in the file.
+func checkConfigObjectShape(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return errors.New("must be a JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return errors.New("must be a JSON object")
+		}
+		if seen[key] {
+			return fmt.Errorf("duplicate key %q", key)
+		}
+		seen[key] = true
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing data after JSON object")
+		}
+		return err
+	}
+	return nil
 }
 
 const defaultConfigName = "specter-server.json"
@@ -646,7 +1057,11 @@ func findDefaultConfig(searchDirs []string) string {
 			continue
 		}
 		p := filepath.Join(dir, defaultConfigName)
-		if _, err := os.Stat(p); err == nil || !errors.Is(err, os.ErrNotExist) {
+		// Lstat, not Stat: a planted dangling symlink is
+		// still a discovered config and must fail loudly in
+		// the auto-discovery checks, not be silently skipped
+		// as if no file existed.
+		if _, err := os.Lstat(p); err == nil || !errors.Is(err, os.ErrNotExist) {
 			return p
 		}
 	}
@@ -684,6 +1099,39 @@ func parseConfig(configPath string) config {
 	return c
 }
 
+// checkAutoConfig validates an auto-discovered config path:
+// the resolved file must be regular, owned by root or the
+// effective user, and not writable by group or others; the
+// directories holding the link and the target must not let
+// others replace the entry.
+func checkAutoConfig(path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("auto-discovered config file %s: %w", path, err)
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return fmt.Errorf("auto-discovered config file %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("auto-discovered config file %s is not a regular file", path)
+	}
+	if id, ok := identityOf(fi); ok {
+		if euid := os.Geteuid(); int(id.uid) != 0 && int(id.uid) != euid {
+			return fmt.Errorf("auto-discovered config file %s is owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, id.uid, euid)
+		}
+	}
+	if pathWritableByOthers(resolved, fi) {
+		return fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
+	}
+	for _, dir := range []string{filepath.Dir(path), filepath.Dir(resolved)} {
+		if dirWritableByOthers(dir) {
+			return fmt.Errorf("auto-discovered config file %s sits in group/world-writable directory %s; pass -config explicitly to use it", path, dir)
+		}
+	}
+	return nil
+}
+
 func parseConfigInternal(configPath string, searchDirs []string, getenv func(string) (string, bool)) (config, error) {
 	var c config
 	path := strings.TrimSpace(configPath)
@@ -693,13 +1141,17 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		autoConfig = path != ""
 	}
 	if autoConfig {
-		// An auto-discovered config is never silent, and one
-		// writable by group or others is refused: anyone who
-		// can write it could set block_private=false or swap
-		// the PSK without the operator naming the file.
+		// An auto-discovered config is never silent, and a
+		// planted one is refused: anyone who can write it
+		// could set block_private=false or swap the PSK
+		// without the operator naming the file. The file (or
+		// a symlink target) must be owned by root or this
+		// process, writable by neither group nor others by
+		// mode or ACL, and sit in directories others cannot
+		// replace entries in.
 		log.Printf("warn: using auto-discovered config file %s (pass -config to choose explicitly)", path)
-		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o022 != 0 {
-			return c, fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
+		if err := checkAutoConfig(path); err != nil {
+			return c, err
 		}
 	}
 	var fc *fileConfig
@@ -712,6 +1164,10 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		}
 		loaded = lc
 		fc = lc.fc
+		if autoConfig && fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" &&
+			(lc.mode&0o077 != 0 || aclGrants(lc.path, 0o4)) {
+			return c, fmt.Errorf("auto-discovered config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", path, lc.mode)
+		}
 		if abs, err := filepath.Abs(path); err == nil {
 			configDir = filepath.Dir(abs)
 		} else {
@@ -723,6 +1179,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	// empty SPECTER_BLOCK_PRIVATE must not resurrect a file's
 	// block_private=false.
 	for _, name := range []string{
+		"SPECTER_PSK", "SPECTER_PSK_FILE", "CREDENTIALS_DIRECTORY",
 		"SPECTER_LISTEN", "SPECTER_TRANSPORT", "SPECTER_MUX",
 		"SPECTER_BLOCK_PRIVATE", "SPECTER_LOG", "SPECTER_STATS_SEC",
 		"SPECTER_UDP_CC", "SPECTER_UDP_MBPS", "SPECTER_UDP_GLOBAL_MBPS",
@@ -731,10 +1188,13 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			return c, fmt.Errorf("%s is set but empty", name)
 		}
 	}
-	// An undecodable config value is fatal only when it would
-	// be effective. When the environment overrides that key,
-	// the file value is inert and migration replaces it with
-	// the default.
+	// An invalid config value is fatal only when it would be
+	// effective. When the environment overrides that key, the
+	// file value is inert for this start, the override is
+	// logged, and migration preserves the original value
+	// verbatim: it must never be rewritten as a default or a
+	// zero value that a later start without the override
+	// would then apply.
 	if loaded != nil {
 		keyEnv := map[string]string{
 			"listen": "SPECTER_LISTEN", "transport": "SPECTER_TRANSPORT",
@@ -743,21 +1203,38 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			"udp_cc": "SPECTER_UDP_CC", "udp_mbps": "SPECTER_UDP_MBPS",
 			"udp_global_mbps": "SPECTER_UDP_GLOBAL_MBPS",
 		}
-		for key, derr := range loaded.errs {
-			if key == "psk" || key == "psk_file" {
-				if _, ok := getenv("SPECTER_PSK"); ok {
-					continue
-				}
-				if _, ok := getenv("SPECTER_PSK_FILE"); ok {
-					continue
-				}
-				if _, ok := getenv("CREDENTIALS_DIRECTORY"); ok {
-					continue
-				}
-			} else if _, ok := getenv(keyEnv[key]); ok {
+		envPSKSource := false
+		for _, name := range []string{"SPECTER_PSK", "SPECTER_PSK_FILE", "CREDENTIALS_DIRECTORY"} {
+			if v, ok := getenv(name); ok && strings.TrimSpace(v) != "" {
+				envPSKSource = true
+			}
+		}
+		for _, key := range configKeys {
+			if !loaded.invalid[key] {
 				continue
 			}
-			return c, fmt.Errorf("config file %s: key %q: %w", path, key, derr)
+			overridden := envPSKSource
+			if key != "psk" && key != "psk_file" {
+				v, ok := getenv(keyEnv[key])
+				overridden = ok && strings.TrimSpace(v) != ""
+			}
+			if overridden {
+				log.Printf("warn: config file %s: key %q has an invalid value overridden by the environment; the file value is preserved unchanged", path, key)
+				continue
+			}
+			if derr, bad := loaded.errs[key]; bad {
+				return c, fmt.Errorf("config file %s: key %q: %w", path, key, derr)
+			}
+			return c, fmt.Errorf("config file %s: key %q has an invalid value", path, key)
+		}
+		// An environment PSK source overriding a file PSK is
+		// logged even when the file value is well-formed, so
+		// the file credential is never dropped silently.
+		if envPSKSource && fc != nil &&
+			((fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "") ||
+				(fc.PSKFile != nil && strings.TrimSpace(*fc.PSKFile) != "")) &&
+			!loaded.invalid["psk"] && !loaded.invalid["psk_file"] {
+			log.Printf("warn: config file %s: psk/psk_file overridden by the environment PSK source", path)
 		}
 	}
 	psks, err := loadPSKs(getenv, fc, configDir)
@@ -2281,42 +2758,6 @@ func validCookie(clientIP netip.Addr, clientPort int, nonce, ephC, sid []byte, m
 	return subtle.ConstantTimeCompare(expect, cookie) == 1
 }
 
-// handshakeProfile holds the per-PSK size and padding shape shared
-// by both peers. Ranges are inclusive: a length drawn for a field
-// lies in [min, min+span]. firstChunk is part of the profile for
-// data chunking; it is not applied to DATA chunking yet.
-type handshakeProfile struct {
-	helloPadMin  int
-	helloPadSpan int
-	replyPadMin  int
-	replyPadSpan int
-	udpHelloMin  int
-	udpHelloSpan int
-	onesPermille int
-	firstChunk   int
-}
-
-func profileForPSK(psk []byte) handshakeProfile {
-	seed := hmacSHA256(psk, []byte("specter-v4 profile"))
-	u16 := func(off int) int {
-		return int(binary.BigEndian.Uint16(seed[off : off+2]))
-	}
-	// Ranges are wide and heavily overlapping across PSKs:
-	// narrow per-PSK ranges would let an observer link the
-	// same deployment across client addresses from pad-length
-	// distributions alone.
-	return handshakeProfile{
-		helloPadMin:  16 + int(seed[0])%64,
-		helloPadSpan: 192 + u16(1)%320,
-		replyPadMin:  16 + int(seed[3])%64,
-		replyPadSpan: 192 + u16(4)%320,
-		udpHelloMin:  576 + int(seed[6])%128,
-		udpHelloSpan: 256 + u16(7)%256,
-		onesPermille: 400 + u16(9)%201,
-		firstChunk:   768 + u16(11)%433,
-	}
-}
-
 // randIntn returns a uniform value in [0, n). n must be positive.
 func randIntn(n int) int {
 	if n <= 1 {
@@ -2334,9 +2775,32 @@ func randIntn(n int) int {
 	}
 }
 
-// profileLen draws a uniform length in [min, min+span].
-func profileLen(min, span int) int {
-	return min + randIntn(span+1)
+// Server padding draws use ranges common to every PSK. A
+// per-PSK range would be narrow enough that a few dozen
+// samples estimate its mean closely enough to link
+// connections to one PSK; a common range with a
+// per-connection uniform draw has the same distribution for
+// every PSK, so samples converge to the common mean and
+// carry no PSK identity.
+const (
+	commonPadMin   = 16
+	commonPadMax   = 590
+	commonHelloMin = 576
+	commonHelloMax = 1214
+)
+
+// commonPadLen draws a reply padding length from the common
+// range.
+func commonPadLen() int {
+	return commonPadMin + randIntn(commonPadMax-commonPadMin+1)
+}
+
+// serverPadOnes draws the one-bit ratio for one server pad
+// from the full 400-600 permille band, independently per
+// connection. A fixed per-PSK ratio is estimable from a
+// handful of pads; a uniform draw over the band is not.
+func serverPadOnes() int {
+	return 400 + randIntn(201)
 }
 
 // shapedPad returns n random bytes whose one-bit ratio sits within
@@ -2367,7 +2831,7 @@ func shapedPad(n, onesPermille int) []byte {
 	bits := n * 8
 	target := (bits*onesPermille + 500) / 1000
 	// Jitter the target by up to one percent of the bits so the
-	// ratio is near the profile value without being exact.
+	// ratio is near the target value without being exact.
 	if jitter := bits / 100; jitter > 0 {
 		target += fastIntn(2*jitter+1) - jitter
 	}
@@ -2473,13 +2937,12 @@ func decodeHelloPadLen(prefix []byte) (int, bool) {
 }
 
 type helloInfo struct {
-	helloC  []byte
-	psk     []byte
-	nonce   []byte
-	ephC    []byte
-	ticket  []byte
-	padLen  int
-	profile handshakeProfile
+	helloC []byte
+	psk    []byte
+	nonce  []byte
+	ephC   []byte
+	ticket []byte
+	padLen int
 }
 
 // parseHello validates a complete hello: the 79-byte fixed prefix,
@@ -2507,19 +2970,19 @@ func parseHello(hello []byte) (*helloInfo, bool) {
 	if psk == nil {
 		return nil, false
 	}
-	profile := profileForPSK(psk)
-	if padLen < profile.helloPadMin || padLen > profile.helloPadMin+profile.helloPadSpan {
-		return nil, false
-	}
+	// Padding length is not authenticated shape: the tag
+	// covers the hello as sent, and decodeHelloPadLen has
+	// already bounded it. Accept any length in that bound,
+	// so a peer drawing lengths from a PSK-independent
+	// distribution is not rejected for its choice of range.
 	full := append([]byte{}, helloC...)
 	return &helloInfo{
-		helloC:  full,
-		psk:     psk,
-		nonce:   full[7:23],
-		ephC:    full[23:55],
-		ticket:  full[55:79],
-		padLen:  padLen,
-		profile: profile,
+		helloC: full,
+		psk:    psk,
+		nonce:  full[7:23],
+		ephC:   full[23:55],
+		ticket: full[55:79],
+		padLen: padLen,
 	}, true
 }
 
@@ -2530,7 +2993,6 @@ func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepte
 	if padLen < 0 {
 		padLen = 0
 	}
-	profile := profileForPSK(psk)
 	reply := make([]byte, 0, replyFixedLen+padLen)
 	reply = append(reply, wireVer)
 	reply = append(reply, ephS...)
@@ -2546,45 +3008,48 @@ func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepte
 	reply = append(reply, mb[:]...)
 	tag := hmacSHA256(psk, []byte("specter-v4 server-hello"), helloC, sid, reply)[:16]
 	reply = append(reply, tag...)
-	reply = append(reply, shapedPad(padLen, profile.onesPermille)...)
+	reply = append(reply, shapedPad(padLen, serverPadOnes())...)
 	return reply
 }
 
-// replyPadLenForUDP draws a reply padding length from the profile
-// range, capped so the whole reply datagram (sid plus reply) stays
-// within three times the hello datagram. The draw is uniform over
-// the truncated range: clamping a draw to the cap would pile all
-// probability mass above it onto exactly the cap.
-func replyPadLenForUDP(profile handshakeProfile, helloLen int) int {
+// replyPadLenForUDP draws a reply padding length from the
+// common range, capped so the whole reply datagram (sid plus
+// reply) stays within three times the hello datagram. The
+// draw is uniform over the truncated range: clamping a draw
+// to the cap would pile all probability mass above it onto
+// exactly the cap. The distribution is identical for every
+// PSK at a given hello length.
+func replyPadLenForUDP(helloLen int) int {
 	capPad := 3*helloLen - 16 - replyFixedLen
 	if capPad < 0 {
 		return 0
 	}
-	lo := profile.replyPadMin
+	lo := commonPadMin
 	if capPad < lo {
 		lo = 0
 	}
-	hi := profile.replyPadMin + profile.replyPadSpan
+	hi := commonPadMax
 	if hi > capPad {
 		hi = capPad
 	}
 	return lo + randIntn(hi-lo+1)
 }
 
-// retryTotalLen draws a RETRY datagram length uniformly from the
-// profile UDP hello range truncated at the hello length, so a
-// RETRY never amplifies and no probability mass piles onto
-// exactly the hello length. The floor is 128 bytes when the
-// hello allows it.
-func retryTotalLen(profile handshakeProfile, helloLen int) int {
-	lo := profile.udpHelloMin
+// retryTotalLen draws a RETRY datagram length uniformly from
+// the common UDP hello range truncated at the hello length,
+// so a RETRY never amplifies and no probability mass piles
+// onto exactly the hello length. The floor is 128 bytes when
+// the hello allows it. As with the reply pad, the draw is
+// PSK-independent.
+func retryTotalLen(helloLen int) int {
+	lo := commonHelloMin
 	if lo > helloLen {
 		lo = helloLen
 	}
 	if lo < 128 && helloLen >= 128 {
 		lo = 128
 	}
-	hi := profile.udpHelloMin + profile.udpHelloSpan
+	hi := commonHelloMax
 	if hi > helloLen {
 		hi = helloLen
 	}
@@ -3515,6 +3980,11 @@ type muxWriter struct {
 	// SYNACK flood rotates through sids instead of always
 	// serving the lowest ones first under the lane cap.
 	synackCursor uint32
+	// winCursor is the last sid served WIN credit, so a
+	// WIN share smaller than the pending set rotates
+	// through sids instead of serving whichever subset
+	// map iteration happens to visit first each gather.
+	winCursor uint32
 	// waited holds queues whose head DATA frame went unserved
 	// through a whole gather, identity-guarded against sid
 	// reuse. A waited queue is bulk for guarantee purposes
@@ -4292,6 +4762,17 @@ func rotateSids(sids []uint32, cursor uint32) []uint32 {
 	return append(out, sids[:start]...)
 }
 
+// winSidsLocked returns pending WIN sids in sorted order
+// rotated past the last sid served. Caller holds w.mu.
+func (w *muxWriter) winSidsLocked() []uint32 {
+	sids := make([]uint32, 0, len(w.winPending))
+	for sid := range w.winPending {
+		sids = append(sids, sid)
+	}
+	sort.Slice(sids, func(i, j int) bool { return sids[i] < sids[j] })
+	return rotateSids(sids, w.winCursor)
+}
+
 // hasEssentialCtrl reports whether RST/SYNFAIL/SYNACK state is
 // waiting, for bypassing control-gather spacing.
 func (w *muxWriter) hasEssentialCtrl() bool {
@@ -4694,7 +5175,8 @@ func (w *muxWriter) gather() []outItem {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		used := 0
-		for sid, c := range w.winPending {
+		for _, sid := range w.winSidsLocked() {
+			c := w.winPending[sid]
 			q, ok := w.queues[sid]
 			if !ok || (w.winQueue[sid] != nil && w.winQueue[sid] != q) {
 				w.clearWinLocked(sid)
@@ -4715,6 +5197,7 @@ func (w *muxWriter) gather() []outItem {
 			frames = append(frames, item)
 			total += wl
 			used += wl
+			w.winCursor = sid
 			w.clearWinLocked(sid)
 		}
 	}
@@ -5286,7 +5769,8 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 	// They ride the reserved share in both modes.
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for sid, c := range w.winPending {
+	for _, sid := range w.winSidsLocked() {
+		c := w.winPending[sid]
 		q, ok := w.queues[sid]
 		if !ok || (w.winQueue[sid] != nil && w.winQueue[sid] != q) {
 			w.clearWinLocked(sid)
@@ -5306,6 +5790,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 		w.protectFrameLocked(item)
 		frames = append(frames, item)
 		total += wl
+		w.winCursor = sid
 		w.clearWinLocked(sid)
 	}
 	return frames
@@ -7943,7 +8428,7 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	sk := deriveKeys(hi.psk, hi.helloC, ephS, nil, shared)
 	clear(shared)
 	reply := buildReply(hi.psk, hi.helloC, nil, ephS, clientIP, earlyAccepted,
-		profileLen(hi.profile.replyPadMin, hi.profile.replyPadSpan))
+		commonPadLen())
 	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	if _, err := c.Write(reply); err != nil {
 		releaseNonce()
@@ -8294,12 +8779,28 @@ type udpSession struct {
 	// admits a packet; they clear with the retry map.
 	essentialFairServedWin  bool
 	essentialFairServedRetx bool
+	// Served-turn snapshots: the waiting WIN credit and
+	// gated retransmission count at the moment the turn was
+	// served. A turn is one bounded reserve bypass for the
+	// lane state that was served; credit or retransmissions
+	// arriving afterwards make it stale, so a bypass earned
+	// by an earlier WIN packet cannot be spent against a
+	// later one that has not been served yet.
+	servedWinCredit int64
+	servedRetxCount int
 	// ackWaiting marks a standalone ACK deferred at the
 	// aggregate gate. Gated lanes then leave the ACK gate
 	// affordable instead of skimming refill increments
 	// ahead of it, so the deferred ACK is sent from the
 	// refill it is waiting for and the lanes alternate.
 	ackWaiting bool
+	// statusWaiting marks a STATUS or RST datagram deferred
+	// at the aggregate gate, with the same reserve
+	// protection as a waiting ACK: without it, smaller
+	// gated lanes skimmed every refill increment below the
+	// STATUS gate and the deferred datagram starved behind
+	// traffic it was meant to alternate with.
+	statusWaiting bool
 	// retxWaiting holds the seqs whose retransmission
 	// attempt was gated, fast retransmit and persist and
 	// tail probes included. A gated fast retransmission is
@@ -8631,6 +9132,105 @@ func (s *udpSession) winWaiting() bool {
 	return false
 }
 
+// winGate is the bucket level a maximum-size WIN packet
+// needs before it may send in the current state. Lanes
+// spending ahead of waiting WIN credit leave this level
+// affordable unless WIN has served its turn, so refill
+// accumulates to the gate instead of being skimmed below
+// it by smaller packets, whatever their size.
+func (s *udpSession) winGate() float64 {
+	if s.essentialWaiting {
+		return ackExemptFloorWaiting()
+	}
+	return 2 * udpMaxDatagram
+}
+
+// statusGate is the bucket level a deferred STATUS/RST
+// datagram needs before it may send, on the same terms as
+// the ACK gate.
+func (s *udpSession) statusGate() float64 {
+	return s.ackGate()
+}
+
+// winWaitingCredit totals the WIN credit currently waiting:
+// held shed credit, pending writer credit, and WIN frames
+// in the writer control queue. It is the snapshot a served
+// WIN turn is measured against.
+func (s *udpSession) winWaitingCredit() int64 {
+	var total int64
+	for _, e := range s.shedWin {
+		total += int64(e.credit)
+	}
+	if s.mux != nil {
+		s.mux.writer.mu.Lock()
+		defer s.mux.writer.mu.Unlock()
+		for _, credit := range s.mux.writer.winPending {
+			total += int64(credit)
+		}
+		for _, cf := range s.mux.writer.control {
+			if len(cf.frame) >= 12 && cf.frame[4] == muxWIN {
+				total += int64(binary.BigEndian.Uint32(cf.frame[8:12]))
+			}
+		}
+	}
+	return total
+}
+
+// markWinServed records that a WIN-carrying packet reached
+// the wire, earning one bounded reserve bypass measured
+// against the credit still waiting at that moment.
+func (s *udpSession) markWinServed() {
+	s.essentialFairServedWin = true
+	s.servedWinCredit = s.winWaitingCredit()
+}
+
+// markRetxServed records that a retransmission reached the
+// wire, earning one bounded reserve bypass measured
+// against the gated retransmissions still waiting.
+func (s *udpSession) markRetxServed() {
+	s.essentialFairServedRetx = true
+	s.servedRetxCount = len(s.retxWaiting)
+}
+
+// winTurnValid reports whether the served WIN turn still
+// applies to the credit now waiting. Credit arriving after
+// the turn was served makes it stale: the bypass was earned
+// against the earlier waiting state, not the new credit.
+func (s *udpSession) winTurnValid() bool {
+	if !s.essentialFairServedWin {
+		return false
+	}
+	if s.winWaitingCredit() > s.servedWinCredit {
+		s.essentialFairServedWin = false
+		return false
+	}
+	return true
+}
+
+// retxTurnValid is winTurnValid for the retransmission
+// turn: a retransmission gated after the turn was served
+// makes it stale.
+func (s *udpSession) retxTurnValid() bool {
+	if !s.essentialFairServedRetx {
+		return false
+	}
+	if len(s.retxWaiting) > s.servedRetxCount {
+		s.essentialFairServedRetx = false
+		return false
+	}
+	return true
+}
+
+// consumeWinTurn spends the served WIN turn when a lane
+// has just spent the bucket below the WIN gate: the bypass
+// is one packet's worth of reserve, not a standing
+// exemption other lanes can skim behind repeatedly.
+func (s *udpSession) consumeWinTurn() {
+	if s.urgentTokens < s.winGate() {
+		s.essentialFairServedWin = false
+	}
+}
+
 // markRetxWaiting records one gated retransmission
 // attempt, holding droppable priority when the packet
 // carries droppable frames.
@@ -8701,8 +9301,16 @@ func (s *udpSession) retxCompetingWaiting(now time.Time) bool {
 func (s *udpSession) syncEssentialWaiting() {
 	s.essentialWaiting = len(s.essentialRetry) > 0
 	if !s.essentialWaiting {
-		s.essentialFairServedWin = false
-		s.essentialFairServedRetx = false
+		// A served turn also bounds reserve bypasses
+		// between WIN credit and retransmissions outside
+		// the essential-retry state, so it stands while
+		// that lane still waits and clears once it drains.
+		if !s.winWaiting() {
+			s.essentialFairServedWin = false
+		}
+		if len(s.retxWaiting) == 0 {
+			s.essentialFairServedRetx = false
+		}
 	}
 }
 
@@ -8742,7 +9350,14 @@ func payloadHasWin(payload []byte) bool {
 // reserve. It reports whether the datagram may send and
 // the token deficit when it may not.
 func (s *udpSession) chargeExemptGate(wireLen int) (bool, float64) {
-	return s.chargeExemptGateAbove(wireLen, 0)
+	// A waiting STATUS/RST keeps its gate affordable
+	// against ACK charges, mirroring the floor STATUS
+	// leaves for a waiting ACK.
+	floor := 0.0
+	if s.statusWaiting {
+		floor = s.statusGate()
+	}
+	return s.chargeExemptGateAbove(wireLen, floor)
 }
 
 // chargeExemptGateAbove is chargeExemptGate with the tokens
@@ -8834,13 +9449,16 @@ func (s *udpSession) sendStatus(code byte) {
 		floor = s.ackGate()
 	}
 	if ok, _ := s.chargeExemptGateAbove(len(wire), floor); !ok {
+		s.statusWaiting = true
 		statInc("udp_status_exempt_deferred")
 		return
 	}
 	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
 		s.pacerTakeUrgent(len(wire))
+		s.statusWaiting = false
 	} else if !attempted {
 		s.refundExemptGate(len(wire))
+		s.statusWaiting = true
 	}
 }
 
@@ -8856,13 +9474,16 @@ func (s *udpSession) sendRST(code byte) {
 		floor = s.ackGate()
 	}
 	if ok, _ := s.chargeExemptGateAbove(len(wire), floor); !ok {
+		s.statusWaiting = true
 		statInc("udp_rst_exempt_deferred")
 		return
 	}
 	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
 		s.pacerTakeUrgent(len(wire))
+		s.statusWaiting = false
 	} else if !attempted {
 		s.refundExemptGate(len(wire))
+		s.statusWaiting = true
 	}
 }
 
@@ -10227,31 +10848,37 @@ func (s *udpSession) retxAllow(now time.Time, n int) bool {
 }
 
 func (s *udpSession) retxAllowDrop(now time.Time, n, dropCharge int) bool {
+	return s.retxAllowWin(now, n, dropCharge, false)
+}
+
+// retxAllowWin is retxAllowDrop for a packet that may itself
+// carry WIN credit. A retransmission of any size must leave
+// the waiting WIN gate affordable until WIN has served its
+// turn: exempting maximum-size packets let each one leave
+// only the floor reserve, below both the WIN gate and the
+// essential gate, so repeated maximum-size retransmissions
+// pinned the bucket there on every refill and neither lane
+// ever reached its gate. After WIN serves, one
+// retransmission may spend below the gate (the turn is
+// consumed on charge), so loss recovery still alternates
+// with credit return instead of waiting behind it forever.
+// A WIN-carrying retransmission is the WIN lane itself and
+// keeps the plain reserve.
+func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool) bool {
 	s.urgentRefill(now)
 	reserve := float64(udpMaxDatagram)
 	if s.essentialWaiting {
 		reserve = ackExemptFloor()
-		// A small retransmission must not skim the bucket
-		// below the gate a waiting WIN packet and the
-		// essential retry flush both need: at the floor
-		// reserve alone, repeated small retransmissions
-		// pinned tokens under that gate on every refill,
-		// so WIN credit never afforded its packet, the
-		// flush never admitted, and the retry deadline
-		// closed the session. Leaving the waiting gate
-		// affordable bounds the skim share to the tokens
-		// above it; a maximum-size retransmission is the
-		// competing lane itself and keeps the floor
-		// reserve, since its gate plus the waiting gate
-		// exceeds the bucket cap.
-		if s.winWaiting() && !s.essentialFairServedWin &&
-			n < udpMaxDatagram &&
-			ackExemptFloorWaiting() > reserve {
-			reserve = ackExemptFloorWaiting()
-		}
+	}
+	if !hasWin && s.winWaiting() && !s.winTurnValid() &&
+		s.winGate() > reserve {
+		reserve = s.winGate()
 	}
 	if s.ackWaiting && s.ackGate() > reserve {
 		reserve = s.ackGate()
+	}
+	if s.statusWaiting && s.statusGate() > reserve {
+		reserve = s.statusGate()
 	}
 	if dropCharge == 0 && s.droppableRetxWaiting &&
 		s.droppableRetxGateMax() > reserve {
@@ -10304,15 +10931,55 @@ func (s *udpSession) pacerTakeUrgentFloor(n int, floor float64) {
 // goes out, so refill increments reach it first.
 func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 	dropCharge := 0
+	hasWin := false
 	if pkt.urgent {
 		dropCharge = droppableShareCharge(pkt.data, len(pkt.wire))
+		hasWin = payloadHasWin(pkt.data)
 	}
-	if !s.retxAllowDrop(time.Now(), len(pkt.wire), dropCharge) ||
+	// Droppable retransmissions spend the share bucket in
+	// sequence order: while an older droppable packet is
+	// gated, a smaller later one must not skim the share
+	// refill increments the older packet is accumulating
+	// toward its charge. Without the order, repeated small
+	// droppable or mixed retransmissions each spent the
+	// refill as it arrived and a maximum-size packet never
+	// reached its share charge. The oldest gated packet
+	// always progresses, because droppable first
+	// transmissions already shed behind the hold.
+	if dropCharge > 0 && s.olderDroppableRetxWaiting(pkt.seq) {
+		s.markRetxWaiting(pkt, dropCharge)
+		return dropCharge, false
+	}
+	// A droppable retransmission already gated and oldest
+	// in its lane is exempt from the WIN reserve: WIN
+	// first transmissions shed behind its hold, so WIN
+	// cannot serve the turn that would release it, and
+	// holding both would deadlock the two lanes. A first
+	// attempt still leaves the WIN gate affordable.
+	exemptWin := hasWin || (dropCharge > 0 && s.retxWaiting[pkt.seq])
+	if !s.retxAllowWin(time.Now(), len(pkt.wire), dropCharge, exemptWin) ||
 		(dropCharge > 0 && s.droppableTokens < float64(dropCharge)) {
 		s.markRetxWaiting(pkt, dropCharge)
 		return dropCharge, false
 	}
 	return dropCharge, true
+}
+
+// olderDroppableRetxWaiting reports whether a droppable-
+// carrying retransmission older than seq is gated and
+// still unacked.
+func (s *udpSession) olderDroppableRetxWaiting(seq uint64) bool {
+	for waiting := range s.retxWaiting {
+		if waiting >= seq {
+			continue
+		}
+		pkt := s.unacked[waiting]
+		if pkt != nil && pkt.urgent &&
+			droppableShareCharge(pkt.data, len(pkt.wire)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // chargeRetransmit counts one retransmission that
@@ -10329,16 +10996,16 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 		// behind this one.
 		s.refreshRetxWaiting()
 	}
-	if len(s.essentialRetry) > 0 {
-		// A retransmission that reached the wire while
-		// essential frames wait serves the
-		// retransmission turn; a WIN-carrying packet
-		// serves the WIN turn as well. A data
-		// retransmission serves no WIN turn.
-		s.essentialFairServedRetx = true
-		if pkt.urgent && payloadHasWin(pkt.data) {
-			s.essentialFairServedWin = true
-		}
+	// A retransmission that reached the wire serves the
+	// retransmission turn; a WIN-carrying packet serves
+	// the WIN turn as well. A data retransmission serves
+	// no WIN turn, and one that spent below the WIN gate
+	// consumes the WIN bypass it used.
+	s.markRetxServed()
+	if pkt.urgent && payloadHasWin(pkt.data) {
+		s.markWinServed()
+	} else {
+		s.consumeWinTurn()
 	}
 }
 
@@ -11599,15 +12266,18 @@ func (s *udpSession) flushEssentialRetry() {
 		budget = min
 	}
 	reserve := 0.0
-	if s.winWaiting() && !s.essentialFairServedWin {
+	if s.winWaiting() && !s.winTurnValid() {
 		reserve = ackExemptFloorWaiting()
 	}
-	if s.retxCompetingWaiting(now) && !s.essentialFairServedRetx &&
+	if s.retxCompetingWaiting(now) && !s.retxTurnValid() &&
 		s.droppableRetxGateMax() > reserve {
 		reserve = s.droppableRetxGateMax()
 	}
 	if s.ackWaiting && s.ackGate() > reserve {
 		reserve = s.ackGate()
+	}
+	if s.statusWaiting && s.statusGate() > reserve {
+		reserve = s.statusGate()
 	}
 	if reserve > 0 {
 		if avail := s.urgentTokens - reserve; avail < budget {
@@ -11870,8 +12540,20 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// resumes behind it.
 			dropReserve = s.ackGate()
 		}
+		if s.statusWaiting && s.statusGate() > dropReserve {
+			dropReserve = s.statusGate()
+		}
+		// Once WIN has served its turn, droppable progress
+		// leaves a waiting retransmission gate affordable
+		// instead of skimming below it packet after packet.
+		if payloadHasWin(payload) && s.winTurnValid() &&
+			s.retxCompetingWaiting(now) &&
+			s.droppableRetxGateMax() > dropReserve {
+			dropReserve = s.droppableRetxGateMax()
+		}
 		keepaliveOnly := dropCharge > 0 && !payloadHasWin(payload) &&
-			(winRemaining > 0 || s.winWaiting())
+			(winRemaining > 0 || s.winWaiting() ||
+				s.retxCompetingWaiting(now))
 		if droppable && (s.droppableRetxWaiting || keepaliveOnly ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
 			s.droppableTokens < float64(dropCharge) ||
@@ -11921,6 +12603,13 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			mixedReserve := float64(udpMaxDatagram)
 			if s.ackWaiting && s.ackGate() > mixedReserve {
 				mixedReserve = s.ackGate()
+			}
+			if s.statusWaiting && s.statusGate() > mixedReserve {
+				mixedReserve = s.statusGate()
+			}
+			if !payloadHasWin(payload) && s.winWaiting() &&
+				!s.winTurnValid() && s.winGate() > mixedReserve {
+				mixedReserve = s.winGate()
 			}
 			if ((s.droppableRetxWaiting || s.essentialWaiting) &&
 				dropCharge > 0) || keepaliveOnly ||
@@ -12000,6 +12689,19 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			essentialReserve := ackExemptFloor()
 			if s.ackWaiting && s.ackGate() > essentialReserve {
 				essentialReserve = s.ackGate()
+			}
+			if s.statusWaiting && s.statusGate() > essentialReserve {
+				essentialReserve = s.statusGate()
+			}
+			// Small essential packets must not skim below
+			// the waiting WIN gate either: at the floor
+			// reserve alone, essential churn spent every
+			// refill increment at its own gate and WIN
+			// credit never reached the larger gate. A
+			// packet carrying WIN is the WIN lane itself.
+			if !payloadHasWin(payload) && s.winWaiting() &&
+				!s.winTurnValid() && s.winGate() > essentialReserve {
+				essentialReserve = s.winGate()
 			}
 			if s.droppableRetxWaiting &&
 				s.droppableRetxGateMax() > essentialReserve {
@@ -12136,16 +12838,23 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		}
 		s.pacerTakeUrgent(len(wire))
 		attemptedAny = true
-		if len(s.essentialRetry) > 0 && payloadHasWin(pkt.data) {
-			// WIN credit attempted on the wire while
-			// essential frames wait serves the WIN turn
-			// that lets the next retry flush spend below
-			// its WIN reserve: the charge is kept and
+		if payloadHasWin(pkt.data) {
+			// WIN credit attempted on the wire serves
+			// the WIN turn that lets the next retry
+			// flush or retransmission spend below its
+			// WIN reserve once: the charge is kept and
 			// retransmission carries the packet if the
 			// write fails. Admission shed at a gate, a
 			// keepalive packet, and a packet dropped
 			// before the wire serve nothing.
-			s.essentialFairServedWin = true
+			s.markWinServed()
+		} else if !fromRetry {
+			// The retry flush consumes the turn once
+			// for its whole share-bounded batch, in
+			// flushEssentialRetry; other lanes consume
+			// it with the one packet that spent below
+			// the gate.
+			s.consumeWinTurn()
 		}
 		if !s.sendRaw(wire, s.peer) {
 			udpGlobalBucket.refund(len(wire))
@@ -12194,6 +12903,41 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				winRemaining--
 			}
 			continue
+		}
+		// While essential frames or held WIN credit wait,
+		// pack droppable frames only up to the budget
+		// currently available instead of filling a
+		// maximum-size packet that then sheds whole for
+		// want of the full share charge. A packed WIN
+		// packet needing the entire share burst could
+		// starve behind small packets skimming the share
+		// refill; budget-sized packets let the credit
+		// that is waiting progress in the packets the
+		// refill can actually afford, serving the turn
+		// the essential deadline depends on.
+		if len(payload) > 0 && muxCtrlDroppable(payload) &&
+			(frame[4] == muxWIN || frame[4] == muxPING || frame[4] == muxPONG) &&
+			(s.essentialWaiting || len(s.shedWin) > 0) {
+			reserve := float64(udpMaxDatagram)
+			if s.essentialWaiting {
+				reserve = droppableReserveWaiting()
+			}
+			if s.ackWaiting && s.ackGate() > reserve {
+				reserve = s.ackGate()
+			}
+			if s.statusWaiting && s.statusGate() > reserve {
+				reserve = s.statusGate()
+			}
+			avail := s.droppableTokens
+			if a := s.urgentTokens - reserve; a < avail {
+				avail = a
+			}
+			if float64(paddedWireLen(24+len(payload)+encLen)) > avail &&
+				avail >= float64(paddedWireLen(24)) {
+				if !flush() {
+					return attemptedAny
+				}
+			}
 		}
 		if len(payload)+encLen > udpDataMax {
 			if !flush() {
@@ -13263,10 +14007,10 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		statInc("udp_hello_reject")
 		return
 	}
-	if len(pkt) < hi.profile.udpHelloMin || len(pkt) > hi.profile.udpHelloMin+hi.profile.udpHelloSpan {
-		statInc("udp_hello_reject")
-		return
-	}
+	// Total hello length is bounded by the datagram limits
+	// checked above, so a peer drawing from a
+	// PSK-independent distribution is accepted across the
+	// whole common range.
 	if hi.helloC[2] == modeUDPMux && !cfg.muxOn {
 		statInc("udp_hello_reject")
 		return
@@ -13312,7 +14056,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	// target, and the nonce is recorded only after AEAD validation.
 	// The first hello seals at seq 0; a cookie-retry hello seals
 	// the shorter plaintext at seq 1 with expiry|cookie as the
-	// last 36 bytes. The datagram total stays in the profile UDP
+	// last 36 bytes. The datagram total stays in the common UDP
 	// hello range either way.
 	mode := hi.helloC[2]
 	earlyC2S, earlyS2C, helloKeys := deriveEarlyKeys(hi.psk, hi.helloC)
@@ -13354,15 +14098,15 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 			return
 		}
 		// Stateless RETRY: no state, no dial, no nonce burn. The
-		// total is drawn from the profile range and capped at the
+		// total is drawn from the common range and capped at the
 		// hello length; shaped padding fills past the cookie.
 		expiry, cookie := makeCookie(clientIP, addr.Port, hi.nonce, hi.ephC, sid, mode, targetData)
-		retry := make([]byte, retryTotalLen(hi.profile, len(pkt)))
+		retry := make([]byte, retryTotalLen(len(pkt)))
 		copy(retry[0:16], sid)
 		retry[16] = udpRETRY
 		binary.BigEndian.PutUint32(retry[25:29], expiry)
 		copy(retry[29:61], cookie)
-		copy(retry[61:], shapedPad(len(retry)-61, hi.profile.onesPermille))
+		copy(retry[61:], shapedPad(len(retry)-61, serverPadOnes()))
 		if udpGlobalBucket.tryTake(len(retry)) {
 			if _, err := conn.WriteToUDP(retry, addr); err == nil {
 				statInc("udp_retry_sent")
@@ -13413,7 +14157,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 	canDialEarly := freshNonce && (ticketValid || cookieValid)
 
 	reply := buildReply(hi.psk, hi.helloC, sid, ephS, clientIP, earlyAccepted,
-		replyPadLenForUDP(hi.profile, len(pkt)))
+		replyPadLenForUDP(len(pkt)))
 	// Reply datagram is sid || reply, where the reply carries its
 	// own shaped padding within the amplification cap.
 	replyDgram := make([]byte, 0, 16+len(reply))

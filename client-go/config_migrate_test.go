@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -125,6 +127,42 @@ func TestMigrateConfigPreservesValues(t *testing.T) {
 		if got := string(fields[key]); got != want {
 			t.Fatalf("%s = %s, want preserved %s", key, got, want)
 		}
+	}
+}
+
+// Duplicate keys are fatal at load, not only refused by
+// migration, even when an environment override masks the
+// duplicated key; the file is left byte-identical. loadConfig
+// exits on fatal errors, so the load runs in a helper process.
+func TestLoadConfigDuplicateKeyFatal(t *testing.T) {
+	if os.Getenv("SPECTER_TEST_LOAD_CONFIG") == "1" {
+		os.Args = []string{os.Args[0],
+			os.Getenv("SPECTER_TEST_CONFIG_PATH")}
+		loadConfig()
+		return // reached only if the duplicate was accepted
+	}
+	content := `{"server":"203.0.113.10","port":43117,"port":43118,"psk":"` +
+		"abababababababababababababababababababababababababababababababab" + `"}`
+	path := writeConfig(t, content)
+	cmd := exec.Command(os.Args[0],
+		"-test.run=^TestLoadConfigDuplicateKeyFatal$", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"SPECTER_TEST_LOAD_CONFIG=1",
+		"SPECTER_TEST_CONFIG_PATH="+path,
+		"SPECTER_PORT=43119")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("loadConfig accepted duplicate keys:\n%s", out)
+	}
+	if !strings.Contains(string(out), "duplicate config key") {
+		t.Fatalf("loadConfig failed without naming the duplicate:\n%s", out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != content {
+		t.Fatal("duplicate-key config was rewritten")
 	}
 }
 

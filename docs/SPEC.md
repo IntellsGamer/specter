@@ -18,7 +18,10 @@ is never used directly as a traffic key.
 A server may be configured with a list of PSKs (per-client PSKs). The
 server trial-verifies the client hello tag against every configured
 PSK, without early exit, and derives the session from the matched PSK.
-A client is configured with a single PSK.
+A client is configured with a single PSK. Where an implementation
+reads a JSON config file, duplicate keys in that file are fatal in
+every implementation, never resolved last-wins, and the file is
+left byte-identical.
 
 All traffic encryption uses ChaCha20-Poly1305 AEAD. Key agreement uses
 X25519. Hashing uses SHA-256 and HMAC-SHA256. Key derivation uses HKDF
@@ -70,53 +73,38 @@ for a dial target.
 
 ### 3.1 Client hello
 
-Handshake sizes and padding shape come from a per-PSK profile, so
-different PSKs produce differently sized handshakes. Both peers
-derive it from the PSK (on the server, the PSK that matched the
-hello tag):
+Handshake sizes and padding shape are drawn per connection from
+distributions common to every PSK. No handshake size or padding
+shape is derived from the PSK: a per-PSK range or ratio is narrow
+enough that a few dozen samples estimate its endpoints, mean, or
+ratio and link the same deployment across client addresses, while
+a common distribution converges to the common mean and carries
+no PSK identity. Each value below is drawn uniformly from its
+inclusive range, independently of the PSK in use:
 
-```
-seed = HMAC-SHA256(PSK, "specter-v4 profile")
-```
+| Field | Draw range |
+|-------|------------|
+| hello padding length | 16–590 |
+| reply padding length | 16–590 (Section 3.2 for the UDP cap) |
+| UDP hello datagram total | `[max(576, need), 1214]`, where `need` is the smallest total that fits the hello, its tag, the sid and header, the AEAD tag, the target, and the appended expiry and cookie (Section 9.3) |
+| RETRY datagram total | 576–1214, truncated at the hello length (Section 3.5) |
+| padding one-bit ratio target | 400–600 permille, drawn per packet (per connection for the hello and reply pads) |
 
-`u16(seed[a:b])` below is the big-endian u16 at that seed offset.
-Each length field is drawn uniformly from the inclusive range
-`[min, min+span]` for the PSK in use:
-
-| Field | Derivation | Range across PSKs |
-|-------|------------|-------------------|
-| helloPadMin | `16 + seed[0] % 64` | 16–79 |
-| helloPadSpan | `192 + u16(seed[1:3]) % 320` | 192–511 |
-| replyPadMin | `16 + seed[3] % 64` | 16–79 |
-| replyPadSpan | `192 + u16(seed[4:6]) % 320` | 192–511 |
-| udpHelloMin | `576 + seed[6] % 128` | 576–703 |
-| udpHelloSpan | `256 + u16(seed[7:9]) % 256` | 256–511 |
-| onesPermille | `400 + u16(seed[9:11]) % 201` | 400–600 |
-| firstChunk | `768 + u16(seed[11:13]) % 433` | 768–1200 |
-
-So a hello padding length lies in
-`[helloPadMin, helloPadMin+helloPadSpan]`, a reply padding length
-in `[replyPadMin, replyPadMin+replyPadSpan]`, and a UDP hello
-datagram total in `[udpHelloMin, udpHelloMin+udpHelloSpan]`
-(576–1214 across PSKs). The ranges are wide and heavily
-overlapping across PSKs: narrow per-PSK ranges would let an
-observer link the same deployment across client addresses from
-pad-length distributions alone. The fixed first bytes
-(ver/transport/mode) and the ticket at its fixed offset remain
-visible; the profile does not hide those. `firstChunk` is derived as part of the
-profile but is not applied to DATA chunking: stream data is still
-chunked at the 1200-byte cap of Section 9.1.
+The fixed first bytes (ver/transport/mode) and the ticket at its
+fixed offset remain visible; the padding does not hide those.
+Stream data is chunked at the 1200-byte cap of Section 9.1; no
+handshake value alters DATA chunking.
 
 Handshake padding is shaped padding: random bytes bit-adjusted so
-the fraction of one bits sits within about 0.02 of
-`onesPermille/1000`. It is never an all-zero run. The sender
+the fraction of one bits sits within about 0.02 of the drawn
+ratio target. It is never an all-zero run. The sender
 constructs it to that ratio; a receiver does not verify the ratio
 (the hello padding is authenticated by the hello tag, and the
 reply and RETRY padding is not inspected).
 
 The client hello body `helloC` is a 79-byte fixed prefix followed
-by `padLen` bytes of shaped padding, where `padLen` is drawn from
-the hello padding range above:
+by `padLen` bytes of shaped padding, where `padLen` is drawn
+uniformly from 16–590:
 
 | Field        | Size | Value |
 |--------------|------|-------|
@@ -140,9 +128,11 @@ tagC = HMAC-SHA256(PSK, "specter-v4 client-hello" || helloC)[0:16]
 `helloC || tagC`, `95 + padLen` bytes. The tag, the transcript
 hash, and the early keys all cover the full `helloC`, padding
 included. A receiver frames the hello from `padLenMasked` (a
-decoded `padLen` above 1024 is invalid framing) and, after the
-tag matches a PSK, rejects a `padLen` outside that PSK's hello
-padding range.
+decoded `padLen` above 1024 is invalid framing) and does not
+range-check `padLen` against any per-PSK range after the tag
+matches: padding length is not authenticated shape, the sender
+draw range above is a sender rule, and the receiver bound is the
+1024-byte framing cap.
 
 On TCP, the client sends the complete hello first. In single mode it
 must then send one early record (Section 6.3). In mux mode it sends
@@ -177,22 +167,25 @@ tagS = HMAC-SHA256(PSK, "specter-v4 server-hello" || helloC || sidOrEmpty || rep
 `sidOrEmpty` is the 16-byte session id on UDP and zero bytes on TCP.
 The tag covers the 60-byte body only, not the padding after it.
 The complete reply is `reply || tagS || shapedPad`, `76 + padLen`
-bytes. On TCP, `padLen` is drawn from the profile reply padding
-range and the reply is sent as-is; the client reads the 76-byte
+bytes. `padLen` is drawn uniformly from 16–590. On TCP the reply
+is sent as-is; the client reads the 76-byte
 body and tag, verifies the tag, and then discards `padLen`
 padding bytes before the record stream starts. On UDP the reply
 is sent as `sid(16) || reply || tagS || shapedPad`, `92 + padLen`
-bytes total, exactly; the padding draw is capped so the whole
-reply datagram stays within three times the hello datagram length
-(the cap wins over the profile minimum if it is lower). A UDP
+bytes total, exactly; the padding draw is uniform over the range
+truncated so the whole reply datagram stays within three times
+the hello datagram length, never clamped onto the cap (the cap
+wins over the 16-byte minimum if it is lower; for a conforming
+hello of at least 576 bytes the cap is above 590 and does not
+bind). A UDP
 datagram whose total is not exactly `92 + padLen` for its masked
 `padLen` is not a reply.
 
 The client verifies `tagS` before using any reply field, rejects
 a reply whose `ver` is not 0x05 even if the tag verifies, and
-range-checks `padLen` against the profile reply range before
-consuming any padding (on UDP only the maximum binds, since the
-amplification cap may cut the draw below the minimum). The pad
+range-checks `padLen` against 16–590 before
+consuming any padding (on UDP only the 590 maximum binds, since
+the amplification cap may cut the draw below the minimum). The pad
 content itself is unauthenticated and not inspected; an on-path
 rewriter can watermark it, which the length check bounds but
 does not eliminate. On UDP the
@@ -281,11 +274,10 @@ offset 29–60  cookie(32)
 offset 61–end shaped pad (Section 3.1)
 ```
 
-The total length is variable: drawn uniformly from the profile
-UDP hello range (Section 3.1) truncated at the length of the
+The total length is variable: drawn uniformly from 576–1214
+(Section 3.1) truncated at the length of the
 hello datagram that triggered it, so a RETRY never amplifies
-and no probability mass piles onto exactly the hello length,
-with a floor of 128 bytes when the hello length allows it. A
+and no probability mass piles onto exactly the hello length. A
 replayed captured hello can therefore elicit a RETRY of at most
 the hello length (1214 bytes at most) toward a spoofed source:
 1:1 reflection, bounded by the per-address handshake rate
@@ -992,8 +984,7 @@ The header is 25 bytes. Total datagram size is at most 1280 bytes and
 at least 64 bytes. `dlen` is the length of `data`; padding is zero
 bytes, verified by the receiver, sized in 64-byte bucket steps as in
 Section 6.1. Stream data is chunked at 1200 bytes of payload per
-datagram; the profile `firstChunk` field (Section 3.1) is not
-applied to this chunking. The HELLO datagram (Section 9.3), the
+datagram. The HELLO datagram (Section 9.3), the
 RETRY datagram (Section 3.5), and the UDP server reply
 (Section 3.2) have their own layouts with shaped padding instead
 of this form.
@@ -1072,16 +1063,15 @@ the stream. FIN may still be sent when the window is closed.
 
 ### 9.3 Hello datagram
 
-The total length `T` is drawn once per handshake from the profile
-UDP hello range `[udpHelloMin, udpHelloMin+udpHelloSpan]`
-(Section 3.1; 576–1214 across PSKs), and both forms use that same
-total. Let `H = len(helloC) = 79 + padLen`. The hello padding draw
-and the total draw are constrained together so the datagram still
-leaves room for the tag, sid, header, AEAD tag, the target, and
-the appended expiry and cookie: `T` is at least
-`H + 95 + len(target)`, and the client caps the upper end of the
-hello padding draw where that would otherwise make the total
-range infeasible. Byte offsets (0-based, ranges inclusive):
+The total length `T` is drawn once per handshake, uniformly from
+`[max(576, need), 1214]` (Section 3.1), and both forms use that
+same total. Let `H = len(helloC) = 79 + padLen` with `padLen`
+uniform in 16–590. `need = H + 95 + len(target)` is the smallest
+total that still leaves room for the tag, sid, header, AEAD tag,
+the target, and the appended expiry and cookie; the widest
+padding draw with a longest-form target needs 1023 bytes, so the
+range is never empty for a protocol-admissible target. Byte
+offsets (0-based, ranges inclusive):
 
 Initial hello (seq 0, no cookie):
 
@@ -1128,13 +1118,15 @@ rebuilding would seal fresh shaped padding under the same hello
 key and sequence, reusing the AEAD nonce with different
 plaintext. The hello total (576–1214 bytes) can IP-fragment on
 paths with a smaller MTU; there is no shrink-and-retry fallback,
-since the server drops totals below the profile minimum.
+since the server drops totals below 576 bytes.
 
 Early DATA datagrams under the early client-to-server key, sequence
 1 and above, may follow immediately, subject to Section 5.
 
 The server reply follows Section 3.2. A hello datagram whose total
-is outside the matched PSK's profile UDP hello range is dropped.
+is below 576 bytes or above the 1280-byte datagram cap is
+dropped; within that bound the total is not range-checked
+against any per-PSK range.
 A repeated hello that
 matches an existing session (same nonce, ephemeral, and session id)
 may be answered with a byte-identical re-sent reply, sent to the
@@ -1212,9 +1204,23 @@ Sender rules:
   essential control leave its gate affordable (2560 bytes,
   or 3840 bytes while essential frames wait), and the tick
   retransmit pass attempts it again as soon as refill
-  affords it. A keepalive-only packet likewise sheds
-  behind waiting WIN credit instead of skimming the share
-  bucket ahead of it. On a first transmission that fails
+  affords it. Droppable retransmissions spend the share bucket
+  in sequence order: while an older droppable packet is gated,
+  a smaller later one must not skim the share refill increments
+  the older packet is accumulating toward its charge, so a
+  maximum-size packet reaches its share charge however large
+  the supply of small later packets is. A keepalive-only packet
+  likewise sheds behind waiting WIN credit instead of skimming
+  the share bucket ahead of it. While essential frames or held
+  WIN credit wait, packed droppable frames are split to the
+  budget currently available (the lesser of the share tokens
+  and the aggregate tokens above the waiting lanes' reserve)
+  instead of filling a maximum-size packet that then sheds
+  whole for want of the full share charge, so waiting credit
+  progresses in the packets the refill can actually afford;
+  pending WIN credit also rotates across stream ids, so a WIN
+  share smaller than the pending set does not always serve the
+  same streams first. On a first transmission that fails
   the droppable bounds (or while a droppable retransmission
   or shed essential frame waits) the WIN/PING/PONG frames
   are shed, WIN credit held for re-grant, and the essential
@@ -1232,7 +1238,28 @@ Sender rules:
   retransmissions, essential and droppable control, and
   the essential retry flush leave the ACK gate affordable
   (2688 bytes, or 4096 bytes while essential frames wait),
-  and progress resumes behind the ACK once it sends. The
+  and progress resumes behind the ACK once it sends. Waiting
+  WIN credit and a deferred STATUS/RST have the same deadline
+  protection: until WIN has served a turn, every other lane —
+  essential, droppable, and mixed first transmissions and
+  retransmissions of any size, ACK charges included — leaves
+  the WIN gate affordable (2560 bytes, or 3968 bytes while
+  essential frames wait), and a waiting STATUS/RST keeps its
+  gate (2688 bytes, or 4096 bytes while essential frames wait)
+  affordable against the same lanes, so small packets cannot
+  skim every refill increment below either gate and neither
+  credit return nor the STATUS/RST datagram starves behind a
+  continuing supply of small exempt packets. A served WIN turn
+  is measured against the credit waiting when it was served:
+  credit arriving afterwards makes the bypass stale, and the
+  first packet that spends below the WIN gate consumes it (the
+  essential retry flush consumes it once for its whole
+  share-bounded batch), so one served turn cannot be skimmed
+  behind repeatedly; after WIN serves, droppable progress in
+  turn leaves a waiting retransmission gate affordable. The
+  oldest gated droppable retransmission is exempt from the WIN
+  reserve once gated, since WIN first transmissions shed behind
+  its hold and holding both would deadlock the two lanes. The
   pacer budgets full wire length
   including header, tag, and padding. Before any rate
   estimate exists, the server exempt budget is 16 KiB and
@@ -1446,8 +1473,11 @@ Sender rules:
     so packed or retransmitted droppable control cannot skim
     the pacing share or the full exempt refill ahead of data.
     A mixed essential-plus-droppable packet charges the share
-    its whole wire length on the server and its droppable
-    proportion of the wire length on the client.
+    its whole wire length at both endpoints, first transmission
+    and retransmission alike: charging only the droppable
+    payload share would let the prefix and padding overhead of
+    a small WIN frame ride the essential lane at a fraction of
+    its wire cost.
     On the reference client the shared exempt bucket refills
     at two thirds of the pacing rate, floored at 816 B/s, and
     the droppable share at half the pacing rate, leaving at
@@ -1468,8 +1498,23 @@ Sender rules:
     lanes alternate instead of one starving behind the other
     (at the floor rate the floor exceeds the whole bucket, so
     the droppable packet sends from a full bucket first).
-    Droppable and essential first transmissions both send in
-    allocation order and a droppable retransmission waits
+    The oldest waiting WIN packet, first transmission or due
+    retransmission, droppable-only or mixed, is protected:
+    droppable packets send WIN-first within each lane
+    (allocation order within each class; a mixed WIN packet
+    behind an essential ordering barrier does not reserve
+    against the barrier packet, since it cannot send yet), and
+    other droppable-carrying packets get one turn against that
+    WIN packet, spent only while it cannot send yet, after
+    which they send only from surplus that leaves its share
+    charge and aggregate gate both affordable. A maximum WIN
+    packet therefore reaches its gates within one small
+    packet's refill of the buckets filling, however large the
+    competing droppable supply is, instead of alternating
+    small PING/PONG first transmissions and retransmissions
+    skimming every refill increment below its near-full-bucket
+    gates. Essential first transmissions send in allocation
+    order and a droppable retransmission waits
     behind a queued droppable first transmission until that
     send serves the reserve, so small PING/PONG or RST
     packets, first or retransmitted, cannot skim the share
@@ -1482,8 +1527,9 @@ Sender rules:
     increment above the reserve while a maximum droppable
     packet waits for both buckets to fill; a mixed
     essential-plus-droppable packet spends the same turn and
-    is admitted only while its droppable share charge stays
-    within one droppable burst below empty. A first essential
+    is gated on the droppable share for its whole wire length
+    like a droppable-only packet, rather than overdrawing the
+    share bucket it does not hold. A first essential
     transmission may overdraw the bucket to at most the
     essential reserve below empty (tokens minus wire length
     at least `-reserve`; the reserve is half the burst
@@ -1709,7 +1755,11 @@ behind pending data, with a reserved WIN/PING/PONG share riding
 the same
 gather so sustained essential traffic cannot starve credit return
 or keepalive replies; essential retry flush is bounded per tick in
-shed order. Essential coalescing and in-flight duplicate
+shed order. While essential frames or held WIN credit wait, the
+reference server packs droppable frames only up to the budget
+currently available instead of filling a maximum-size packet
+that then sheds whole for want of the full share charge
+(Section 9.4). Essential coalescing and in-flight duplicate
 suppression are incarnation-specific on both endpoints, and queued
 or parked client SYN/RST/WIN frames carry incarnation identity so
 a reused stream id never receives stale state. A sender does not
@@ -1930,6 +1980,12 @@ explicitly.
   until garbage collection.
 - Holders of different PSKs cannot decrypt or forge each other's
   traffic, including early data.
+- Handshake sizes and padding shape are drawn from distributions
+  common to every PSK (Section 3.1), so sampled hello, reply, and
+  RETRY sizes and padding ratios do not link connections to one
+  PSK or deployment across client addresses. The fixed hello
+  prefix bytes and ticket offset remain visible, and traffic
+  volume and timing are not hidden.
 
 ## 15. Versioning and compatibility
 
@@ -1940,8 +1996,9 @@ releases 4.0.0 and later all speak wire 0x05.) Earlier wire versions
 and no automatic fallback. Client and server must both implement
 wire version 0x05 to interoperate. The mode and
 transport are authenticated in the hello, so a session cannot be
-moved to a different mode by network input. The per-PSK profile
-handshake (Section 3.1) was added in 4.1.0 under the same wire
+moved to a different mode by network input. The padded
+handshake with PSK-independent size distributions (Section 3.1)
+was added in 4.1.0 under the same wire
 version byte: a 4.1.0 client and a pre-4.1.0 server (or vice versa)
 do not interoperate, because the padded hello/reply framing differs;
 both ends must be 4.1.0 or later. The udp-mux mode (0x05) was added in 4.1.0: a
@@ -1971,10 +2028,9 @@ shared       = 606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f
 sid          = 808182838485868788898a8b8c8d8e8f
 ```
 
-The profile for this PSK (Section 3.1) is helloPadMin 48,
-helloPadSpan 450, replyPadMin 30, replyPadSpan 298, udpHelloMin
-633, udpHelloSpan 426, onesPermille 501, firstChunk 843. The
-hello below uses `padLen` 128 (inside the profile range), so
+The hello below uses a fixed `padLen` of 128 (inside the common
+16–590 draw range of Section 3.1; the vector fixes the draw so
+the bytes are deterministic), so
 `padLenMasked = 128 XOR 0x1011 = 0x1091`, and its shaped padding
 is the fixed 128 bytes at the end of `helloC` (one-bit ratio
 0.507). `helloC` is 207 bytes; with the tag, the complete hello
@@ -2038,7 +2094,8 @@ ciphertext = 687c450bcf697df897e2de8804d8b022be47d7849f5797d39bd8df90f2d02
 ```
 
 AEAD: initial UDP hello sealing, type 1 (HELLO), seq 0, empty target,
-at total `T` 633 (the profile `udpHelloMin` above). The plaintext
+at a fixed total `T` of 633 (inside the common
+`[max(576, need), 1214]` draw range of Section 9.3). The plaintext
 is 369 bytes: `dlen` 0 plus 367 bytes of shaped padding
 (Sections 5.2 and 9.3); for this vector the padding bytes are the
 128-byte hello padding above repeated and truncated to 367 bytes.

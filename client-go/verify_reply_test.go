@@ -94,6 +94,68 @@ func TestVerifyReplyForgedFirst(t *testing.T) {
 	h.discard() // idempotent
 }
 
+// Reply pad lengths are accepted in 16..590 on TCP; on UDP the
+// amplification cap may cut the draw below the minimum, so only
+// the maximum binds there. Genuine tagged replies outside the
+// accepted range are rejected.
+func TestVerifyReplyPadBounds(t *testing.T) {
+	setupPSK(t)
+	sid := bytes.Repeat([]byte{7}, 16)
+	verify := func(transport byte, padLen int) error {
+		mode := byte(modeSingle)
+		var replySID []byte
+		if transport == transportUDP {
+			mode = modeUDPStream
+			replySID = sid
+		}
+		h, err := makeHello(transport, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.discard()
+		privS := make([]byte, 32)
+		_, _ = rand.Read(privS)
+		ephS, err := curve25519.X25519(privS, curve25519.Basepoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply := []byte{wireVer}
+		reply = append(reply, ephS...)
+		reply = append(reply, make([]byte, 24)...)
+		reply = append(reply, 1)
+		masked := uint16(padLen) ^ binary.BigEndian.Uint16(ephS[0:2])
+		reply = append(reply, byte(masked>>8), byte(masked))
+		mac := hmac.New(sha256.New, psk)
+		mac.Write([]byte("specter-v4 server-hello"))
+		mac.Write(h.helloC)
+		mac.Write(replySID)
+		mac.Write(reply)
+		_, gotPad, err := h.verifyReply(append(reply, mac.Sum(nil)[:16]...), replySID)
+		if err == nil && gotPad != padLen {
+			t.Fatalf("transport %d pad %d: got pad %d", transport, padLen, gotPad)
+		}
+		return err
+	}
+	for _, padLen := range []int{16, 590} {
+		if err := verify(transportTCP, padLen); err != nil {
+			t.Fatalf("tcp reply pad %d rejected: %v", padLen, err)
+		}
+	}
+	for _, padLen := range []int{0, 15, 591} {
+		if err := verify(transportTCP, padLen); err == nil {
+			t.Fatalf("tcp reply pad %d accepted", padLen)
+		}
+	}
+	for _, padLen := range []int{0, 15, 16, 590} {
+		if err := verify(transportUDP, padLen); err != nil {
+			t.Fatalf("udp reply pad %d rejected: %v", padLen, err)
+		}
+	}
+	if err := verify(transportUDP, 591); err == nil {
+		t.Fatal("udp reply pad 591 accepted")
+	}
+}
+
 // discard clears the key and blocks later verification.
 func TestHelloDiscard(t *testing.T) {
 	setupPSK(t)

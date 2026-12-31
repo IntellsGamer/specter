@@ -48,8 +48,11 @@ func TestConfigEnvOverrideInvalidAndEmpty(t *testing.T) {
 	if c.udpMbps != 500 {
 		t.Fatalf("udpMbps = %v, want env value 500", c.udpMbps)
 	}
-	// The overridden run migrated the NaN away; restore it to
-	// check the effective case.
+	// The overridden run preserved the NaN verbatim through
+	// migration; without the override it is fatal.
+	if _, err := parseTestConfig(t, p, nil, nil); err == nil {
+		t.Fatal("preserved NaN udp_mbps was accepted without override")
+	}
 	writeConfig(t, dir, "specter-server.json", body, 0o600)
 	if _, err := parseTestConfig(t, p, nil, nil); err == nil {
 		t.Fatal("effective NaN udp_mbps was accepted")

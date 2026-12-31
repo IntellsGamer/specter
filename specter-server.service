@@ -10,12 +10,14 @@ ExecStart=/usr/local/bin/specter-server
 # Optional JSON config instead of (or under) the environment below:
 # ExecStart=/usr/local/bin/specter-server -config /etc/specter/specter-server.json
 # Without -config, specter-server.json beside the binary (never
-# the working directory) is used when present. Environment variables
-# override config file values. A config file missing keys is
-# rewritten once with defaults filled in; under ProtectSystem=strict
-# that rewrite needs a writable path (for example a ReadWritePaths=
-# entry for its directory), otherwise startup warns and continues
-# with in-memory defaults. See server/env.example for the keys.
+# the working directory) is used when present; it must be owned by
+# root or the service user, not group/world writable, and mode 0600
+# if it contains a PSK. Environment variables override config file
+# values. A config file missing keys is rewritten once with
+# defaults filled in; under ProtectSystem=strict that rewrite needs
+# a writable path (for example a ReadWritePaths= entry for its
+# directory), otherwise startup warns and continues with in-memory
+# defaults. See server/env.example for the keys.
 DynamicUser=yes
 LoadCredential=specter-psk:/etc/specter/psk
 Environment=SPECTER_LISTEN=:43117

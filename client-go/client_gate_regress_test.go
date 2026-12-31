@@ -239,8 +239,7 @@ func TestFastRetransmitLeavesWinRoom(t *testing.T) {
 
 // Essential and droppable frames are never packed into one
 // urgent packet, and a mixed packet charges the droppable
-// share for its droppable portion and the aggregate bucket
-// for the whole packet.
+// share and the aggregate bucket for the whole packet.
 func TestMixedEssentialDroppableChargedAndSplit(t *testing.T) {
 	now := time.Now()
 	u := floorRateSession(t, now)
@@ -271,7 +270,8 @@ func TestMixedEssentialDroppableChargedAndSplit(t *testing.T) {
 	u.mu.Unlock()
 	u.kill(errors.New("test done"))
 
-	// A mixed packet charges both buckets in proportion.
+	// A mixed packet charges both buckets the whole wire
+	// length, not only its droppable payload share.
 	m := floorRateSession(t, now)
 	m.mu.Lock()
 	pkt := &udpPkt{seq: 1, data: make([]byte, udpMaxChunk),
@@ -294,9 +294,8 @@ func TestMixedEssentialDroppableChargedAndSplit(t *testing.T) {
 				t.Fatalf("mixed packet droppable share charge = %v, want most of the packet",
 					droppableSpent)
 			}
-			if ratio := droppableSpent / exemptSpent; ratio < 0.7 || ratio > 0.95 {
-				t.Fatalf("mixed packet charge ratio = %v, want near %v",
-					ratio, 1000.0/udpMaxChunk)
+			if ratio := droppableSpent / exemptSpent; ratio < 0.95 || ratio > 1.05 {
+				t.Fatalf("mixed packet charge ratio = %v, want near 1", ratio)
 			}
 			return
 		}

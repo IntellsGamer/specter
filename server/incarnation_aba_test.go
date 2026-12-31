@@ -250,12 +250,24 @@ func TestDroppableCannotSkimRetransmitReserve(t *testing.T) {
 	if s.urgentTokens < udpMaxDatagram {
 		t.Fatal("retransmit reserve not intact after WIN shed")
 	}
-	// The reserve plus refill admits a maximum-size
-	// retransmission above its own droppable reserve.
+	// The reserve plus refill reaches the waiting WIN
+	// gate first: a maximum-size retransmission leaves
+	// that gate affordable until WIN serves its turn,
+	// then the bypass admits it.
 	s.urgentLast = time.Now().Add(-2 * time.Second)
-	if !s.retxAllow(time.Now(), udpMaxDatagram) {
-		t.Fatal("retransmit not admitted after reserve refill")
+	if s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("retransmit bypassed the waiting WIN gate")
 	}
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != 1 || !s.essentialFairServedWin {
+		t.Fatalf("WIN did not serve its turn: unacked=%d served=%v",
+			len(s.unacked), s.essentialFairServedWin)
+	}
+	if !s.retxAllow(time.Now(), udpMaxDatagram) {
+		t.Fatal("retransmit not admitted after WIN served")
+	}
+	s.unacked = map[uint64]*udpPkt{}
+	s.urgentPkts, s.urgentByt = 0, 0
 
 	// One WIN packet above the reserve: it goes, leaving
 	// the reserve behind.

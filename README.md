@@ -13,9 +13,10 @@ Servers silently reject `0x03`/`0x04` hellos and clients never fall back to
 an older mode: the mode is chosen by client configuration and authenticated
 in the handshake, never negotiated down by the network. Upgrading
 across the wire break requires both ends: a 4.x client cannot talk to
-a 3.x server or vice versa. The 4.1.0 handshake (per-PSK size profile,
-padded hello/reply) also requires both ends on 4.1.0+: a 4.1.0 client
-cannot talk to a 4.0.x server or vice versa, and the `udp-mux` mode
+a 3.x server or vice versa. The 4.1.0 handshake (padded hello/reply
+with PSK-independent size distributions) also requires both ends
+on 4.1.0+: a 4.1.0 client cannot talk to a 4.0.x server or vice
+versa, and the `udp-mux` mode
 added in 4.1.0 likewise needs a 4.1.0+ server (an older server
 silently rejects it and the client fails honestly, with no fallback).
 A version mismatch therefore looks like a handshake timeout on the
@@ -108,26 +109,24 @@ ephemerals are discarded after the handshake). ChaCha20-Poly1305 everywhere.
 
 ### Handshake
 
-Handshake sizes come from a per-PSK profile, so different PSKs
-produce differently sized handshakes. Both peers derive it from
-`seed = HMAC-SHA256(PSK, "specter-v4 profile")` (the server uses
-the PSK that matched the hello tag): hello and reply padding
-minimums are each 16–79 with spans of 192–511, the UDP hello
-datagram total minimum is 576–703 with a span of 256–511 (so
-576–1214 across PSKs), and the padding one-bit ratio target
-(`onesPermille`) is 400–600. The ranges are wide and heavily
-overlapping across PSKs, so pad-length distributions link a
-deployment across client addresses only weakly. Each length is drawn uniformly from
-its inclusive `[min, min+span]` range for the PSK in use. The
-profile also derives a `firstChunk` value (768–1200); it is not
-applied to DATA chunking, which still uses the 1200-byte cap.
-Exact seed offsets are in SPEC Section 3.1. Handshake padding is
-shaped padding: random bytes bit-adjusted so the fraction of one
-bits sits within about 0.02 of `onesPermille/1000`, never an
-all-zero run.
+Handshake sizes are drawn per connection from distributions common
+to every PSK, so the sizes an observer samples do not depend on the
+PSK and cannot link a deployment across client addresses: hello
+padding and reply padding are each uniform in 16–590 bytes, the UDP
+hello datagram total is uniform in `[max(576, need), 1214]` (where
+`need` is the smallest total that fits the hello, its tag, the
+session id and header, the AEAD tag, the target, and the appended
+expiry and cookie), and a RETRY total is uniform in 576–1214
+truncated at the hello length. The padding one-bit ratio target is
+drawn per packet (per connection for the hello and reply pads) from
+400–600 permille, so no fixed per-PSK ratio is measurable from a
+handful of pads either. Handshake padding is shaped padding: random
+bytes bit-adjusted so the fraction of one bits sits within about
+0.02 of the drawn target, never an all-zero run. DATA chunking
+still uses the 1200-byte cap. Exact ranges and acceptance bounds
+are in SPEC Section 3.1.
 
-Client hello (`95 + padLen` bytes, `padLen` from the profile hello
-padding range):
+Client hello (`95 + padLen` bytes, `padLen` uniform in 16–590):
 
 ```
 helloC = ver(0x05) | transport | mode | padLenMasked(2) | random(2) |
@@ -137,8 +136,13 @@ tag = HMAC-SHA256(PSK, "specter-v4 client-hello" || helloC)[0:16]
 ```
 
 `helloC` is `79 + padLen` bytes; the tag, transcript hash, and
-early keys cover all of it, padding included. The server rejects
-a `padLen` outside the matched PSK's profile range.
+early keys cover all of it, padding included. The server frames
+the hello from the masked `padLen` (above 1024 is invalid framing)
+and does not range-check it against any per-PSK range: padding
+length is not authenticated shape, and a peer drawing from the
+common distribution is never rejected for leaving a narrower
+range. On UDP the server likewise accepts hello totals from 576
+to the 1280-byte datagram cap.
 
 Server reply (`76 + padLen` bytes on TCP; on UDP prefixed with
 the 16-byte session id, `92 + padLen` bytes total exactly):
@@ -151,22 +155,24 @@ wire = reply | tag(16) | shapedPad(padLen)
 ```
 
 The reply body is 60 bytes and the tag covers the body only, not
-the shaped padding after it. On TCP `padLen` is drawn from the
-profile reply padding range; on UDP the draw is capped so the
-whole reply datagram stays within three times the hello datagram
-length. On UDP the hello datagram total is drawn from the profile
-UDP hello range, the cookie-retry hello reuses that same total
+the shaped padding after it. `padLen` is drawn uniformly from
+16–590; on UDP the draw is additionally capped so the whole reply
+datagram stays within three times the hello datagram length (for
+a conforming hello of at least 576 bytes that cap is above the
+draw range and does not bind). On UDP the hello datagram total is
+drawn as above, the cookie-retry hello reuses that same total
 with a 36-byte-shorter AEAD plaintext (the appended
 expiry and cookie take the room), and the hello plaintext padding
 is shaped padding, not zero padding. Hello retransmissions resend
 the cached sealed datagram byte-identically; rebuilding would
 reuse the AEAD nonce under the same hello key and sequence. A
-RETRY datagram is variable-length too: drawn uniformly from the
-same profile range truncated at the hello length so it never
-amplifies, floored at 128 bytes, with shaped padding after the
-cookie; clients accept only totals in that truncated range for
-their hello, and range-check the reply `padLen` against the
-profile before consuming padding. Pad content is unauthenticated
+RETRY datagram is variable-length too: drawn uniformly from
+576–1214 truncated at the hello length so it never amplifies,
+with shaped padding after the cookie; clients accept only totals
+in that truncated range for their hello, and range-check the
+reply `padLen` against 16–590 on TCP (only the 590 maximum on
+UDP, where the amplification cap may cut a draw below the
+minimum) before consuming padding. Pad content is unauthenticated
 and not inspected.
 
 (`sid` here is the 16-byte session id on UDP and zero bytes on TCP —
@@ -330,7 +336,20 @@ re-requests STATUS). While an ACK waits, retransmissions,
 essential and droppable control, and the essential retry
 flush leave the ACK gate (2688 bytes, or 4096 while essential
 frames wait) affordable instead of skimming its refill, and
-progress resumes behind the ACK once it sends. The server
+progress resumes behind the ACK once it sends. Waiting WIN
+credit and a deferred STATUS/RST get the same deadline
+protection on the server: until WIN has served a turn, every
+other lane — essential, droppable, and mixed first transmissions
+and retransmissions of any size, ACK charges included — leaves
+the WIN gate affordable (2560 bytes, or 3968 while essential
+frames wait), and a waiting STATUS/RST keeps its gate (2688
+bytes, or 4096 while essential frames wait) affordable against
+the same lanes, so small packets cannot skim every refill
+increment below either gate. A served WIN turn is measured
+against the credit waiting when it was served: credit arriving
+afterwards makes the bypass stale, and the first packet that
+spends below the gate consumes it, so the bypass cannot be
+skimmed behind repeatedly. The server
 bucket cap floor is 4224 bytes,
 above that raised charge floor and the highest waiting gate
 (3968 bytes for a maximum-size droppable packet), so a full
@@ -351,18 +370,37 @@ it is served or acknowledged: droppable first transmissions
 shed behind it, other retransmissions and essential control
 leave its gate affordable (2560 bytes, or 3840 while
 essential frames wait), and a keepalive-only packet sheds
-behind waiting WIN credit. A packet carrying WIN/PING/PONG,
+behind waiting WIN credit. Droppable retransmissions spend the
+share bucket in sequence order: while an older droppable packet
+is gated, a smaller later one does not skim the share refill it
+is accumulating toward. While essential frames or held WIN
+credit wait, packed droppable frames are split to the budget
+currently available instead of filling a maximum-size packet
+that then sheds whole for want of the full share charge, and
+pending WIN credit rotates across stream ids so a share smaller
+than the pending set does not always serve the same streams
+first. A packet carrying WIN/PING/PONG,
 mixed with essential frames or not, charges its whole wire
-length to the droppable share. On the client, every retransmission leaves the droppable
+length to the droppable share, on the client as on the server.
+On the client, the oldest waiting WIN packet (first transmission
+or due retransmission, droppable-only or mixed) is protected the
+same way: droppable packets send WIN-first within each lane, and
+other droppable-carrying packets get one turn against that WIN
+packet, after which they send only from surplus that leaves its
+share charge and aggregate gate both affordable, so alternating
+small PING/PONG first transmissions and retransmissions cannot
+skim the refill below a maximum WIN packet's gates indefinitely.
+Every retransmission leaves the droppable
 floor (essential plus retransmit reserves plus one maximum
 datagram, 3116 bytes at the floor rate) behind while a queued
 droppable first transmission or a share-affordable droppable
 retransmission waits, and a droppable first send then lets the
 next retransmission spend past it once while further droppable
 first transmissions wait for that retransmission turn;
-droppable and essential first transmissions both send in
-allocation order and a droppable retransmission waits behind a
-queued droppable first transmission, so small PING/PONG or RST
+droppable first transmissions send in WIN-first allocation
+order, essential first transmissions in allocation order, and a
+droppable retransmission waits behind a queued droppable first
+transmission, so small PING/PONG or RST
 packets cannot skim both buckets ahead of a packed WIN packet
 or a maximum essential barrier packet. Essential control gets
 one turn against the oldest queued droppable packet and then
@@ -495,24 +533,62 @@ The server is configured by environment variables (see
 `server/env.example`), by an optional JSON config file, or both.
 With `-config path` the file at that path is used and must exist;
 without it, `specter-server.json` beside the binary is used when
-present (its use is logged, and a group/world-writable
-auto-discovered file is refused). The working directory is never
+present and its use is logged. The working directory is never
 searched, so a stray config there cannot silently shadow the
 operator's configuration. The server never creates a config file
 unasked: with no file present it runs on environment variables
-and defaults alone. Environment variables override config file
-values, key by key; an environment variable set to an empty value
-is fatal rather than a silent fallback to the file.
-Configuration parsing is strict: unknown config keys are fatal,
-and a malformed value is fatal when it is the effective value
-(an environment override makes the file value inert) — a typo can
-no longer silently enable a transport you meant to disable. An
-existing config file that is missing keys is
-auto-migrated once, after the whole configuration validates: the
-missing keys are filled with their defaults and the file is
-rewritten atomically as pretty JSON, preserving existing values
-and the file mode. A complete file is left untouched, and a file
-that fails to parse or validate is never rewritten.
+and defaults alone.
+
+A config file writable by group or others — by mode bits or by
+an ACL grant to a named user or group — is refused however it
+was named: anyone who can write it could disable private-range
+blocking or swap the PSK. An auto-discovered file must pass
+more: the resolved file must be regular, owned by root or the
+server user, not group/world-writable by mode or ACL, and mode
+0600 (no group/world access by mode or ACL) when it contains a
+PSK; the directories holding the link and its target must not
+let others replace entries in them (a sticky directory, which
+still protects another owner's file from replacement, does not
+count). A dangling symlink beside the binary is treated as a
+discovered config and refused loudly, never silently skipped
+as if no file existed. Pass `-config` explicitly to use a file
+that fails the auto-discovery ownership, directory, or
+PSK-access checks; the group/world-writable refusal applies
+either way.
+
+Environment variables override config file values, key by key;
+an environment variable set to an empty value is fatal rather
+than a silent fallback to the file. Configuration parsing is
+strict: unknown and duplicate config keys are fatal (a
+duplicate stays fatal even when an environment override masks
+the duplicated key), and an invalid present value — malformed,
+wrong type, out of range, or
+an empty string for a non-PSK key — is fatal when it is the
+effective value, so a typo can no longer silently enable a
+transport you meant to disable or resurrect a dangerous
+default. When an environment (or credential) override makes an
+invalid file value inert for that start, the override is logged
+and the original value is preserved verbatim through migration,
+never rewritten as a default or a zero value: it stays fatal,
+not dangerous, on a later start without the override. An
+existing config file that is missing keys is auto-migrated
+once, after the whole configuration validates: the missing keys
+are filled with their defaults and the file is rewritten
+atomically as pretty JSON, preserving existing values, the file
+mode, the owner, and the access ACL. The temporary file takes
+its final mode, owner, and ACL before any content is written,
+so the content never sits under wider access than the file it
+replaces; if preserving the owner or ACL fails, the rewrite is
+aborted and startup warns and continues with in-memory defaults
+(group preservation is best-effort when the process is not a
+member of the file's group). A complete file is left untouched,
+and a file that fails to parse or validate is never rewritten.
+Migration rechecks the file's identity and contents immediately
+before the rename and refuses to overwrite a file that changed
+since it was read; there is no portable atomic
+compare-and-rename, so a change inside that final window can
+still be lost — a bounded residual, narrowed to the moment
+before the rename.
 
 ```bash
 export SPECTER_PSK="$(openssl rand -hex 32)"   # 64 hex chars, keep secret!
@@ -545,20 +621,27 @@ is fatal. In JSON, `mux` and `block_private` take a boolean (or
 starting point: the first start fills in every other key with its
 default (a relative `psk_file` resolves beside the config file),
 and `./specter-server -config /etc/specter/server.json` points at
-a file elsewhere. A config file containing a PSK that is
-group/world-readable draws a warning.
+a file elsewhere.
 
-PSK sources: an environment source — `SPECTER_PSK_FILE`, or
-`$CREDENTIALS_DIRECTORY/specter-psk` (systemd `LoadCredential`)
-when the file variable is unset, or `SPECTER_PSK` — overrides the
-config file's `psk`/`psk_file` as a whole. Setting both an
-environment file source and `SPECTER_PSK` is fatal, and setting
-both `psk` and `psk_file` in the config file (with no environment
-source set) is fatal; there is no silent precedence within a
-source. At most 64 PSKs. A group/world-readable PSK file draws a
-loud warning. Prefer a file or credential over the env var:
-environment variables are visible to same-user processes via
-`/proc`.
+PSK sources: exactly one environment source may be set —
+`SPECTER_PSK`, `SPECTER_PSK_FILE`, or the systemd credential
+`$CREDENTIALS_DIRECTORY/specter-psk` (`LoadCredential`) — and it
+overrides the config file's `psk`/`psk_file` as a whole (the
+override is logged). Setting more than one environment source
+is fatal, as is setting both `psk` and `psk_file` in the config
+file with no environment source set; there is no silent
+precedence within a source. An empty `CREDENTIALS_DIRECTORY`, a
+credentials directory without the `specter-psk` credential, and
+an empty credential are all fatal rather than a fallthrough to
+the config file. At most 64 PSKs. A PSK file writable by group
+or others (mode or ACL) is refused — anyone who can write it
+can replace the credential — while group/world readability
+draws a loud warning, since some deployments share the file
+with a service group. An explicitly named config file
+containing a PSK that is group/world-readable likewise draws a
+warning (an auto-discovered one is refused, above). Prefer a
+file or credential over the env var: environment variables are
+visible to same-user processes via `/proc`.
 
 ### systemd
 
@@ -634,25 +717,55 @@ python3 client/client.py [path/to/config.json]
 
 ### Client configuration
 
-Config parsing is strict in both clients: malformed JSON, unknown fields,
-wrong types and out-of-range values are fatal, not silently ignored. A
-config file containing a PSK that is group/world-readable draws a warning
-(`SPECTER_STRICT_CONFIG=1` makes it fatal).
+Config parsing is strict in both clients: malformed JSON, unknown
+fields, wrong types and out-of-range values are fatal when
+effective, not silently ignored, and duplicate keys are fatal
+whether or not an environment override masks the duplicated
+key. A file that fails to parse or validate is left
+byte-identical. A config file containing a
+PSK that is group/world-readable draws a warning
+(`SPECTER_STRICT_CONFIG=1` makes it fatal). An environment
+variable set to an empty value is fatal in both clients, never a
+silent fallback to the file.
 
 An existing config file that is missing keys is auto-migrated
 once, after it parses and validates: every missing key that has a
 default is filled with that default and the file is rewritten
-atomically as pretty JSON, preserving the values already present
-and the file mode, so the defaults are visible in the file.
-`server` and `psk` have no defaults and are never
-filled in. A complete file is left untouched, and a file that
-fails to parse or validate is never rewritten. (The filled `mux`
-default is `"on"` from the Go client and `"auto"` from the
-Python client; both read as mux in the Go client and
-single-stream in the Python client, so migration by either
-client never changes the other's behavior.) Migration rewrites
-a symlinked config's target and refuses to overwrite a file
-that changed since it was read.
+atomically as pretty JSON, preserving the values already present,
+so the defaults are visible in the file. `server` and `psk` have
+no defaults and are never filled in. A complete file is left
+untouched. (The filled `mux` default is `"on"` from the Go client
+and `"auto"` from the Python client; both read as mux in the Go
+client and single-stream in the Python client, so migration by
+either client never changes the other's behavior.) An invalid
+value masked by an environment override is never rewritten into
+a different value: the Go client's migration refuses and leaves
+the file byte-identical with a warning, and the Python client
+carries the present value through unchanged if it rewrites for
+missing keys.
+
+The two clients differ on null, zero, and empty forms of a
+defaulted key. The Go client treats all three as unset: `null`,
+an empty string (for example `"transport": ""`), and a zero
+number (for example `"port": 0`) read as the default and
+migration normalizes them to that default in the file. The
+Python client treats only `null` as unset; an explicit zero,
+empty string, or wrong type for a key whose default is neither
+zero nor empty is fatal and the file is preserved. Either way,
+migration never turns an invalid value into a silently different
+effective value.
+
+Migration rewrites a symlinked config's target and refuses to
+overwrite a file that changed since it was read, rechecking
+identity and contents immediately before the rename; a change
+inside that final window can still be lost, since no portable
+atomic compare-and-rename exists. The temporary file is
+owner-only before any config bytes land in it in both clients,
+so the PSK never sits in a wider-mode temp file. The Go client
+leaves the rewritten file owner-only (group and world access and
+the original inode's ACLs and ownership are not carried over);
+the Python client restores the original file mode after the
+rename (ACLs and ownership are not carried over there either).
 
 | Field | Default | Meaning |
 |-------|---------|---------|
@@ -661,7 +774,7 @@ that changed since it was read.
 | `port` | `43117` | Server port |
 | `psk` | — | 64 hex chars, must match one of the server's PSKs |
 | `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
-| `mux` | `on` | Go client: `on` = mux trunks (TCP and UDP carriers), `off` = single-stream / udp-stream, `auto` = legacy alias for `on` (no network-selected fallback). Python never muxes: `on` is fatal there, `auto` runs single-stream with a warning, use `off` |
+| `mux` | `on` | Go client: `on` = mux trunks (TCP and UDP carriers), `off` = single-stream / udp-stream, `auto` = legacy alias for `on` (no network-selected fallback). Python never muxes: `on` and `auto` run single-stream with a warning, `off` selects single-stream in both, so one file serves either client |
 | `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
 | `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides. Python accepts it but always runs legacy AIMD |
 | `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s (see semantics warning above) |
