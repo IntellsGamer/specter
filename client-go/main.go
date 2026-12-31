@@ -4026,6 +4026,11 @@ const (
 	ccPaceDrain    = 0.9
 	ccFloorBytes   = 4 << 10
 	ccMinWindow    = 4 * (udpMaxChunk + udpDataPrefix)
+	// ccSeedChunk is a substantial acked chunk: half a minimum
+	// window. Smaller chunks are tiny ACK clocking; they
+	// accumulate toward a seed or lift instead of resetting
+	// seed or aged state on their own.
+	ccSeedChunk = ccMinWindow / 2
 	// ccProbeWindow bounds cwnd and ssthresh after idle aging:
 	// regrowth starts from a bounded probe, not the stale window.
 	ccProbeWindow = 64 << 10
@@ -4312,6 +4317,13 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 			u.rttvar = rtt / 2
 		}
 	}
+	// A tiny acked chunk with little inflight or backlogged is
+	// app-limited: it measures demand, not capacity, so it
+	// cannot by itself prove delivery for seeding or lifting
+	// an aged bound. Tiny chunks from a backlogged sender are
+	// ACK clocking on a slow link and do accumulate.
+	appLimited := ackedBytes > 0 && ackedBytes < ccSeedChunk &&
+		u.inflightByt+u.backlogByt < ccSeedChunk
 	if !udpCCDelay() {
 		// AIMD has no delivery estimate to re-seed, so fresh
 		// delivery lifts the aged probe bound gradually:
@@ -4324,10 +4336,21 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		// tiny RTT sample; doubling keeps pacing within
 		// twice the proven bound until it reaches the
 		// implied cwnd/RTT rate, where it lifts entirely.
+		// Only proven delivery lifts: at least a minimum
+		// window acked with valid RTT samples, completed by
+		// a sample that is not app-limited. Karn-ambiguous
+		// chunks do not accumulate toward the lift, and
+		// partial or app-limited chunks neither lift early
+		// nor restart the idle discount from the current
+		// bound, which would freeze it instead of letting
+		// it keep discounting from the original base.
 		if u.agedEpisode && ackedBytes > 0 {
-			u.agedAcked += ackedBytes
+			if rtt > 0 {
+				u.agedAcked += ackedBytes
+			}
 			spacing := rateSRTT(u.srtt)
-			if u.agedAcked >= ccMinWindow &&
+			if rtt > 0 && !appLimited &&
+				u.agedAcked >= ccMinWindow &&
 				(u.agedLiftAt.IsZero() ||
 					now.Sub(u.agedLiftAt) >= spacing) {
 				u.agedAcked = 0
@@ -4348,15 +4371,12 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 						(u.ceiling > 0 && u.agedBw >= u.ceiling) {
 						u.clearAgedLocked()
 					} else {
+						// Proven delivery restarts the
+						// discount from the lifted bound.
 						u.agedBase = u.agedBw
 						u.agedSince = now
 					}
 				}
-			} else if u.agedBw > 0 {
-				// Partial delivery restarts the idle
-				// discount from the current bound.
-				u.agedBase = u.agedBw
-				u.agedSince = now
 			}
 		}
 		return
@@ -4377,12 +4397,21 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 	// Delivery-rate estimate over intervals of at least 5ms so ACK
 	// compression on fast links does not produce wild spikes.
 	if ackedBytes > 0 {
-		if u.agedEpisode && u.agedBw > 0 {
-			// Partial delivery restarts the idle discount
-			// from the current bound.
-			u.agedBase = u.agedBw
-			u.agedSince = now
+		// While an aged bound stands, only proven delivery
+		// may seed the estimate and lift it: at least a
+		// minimum window acked with valid RTT samples,
+		// completed by a sample that is not app-limited.
+		// Partial, Karn-ambiguous, or app-limited trickle
+		// chunks accumulate volume where they can, but they
+		// neither seed a demand-rate estimate that collapses
+		// pacing nor restart the idle discount from the
+		// current bound, which would freeze it.
+		agedSeed := u.agedEpisode && u.bwEst == 0
+		if u.agedEpisode && rtt > 0 {
+			u.agedAcked += ackedBytes
 		}
+		provenSeed := !agedSeed || (rtt > 0 && !appLimited &&
+			u.agedAcked >= ccMinWindow)
 		if u.rateSince.IsZero() {
 			// Seed the interval; these bytes were delivered over
 			// an unknown prior interval and must not be counted.
@@ -4406,28 +4435,77 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 			// delivery too: the second such chunk seeds
 			// from its own bytes over the gap, capped
 			// like any seed, instead of restarting
-			// forever.
+			// forever. Tiny chunks from a backlogged
+			// sender are the same steady delivery at a
+			// smaller ACK clock: they accumulate across
+			// the gap toward a minimum window instead of
+			// discarding the accumulation on every chunk,
+			// as long as the spacing is still delivery
+			// spacing rather than an idle span.
 			gap := now.Sub(u.rateLastAt)
+			switch {
+			case agedSeed && (appLimited || rtt == 0):
+				// Unproven chunk after a gap: restart
+				// the rate interval so its span cannot
+				// dilute a later seed, and retain the
+				// aged volume and discount state.
+				u.rateBytes = 0
+				u.rateSince = now
+				u.rateLastAt = now
+			case ackedBytes < ccSeedChunk &&
+				(!agedSeed || gap <= max(8*u.srtt, time.Second)):
+				u.rateBytes += ackedBytes
+				u.rateLastAt = now
+			case ackedBytes < ccSeedChunk:
+				// Tiny chunk after an idle span starts
+				// a new interval; its volume still
+				// counts in agedAcked above.
+				u.rateBytes = 0
+				u.rateSince = now
+				u.rateLastAt = now
+			default:
+				u.rateBytes = 0
+				u.rateSince = now
+				u.rateLastAt = now
+				u.rateGapSeed++
+				if u.rateGapSeed >= 2 && provenSeed {
+					u.rateGapSeed = 0
+					inst := float64(ackedBytes) / gap.Seconds()
+					if u.ceiling > 0 && inst > u.ceiling {
+						inst = u.ceiling
+					}
+					if seedCap := u.ccSeedCapLocked(rtt, now); inst > seedCap {
+						inst = seedCap
+					}
+					u.bwEst = inst
+					u.bwEstAt = now
+				} else if u.rateGapSeed >= 2 {
+					// Unproven aged seed: keep this
+					// chunk as the start of the next
+					// accumulation instead of seeding.
+					u.rateGapSeed = 0
+					u.rateBytes = ackedBytes
+				}
+			}
+		} else if agedSeed && appLimited {
+			// App-limited trickle bytes stay out of the
+			// seed interval, so a later bulk interval is
+			// measured from the last trickle chunk rather
+			// than diluted by the trickle span. Their
+			// volume still counts in agedAcked above.
 			u.rateBytes = 0
 			u.rateSince = now
 			u.rateLastAt = now
-			if ackedBytes >= ccMinWindow/2 {
-				u.rateGapSeed++
-			} else {
-				u.rateGapSeed = 0
+		} else if agedSeed && rtt == 0 {
+			// Karn-ambiguous bytes stay out of the seed
+			// interval; accumulation from valid samples
+			// is retained, and with no accumulation the
+			// interval restarts so the unproven span
+			// cannot dilute a later seed.
+			if u.rateBytes == 0 {
+				u.rateSince = now
 			}
-			if u.rateGapSeed >= 2 {
-				u.rateGapSeed = 0
-				inst := float64(ackedBytes) / gap.Seconds()
-				if u.ceiling > 0 && inst > u.ceiling {
-					inst = u.ceiling
-				}
-				if seedCap := u.ccSeedCapLocked(rtt, now); inst > seedCap {
-					inst = seedCap
-				}
-				u.bwEst = inst
-				u.bwEstAt = now
-			}
+			u.rateLastAt = now
 		} else {
 			u.rateBytes += ackedBytes
 			u.rateLastAt = now
@@ -4435,8 +4513,11 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		// A tiny window must not seed the first estimate: a control
 		// frame acked on an idle session measures demand, not
 		// capacity. Keep accumulating until the window holds a
-		// minimum window of bytes.
+		// minimum window of bytes, and, while an aged bound
+		// stands, until delivery is proven as above; an
+		// unproven accumulation is retained, not discarded.
 		if iv := now.Sub(u.rateSince); iv >= 5*time.Millisecond &&
+			provenSeed &&
 			(u.bwEst > 0 || u.rateBytes >= ccMinWindow) {
 			inst := float64(u.rateBytes) / iv.Seconds()
 			acked := u.rateBytes

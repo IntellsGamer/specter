@@ -2577,6 +2577,11 @@ type outItem struct {
 	stream  *muxStream
 	pending *muxPending
 	queue   *outQueue
+	// gen is the sid incarnation generation the frame was
+	// gathered or queued for. A later incarnation under the
+	// same sid carries a different generation, so the frame
+	// stays stale after that incarnation also leaves.
+	gen uint64
 }
 
 type outQueue struct {
@@ -2591,6 +2596,11 @@ type outQueue struct {
 	// enqueueing into unreserved budget and dying on a
 	// queued-cap failure.
 	capBytes int
+	// gen is the incarnation generation this queue belongs
+	// to, assigned at pending creation or writer registration
+	// and stamped on frames gathered from the queue.
+	// Guarded by the writer mutex once registered.
+	gen uint64
 }
 
 func newOutQueue() *outQueue {
@@ -2695,14 +2705,19 @@ type controlFrame struct {
 	// or pending this RST/SYNFAIL belongs to. Both nil means
 	// no incarnation existed at enqueue; if one exists at
 	// gather time the sid was reused and the frame is stale.
+	// gen records the generation at enqueue either way, so
+	// reuse that starts and ends while the frame waits still
+	// makes it stale.
 	stream  *muxStream
 	pending *muxPending
+	gen     uint64
 }
 
 type writerEssentialRetry struct {
 	frame   []byte
 	stream  *muxStream
 	pending *muxPending
+	gen     uint64
 }
 
 type muxWriter struct {
@@ -2738,10 +2753,49 @@ type muxWriter struct {
 	// for the next gather instead of killing the session.
 	essentialRetry      map[essentialKey]writerEssentialRetry
 	essentialRetryOrder []essentialKey
-	closed              bool
-	wake                chan struct{}
-	rec                 *recordWriter
+	// Incarnation generations and tombstones. Occupant-only
+	// staleness checks cannot tell a parked frame from an
+	// earlier incarnation apart from the current one once a
+	// reused sid's occupant leaves and a third incarnation
+	// arrives. Each incarnation start therefore takes a
+	// fresh trunk-wide generation (never reused, so an
+	// evicted sid entry cannot make an old generation match
+	// a later incarnation) and tombstones the previous
+	// incarnation's queue/stream/pending identities. A frame
+	// stamped with a superseded generation, or bound to a
+	// tombstoned identity, is stale permanently, including
+	// while the sid is vacant: the peer may already hold the
+	// next incarnation locally before its SYN is processed
+	// here. Both structures are hard-capped with oldest-first
+	// eviction; eviction cannot resurrect a stamped frame,
+	// because a missing sid entry fails closed and a later
+	// incarnation always carries a new generation.
+	sidGen      map[uint32]uint64
+	sidGenOrder []sidGenEntry
+	nextGen     uint64
+	lastQueue   map[uint32]*outQueue
+	lastStream  map[uint32]*muxStream
+	lastPending map[uint32]*muxPending
+	deadQueues  map[*outQueue]struct{}
+	deadStreams map[*muxStream]struct{}
+	deadPending map[*muxPending]struct{}
+	deadOrder   []essentialIdentity
+	closed      bool
+	wake        chan struct{}
+	rec         *recordWriter
 }
+
+type sidGenEntry struct {
+	sid uint32
+	gen uint64
+}
+
+// incarnationTombstoneCap bounds retained sid generations
+// and tombstoned identities per trunk. It is far beyond the
+// live stream cap, so eviction needs thousands of intervening
+// incarnations while a frame stays parked; stamped frames
+// stay stale even then (see muxWriter).
+const incarnationTombstoneCap = 4096
 
 // maxFrameWireLen bounds one maximum DATA frame on the wire
 // (4088 payload + frame/record overhead + bucket padding).
@@ -2780,15 +2834,42 @@ func (w *muxWriter) enqueueControl(frame []byte, droppable bool) bool {
 func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxStream, pending *muxPending) bool {
 	essential := !droppable && len(frame) >= 8 &&
 		(frame[4] == muxRST || frame[4] == muxSYNFAIL)
-	var key essentialKey
-	if essential {
-		key = essentialIdentity{stream: stream, pending: pending}.key(
-			binary.BigEndian.Uint32(frame[0:4]), frame[4])
-	}
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
 		return false
+	}
+	// Stamp the incarnation generation the frame belongs to:
+	// the bound stream/pending generation when there is one
+	// (never the current sid generation, which may already
+	// be a reuse), otherwise the sid generation at enqueue,
+	// so a later incarnation makes an unbound frame stale
+	// even after that incarnation leaves again.
+	var gen uint64
+	if len(frame) >= 8 {
+		switch {
+		case stream != nil:
+			gen = stream.gen
+		case pending != nil:
+			gen = pending.gen
+		default:
+			sid := binary.BigEndian.Uint32(frame[0:4])
+			gen = w.sidGen[sid]
+			if gen == 0 && essential {
+				// No incarnation has used this sid
+				// yet. Assigning a generation now
+				// makes the first incarnation
+				// supersede this frame permanently,
+				// instead of only while it occupies
+				// the sid.
+				gen = w.assignGenLocked(sid)
+			}
+		}
+	}
+	var key essentialKey
+	if essential {
+		key = essentialIdentity{stream: stream, pending: pending, gen: gen}.key(
+			binary.BigEndian.Uint32(frame[0:4]), frame[4])
 	}
 	if droppable {
 		n := 0
@@ -2813,14 +2894,14 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 					binary.BigEndian.Uint32(cf.frame[0:4]) == key.sid &&
 					cf.frame[4] == key.typ &&
 					cf.stream == stream && cf.pending == pending {
-					w.control[i] = controlFrame{frame: frame, stream: stream, pending: pending}
+					w.control[i] = controlFrame{frame: frame, stream: stream, pending: pending, gen: gen}
 					w.mu.Unlock()
 					w.signal()
 					return true
 				}
 			}
 			if _, exists := w.essentialRetry[key]; exists {
-				w.essentialRetry[key] = writerEssentialRetry{frame: frame, stream: stream, pending: pending}
+				w.essentialRetry[key] = writerEssentialRetry{frame: frame, stream: stream, pending: pending, gen: gen}
 				w.mu.Unlock()
 				w.signal()
 				return true
@@ -2842,7 +2923,7 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 		}
 		if len(w.control) >= controlQueueCap {
 			if essential {
-				w.noteEssentialRetryLocked(key, frame, stream, pending)
+				w.noteEssentialRetryLocked(key, frame, stream, pending, gen)
 			}
 			w.mu.Unlock()
 			statInc("mux_control_overflow_shed")
@@ -2851,7 +2932,7 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 		}
 	}
 	w.control = append(w.control, controlFrame{
-		frame: frame, droppable: droppable, stream: stream, pending: pending,
+		frame: frame, droppable: droppable, stream: stream, pending: pending, gen: gen,
 	})
 	w.mu.Unlock()
 	w.signal()
@@ -2861,7 +2942,7 @@ func (w *muxWriter) enqueueControlFor(frame []byte, droppable bool, stream *muxS
 // noteEssentialRetryLocked holds a shed essential frame for a
 // later gather. Bounded; overflow evicts the oldest RST, then
 // the oldest SYNFAIL, never the session. Caller holds w.mu.
-func (w *muxWriter) noteEssentialRetryLocked(key essentialKey, frame []byte, stream *muxStream, pending *muxPending) {
+func (w *muxWriter) noteEssentialRetryLocked(key essentialKey, frame []byte, stream *muxStream, pending *muxPending, gen uint64) {
 	if w.essentialRetry == nil {
 		w.essentialRetry = map[essentialKey]writerEssentialRetry{}
 	}
@@ -2889,13 +2970,198 @@ func (w *muxWriter) noteEssentialRetryLocked(key essentialKey, frame []byte, str
 		}
 		w.essentialRetryOrder = append(w.essentialRetryOrder, key)
 	}
-	w.essentialRetry[key] = writerEssentialRetry{frame: frame, stream: stream, pending: pending}
+	w.essentialRetry[key] = writerEssentialRetry{frame: frame, stream: stream, pending: pending, gen: gen}
+}
+
+// assignGenLocked gives sid a fresh incarnation generation
+// and evicts the oldest retained sid entries past the cap.
+// Entries whose queue is still registered are skipped: the
+// excess is at most the live stream cap. Caller holds w.mu.
+func (w *muxWriter) assignGenLocked(sid uint32) uint64 {
+	if w.sidGen == nil {
+		w.sidGen = map[uint32]uint64{}
+	}
+	w.nextGen++
+	gen := w.nextGen
+	w.sidGen[sid] = gen
+	w.sidGenOrder = append(w.sidGenOrder, sidGenEntry{sid: sid, gen: gen})
+	if len(w.sidGenOrder) > 2*incarnationTombstoneCap+1024 {
+		kept := w.sidGenOrder[:0]
+		for _, e := range w.sidGenOrder {
+			if w.sidGen[e.sid] == e.gen {
+				kept = append(kept, e)
+			}
+		}
+		w.sidGenOrder = kept
+	}
+	liveSkips := 0
+	for len(w.sidGen) > incarnationTombstoneCap && len(w.sidGenOrder) > 0 {
+		e := w.sidGenOrder[0]
+		w.sidGenOrder = w.sidGenOrder[1:]
+		if w.sidGen[e.sid] != e.gen {
+			continue
+		}
+		if w.queues[e.sid] != nil {
+			// Still live; keep the entry and retry it
+			// after the entries behind it.
+			liveSkips++
+			if liveSkips > len(w.sidGen) {
+				w.sidGenOrder = append(w.sidGenOrder, e)
+				break
+			}
+			w.sidGenOrder = append(w.sidGenOrder, e)
+			continue
+		}
+		delete(w.sidGen, e.sid)
+		delete(w.lastQueue, e.sid)
+		delete(w.lastStream, e.sid)
+		delete(w.lastPending, e.sid)
+	}
+	return gen
+}
+
+// tombstoneLocked records one superseded identity. Bounded
+// oldest-first; duplicate records coalesce. Caller holds w.mu.
+func (w *muxWriter) tombstoneLocked(id essentialIdentity) {
+	switch {
+	case id.queue != nil:
+		if w.deadQueues == nil {
+			w.deadQueues = map[*outQueue]struct{}{}
+		}
+		if _, exists := w.deadQueues[id.queue]; exists {
+			return
+		}
+		w.deadQueues[id.queue] = struct{}{}
+	case id.stream != nil:
+		if w.deadStreams == nil {
+			w.deadStreams = map[*muxStream]struct{}{}
+		}
+		if _, exists := w.deadStreams[id.stream]; exists {
+			return
+		}
+		w.deadStreams[id.stream] = struct{}{}
+	case id.pending != nil:
+		if w.deadPending == nil {
+			w.deadPending = map[*muxPending]struct{}{}
+		}
+		if _, exists := w.deadPending[id.pending]; exists {
+			return
+		}
+		w.deadPending[id.pending] = struct{}{}
+	default:
+		return
+	}
+	w.deadOrder = append(w.deadOrder, id)
+	for len(w.deadQueues)+len(w.deadStreams)+len(w.deadPending) >
+		incarnationTombstoneCap && len(w.deadOrder) > 0 {
+		old := w.deadOrder[0]
+		w.deadOrder = w.deadOrder[1:]
+		delete(w.deadQueues, old.queue)
+		delete(w.deadStreams, old.stream)
+		delete(w.deadPending, old.pending)
+	}
+}
+
+// tombstonePreviousLocked supersedes the previous incarnation
+// identities remembered for sid. Caller holds w.mu.
+func (w *muxWriter) tombstonePreviousLocked(sid uint32) {
+	if q := w.lastQueue[sid]; q != nil {
+		w.tombstoneLocked(essentialIdentity{queue: q})
+	}
+	if s := w.lastStream[sid]; s != nil {
+		w.tombstoneLocked(essentialIdentity{stream: s})
+	}
+	if p := w.lastPending[sid]; p != nil {
+		w.tombstoneLocked(essentialIdentity{pending: p})
+	}
+}
+
+// noteIncarnationStart records a new pending incarnation
+// under sid: the previous incarnation's identities are
+// tombstoned and the sid takes a fresh generation, so frames
+// parked from the previous incarnation stay stale after this
+// incarnation also leaves. Caller holds trunk.mu; the writer
+// mutex is taken inside, matching the trunk-then-writer order
+// of the staleness checks.
+func (w *muxWriter) noteIncarnationStart(sid uint32, p *muxPending) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.tombstonePreviousLocked(sid)
+	p.gen = w.assignGenLocked(sid)
+	if w.lastPending == nil {
+		w.lastPending = map[uint32]*muxPending{}
+	}
+	w.lastPending[sid] = p
+	delete(w.deadPending, p)
+	w.mu.Unlock()
+}
+
+// notePublished records the stream a pending incarnation
+// became, under the same generation. Caller holds trunk.mu.
+func (w *muxWriter) notePublished(sid uint32, s *muxStream, p *muxPending) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.lastStream == nil {
+		w.lastStream = map[uint32]*muxStream{}
+	}
+	if w.lastPending == nil {
+		w.lastPending = map[uint32]*muxPending{}
+	}
+	w.lastStream[sid] = s
+	w.lastPending[sid] = p
+	delete(w.deadStreams, s)
+	delete(w.deadPending, p)
+	w.mu.Unlock()
+}
+
+// genStaleLocked reports whether a stamped generation has
+// been superseded. Generation zero is unstamped and falls
+// back to identity and occupant checks. A missing sid entry
+// fails closed: the entry was evicted after thousands of
+// intervening incarnations, and a later incarnation under
+// the sid always carries a different generation. Caller
+// holds w.mu.
+func (w *muxWriter) genStaleLocked(sid uint32, gen uint64) bool {
+	if gen == 0 {
+		return false
+	}
+	cur, ok := w.sidGen[sid]
+	return !ok || cur != gen
+}
+
+// identityDeadLocked reports whether any identity component
+// was tombstoned by a later incarnation. Caller holds w.mu.
+func (w *muxWriter) identityDeadLocked(id essentialIdentity) bool {
+	if id.queue != nil {
+		if _, dead := w.deadQueues[id.queue]; dead {
+			return true
+		}
+	}
+	if id.stream != nil {
+		if _, dead := w.deadStreams[id.stream]; dead {
+			return true
+		}
+	}
+	if id.pending != nil {
+		if _, dead := w.deadPending[id.pending]; dead {
+			return true
+		}
+	}
+	return false
 }
 
 // essentialStaleLocked reports whether an essential frame's
 // incarnation has been replaced by sid reuse. Caller holds
 // trunk.mu (so creation cannot interleave) and w.mu.
-func (w *muxWriter) essentialStaleLocked(sid uint32, stream *muxStream, pending *muxPending) bool {
+func (w *muxWriter) essentialStaleLocked(sid uint32, stream *muxStream, pending *muxPending, gen uint64) bool {
+	if w.genStaleLocked(sid, gen) ||
+		w.identityDeadLocked(essentialIdentity{stream: stream, pending: pending}) {
+		return true
+	}
 	if stream != nil {
 		// A pending stream under the sid is a new incarnation
 		// just as a live stream is: the old stream was removed
@@ -3046,6 +3312,24 @@ func (w *muxWriter) register(sid uint32, q *outQueue) bool {
 	}
 	if _, exists := w.queues[sid]; !exists {
 		w.order = append(w.order, sid)
+	}
+	// Generation and tombstone: a queue carrying the sid's
+	// current generation is the pending incarnation being
+	// published; any other queue is a new incarnation and
+	// supersedes the previous one. Re-registering the queue
+	// already in place changes nothing.
+	if w.queues[sid] != q {
+		if q.gen == 0 || q.gen != w.sidGen[sid] {
+			q.gen = w.assignGenLocked(sid)
+		}
+		if prev := w.lastQueue[sid]; prev != nil && prev != q {
+			w.tombstoneLocked(essentialIdentity{queue: prev})
+		}
+		if w.lastQueue == nil {
+			w.lastQueue = map[uint32]*outQueue{}
+		}
+		w.lastQueue[sid] = q
+		delete(w.deadQueues, q)
 	}
 	// Pending state bound to a previous incarnation under
 	// this sid dies at reuse, not at the next gather. The
@@ -3253,7 +3537,7 @@ func (w *muxWriter) gather() []outItem {
 				if !ok {
 					continue
 				}
-				if w.essentialStaleLocked(key.sid, e.stream, e.pending) {
+				if w.essentialStaleLocked(key.sid, e.stream, e.pending, e.gen) {
 					delete(w.essentialRetry, key)
 					statInc("mux_control_essential_stale_drop")
 					continue
@@ -3263,7 +3547,7 @@ func (w *muxWriter) gather() []outItem {
 					keptOrder = append(keptOrder, key)
 					continue
 				}
-				frames = append(frames, outItem{frame: e.frame, stream: e.stream, pending: e.pending})
+				frames = append(frames, outItem{frame: e.frame, stream: e.stream, pending: e.pending, gen: e.gen})
 				total += wl
 				used += wl
 				delete(w.essentialRetry, key)
@@ -3281,7 +3565,7 @@ func (w *muxWriter) gather() []outItem {
 		for _, cf := range w.control {
 			if !cf.droppable && len(cf.frame) >= 8 &&
 				(cf.frame[4] == muxRST || cf.frame[4] == muxSYNFAIL) &&
-				w.essentialStaleLocked(binary.BigEndian.Uint32(cf.frame[0:4]), cf.stream, cf.pending) {
+				w.essentialStaleLocked(binary.BigEndian.Uint32(cf.frame[0:4]), cf.stream, cf.pending, cf.gen) {
 				statInc("mux_control_essential_stale_drop")
 				continue
 			}
@@ -3307,7 +3591,7 @@ func (w *muxWriter) gather() []outItem {
 				kept = append(kept, cf)
 				continue
 			}
-			frames = append(frames, outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending})
+			frames = append(frames, outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen})
 			total += wl
 			used += wl
 		}
@@ -3337,7 +3621,7 @@ func (w *muxWriter) gather() []outItem {
 			if total+wl > batchCap && len(frames) > 0 || used+wl > share {
 				continue
 			}
-			frames = append(frames, outItem{frame: frame, queue: q})
+			frames = append(frames, outItem{frame: frame, queue: q, gen: q.gen})
 			total += wl
 			used += wl
 			w.clearWinLocked(sid)
@@ -3381,6 +3665,10 @@ func (w *muxWriter) gather() []outItem {
 	for _, sid := range newSids {
 		w.mu.Lock()
 		q := w.queues[sid]
+		var qGen uint64
+		if q != nil {
+			qGen = q.gen
+		}
 		w.mu.Unlock()
 		if q == nil {
 			continue
@@ -3414,6 +3702,7 @@ func (w *muxWriter) gather() []outItem {
 				break
 			}
 			item.queue = q
+			item.gen = qGen
 			frames = append(frames, item)
 			total += wl
 			interactiveBytes += wl
@@ -3527,7 +3816,9 @@ func (w *muxWriter) gather() []outItem {
 			sid := order[idx]
 			w.mu.Lock()
 			q := w.queues[sid]
+			var qGen uint64
 			if q != nil {
+				qGen = q.gen
 				w.deficits[sid] += drrQuantum
 				if w.deficits[sid] > 4*drrQuantum {
 					w.deficits[sid] = 4 * drrQuantum
@@ -3591,6 +3882,7 @@ func (w *muxWriter) gather() []outItem {
 				// as stale at retry time and the live
 				// stream is left without its SYNACK.
 				item.queue = q
+				item.gen = qGen
 				frames = append(frames, item)
 				total += wl
 				progress = true
@@ -3757,6 +4049,10 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 	for _, sid := range synackSids {
 		w.mu.Lock()
 		q := w.queues[sid]
+		var qGen uint64
+		if q != nil {
+			qGen = q.gen
+		}
 		w.mu.Unlock()
 		if q == nil {
 			continue
@@ -3777,6 +4073,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 			continue
 		}
 		item.queue = q
+		item.gen = qGen
 		frames = append(frames, item)
 		total += wl
 		synackBytes += wl
@@ -3801,7 +4098,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 			if !ok {
 				continue
 			}
-			if w.essentialStaleLocked(key.sid, e.stream, e.pending) {
+			if w.essentialStaleLocked(key.sid, e.stream, e.pending, e.gen) {
 				delete(w.essentialRetry, key)
 				statInc("mux_control_essential_stale_drop")
 				continue
@@ -3811,7 +4108,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 				keptOrder = append(keptOrder, key)
 				continue
 			}
-			frames = append(frames, outItem{frame: e.frame, stream: e.stream, pending: e.pending})
+			frames = append(frames, outItem{frame: e.frame, stream: e.stream, pending: e.pending, gen: e.gen})
 			total += wl
 			delete(w.essentialRetry, key)
 		}
@@ -3823,7 +4120,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 			isEssential := len(cf.frame) >= 8 &&
 				(cf.frame[4] == muxRST || cf.frame[4] == muxSYNFAIL)
 			if isEssential && w.essentialStaleLocked(
-				binary.BigEndian.Uint32(cf.frame[0:4]), cf.stream, cf.pending) {
+				binary.BigEndian.Uint32(cf.frame[0:4]), cf.stream, cf.pending, cf.gen) {
 				statInc("mux_control_essential_stale_drop")
 				continue
 			}
@@ -3848,7 +4145,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 				kept = append(kept, cf)
 				continue
 			}
-			frames = append(frames, outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending})
+			frames = append(frames, outItem{frame: cf.frame, stream: cf.stream, pending: cf.pending, gen: cf.gen})
 			total += wl
 			if isPong {
 				pongBytes += wl
@@ -3881,7 +4178,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 		if total+wl > batchCap && len(frames) > 0 {
 			continue
 		}
-		frames = append(frames, outItem{frame: frame, queue: q})
+		frames = append(frames, outItem{frame: frame, queue: q, gen: q.gen})
 		total += wl
 		w.clearWinLocked(sid)
 	}
@@ -3899,7 +4196,7 @@ func (w *muxWriter) revalidateFrames(frames []outItem) []outItem {
 	w.mu.Lock()
 	for _, f := range frames {
 		stale, kill := w.trunk.ctrlStaleLocked(f.frame, essentialIdentity{
-			stream: f.stream, pending: f.pending, queue: f.queue,
+			stream: f.stream, pending: f.pending, queue: f.queue, gen: f.gen,
 		})
 		if stale {
 			statInc("mux_control_stale_drop")
@@ -4094,7 +4391,7 @@ func (w *muxWriter) run() {
 				var lb [2]byte
 				binary.BigEndian.PutUint16(lb[:], uint16(len(f.frame)))
 				id := essentialIdentity{
-					stream: f.stream, pending: f.pending, queue: f.queue,
+					stream: f.stream, pending: f.pending, queue: f.queue, gen: f.gen,
 				}
 				if w.trunk.udpCtrlOut != nil && isMuxCtrlFrame(f.frame) {
 					ctrlChunk = append(ctrlChunk, lb[:]...)
@@ -4179,6 +4476,7 @@ type muxStream struct {
 	dead         chan struct{}
 	once         sync.Once
 	lastActivity atomic.Int64
+	gen          uint64 // incarnation generation, from the pending
 
 	mu            sync.Mutex
 	sendFIN       bool
@@ -4224,6 +4522,7 @@ type muxPending struct {
 	winReserved int64
 	outReserved int64
 	reservation *admissionReservation
+	gen         uint64 // incarnation generation, assigned at SYN
 }
 
 const (
@@ -5672,7 +5971,7 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		outQ: newOutQueue(), cred: newCredit(muxInitWindow),
 		dead: make(chan struct{}), targetWin: initWin,
 		outReserved: outRes, reservation: p.reservation,
-		lastAutotune: time.Now(),
+		lastAutotune: time.Now(), gen: p.gen,
 	}
 	// Queue caps match the reservations; bytes a pending
 	// stream already queued were bounded by its minimum
@@ -5682,6 +5981,7 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 	s.inQ.mu.Unlock()
 	s.outQ.capBytes = int(outRes)
 	s.outQ.owner = t.owner()
+	s.outQ.gen = p.gen
 	s.touch()
 	// SYNACK heads the stream outbound queue, so DATA/FIN for this sid
 	// can never overtake it; WIN frames are held by the writer until
@@ -5732,6 +6032,7 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		s.inQ.mu.Unlock()
 	}
 	t.streams[p.id] = s
+	t.writer.notePublished(p.id, s, p)
 	close(p.dead)
 	// Add under trunk.mu, before any drain snapshot can observe
 	// this stream: beginDrain sets draining, then snapshots under
@@ -5844,6 +6145,11 @@ func (t *muxTrunk) handleSYN(sid uint32, data []byte) {
 	// the transfer set or starts on the new address.
 	p.inQ.owner = t.owner()
 	t.pending[sid] = p
+	// A new incarnation supersedes the previous one from
+	// this moment, not from publication: parked frames from
+	// the previous incarnation are stale even if this dial
+	// fails and the sid goes vacant again.
+	t.writer.noteIncarnationStart(sid, p)
 	t.mu.Unlock()
 	go t.dialPending(p, host, port)
 }
@@ -6713,9 +7019,11 @@ type udpSession struct {
 	// retransmit and urgent buckets each refilled at the full
 	// rate and summed to multiples of it. Essential control
 	// holds a reserve inside the bound: it may drive the
-	// bucket negative to the debt bound, while droppable
-	// control and retransmissions must hold positive tokens
-	// covering the packet.
+	// bucket negative to the debt bound, retransmissions
+	// must hold positive tokens covering the packet, and
+	// droppable control may only spend above a
+	// one-maximum-datagram retransmit reserve so it cannot
+	// skim refill increments ahead of loss recovery.
 	urgentTokens float64
 	urgentLast   time.Time
 	// WIN credit shed at the urgent bound, re-granted once
@@ -8459,6 +8767,7 @@ func muxCtrlDroppable(payload []byte) bool {
 type shedWinEntry struct {
 	credit uint32
 	queue  *outQueue
+	gen    uint64
 }
 
 // noteShedWin records WIN credit from a shed frame for re-grant.
@@ -8467,6 +8776,10 @@ type shedWinEntry struct {
 // sender stopped at a zero window stalls with nothing to earn a
 // later grant. Actor goroutine only.
 func (s *udpSession) noteShedWin(frame []byte, queue *outQueue) {
+	s.noteShedWinGen(frame, queue, 0)
+}
+
+func (s *udpSession) noteShedWinGen(frame []byte, queue *outQueue, gen uint64) {
 	if len(frame) < 12 || frame[4] != muxWIN || s.mux == nil {
 		return
 	}
@@ -8484,6 +8797,9 @@ func (s *udpSession) noteShedWin(frame []byte, queue *outQueue) {
 	if q == nil {
 		s.mux.writer.mu.Lock()
 		q = s.mux.writer.queues[sid]
+		if q != nil && gen == 0 {
+			gen = q.gen
+		}
 		s.mux.writer.mu.Unlock()
 	}
 	if q == nil {
@@ -8510,8 +8826,10 @@ func (s *udpSession) noteShedWin(frame []byte, queue *outQueue) {
 		}
 	}
 	e := s.shedWin[sid]
-	if e.queue != q {
-		e = shedWinEntry{queue: q}
+	if e.queue != q || (gen != 0 && e.gen != 0 && e.gen != gen) {
+		e = shedWinEntry{queue: q, gen: gen}
+	} else if e.gen == 0 {
+		e.gen = gen
 	}
 	if uint64(e.credit)+uint64(credit) > 0xffffffff {
 		e.credit = 0xffffffff
@@ -8528,13 +8846,15 @@ func (s *udpSession) noteShedWinPayload(payload []byte, ids []essentialIdentity)
 	}
 	for i, f := range frames {
 		var q *outQueue
+		var gen uint64
 		if i < len(ids) {
 			q = ids[i].queue
+			gen = ids[i].gen
 			if q == nil && ids[i].stream != nil {
 				q = ids[i].stream.outQ
 			}
 		}
-		s.noteShedWin(f, q)
+		s.noteShedWinGen(f, q, gen)
 	}
 }
 
@@ -8575,7 +8895,15 @@ func (s *udpSession) flushShedWin() {
 		}
 		s.mux.writer.mu.Lock()
 		synackPending := s.mux.writer.synackHeldLocked(sid, e.queue)
+		stale := s.mux.writer.genStaleLocked(sid, e.gen) ||
+			s.mux.writer.identityDeadLocked(essentialIdentity{queue: e.queue})
 		s.mux.writer.mu.Unlock()
+		if stale {
+			// Credit from a superseded incarnation dies
+			// with it, even while the sid is vacant.
+			delete(s.shedWin, sid)
+			continue
+		}
 		if synackPending {
 			continue
 		}
@@ -8591,11 +8919,7 @@ func (s *udpSession) flushShedWin() {
 	}
 }
 
-// urgentTake charges the droppable-urgent rate bucket. Refill is
-// the pacing rate (floored, so credit return still flows on a
-// collapsed estimate); essential control may drive the bucket
-// negative, and droppable frames then shed until it refills.
-// urgentTokenCap is the droppable-urgent burst bound scaled
+// urgentTokenCap is the shared exempt bucket burst bound scaled
 // to the effective rate: a fixed 64KiB burst is half a second
 // of a 128KiB/s link dumped ahead of data. Before any rate
 // measurement exists the burst is the initial window, enough
@@ -8635,11 +8959,11 @@ func (s *udpSession) urgentDebtBound() float64 {
 }
 
 func (s *udpSession) urgentRefill(now time.Time) {
-	// Refill at the effective rate with a one-datagram-per-
-	// second floor, so credit return still flows on a
-	// collapsed estimate without a fixed control lane on a
-	// slow link. Before any measurement the probe rate
-	// (initial window over initial RTO) applies.
+	// Refill at 1.25x the effective rate with a
+	// one-datagram-per-second floor, so credit return still
+	// flows on a collapsed estimate without a fixed control
+	// lane on a slow link. Before any measurement the probe
+	// rate (initial window over initial RTO) applies.
 	rate := s.effectiveRate() * 1.25
 	if rate < udpMaxDatagram {
 		rate = udpMaxDatagram
@@ -8656,14 +8980,19 @@ func (s *udpSession) urgentRefill(now time.Time) {
 	s.urgentLast = now
 }
 
-// essentialIdentity is the incarnation an essential frame
-// belongs to. All nil means no incarnation existed when the
-// frame was created; any incarnation appearing later under
-// the sid makes it stale.
+// essentialIdentity is the incarnation a frame belongs to.
+// All nil means no incarnation existed when the frame was
+// created; any incarnation appearing later under the sid
+// makes it stale. gen is that incarnation's generation (the
+// sid generation at creation for unbound frames); a
+// superseded generation stays stale after the replacing
+// incarnation leaves, which occupant checks alone cannot
+// express.
 type essentialIdentity struct {
 	stream  *muxStream
 	pending *muxPending
 	queue   *outQueue
+	gen     uint64
 }
 
 // muxCtrlChunk is one writer batch (control or data lane)
@@ -8689,10 +9018,11 @@ type essentialKey struct {
 	stream  *muxStream
 	pending *muxPending
 	queue   *outQueue
+	gen     uint64
 }
 
 func (id essentialIdentity) key(sid uint32, typ byte) essentialKey {
-	return essentialKey{sid: sid, typ: typ, stream: id.stream, pending: id.pending, queue: id.queue}
+	return essentialKey{sid: sid, typ: typ, stream: id.stream, pending: id.pending, queue: id.queue, gen: id.gen}
 }
 
 // ctrlStaleLocked reports whether a frame's incarnation has
@@ -8711,6 +9041,25 @@ func (t *muxTrunk) ctrlStaleLocked(frame []byte, id essentialIdentity) (bool, *m
 	}
 	sid := binary.BigEndian.Uint32(frame[0:4])
 	switch frame[4] {
+	case muxSYNACK, muxRST, muxSYNFAIL, muxWIN, muxDATA, muxFIN:
+		// Superseded generation or tombstoned identity:
+		// stale permanently, including while the sid is
+		// vacant between incarnations. Occupant checks
+		// below only cover frames without a stamp or a
+		// remembered identity.
+		if t.writer.genStaleLocked(sid, id.gen) ||
+			t.writer.identityDeadLocked(id) {
+			if frame[4] == muxSYNACK && id.stream != nil &&
+				t.streams[sid] == id.stream {
+				// The stream is live but its SYNACK
+				// cannot be delivered as gathered;
+				// fail it honestly.
+				return true, id.stream
+			}
+			return true, nil
+		}
+	}
+	switch frame[4] {
 	case muxSYNACK:
 		if id.stream != nil {
 			if t.streams[sid] != id.stream {
@@ -8727,7 +9076,7 @@ func (t *muxTrunk) ctrlStaleLocked(frame []byte, id essentialIdentity) (bool, *m
 		return t.streams[sid] != nil || t.pending[sid] != nil ||
 			t.writer.queues[sid] != nil, nil
 	case muxRST, muxSYNFAIL:
-		return t.writer.essentialStaleLocked(sid, id.stream, id.pending), nil
+		return t.writer.essentialStaleLocked(sid, id.stream, id.pending, id.gen), nil
 	case muxWIN, muxDATA, muxFIN:
 		if id.queue != nil {
 			if q := t.writer.queues[sid]; q != nil {
@@ -8739,10 +9088,12 @@ func (t *muxTrunk) ctrlStaleLocked(frame []byte, id essentialIdentity) (bool, *m
 			// it, while the tail still waits in the writer
 			// pending batch or the session send buffer.
 			// Dropping the tail here loses the FIN with no
-			// RST in its place and the peer hangs. The
-			// frame is stale only when a new incarnation
-			// has taken the sid: a live stream bound to a
-			// different queue, or a pending stream. A live
+			// RST in its place and the peer hangs. Apart
+			// from a superseded generation or tombstone
+			// (checked above), the frame is stale only
+			// when a new incarnation has taken the sid: a
+			// live stream bound to a different queue, or a
+			// pending stream. A live
 			// stream whose own queue this is (identity
 			// known from queue creation, before or after
 			// writer registration) is the same incarnation.
@@ -8843,6 +9194,7 @@ type essentialRetryEntry struct {
 	queue   *outQueue // SYNACK incarnation guard
 	stream  *muxStream
 	pending *muxPending
+	gen     uint64
 	first   time.Time
 }
 
@@ -8896,6 +9248,7 @@ func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdenti
 			e.queue = q
 			e.stream = stream
 			e.pending = pending
+			e.gen = id.gen
 			s.essentialRetry[key] = e
 			continue
 		}
@@ -8930,7 +9283,7 @@ func (s *udpSession) noteEssentialRetryIDs(payload []byte, ids []essentialIdenti
 		}
 		s.essentialRetry[key] = essentialRetryEntry{
 			frame: append([]byte{}, f...), queue: q,
-			stream: stream, pending: pending, first: now,
+			stream: stream, pending: pending, gen: id.gen, first: now,
 		}
 		s.essentialRetryOrder = append(s.essentialRetryOrder, key)
 	}
@@ -8959,7 +9312,7 @@ func (s *udpSession) flushEssentialRetry() {
 		s.mux.writer.mu.Lock()
 		for key, e := range s.essentialRetry {
 			stale, kill := s.mux.ctrlStaleLocked(e.frame, essentialIdentity{
-				stream: e.stream, pending: e.pending, queue: e.queue,
+				stream: e.stream, pending: e.pending, queue: e.queue, gen: e.gen,
 			})
 			if stale {
 				delete(s.essentialRetry, key)
@@ -9027,7 +9380,7 @@ func (s *udpSession) flushEssentialRetry() {
 			s.mux.mu.Lock()
 			s.mux.writer.mu.Lock()
 			stale, kill := s.mux.ctrlStaleLocked(e.frame, essentialIdentity{
-				stream: e.stream, pending: e.pending, queue: e.queue,
+				stream: e.stream, pending: e.pending, queue: e.queue, gen: e.gen,
 			})
 			s.mux.writer.mu.Unlock()
 			s.mux.mu.Unlock()
@@ -9050,7 +9403,7 @@ func (s *udpSession) flushEssentialRetry() {
 		// again, with this incarnation identity, preserving
 		// the original deadline through the merge below.
 		s.queueMuxCtrlChunk(muxCtrlChunk{data: chunk, ids: []essentialIdentity{{
-			stream: e.stream, pending: e.pending, queue: e.queue,
+			stream: e.stream, pending: e.pending, queue: e.queue, gen: e.gen,
 		}}})
 		if re, ok := s.essentialRetry[key]; ok && re.first.After(e.first) {
 			re.first = e.first
@@ -9184,7 +9537,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 		// payload: the bound and rate bucket describe what
 		// goes on the wire.
 		wireLen := paddedWireLen(24 + len(payload))
-		if droppable && (s.urgentTokens < float64(wireLen) ||
+		if droppable && (s.urgentTokens < float64(wireLen+udpMaxDatagram) ||
 			s.urgentPkts >= urgentMaxPkts/2 ||
 			s.urgentByt+wireLen > urgentMaxByt/2) {
 			// Rate bound, not just unacked bound: ACKs freeing
@@ -9195,6 +9548,16 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			// a WIN/PONG flood filling the whole bound sheds
 			// every SYNACK/RST behind it to retry, and the
 			// retry deadline then closes the session.
+			// Droppable frames may only spend tokens above a
+			// one-maximum-datagram retransmit reserve, the
+			// same reserve capped ACK/STATUS/RST charges
+			// leave: small WIN/PONG packets otherwise skim
+			// each refill increment as it arrives, so tokens
+			// never accumulate to the size a retransmission
+			// needs and loss recovery starves under a steady
+			// keepalive or credit-return stream. Shed WIN
+			// credit is held for re-grant once tokens rise
+			// above the reserve.
 			statInc("udp_mux_ctrl_urgent_shed")
 			s.noteShedWinPayload(payload, payloadIDs)
 			payload, payloadIDs = nil, nil
@@ -9353,7 +9716,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			// essential frames in this and later batches.
 			// WIN credit is held for re-grant, not lost.
 			statInc("udp_mux_ctrl_urgent_shed")
-			s.noteShedWin(frame, id.queue)
+			s.noteShedWinGen(frame, id.queue, id.gen)
 			continue
 		}
 		if len(payload)+encLen > udpDataMax {
@@ -9374,7 +9737,7 @@ func (s *udpSession) queueMuxCtrlChunk(mc muxCtrlChunk) {
 			if s.synackRetryPending(sid, q) ||
 				(synackInChunk[sid] && !seenSynack[sid]) {
 				statInc("udp_mux_ctrl_win_held_synack")
-				s.noteShedWin(frame, q)
+				s.noteShedWinGen(frame, q, id.gen)
 				continue
 			}
 		}

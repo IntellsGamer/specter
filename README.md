@@ -258,7 +258,11 @@ until its SYNACK is emitted. Pacing-exempt lanes (control,
 retransmissions, standalone ACKs, server STATUS/RST) share one
 aggregate budget on the server refilling at 1.25× the effective
 rate estimate (floored at 1280 B/s) with an essential reserve
-inside it that ACK volume cannot pin below. MUXCTRL is
+inside it that ACK volume cannot pin below; droppable WIN/PONG
+may only spend above a one-datagram retransmit reserve, so they
+cannot skim the refill and starve retransmissions. Stream-id
+reuse is generation-checked with bounded tombstones, so a stale
+tail stays stale even after the reusing incarnation exits. MUXCTRL is
 FS-keys only; before FS proof, control frames ride the byte
 stream within the early-data bounds. One warm
 session carries every stream, so opening a connection costs a SYN
@@ -282,8 +286,12 @@ queue stands, at or below the estimate while one does, so the queue
 drains), and cuts window and estimate when RTT inflates past the
 baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
 slow start on that signal. Loss still halves the window. The first
-rate seed is bounded against ACK compression (at most 2 MiB/s),
-post-idle congestion state ages to a small probe window with fresh
+rate seed is bounded against ACK compression (at most 2 MiB/s)
+and needs 4896 bytes of proven delivery (valid RTT samples,
+completed by a non-app-limited sample); tiny, Karn-ambiguous, or
+app-trickle chunks accumulate without resetting the estimate or
+the post-idle discount. Post-idle congestion state ages to a
+small probe window with fresh
 RTT baselines in either CC mode, and retransmit/urgent budgets
 scale with the pacing rate down to one datagram per second, so
 fixed floors never flood a slow link. Server admission reserves

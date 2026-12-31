@@ -1046,7 +1046,12 @@ Sender rules:
   datagrams are charged only down to a one-datagram reserve
   and the excess is forgiven, so an ACK stream cannot pin
   the bucket below the essential reserve or starve
-  retransmissions. The pacer
+  retransmissions. Droppable control (WIN/PONG) is admitted
+  only when tokens cover its wire length plus that same
+  one-maximum-datagram (1280-byte) retransmit reserve, so a
+  steady droppable stream cannot skim refill increments
+  below retransmission size; shed WIN credit is held for
+  re-grant. The pacer
   budgets full wire length including header, tag, and padding.
   Before any rate estimate exists, the server exempt budget
   is 16 KiB (essential debt bound 8 KiB) and refills at the
@@ -1142,7 +1147,17 @@ Sender rules:
     clamped to [4896 bytes, 64 KiB], pacing stays bounded by the
     aged rate, and the bound doubles per 4896 acknowledged bytes
     proven, at most once per RTT, until it reaches the implied
-    cwnd/RTT rate (RTT floored at 10 ms) or the ceiling. The server
+    cwnd/RTT rate (RTT floored at 10 ms) or the ceiling. Proven
+    delivery, for seeding, lifting, and resetting the discount
+    base alike, is at least 4896 bytes acknowledged with valid
+    RTT samples (Karn-ambiguous or SACK-only chunks never count)
+    completed by a non-app-limited sample — app-limited meaning
+    an acknowledged chunk under 2448 bytes with inflight plus
+    backlog also under 2448 bytes. Tiny chunks from a backlogged
+    sender accumulate toward the minimum instead of resetting
+    the estimate, and partial, Karn, or app-limited trickle
+    chunks never reset the discount base or clear the aged
+    bound. The server
     discounts to a probe rate with the propagation baseline cleared
     so startup gain cannot multiply it. srtt/rttvar/minRTT re-seed
     from fresh samples at both ends.

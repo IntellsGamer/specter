@@ -487,3 +487,239 @@ func TestRateSRTTFloor(t *testing.T) {
 		t.Fatalf("delay fallback pacing %v, want <= %v", rate, want)
 	}
 }
+
+// One-packet ACK chunks from a backlogged sender are steady
+// delivery on a slow link, even when their spacing exceeds the
+// seed gap threshold. They must accumulate toward the minimum
+// seed window without resetting the aged discount state, and
+// seed once a minimum window is proven.
+func TestCCDelayTinyChunksAccumulateToSeed(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	aged, base, since := u.agedBw, u.agedBase, u.agedSince
+	if aged != float64(ccProbeWindow)/0.1 {
+		t.Fatalf("aged bound %v, want probe cap %v",
+			aged, float64(ccProbeWindow)/0.1)
+	}
+	u.srtt = 50 * time.Millisecond
+	u.backlogByt = 1 << 20 // bulk sender, not app-limited
+	pkt := udpMaxChunk + udpDataPrefix
+	for i := 0; i < 8 && u.bwEst == 0; i++ {
+		u.ccSampleLocked(50*time.Millisecond, pkt,
+			now.Add(11*time.Second+time.Duration(i)*600*time.Millisecond))
+		if u.bwEst == 0 {
+			if u.agedBw != aged || u.agedBase != base ||
+				!u.agedSince.Equal(since) {
+				t.Fatalf("tiny chunk %d reset aged state: aged=%v base=%v since=%v",
+					i, u.agedBw, u.agedBase, u.agedSince)
+			}
+			if rate := u.paceRateLocked(); rate > aged*1.01 {
+				t.Fatalf("tiny chunk %d pacing %v above aged %v",
+					i, rate, aged)
+			}
+		}
+	}
+	if u.bwEst < 1500 || u.bwEst > 3000 {
+		t.Fatalf("tiny-chunk seed = %v, want near %v",
+			u.bwEst, float64(pkt)/0.6)
+	}
+	if u.agedEpisode || u.agedBw != 0 {
+		t.Fatalf("aged bound not lifted after proven seed: aged=%v episode=%v",
+			u.agedBw, u.agedEpisode)
+	}
+}
+
+// Partial delivery with no valid RTT sample (Karn-ambiguous or
+// SACK-only) proves nothing about the current path: it must not
+// restart the idle discount from the current bound, count
+// toward lifting it, or freeze pacing at the bound while the
+// discount should keep deepening.
+func TestCCPartialKarnDoesNotFreezeDiscount(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	aged, base, since := u.agedBw, u.agedBase, u.agedSince
+	pkt := udpMaxChunk + udpDataPrefix
+	// One partial chunk 9s later: no state may move.
+	u.ccSampleLocked(0, pkt, now.Add(20*time.Second))
+	if u.agedBw != aged || u.agedBase != base ||
+		!u.agedSince.Equal(since) || u.agedAcked != 0 {
+		t.Fatalf("partial Karn chunk moved discount state: aged=%v base=%v since=%v acked=%v",
+			u.agedBw, u.agedBase, u.agedSince, u.agedAcked)
+	}
+	// Repeated partial chunks must not freeze the bound: the
+	// discount keeps deepening from the original base.
+	for _, at := range []time.Duration{29, 38, 47, 56} {
+		u.ccSampleLocked(0, pkt, now.Add(at*time.Second))
+	}
+	if u.agedBw <= 0 || u.agedBw >= aged {
+		t.Fatalf("discount frozen by partial chunks: %v -> %v",
+			aged, u.agedBw)
+	}
+	if u.bwEst != 0 {
+		t.Fatalf("partial Karn chunks seeded estimate: %v", u.bwEst)
+	}
+	if rate := u.paceRateLocked(); rate > u.agedBw*1.01 {
+		t.Fatalf("pacing %v above discounted bound %v", rate, u.agedBw)
+	}
+}
+
+// The AIMD aged-bound lift has the same proven-delivery rule:
+// Karn chunks do not accumulate toward it, partial valid-RTT
+// chunks accumulate without resetting the discount base, and
+// only a proven minimum window lifts the bound.
+func TestAIMDPartialKarnDoesNotResetOrLift(t *testing.T) {
+	udpCCDelayCached.Store(false)
+	defer udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 100 * time.Millisecond,
+		bwEst: 50000, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	u.srtt = 4 * time.Millisecond
+	aged, base, since := u.agedBw, u.agedBase, u.agedSince
+	pkt := udpMaxChunk + udpDataPrefix
+	u.backlogByt = 1 << 20
+	// A full minimum window of Karn chunks lifts nothing.
+	for i := 0; i < 4; i++ {
+		u.ccSampleLocked(0, pkt,
+			now.Add(12*time.Second+time.Duration(i)*50*time.Millisecond))
+	}
+	if u.agedBw != aged || u.agedBase != base ||
+		!u.agedSince.Equal(since) || u.agedAcked != 0 {
+		t.Fatalf("Karn chunks moved AIMD aged state: aged=%v base=%v since=%v acked=%v",
+			u.agedBw, u.agedBase, u.agedSince, u.agedAcked)
+	}
+	// Partial valid-RTT chunks accumulate, still without
+	// resetting the discount base or lifting early.
+	for i := 0; i < 3; i++ {
+		u.ccSampleLocked(4*time.Millisecond, pkt,
+			now.Add(13*time.Second+time.Duration(i)*50*time.Millisecond))
+	}
+	if u.agedBw != aged || u.agedBase != base ||
+		!u.agedSince.Equal(since) {
+		t.Fatalf("partial chunks reset AIMD discount: aged=%v base=%v since=%v",
+			u.agedBw, u.agedBase, u.agedSince)
+	}
+	if u.agedAcked != 3*pkt {
+		t.Fatalf("valid chunks not accumulated: agedAcked=%v", u.agedAcked)
+	}
+	// The chunk completing a proven minimum window lifts.
+	u.ccSampleLocked(4*time.Millisecond, pkt,
+		now.Add(13*time.Second+150*time.Millisecond))
+	if u.agedBw <= aged || u.agedBw > 2*aged*1.01 {
+		t.Fatalf("proven window did not lift AIMD bound: %v -> %v",
+			aged, u.agedBw)
+	}
+}
+
+// App-limited trickle after idle measures demand, not capacity:
+// one packet every 400ms must not seed a trickle-rate estimate,
+// clear the aged bound, or collapse pacing to the trickle rate.
+// Bulk delivery afterwards still seeds promptly from its own
+// interval, undiluted by the trickle span.
+func TestCCAppTrickleDoesNotClearAgedBound(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	aged, base, since := u.agedBw, u.agedBase, u.agedSince
+	u.srtt = 50 * time.Millisecond
+	pkt := udpMaxChunk + udpDataPrefix
+	// Nothing inflight or backlogged: app-limited trickle.
+	for i := 0; i < 8; i++ {
+		u.ccSampleLocked(50*time.Millisecond, pkt,
+			now.Add(11*time.Second+time.Duration(i)*400*time.Millisecond))
+	}
+	if u.bwEst != 0 {
+		t.Fatalf("app trickle seeded estimate: %v", u.bwEst)
+	}
+	if u.agedBw != aged || u.agedBase != base ||
+		!u.agedSince.Equal(since) || !u.agedEpisode {
+		t.Fatalf("app trickle moved aged state: aged=%v base=%v since=%v episode=%v",
+			u.agedBw, u.agedBase, u.agedSince, u.agedEpisode)
+	}
+	if rate := u.paceRateLocked(); rate < aged*0.99 || rate > aged*1.01 {
+		t.Fatalf("app trickle pacing %v, want aged bound %v", rate, aged)
+	}
+	// Bulk delivery proves a new estimate and lifts the bound.
+	u.backlogByt = 1 << 20
+	at := now.Add(11*time.Second + 7*400*time.Millisecond + 50*time.Millisecond)
+	u.ccSampleLocked(50*time.Millisecond, ccMinWindow, at)
+	if u.bwEst < 50000 {
+		t.Fatalf("bulk seed after trickle = %v, want prompt bulk rate", u.bwEst)
+	}
+	if u.agedEpisode || u.agedBw != 0 {
+		t.Fatalf("aged bound not lifted after bulk seed: aged=%v episode=%v",
+			u.agedBw, u.agedEpisode)
+	}
+}
+
+// App-limited trickle does not lift the AIMD aged bound either:
+// volume accumulates, but the lift waits for a non-app-limited
+// sample proving delivery.
+func TestAIMDAppTrickleDoesNotLift(t *testing.T) {
+	udpCCDelayCached.Store(false)
+	defer udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 100 * time.Millisecond,
+		bwEst: 50000, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	u.srtt = 4 * time.Millisecond
+	aged, base, since := u.agedBw, u.agedBase, u.agedSince
+	pkt := udpMaxChunk + udpDataPrefix
+	for i := 0; i < 8; i++ {
+		u.ccSampleLocked(4*time.Millisecond, pkt,
+			now.Add(12*time.Second+time.Duration(i)*400*time.Millisecond))
+	}
+	if u.agedBw != aged || u.agedBase != base ||
+		!u.agedSince.Equal(since) {
+		t.Fatalf("app trickle lifted AIMD bound: aged=%v base=%v since=%v",
+			u.agedBw, u.agedBase, u.agedSince)
+	}
+	u.backlogByt = 1 << 20
+	u.ccSampleLocked(4*time.Millisecond, pkt,
+		now.Add(16*time.Second))
+	if u.agedBw <= aged || u.agedBw > 2*aged*1.01 {
+		t.Fatalf("bulk sample did not lift AIMD bound: %v -> %v",
+			aged, u.agedBw)
+	}
+}
+
+// Repeated substantial Karn chunks spaced beyond the gap
+// threshold do not gap-seed an estimate or clear the aged
+// bound without a valid RTT sample.
+func TestCCKarnGapChunksDoNotSeed(t *testing.T) {
+	udpCCDelayCached.Store(true)
+	now := time.Now()
+	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
+		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+	u.ageCCLocked(now.Add(11 * time.Second))
+	aged, base, since := u.agedBw, u.agedBase, u.agedSince
+	u.srtt = 50 * time.Millisecond
+	u.backlogByt = 1 << 20
+	for i := 0; i < 4; i++ {
+		u.ccSampleLocked(0, ccSeedChunk,
+			now.Add(11*time.Second+time.Duration(i)*600*time.Millisecond))
+	}
+	if u.bwEst != 0 || u.agedBw != aged || u.agedBase != base ||
+		!u.agedSince.Equal(since) || u.agedAcked != 0 {
+		t.Fatalf("Karn gap chunks seeded or moved aged state: bwEst=%v aged=%v base=%v since=%v acked=%v",
+			u.bwEst, u.agedBw, u.agedBase, u.agedSince, u.agedAcked)
+	}
+}
