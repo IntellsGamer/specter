@@ -4262,8 +4262,14 @@ type muxTrunk struct {
 
 	// writeBufLevel mirrors the write tuner's proven
 	// socket-buffer level for batch sizing. The batch
-	// rate peak is touched only by the writer goroutine.
+	// rate peak and writeLastAt are touched only by
+	// the writer goroutine; writeLastAt is when the
+	// writer last handed a batch to the kernel, so
+	// batch sizing can decay a level proven before a
+	// long idle gap instead of gathering a maximum
+	// batch ahead of interactive streams on resume.
 	writeBufLevel atomic.Int64
+	writeLastAt   time.Time
 	bufGrows      atomic.Int64
 	bufShrinks    atomic.Int64
 	bufApplyFails atomic.Int64
@@ -5144,8 +5150,16 @@ func (t *muxTrunk) batchCap() int {
 	// gathered on the next pass enters the kernel queue
 	// behind at most that much bulk, while a proven fast
 	// path still hands over large batches. A slow path
-	// keeps the floor batch.
-	if level := int(t.writeBufLevel.Load()); level > 64<<10 {
+	// keeps the floor batch. The proven level decays
+	// over a long idle gap, matching the tuner's own
+	// idle decay, so the first batch after the gap is
+	// not sized from a level the path proved long ago.
+	level := int(t.writeBufLevel.Load())
+	if !t.writeLastAt.IsZero() {
+		level = trunkBufIdleDecayLevel(level,
+			time.Since(t.writeLastAt))
+	}
+	if level > 64<<10 {
 		if cap := level / 4; cap < 64<<10 {
 			return cap
 		}
@@ -5217,9 +5231,34 @@ func trunkBufWant(rate float64) int {
 // demand-limited rate on a genuinely slow path, whose
 // min-RTT excludes its own queueing, stays near the floor
 // because its BDP is small: 50KB/s at 185ms is a 9KiB BDP,
-// under the floor.
+// under the floor. This is the write sizing, where the
+// effective buffer is what the peer's window and the local
+// queue share.
 func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
 	return trunkBufWantFactor(rate, minRTT, 2)
+}
+
+// trunkBufWantRead sizes the read request by the usable
+// window, not the effective buffer: the advertised window
+// is clamped to five quarters of the request where the
+// kernel doubles it, so dividing by two sized the window
+// to about five eighths of rate*(minRTT+50ms). In closed
+// loop that window caps the measured rate below the rate
+// that sized it, the next want shrinks a level, the smaller
+// window caps the rate further, and the level collapses
+// toward the floor until a probe excursion restarts the
+// cycle. Dividing by five quarters makes the clamped
+// window itself hold the BDP plus about 50ms of queue, so
+// the rate a level admits sizes a want at or above that
+// level and the fixed point is stable. Where the kernel
+// does not double the request the whole request is the
+// usable window and the divisor is one.
+func trunkBufWantRead(rate float64, minRTT time.Duration,
+	factor int) int {
+	if factor >= 2 {
+		return trunkBufWantDiv(rate, minRTT, 1.25)
+	}
+	return trunkBufWantDiv(rate, minRTT, 1)
 }
 
 func trunkBufWantFactor(rate float64, minRTT time.Duration,
@@ -5227,10 +5266,18 @@ func trunkBufWantFactor(rate float64, minRTT time.Duration,
 	if factor < 1 {
 		factor = 1
 	}
+	return trunkBufWantDiv(rate, minRTT, float64(factor))
+}
+
+func trunkBufWantDiv(rate float64, minRTT time.Duration,
+	div float64) int {
+	if div <= 0 {
+		div = 1
+	}
 	want := int(rate * 0.25)
 	if minRTT > 0 {
 		want = int(rate * (minRTT + 50*time.Millisecond).Seconds() /
-			float64(factor))
+			div)
 	}
 	for _, level := range []int{16 << 10, 32 << 10, 64 << 10,
 		128 << 10, 256 << 10, 512 << 10, 1 << 20} {
@@ -5239,6 +5286,25 @@ func trunkBufWantFactor(rate float64, minRTT time.Duration,
 		}
 	}
 	return trunkBufMax
+}
+
+// trunkBufIdleDecayLevel decays a proven level over a
+// long idle gap, one level per 30 seconds of idle, to
+// the floor. A level proven before the gap says nothing
+// about the path after it, and standing at full size it
+// lets the first resumed burst queue a whole proven
+// buffer ahead of interactive streams. Short gaps keep
+// the level: the ramp is not restarted for a pause
+// between bursts.
+func trunkBufIdleDecayLevel(level int, idle time.Duration) int {
+	for steps := int(idle / (30 * time.Second)); steps > 0 &&
+		level > trunkBufMin; steps-- {
+		level /= 2
+	}
+	if level < trunkBufMin && level > 0 {
+		level = trunkBufMin
+	}
+	return level
 }
 
 // trunkInfoSample is one platform TCP-info reading: the
@@ -5322,8 +5388,11 @@ type trunkBufTuner struct {
 	minRTTAt time.Time
 	// recentMin is the smallest recent RTT sample seen
 	// since recent samples stopped confirming the
-	// baseline; it becomes the baseline when the old
-	// one expires unconfirmed.
+	// baseline. Expiry itself uses the current sample
+	// on an unloaded window, so a stale minimum from
+	// an earlier transient cannot become the baseline
+	// or hold expiry to a value the path has moved
+	// past.
 	recentMin time.Duration
 	// probeMinRTT supplies the trunk's PING/PONG minimum
 	// RTT when platform TCP info reports none, and
@@ -5361,6 +5430,20 @@ type trunkBufTuner struct {
 	// one, or the deadline passing, re-arms probing.
 	probeSuppressUntil time.Time
 	probeSuppressRate  float64
+	// synced records that a resize has landed on the
+	// socket, so the standing level is known to match
+	// the buffer and the window clamp. Until then the
+	// first window close applies the standing level
+	// itself: the initial socket setup is best-effort,
+	// and a failed initial buffer or clamp would
+	// otherwise never be retried while the want equals
+	// the floor. applyRetryAt and applyBackoff space
+	// retries after a failed resize, doubling from one
+	// second to a 30-second ceiling, so a persistently
+	// failing setsockopt is not re-issued every window.
+	synced       bool
+	applyRetryAt time.Time
+	applyBackoff time.Duration
 	// rate is the last proven window rate, for batch
 	// sizing; grows, shrinks, and applyFails count
 	// resize outcomes for instrumentation.
@@ -5403,66 +5486,116 @@ func trunkBufLevelDown(size int) int {
 // and shrink alike: on Linux SO_RCVBUF alone locks out
 // receive autotuning and leaves the advertised window at
 // its initial value, so a grown buffer the peer may never
-// fill proves nothing. A clamp failure is an apply
-// failure; the level is not claimed.
+// fill proves nothing. The buffer and the clamp move as
+// one resize: growth sets the buffer first and shrink
+// sets the clamp first, so the advertised window never
+// exceeds the buffer behind it, and a failure partway
+// rolls the part that moved back to the standing level
+// instead of leaving the pair mismatched under a level
+// the tuner does not claim. A failed resize is retried
+// after a backoff, not on every window.
 func (b *trunkBufTuner) apply(c net.Conn, level int) int {
+	return b.applyAt(c, level, time.Now())
+}
+
+func (b *trunkBufTuner) applyAt(c net.Conn, level int,
+	now time.Time) int {
 	if c == nil {
+		b.synced = true
+		b.applyRetryAt, b.applyBackoff = time.Time{}, 0
 		return level
+	}
+	if now.Before(b.applyRetryAt) {
+		return b.level
+	}
+	fail := func() int {
+		b.applyFails++
+		if b.applyBackoff < time.Second {
+			b.applyBackoff = time.Second
+		} else if b.applyBackoff < 30*time.Second {
+			b.applyBackoff *= 2
+			if b.applyBackoff > 30*time.Second {
+				b.applyBackoff = 30 * time.Second
+			}
+		}
+		b.applyRetryAt = now.Add(b.applyBackoff)
+		return b.level
+	}
+	succeed := func(got int) int {
+		b.synced = true
+		b.applyRetryAt, b.applyBackoff = time.Time{}, 0
+		return got
 	}
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
-		b.applyFails++
-		return b.level
+		return fail()
 	}
-	finish := func(got int) int {
-		if !b.write &&
-			!setWindowClamp(c, trunkWindowClamp(got)) {
-			b.applyFails++
-			return b.level
+	setBuf := func(size int) error {
+		if b.write {
+			return tc.SetWriteBuffer(size)
 		}
-		return got
+		return tc.SetReadBuffer(size)
 	}
-	var err error
-	if b.write {
-		err = tc.SetWriteBuffer(level)
-	} else {
-		err = tc.SetReadBuffer(level)
+	// rollback restores the standing buffer and clamp
+	// after a partway failure. The standing pair is
+	// the safe state in both directions: its window
+	// is backed by its buffer.
+	rollback := func() {
+		_ = setBuf(b.level)
+		if !b.write {
+			_ = setWindowClamp(c,
+				trunkWindowClamp(b.level))
+		}
 	}
-	if err != nil {
-		b.applyFails++
-		return b.level
+	clampMoved := false
+	if !b.write && level < b.level {
+		if !setWindowClamp(c, trunkWindowClamp(level)) {
+			return fail()
+		}
+		clampMoved = true
 	}
-	actual, factor, ok := trunkBufActual(c, b.write)
-	if !ok || actual <= 0 || factor < 1 {
-		return finish(level)
+	if err := setBuf(level); err != nil {
+		if clampMoved {
+			rollback()
+		}
+		return fail()
 	}
-	b.factor = factor
-	honored := actual / factor
-	if honored >= level {
-		return finish(level)
+	got := level
+	if actual, factor, ok := trunkBufActual(c, b.write); ok &&
+		actual > 0 && factor >= 1 {
+		b.factor = factor
+		if honored := actual / factor; honored < level {
+			got = trunkBufLevelDown(honored)
+			if level > b.level && got <= b.level {
+				// Growth clamped at or below the
+				// standing level: remember the
+				// ceiling instead of re-asking
+				// every window, until it expires
+				// and is re-probed.
+				b.maxLevel = b.level
+				b.maxLevelAt = now
+				b.applyFails++
+				got = b.level
+			} else if level > b.level {
+				// Only a refused growth proves a
+				// ceiling. A shrink readback
+				// below its target proves nothing
+				// about how far the kernel would
+				// let the buffer grow later, and
+				// recording it capped every later
+				// growth at the shrunken level
+				// for the life of the trunk.
+				b.maxLevel = got
+				b.maxLevelAt = now
+			}
+		}
 	}
-	got := trunkBufLevelDown(honored)
-	if level > b.level && got <= b.level {
-		// Growth clamped at or below the standing
-		// level: remember the ceiling instead of
-		// re-asking every window, until it expires
-		// and is re-probed.
-		b.maxLevel = b.level
-		b.maxLevelAt = time.Now()
-		b.applyFails++
-		return finish(b.level)
+	if !b.write &&
+		!setWindowClamp(c, trunkWindowClamp(got)) {
+		rollback()
+		return fail()
 	}
-	if got < level && level > b.level {
-		// Only a refused growth proves a ceiling. A
-		// shrink readback below its target proves
-		// nothing about how far the kernel would let
-		// the buffer grow later, and recording it
-		// capped every later growth at the shrunken
-		// level for the life of the trunk.
-		b.maxLevel = got
-		b.maxLevelAt = time.Now()
-	}
-	return finish(got)
+	return succeed(got)
 }
 
 // observe folds n bytes moved in this direction into the
@@ -5520,14 +5653,35 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// would dilute the rate and read as a low
 		// window the path never proved, and the
 		// resumed burst fills the kernel buffer
-		// like the first one did. The level stands;
-		// low windows counted before the gap say
+		// like the first one did. A short gap keeps
+		// the level; a long one decays it (buffer
+		// and window clamp together) before the
+		// resumed burst can queue behind it, and
+		// the stale rate, expiry candidate, and
+		// baseline confirmation clock restart with
+		// the window, so a queued first sample
+		// after the gap cannot expire the baseline.
+		// Low windows counted before the gap say
 		// nothing about the path after it.
+		if !b.last.IsZero() && b.level > trunkBufMin {
+			if decayed := trunkBufIdleDecayLevel(
+				b.level, now.Sub(b.last)); decayed < b.level {
+				if got := b.applyAt(c, decayed, now); got < b.level {
+					b.level = got
+					b.shrinks++
+				}
+			}
+		}
 		b.start = now
 		b.bytes = 0
 		b.warm = false
 		b.lowWindows = 0
 		b.wireSeen = false
+		b.rate = 0
+		b.recentMin = 0
+		if b.minRTT > 0 {
+			b.minRTTAt = now
+		}
 		if b.minRTT == 0 && b.probeMinRTT != nil {
 			// Seed the baseline from the probe so
 			// the warmup window can scale to the
@@ -5558,6 +5712,16 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	}
 	rate := float64(b.bytes) / elapsed.Seconds()
 	b.start, b.bytes = now, 0
+	if !b.synced {
+		// Land the standing level on the socket
+		// once, buffer and clamp together, so a
+		// failed initial setup is retried here
+		// instead of standing for the life of the
+		// trunk while the want equals the floor.
+		if got := b.applyAt(c, b.level, now); got != b.level {
+			b.level = got
+		}
+	}
 	if sample.minRTT == 0 && c != nil {
 		sample = trunkTCPInfo(c)
 	}
@@ -5598,7 +5762,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		(b.minRTT == 0 || sample.minRTT < b.minRTT) {
 		b.minRTT, b.minRTTAt, b.recentMin = sample.minRTT, now, 0
 	} else if sample.minRTT > b.minRTT+b.minRTT/4 &&
-		b.minRTT > 0 && expiryOK(sample.minRTT-b.minRTT) &&
+		b.minRTT > 0 && b.warm &&
+		expiryOK(sample.minRTT-b.minRTT) &&
 		now.Sub(b.minRTTAt) > 30*time.Second {
 		// The minimum sample itself moved up past the
 		// stale baseline (a current-sample platform
@@ -5622,9 +5787,21 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				sample.recentRTT < b.recentMin {
 				b.recentMin = sample.recentRTT
 			}
-			if expiryOK(b.recentMin-b.minRTT) &&
+			// Expiry takes the current sample on
+			// a mature unloaded window, not the
+			// smallest sample since confirmation
+			// stopped: that minimum can be a
+			// stale transient the path has moved
+			// past, and expiring to it restarts
+			// the 30-second clock short of the
+			// route the current sample proves.
+			// A warmup window never expires the
+			// baseline; its sample can carry the
+			// resumed burst's queue.
+			if b.warm &&
+				expiryOK(sample.recentRTT-b.minRTT) &&
 				now.Sub(b.minRTTAt) > 30*time.Second {
-				b.minRTT, b.minRTTAt = b.recentMin, now
+				b.minRTT, b.minRTTAt = sample.recentRTT, now
 				b.recentMin = 0
 			}
 		}
@@ -5662,6 +5839,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		wire, wireOK = sample.acked, sample.ackedOK
 	}
 	wireAnchored := false
+	wireYoung := false
 	if wireOK {
 		switch {
 		case !b.wireSeen:
@@ -5670,6 +5848,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			// cannot prove growth.
 			b.wireBase, b.wireAt, b.wireSeen = wire, now, true
 			wireAnchored = true
+			wireYoung = true
 		case wire < b.wireBase:
 			// Estimate dip: keep the anchor.
 		case now.After(b.wireAt):
@@ -5683,6 +5862,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			if wireRate < rate {
 				rate = wireRate
 			}
+			wireYoung = age < b.minRTT
 			if age >= b.minRTT {
 				b.wireBase, b.wireAt = wire, now
 			}
@@ -5699,6 +5879,12 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		factor = 2
 	}
 	want := trunkBufWantFactor(rate, b.minRTT, factor)
+	if !b.write {
+		// The read level is sized by its clamped
+		// usable window, the write level by its
+		// effective buffer; see trunkBufWantRead.
+		want = trunkBufWantRead(rate, b.minRTT, factor)
+	}
 	// Jump and probe growth past the BDP want needs
 	// saturation evidence, not merely a fast rate: the
 	// usable window is roughly five quarters of the
@@ -5729,7 +5915,14 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		rate*b.minRTT.Seconds() > satRatio*float64(b.level)
 	probeSuppressed := now.Before(b.probeSuppressUntil) &&
 		rate <= b.probeSuppressRate*1.25
-	if !probeSuppressed {
+	if !now.Before(b.probeSuppressUntil) {
+		// Only the deadline clears suppression. A
+		// transient rate spike above the recorded
+		// rate bypasses it for that window, where
+		// the higher rate is its own proof, but
+		// does not cancel it: when the rate falls
+		// back, the shrink's evidence still stands
+		// for the rest of the cooldown.
 		b.probeSuppressUntil = time.Time{}
 		b.probeSuppressRate = 0
 	}
@@ -5745,15 +5938,23 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// nears the usable window, the measured rate is
 	// buffer-capped and understates the path, so BDP
 	// sizing alone creeps one level per window toward a
-	// BDP that grows with every level. Jump one level
-	// past the BDP want; the shrink path returns the
-	// buffer if the next windows do not prove it, and
-	// the shrink suppresses an immediate re-probe at
-	// the same rate.
+	// BDP that grows with every level. The probe raises
+	// the want at most one level past the standing
+	// level, however far the BDP want already reaches:
+	// doubling a want that quantization had already
+	// raised a level probed two levels past the proof,
+	// and the overshoot shrank back through the level
+	// the rate had actually proven. The shrink path
+	// returns the buffer if the next windows do not
+	// prove the probe, and the shrink suppresses an
+	// immediate re-probe at the same rate.
 	if saturated && !probeSuppressed &&
 		b.minRTT >= 100*time.Millisecond &&
-		want < trunkBufMax {
+		want < b.level*2 {
 		want *= 2
+		if want > b.level*2 {
+			want = b.level * 2
+		}
 		if want > trunkBufMax {
 			want = trunkBufMax
 		}
@@ -5801,14 +6002,36 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	}
 	switch {
 	case want > b.level && !wireAnchored:
-		if got := b.apply(c, want); got > b.level {
-			b.level = got
-			b.grows++
+		// A young-anchor bound understates the rate,
+		// so a want above the level despite it is
+		// proven growth and is not gated. A failed
+		// resize retries after its backoff instead
+		// of on every window.
+		if !now.Before(b.applyRetryAt) {
+			if got := b.applyAt(c, want, now); got > b.level {
+				b.level = got
+				b.grows++
+			}
 		}
 		b.lowWindows = 0
+	case want < b.level && wireYoung &&
+		b.minRTT >= 800*time.Millisecond:
+		// At a path RTT of 800ms or more, four
+		// consecutive windows close on a young
+		// anchor before one closes mature, and the
+		// young bound understates a steady rate by
+		// the anchor age over the RTT. Counting
+		// those windows as low shrank a proven
+		// level on arithmetic, not on the path.
+		// The young bound gates growth only here;
+		// shrink waits for a mature anchor, whose
+		// span measures the rate it judges. The
+		// low count stands, neither grown nor
+		// cleared, until a mature window speaks.
 	case want < b.level:
 		b.lowWindows++
-		if b.lowWindows >= 4 {
+		if b.lowWindows >= 4 &&
+			!now.Before(b.applyRetryAt) {
 			// Shrink one level at a time: a rate
 			// dip (credit pause, ACK burst gap)
 			// must not collapse a proven buffer
@@ -5821,7 +6044,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			if half := b.level / 2; target < half {
 				target = half
 			}
-			if got := b.apply(c, target); got < b.level {
+			if got := b.applyAt(c, target, now); got < b.level {
 				b.level = got
 				b.probeSuppressUntil =
 					now.Add(30 * time.Second)
@@ -6647,6 +6870,7 @@ func (t *muxTrunk) writerLoop() {
 				return
 			}
 			tuner.observe(t.conn, len(wire))
+			t.writeLastAt = time.Now()
 			t.writeBufLevel.Store(int64(tuner.level))
 			t.bufGrows.Store(int64(tuner.grows))
 			t.bufShrinks.Store(int64(tuner.shrinks))
@@ -7103,8 +7327,14 @@ func (t *muxTrunk) unregisterDG(sink dgSink) {
 }
 
 const (
-	dgDestCap    = 1024
-	dgDestExpiry = 120 * time.Second
+	dgDestCap = 1024
+	// The routing entry outlives the server NAT
+	// destination's 120-second idle expiry by a few
+	// seconds: a reply queued at the server just
+	// before that expiry refreshes the destination
+	// there, and the entry must still be live when
+	// the queued reply reaches the client.
+	dgDestExpiry = 125 * time.Second
 )
 
 // canonicalDGDest renders one datagram address as the
@@ -7192,7 +7422,13 @@ func validDGDomain(host string) bool {
 // conflicting destination expires or its association
 // ends. The returned undo rolls the record back when
 // the datagram then fails to send, restoring any entry
-// the admission refreshed.
+// the admission refreshed and any entry the admission
+// evicted at the cap. A sink that is not registered on
+// the trunk — never attached, already torn down, or
+// drained by trunk death — is refused: recording a
+// destination for it would block conflicting
+// destinations and route replies to an association
+// that no longer exists.
 func (t *muxTrunk) noteDest(sink dgSink,
 	addr []byte) (bool, func()) {
 	key, domain, port, ok := canonicalDGDest(addr)
@@ -7201,9 +7437,13 @@ func (t *muxTrunk) noteDest(sink dgSink,
 	}
 	t.dgMu.Lock()
 	defer t.dgMu.Unlock()
+	if !t.dgSinks[sink] {
+		return false, nil
+	}
 	now := time.Now()
 	for k, v := range t.dgByDest {
-		if now.Sub(v.seen) > dgDestExpiry {
+		if now.Sub(v.seen) > dgDestExpiry ||
+			!t.dgSinks[v.sink] {
 			delete(t.dgByDest, k)
 			continue
 		}
@@ -7215,6 +7455,8 @@ func (t *muxTrunk) noteDest(sink dgSink,
 		}
 	}
 	prev, existed := t.dgByDest[key]
+	var evictedKey string
+	var evicted dgDestEntry
 	if !existed && len(t.dgByDest) >= dgDestCap {
 		// The cap evicts only this sink's own oldest
 		// entry: evicting another association's live
@@ -7235,6 +7477,8 @@ func (t *muxTrunk) noteDest(sink dgSink,
 		if oldestKey == "" {
 			return false, nil
 		}
+		evictedKey, evicted = oldestKey,
+			t.dgByDest[oldestKey]
 		delete(t.dgByDest, oldestKey)
 	}
 	t.dgByDest[key] = dgDestEntry{
@@ -7252,6 +7496,20 @@ func (t *muxTrunk) noteDest(sink dgSink,
 		} else {
 			delete(t.dgByDest, key)
 		}
+		// The entry evicted at the cap returns with
+		// the rollback, unless another association
+		// has since claimed that destination: the
+		// failed datagram must not strand the
+		// evicted destination's replies, and the
+		// rollback must not overwrite a live entry.
+		// A sink torn down since admission has no
+		// current entry above, so nothing returns
+		// for it here.
+		if evictedKey != "" {
+			if _, present := t.dgByDest[evictedKey]; !present {
+				t.dgByDest[evictedKey] = evicted
+			}
+		}
 	}
 	return true, undo
 }
@@ -7265,12 +7523,14 @@ func (t *muxTrunk) noteDest(sink dgSink,
 // address the reply may carry. Admission keeps those
 // candidates to one association; a reply matching none,
 // or somehow matching two, is dropped rather than
-// delivered to the wrong association. A trunk carrying a
-// single association delivers to it regardless, as its
-// replies can belong to no one else. Delivery refreshes
-// the matched destination, so reply traffic alone keeps
-// the routing entry live on the same terms the server
-// keeps the NAT destination.
+// delivered to the wrong association. That holds when
+// the trunk carries a single association too: an
+// unmatched reply may be a stale reply to a destination
+// an earlier association held on this trunk, and the
+// sole current association never sent to its source.
+// Delivery refreshes the matched destination, so reply
+// traffic alone keeps the routing entry live on the
+// same terms the server keeps the NAT destination.
 func (t *muxTrunk) deliverDG(data []byte) bool {
 	_, _, _, n, err := parseAddr(data)
 	if err != nil || n >= len(data) {
@@ -7285,7 +7545,8 @@ func (t *muxTrunk) deliverDG(data []byte) bool {
 	candidates := map[dgSink]bool{}
 	var matched []string
 	for k, v := range t.dgByDest {
-		if now.Sub(v.seen) > dgDestExpiry {
+		if now.Sub(v.seen) > dgDestExpiry ||
+			!t.dgSinks[v.sink] {
 			delete(t.dgByDest, k)
 			continue
 		}
@@ -7307,10 +7568,6 @@ func (t *muxTrunk) deliverDG(data []byte) bool {
 				entry.seen = now
 				t.dgByDest[k] = entry
 			}
-		}
-	} else if len(candidates) == 0 && len(t.dgSinks) == 1 {
-		for s := range t.dgSinks {
-			sink = s
 		}
 	}
 	t.dgMu.Unlock()

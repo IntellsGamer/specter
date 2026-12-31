@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -435,5 +436,279 @@ func TestOverlayACLClassUnverifiable(t *testing.T) {
 	}
 	if got := fsACLClass(0x00C36400); got != fsACLMapped {
 		t.Fatalf("CephFS class = %d, want mapped", got)
+	}
+}
+
+// Idle expiry refreshes only when a datagram is
+// actually queued, in either direction: a datagram
+// dropped for a full queue, pacing, or size, or a
+// reply that cannot be queued, does not keep the
+// destination alive past the client's routing entry.
+func TestNATRefreshOnlyQueued(t *testing.T) {
+	addr := encodeAddr(netip.MustParseAddr("192.0.2.1"),
+		53)
+	data := append(append([]byte{}, addr...), 'x')
+	old := time.Now().Unix() - 100
+	newTable := func(bucket *tokenBucket) *natTable {
+		return &natTable{
+			dests:    map[string]*natDest{},
+			clientIP: netip.MustParseAddr("127.0.0.1"),
+			maxData:  1218,
+			bucket:   bucket,
+			send:     func([]byte, []byte) bool { return true },
+		}
+	}
+	fullBucket := func() *tokenBucket {
+		return &tokenBucket{tokens: 1e9,
+			last: time.Now(), rate: 1, burst: 1e9}
+	}
+
+	// Write queue full: no refresh. Queued: refresh.
+	nt := newTable(fullBucket())
+	d := &natDest{ready: true,
+		wq: make(chan []byte, 1), done: make(chan struct{})}
+	d.wq <- []byte("filler")
+	d.lastUse.Store(old)
+	nt.dests[natDestKey("192.0.2.1", 53)] = d
+	nt.handle(data)
+	if d.lastUse.Load() != old {
+		t.Fatal("write-queue drop refreshed destination")
+	}
+	<-d.wq
+	nt.handle(data)
+	if d.lastUse.Load() <= old {
+		t.Fatal("queued datagram did not refresh")
+	}
+
+	// Pending full: no refresh. Pending queued: refresh.
+	nt = newTable(fullBucket())
+	d = &natDest{done: make(chan struct{}),
+		pending: make([][]byte, 8)}
+	d.lastUse.Store(old)
+	nt.dests[natDestKey("192.0.2.1", 53)] = d
+	nt.handle(data)
+	if d.lastUse.Load() != old {
+		t.Fatal("pending drop refreshed destination")
+	}
+	d.pending = d.pending[:7]
+	nt.handle(data)
+	if d.lastUse.Load() <= old {
+		t.Fatal("pending datagram did not refresh")
+	}
+
+	// Pacing drop and dead destination: no refresh.
+	nt = newTable(&tokenBucket{tokens: 0,
+		last: time.Now(), rate: 1, burst: 1})
+	d = &natDest{ready: true,
+		wq: make(chan []byte, 1), done: make(chan struct{})}
+	d.lastUse.Store(old)
+	nt.dests[natDestKey("192.0.2.1", 53)] = d
+	nt.handle(data)
+	if d.lastUse.Load() != old {
+		t.Fatal("pacing drop refreshed destination")
+	}
+	nt = newTable(fullBucket())
+	d = &natDest{ready: true, dead: true,
+		wq: make(chan []byte, 1), done: make(chan struct{})}
+	d.lastUse.Store(old)
+	nt.dests[natDestKey("192.0.2.1", 53)] = d
+	nt.handle(data)
+	if d.lastUse.Load() != old {
+		t.Fatal("dead destination refreshed")
+	}
+
+	// Replies: unqueued and oversize replies do not
+	// refresh; a queued reply does.
+	conn, err := net.ListenUDP("udp",
+		&net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Skipf("udp listen unavailable: %v", err)
+	}
+	defer conn.Close()
+	sender, err := net.DialUDP("udp", nil,
+		conn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Skipf("udp dial unavailable: %v", err)
+	}
+	defer sender.Close()
+	var queueReply atomic.Bool
+	nt = newTable(fullBucket())
+	nt.maxData = 16
+	nt.send = func([]byte, []byte) bool {
+		return queueReply.Load()
+	}
+	d = &natDest{
+		conn: conn,
+		ip:   netip.MustParseAddr("192.0.2.1"), port: 53,
+		done: make(chan struct{}),
+	}
+	d.lastUse.Store(old)
+	nt.dests["k"] = d
+	globalTargets.Add(1)
+	go nt.pumpDest("k", d)
+	defer nt.removeDest("k", d)
+	reply := func(payload []byte) {
+		t.Helper()
+		if _, err := sender.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	reply([]byte("x"))
+	if d.lastUse.Load() != old {
+		t.Fatal("unqueued reply refreshed destination")
+	}
+	queueReply.Store(true)
+	reply(bytes.Repeat([]byte("y"), 20))
+	if d.lastUse.Load() != old {
+		t.Fatal("oversize reply refreshed destination")
+	}
+	reply([]byte("x"))
+	if d.lastUse.Load() <= old {
+		t.Fatal("queued reply did not refresh")
+	}
+}
+
+// Suppressed migration triggers mark their sequences
+// seen through the same bounded window as peer
+// datagrams: thousands of them cannot grow the seen
+// set without bound, and the stash itself stays
+// capped.
+func TestStashDgramSeenPruneBound(t *testing.T) {
+	s := &udpSession{}
+	for counter := uint64(1); counter <= 5000; counter++ {
+		seq := uint64(udpUDPDG)<<56 | counter
+		s.stashCandidateUDPDG(seq, []byte{1}, true)
+	}
+	if len(s.candidateUDPDG) != 8 {
+		t.Fatalf("stash holds %d, want cap 8",
+			len(s.candidateUDPDG))
+	}
+	if len(s.dgramSeen) > 2049 {
+		t.Fatalf("seen set holds %d after 5000 "+
+			"suppressed triggers, want bounded",
+			len(s.dgramSeen))
+	}
+	if s.dgramSeen[uint64(udpUDPDG)<<56|1] {
+		t.Fatal("oldest sequence not pruned")
+	}
+	if !s.dgramSeen[uint64(udpUDPDG)<<56|5000] {
+		t.Fatal("newest sequence not recorded seen")
+	}
+	if want := uint64(udpUDPDG)<<56 | 5000; s.dgramMaxSeq != want {
+		t.Fatalf("dgramMaxSeq = %x, want %x",
+			s.dgramMaxSeq, want)
+	}
+}
+
+// Stashed datagrams keep their order against a
+// stashed RST: only datagrams that preceded the close
+// are forwarded when the candidate path is proven,
+// and one stashed after it forwards nothing. The
+// destination write queue is full, so each forwarded
+// datagram is counted by its queue drop; the close
+// itself still applies.
+func TestMigrationStashRSTOrder(t *testing.T) {
+	run := func(t *testing.T, ackFirst bool) uint64 {
+		t.Helper()
+		s, conn := testUDPSession(t)
+		defer conn.Close()
+		s.mode = modeUDPDgram
+		s.nat = &natTable{
+			dests:    map[string]*natDest{},
+			clientIP: s.clientIP,
+			maxData:  1218,
+			bucket: &tokenBucket{tokens: 1e9,
+				last: time.Now(), rate: 1, burst: 1e9},
+			send: func([]byte, []byte) bool { return true },
+		}
+		dest := &natDest{ready: true,
+			wq:   make(chan []byte, 32),
+			done: make(chan struct{})}
+		for i := 0; i < 32; i++ {
+			dest.wq <- []byte("filler")
+		}
+		s.nat.dests[natDestKey("192.0.2.1", 53)] = dest
+		globalTargets.Add(1)
+		candidate := &net.UDPAddr{
+			IP: net.ParseIP("127.0.0.2"), Port: 10}
+		newIP := netip.MustParseAddr("127.0.0.2")
+		udpMu.Lock()
+		savedOld := udpPerIP[ipKey(s.countedIP)]
+		savedNew := udpPerIP[ipKey(newIP)]
+		udpMu.Unlock()
+		defer func() {
+			udpMu.Lock()
+			if savedOld == 0 {
+				delete(udpPerIP, ipKey(s.countedIP))
+			} else {
+				udpPerIP[ipKey(s.countedIP)] = savedOld
+			}
+			if savedNew == 0 {
+				delete(udpPerIP, ipKey(newIP))
+			} else {
+				udpPerIP[ipKey(newIP)] = savedNew
+			}
+			udpMu.Unlock()
+		}()
+		addr := encodeAddr(
+			netip.MustParseAddr("192.0.2.1"), 53)
+		dg := func(counter uint64, fill byte) []byte {
+			data := append(append([]byte{}, addr...),
+				bytes.Repeat([]byte{fill}, 100)...)
+			seq := uint64(udpUDPDG)<<56 | counter
+			return sealClientDatagram(s, udpUDPDG,
+				seq, data)
+		}
+		if ackFirst {
+			seq := uint64(udpACK)<<56 | 1
+			pkt := sealClientDatagram(s, udpACK, seq,
+				make([]byte, 24))
+			s.handleDatagram(udpEvent{
+				pkt: pkt, addr: candidate})
+		} else {
+			s.handleDatagram(udpEvent{
+				pkt: dg(1, 'a'), addr: candidate})
+		}
+		if s.candidateAddr == nil {
+			t.Fatal("trigger earned no candidate")
+		}
+		rstSeq := uint64(udpRST)<<56 | 2
+		rst := sealClientDatagram(s, udpRST, rstSeq,
+			[]byte{1})
+		s.handleMigration(udpEvent{
+			pkt: rst, addr: candidate},
+			udpRST, rstSeq, rst[25:])
+		if !s.candidateRST {
+			t.Fatal("suppressed RST not stashed")
+		}
+		s.handleDatagram(udpEvent{
+			pkt: dg(3, 'b'), addr: candidate})
+		statsMu.Lock()
+		before := stats["assoc_write_queue_drop"]
+		statsMu.Unlock()
+		respSeq := uint64(udpPATHRESP)<<56 | 1
+		resp := sealClientDatagram(s, udpPATHRESP,
+			respSeq, s.candidateNonce)
+		s.handleMigration(udpEvent{
+			pkt: resp, addr: candidate},
+			udpPATHRESP, respSeq, resp[25:])
+		if !s.closedFlag.Load() {
+			t.Fatal("stashed RST not applied")
+		}
+		if len(s.candidateUDPDG) != 0 || s.candidateRST {
+			t.Fatal("stash not cleared after migration")
+		}
+		statsMu.Lock()
+		defer statsMu.Unlock()
+		return stats["assoc_write_queue_drop"] - before
+	}
+	if got := run(t, true); got != 0 {
+		t.Fatalf("datagram stashed after RST forwarded "+
+			"%d times, want 0", got)
+	}
+	if got := run(t, false); got != 1 {
+		t.Fatalf("datagrams around RST forwarded %d, "+
+			"want only the one before it", got)
 	}
 }

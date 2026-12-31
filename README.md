@@ -419,15 +419,17 @@ server-side across trunk, client address, and global demand, so a
 first stream cannot take the whole budget while others are pending;
 reclaim under pressure takes only ungranted credit, never credit
 already promised to a sender).
-Writer batches are small and rate-sized, with the numbers split by
-implementation: on TCP trunks the server batch follows the proven
-write-buffer level from 16 KiB to at most 64 KiB, while the Go
-client batch is a fixed 16 KiB; on UDP trunks both size the batch
-to about 50 ms of estimated rate clamped to [2 KiB, 64 KiB], both
-starting at the 2 KiB floor before any estimate exists, so an
-unproven path never gathers a maximum batch ahead of interactive
-streams. Control/WIN shares are bounded (server:
-at most half and a quarter of the batch respectively),
+Writer batches are small and rate-sized: on TCP trunks both the
+server and the Go client size the batch at a quarter of the proven
+write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
+trunks both size the batch to about 50 ms of the estimated rate,
+peak-held with a one-second decay so an acknowledgement-burst dip
+does not collapse it, clamped to [2 KiB, 64 KiB], and both use the
+2 KiB floor while no estimate stands (the Go client sizes to its
+aged post-idle estimate when one stands), so an unproven path never
+gathers a maximum batch ahead of interactive streams.
+Control/WIN shares are bounded (server: at most half and a
+quarter of the batch respectively),
 pending WIN credit rotates across stream ids in both writers so a
 share smaller than the pending set cannot re-serve the same streams
 every gather, and stream data is scheduled by deficit round-robin.
@@ -454,26 +456,45 @@ it — acknowledged bytes for writes, received bytes for reads —
 never by kernel-buffer movement alone; the bound applies on
 every window, with a wire anchor younger than the RTT bounding
 by its delta over a full RTT, so fill a growth just opened
-cannot prove the next growth on a long path. The level is sized
-so the effective buffer holds about the bandwidth-delay product
-plus 50 ms of queue (rate × minimum RTT from platform TCP info;
-the Go client also falls back to its trunk PING/PONG samples),
-to at most 1 MiB requested. A buffer-limited direction may
-jump, and a long path may probe past the BDP want, only with
+cannot prove the next growth on a long path; at a path RTT of
+800 ms or more that young-anchor bound gates growth only, and
+shrink waits for a mature anchor, since four windows close on a
+young anchor before one closes mature there and the bound
+understates a steady rate by the anchor age over the RTT. The
+write level is sized so the effective buffer holds about the
+bandwidth-delay product plus 50 ms of queue, and the read level
+so the clamped usable window itself holds that much — sizing
+the read request by the effective buffer instead would make
+the window cap the measured rate below the rate that sized it
+and collapse the level in closed loop (rate × minimum RTT from
+platform TCP info; the Go client also falls back to its trunk
+PING/PONG samples), to at most 1 MiB requested. A
+buffer-limited direction may jump, and a long path may probe
+at most one level past the standing level, only with
 saturation evidence (the measured BDP nearing the usable
 window), and jump and probe combined grow the level at most
 fourfold per window; a shrink suppresses re-probing at about
-the same rate for a cooldown, so a constant demand-limited
-rate does not cycle the level. An idle gap neither dilutes the
-next burst nor counts as a low window, does not itself shrink
-the level, and discards low windows counted before it; shrink
-requires four consecutive proven low windows and moves one
-level at a time. Resizes are verified by reading the effective
-buffer back, so a kernel clamp on growth is recorded as a
-ceiling instead of being believed as the requested level; the
-ceiling expires and is re-probed rather than capping the trunk
-for its whole life, and a window-clamp failure fails the read
-resize instead of claiming the level.
+the same rate for a cooldown that only its deadline clears, so
+a constant demand-limited rate does not cycle the level and a
+transient rate spike does not cancel the suppression. An idle
+gap neither dilutes the next burst nor counts as a low window
+and discards low windows counted before it; a short gap keeps
+the level, while a long one decays it one level per 30 seconds
+of idle, buffer, window clamp, and writer batch together, so
+the first resumed burst does not queue behind a level proven
+before the gap. Shrink otherwise requires four consecutive
+proven low windows and moves one level at a time. Resizes are
+verified by reading the effective buffer back, so a kernel
+clamp on growth is recorded as a ceiling instead of being
+believed as the requested level; the ceiling expires and is
+re-probed rather than capping the trunk for its whole life.
+The read buffer and its window clamp move as one resize —
+growth sets the buffer first, shrink the clamp first, and a
+failure partway rolls back to the standing pair instead of
+claiming the level — a failed resize retries after a doubling
+backoff rather than every window, and the standing level is
+applied once on the first window close so a failed initial
+buffer or clamp setup is retried instead of standing.
 Platform semantics differ: Linux doubles the request into the
 effective buffer and reports a lifetime-minimum RTT with exact
 acknowledged/received counters; Windows honors the request as
@@ -482,9 +503,11 @@ through SIO_TCP_INFO, and its acknowledged count is an estimate
 that can dip when a burst queues; macOS honors the request,
 reports only current and smoothed RTT, and its acknowledged
 count is likewise an estimate. A lifetime-minimum baseline is
-confirmed only by recent samples and expires to the smallest
-recent sample after 30 seconds unconfirmed on an unloaded
-window, so a route change to a longer path does not pin sizing
+confirmed only by recent samples and expires to the current
+recent sample after 30 seconds unconfirmed on a mature
+unloaded window — never on a warmup window, and never to a
+stale minimum from an earlier transient — so a route change
+to a longer path does not pin sizing
 to the old delay, while queueing delay the buffer itself holds
 under load does not ratchet the baseline up. A
 long-RTT path is therefore not capped near the starting buffer
@@ -1023,15 +1046,21 @@ server user, which still protects another owner's file from
 replacement, does not count for its group/other mode write or
 for the owning-group and other ACL entries that merely mirror
 those mode bits, but a named-user or named-group POSIX ACL
-write grant on it still counts at the server, in a parent
-directory and an ancestor alike, and so does an NFSv4 ACL,
-whose delete-child grant the sticky bit does not bound and the
-POSIX ACL record does not describe — and on a filesystem that
-can carry such an ACL, an ancestor that cannot be opened for
-reading to check for one fails closed; an execute-only ancestor with no
-group/other write bit, such as mode 0711, cannot replace
-entries and passes, while a write-and-execute ancestor that
-cannot be opened for reading, such as mode 0733, is refused,
+write grant on it still counts at the server where the ACL can
+be read, in a parent directory and an ancestor alike, and so
+does an NFSv4 ACL, whose delete-child grant the sticky bit
+does not bound and the POSIX ACL record does not describe —
+and on a filesystem that can carry such an ACL, an ancestor
+that cannot be opened for reading to check for one fails
+closed; an execute-only ancestor with no group/other write
+bit, such as mode 0711, cannot replace entries and passes,
+while a non-sticky write-and-execute ancestor that cannot be
+opened for reading, such as mode 0733, is refused, and a
+sticky execute-only ancestor, such as mode 1733, is judged by
+its mode bits and filesystem class alone: its POSIX ACL
+cannot be read through the search-only handle, so a named
+grant there is not separately judged, the sticky bit bounding
+replacement of the trusted child entry in the meantime,
 an ancestor on a filesystem whose ACLs do not map onto the
 POSIX mask and other mode bits, or of an unknown type, fails
 the check closed whatever its mode bits show, openable
@@ -1491,9 +1520,15 @@ filesystem that can carry an NFSv4 ACL, an unsupported NFSv4
 interface proves nothing and only an absent answer clears it,
 and an execute-only directory on overlayfs or such a filesystem,
 or the caller's own execute-only directory whose latent ACL
-grants cannot be read, fails closed), and an ACL that cannot
-be read or an unsupported ACL interface outside a filesystem
-with no ACL mechanism at all fail closed). Overlayfs is
+grants cannot be read, fails closed — with one split: in the Go
+client on Linux a sticky ancestor holding a trusted child is
+exempt from that unreadable-ACL failure, since a latent or
+effective POSIX grant there cannot replace that child, while
+the Python client applies no sticky exemption and fails closed
+on the caller's own execute-only directory, sticky or not), and
+an ACL that cannot be read or an unsupported ACL interface
+outside a filesystem with no ACL mechanism at all fail
+closed). Overlayfs is
 unverifiable in both clients exactly as at the server: the upper
 filesystem decides what grants apply and an upper whose ACLs do
 not map onto the POSIX mask and other bits is not reliably
@@ -1788,17 +1823,24 @@ while the tickets are still fresh, one persist call is
 bounded so a steady stream of saves cannot keep its
 goroutine writing without limit, and past the deadline only
 the final prune remains, retried at a bounded doubling
-interval until a write succeeds — while the Python client retries
-on a fixed interval until its tickets and tombstones
-expire. Every save prunes before it bounds:
+interval (2 seconds, doubling to a one-minute cap) until a write
+succeeds — while the Python client retries on a fixed
+2-second interval until its tickets and tombstones expire.
+Neither client runs a periodic prune timer: expired entries are
+pruned when a save or a retry writes, not on a schedule of
+their own. Every save that writes prunes before it bounds:
 expired and malformed entries read from the file, expired
 entries and tombstones held in memory, and evicted keys are
-dropped rather than merged forward, and a persist whose whole
+dropped rather than merged forward. A Go persist whose whole
 snapshot expired while writes kept failing still writes to
-prune the file instead of leaving expired tickets on disk: in
-the Go client the prune stays pending until that write
-succeeds, since the retry's memory snapshot is already pruned
-and would otherwise clear dirty with the residue on disk. The
+prune the file instead of leaving expired tickets on disk: the
+prune stays pending until that write succeeds, since the
+retry's memory snapshot is already pruned and would otherwise
+clear dirty with the residue on disk. The Python client has no
+pending-prune state: a persist whose snapshot and tombstones
+have all expired writes nothing, so expired residue stays in
+the file until a later save with fresh entries or a live
+tombstone writes and prunes it in the merge. The
 stored cache is then bounded to
 128 entries and a 48 KiB encoded-size bound under the 64 KiB
 read cap, evicting entries the saving process does not hold
@@ -2015,15 +2057,19 @@ the server unresolved and resolved there.)
   address and its replies carry the resolved IP — is dropped
   locally before sending instead of forwarded into a reply that
   could only be dropped or misdelivered. It succeeds once the
-  conflicting destination expires (120 s idle) or its association
-  ends. If that refusal is in your way, give each app its own
+  conflicting destination expires (125 s idle for the client's
+  routing entry) or its association ends, and a reply matching
+  no live destination is dropped rather than delivered to the
+  trunk's sole association, which may never have sent to its
+  source. If that refusal is in your way, give each app its own
   trunk: run separate client instances (own
   `socks_listen` port, e.g. `127.0.0.1:10867` and `127.0.0.1:10868`,
   each with `"mux_trunks": 1`), or set `"mux": "off"` so each
   association owns its session and NAT table. Server-side, spelling
   aliases of one destination share one NAT entry and one global
   target charge, and a destination expires 120 s after its last
-  traffic in either direction.
+  queued traffic in either direction — a dropped datagram does
+  not refresh it.
 - **Auth and bind.** With `socks_user` set, only username/password auth is
   accepted; setting `socks_pass` without `socks_user` (or an empty
   password) is a fatal config error, never silently unauthenticated.

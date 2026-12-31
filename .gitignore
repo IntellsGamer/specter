@@ -315,8 +315,62 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 !*.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 
 # Checked-in examples, with placeholder values only. These
-# negations come last so no pattern above can cover them, and
-# they name the checked-in paths only: an example-named file
-# at any other path remains ignored.
+# negations name the checked-in paths only: an example-named
+# file at any other path remains ignored.
 !/client/config.example.json
 !/server/env.example
+
+# The negations above must not un-ignore a secret-bearing
+# name: a file named for a PSK, secret, token, password,
+# credential, key or ticket cache stays ignored even when
+# its name also matches the log-test negation, so the
+# secret-name patterns are re-asserted after it. Neither
+# checked-in example name matches any pattern here.
+*[Pp][Ss][Kk]*
+*[sS][eE][cC][rR][eE][tT]*
+*[tT][oO][kK][eE][nN]*
+*[pP][aA][sS][sS][wW][oO][rR][dD]*
+*[pP][aA][sS][sS][wW][dD]*
+*[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT][sS]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]-*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_*
+[kK][eE][yY]
+[kK][eE][yY].*
+[kK][eE][yY]-*
+[kK][eE][yY]_*
+[pP][rR][iI][vV][aA][tT][eE]-[kK][eE][yY].[tT][xX][tT]*
+[pP][rR][iI][vV][aA][tT][eE]_[kK][eE][yY].[tT][xX][tT]*
+[cC][oO][nN][fF][iI][gG].[tT][xX][tT]*
+[tT][iI][cC][kK][eE][tT][sS].[tT][xX][tT]*
+[iI][dD]_[rR][sS][aA]*
+[iI][dD]_[eE][dD]25519*
+[iI][dD]_[eE][cC][dD][sS][aA]*
+[iI][dD]_[dD][sS][aA]*
+*.[kK][eE][yY]
+*.[kK][eE][yY][._0-9-]*
+*.[pP][eE][mM]
+*.[pP][eE][mM][._0-9-]*
+*.[pP]12
+*.[pP]12[._0-9-]*
+*.[pP][fF][xX]
+*.[pP][fF][xX][._0-9-]*
+*.[dD][eE][rR]
+*.[dD][eE][rR][._0-9-]*
+*.[pP]8
+*.[pP]8[._0-9-]*
+*.[aA][sS][cC]
+*.[aA][sS][cC][._0-9-]*
+*.[gG][pP][gG]
+*.[gG][pP][gG][._0-9-]*
+*.[pP][gG][pP]
+*.[pP][gG][pP][._0-9-]*
+*.[kK][eE][yY][sS][tT][oO][rR][eE]
+*.[kK][eE][yY][sS][tT][oO][rR][eE][._0-9-]*
+*.[jJ][kK][sS]
+*.[jJ][kK][sS][._0-9-]*
+*.[kK][dD][bB][xX]
+*.[kK][dD][bB][xX][._0-9-]*
+*.[oO][vV][pP][nN]
+*.[oO][vV][pP][nN][._0-9-]*

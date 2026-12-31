@@ -429,22 +429,28 @@ reference client's merge is not issued-at aware — its
 snapshot overwrites the stored entry and its tombstone
 deletes the key whatever the stored entry's issued-at,
 until the tombstone expires — and it retries a failed
-persist on a fixed interval until its tickets and
-tombstones expire. Every
-save prunes before it bounds: expired and malformed entries read
-from the file, expired entries and expired tombstones held in
-memory, and evicted keys are dropped rather than merged
-forward, including entries the saving process does not hold;
-a persist whose whole snapshot expired while writes kept
-failing still writes to prune the file rather than
-clearing its dirty state and leaving expired tickets on disk:
-in the Go reference client the prune stays pending until a
-write succeeds — the memory entries are already pruned, so a
-retry that only re-snapshotted memory would find nothing and
-clear dirty with the residue still on disk — and retries of a
-prune-only remainder continue at a bounded, doubling interval
-until that write lands. The prune never resurrects an evicted
-ticket. The
+persist on a fixed 2-second interval until its tickets and
+tombstones expire. Neither reference client runs a periodic
+prune timer: expired entries are pruned when a save or a retry
+writes, not on a schedule of their own. Every
+save that writes prunes before it bounds: expired and malformed
+entries read from the file, expired entries and expired
+tombstones held in memory, and evicted keys are dropped rather
+than merged forward, including entries the saving process does
+not hold. In the Go reference client a persist whose whole
+snapshot expired while writes kept failing still writes to
+prune the file rather than clearing its dirty state and leaving
+expired tickets on disk: the prune stays pending until a write
+succeeds — the memory entries are already pruned, so a retry
+that only re-snapshotted memory would find nothing and clear
+dirty with the residue still on disk — and retries of a
+prune-only remainder continue at a doubling interval (2 seconds
+to a one-minute cap) until that write lands. The Python
+reference client has no pending-prune state: a persist whose
+snapshot and tombstones have all expired writes nothing, so
+expired residue stays in the file until a later save with fresh
+entries or a live tombstone writes and prunes it in the merge.
+The prune never resurrects an evicted ticket. The
 stored cache is bounded on every save in both clients to at
 most 128 entries and a 48 KiB encoded-size bound, well under
 the 64 KiB read cap, so a cache merged from many endpoints
@@ -1423,15 +1429,15 @@ partitioned by direction and reserved at stream admission;
 a stream that would exceed a cap is reset. The reference client caps
 its trunk queue at 64 MiB.
 
-Writer batches are rate-sized in the reference implementations,
-with per-implementation numbers. On a TCP trunk the reference
-server batch follows the proven write-buffer level, from 16 KiB to
-at most 64 KiB; the reference client batch is a fixed 16 KiB. On
-udp-mux both size the batch to about 50 ms of the estimated rate
-clamped to [2 KiB, 64 KiB]; before any estimate exists both use
-the 2 KiB floor (a zero estimate is a probe rate, not an unknown
-one; the client uses about 50 ms of the aged post-idle estimate
-when one stands). Overshoot is bounded —
+Writer batches are rate-sized in the reference implementations.
+On a TCP trunk both the reference server and the reference client
+size the batch at a quarter of the proven write-buffer level,
+floored at 16 KiB and capped at 64 KiB. On udp-mux both size the
+batch to about 50 ms of the estimated rate, peak-held with a
+one-second decay, clamped to [2 KiB, 64 KiB]; while no estimate
+stands both use the 2 KiB floor (a zero estimate is a probe rate,
+not an unknown one; the client uses about 50 ms of the aged
+post-idle estimate when one stands). Overshoot is bounded —
 at most half a batch plus one maximum frame — so a guaranteed
 bulk frame always makes progress. Control and WIN frames have
 bounded shares of each batch (at most half and a quarter
@@ -1477,12 +1483,25 @@ received bytes (read) since an anchor, on every window: an
 anchor younger than one RTT bounds by its delta over a full RTT
 and is not rebased until it spans an RTT, so windows closing
 inside a long RTT are never unbounded and kernel fill a growth
-just opened cannot prove the next growth. A counter estimate
+just opened cannot prove the next growth. At a path RTT of
+800 ms or more the young-anchor bound gates growth only and
+shrink waits for a mature anchor: four windows close on a young
+anchor before one closes mature there, and the bound
+understates a steady rate by the anchor age over the RTT, so
+counting those windows as low would shrink a proven level on
+arithmetic rather than on the path. A counter estimate
 that dips when a burst queues neither bounds the window nor
-rebases the anchor. The proven rate sizes the
-level so the effective buffer holds about the bandwidth-delay
-product plus 50 ms of queue, rate × (minimum RTT + 50 ms),
-clamped to [16 KiB, 1 MiB] requested; both reference endpoints
+rebases the anchor. The proven rate sizes the write level so
+the effective buffer holds about the bandwidth-delay product
+plus 50 ms of queue, rate × (minimum RTT + 50 ms) over the
+effective-to-requested factor, and the read level so the
+clamped usable window itself holds that much — the same
+product over the usable-window ratio (reference: five quarters
+where the kernel doubles the request, one where it does not).
+Sizing the read request by the effective buffer instead makes
+the window cap the measured rate below the rate that sized it,
+so the level collapses in closed loop. Both are clamped to
+[16 KiB, 1 MiB] requested; both reference endpoints
 apply the BDP term where a minimum RTT is available — platform
 TCP info at either end, and at the client its trunk PING/PONG
 samples where the platform reports none — and fall back to a
@@ -1493,24 +1512,41 @@ measured BDP nearing the usable window: when the measured rate
 also clocks the current level more than four times per second
 the level may jump fourfold (the path is buffer-limited, not
 link-limited), and on a path of at least about 100 ms minimum RTT
-a saturation probe may double the want past the BDP sizing;
+a saturation probe may raise the want at most one level past
+the standing level, however far the BDP want already reaches;
 jump and probe combined grow the level at most fourfold in any
 one window, however the rules stack, and the next window
 re-proves the rate at the new level before it grows again. A
 shrink suppresses jump and probe at about the same rate for a
-cooldown (reference: 30 s, re-armed early by a rate well above
-the shrink rate), so a constant demand-limited rate does not
-cycle the level; BDP-want growth is not suppressed. An idle gap
-resets that direction's measurement rather than diluting it,
-does not itself shrink the level, and discards low windows
-counted before it; shrink requires four consecutive proven low
-windows after traffic resumes and moves one level at a time. A
-resize is verified by reading the effective buffer back
+cooldown (reference: 30 s; a rate well above the shrink rate
+bypasses it for that window, but only the deadline clears it,
+so a transient spike does not cancel the suppression), so a
+constant demand-limited rate does not cycle the level; BDP-want
+growth is not suppressed. An idle gap resets that direction's
+measurement rather than diluting it and discards low windows
+counted before it; a short gap keeps the level, while a long
+one decays it one level per 30 seconds of idle, buffer, window
+clamp, and writer batch together, so the first resumed burst
+does not queue behind a level proven before the gap. Shrink
+otherwise requires four consecutive proven low windows after
+traffic resumes and moves one level at a time. A resize is
+verified by reading the effective buffer back
 (SO_SNDBUF/SO_RCVBUF): a kernel clamp on growth is recorded as
 a ceiling and the tuner believes the honored level, not the
 requested one; a shrink readback records no ceiling, and a
 recorded ceiling expires (reference: one minute) and is
 re-probed instead of capping growth for the life of the trunk.
+The read buffer and its window clamp move as one resize:
+growth sets the buffer first and shrink sets the clamp first,
+so the advertised window never exceeds the buffer behind it,
+and a failure partway rolls the part that moved back to the
+standing pair instead of claiming the level. A failed resize
+retries after a doubling backoff (reference: one second to a
+30-second ceiling) rather than on every window, and the
+standing level is applied once on the first window close, so a
+failed initial buffer or clamp setup is retried instead of
+standing for the life of the trunk while the want equals the
+floor.
 Platform
 semantics differ and are not interchangeable: Linux doubles the
 request into the effective buffer and TCP_INFO reports a
@@ -1521,9 +1557,11 @@ minimum, a recent RTT, and byte counters from which the
 acknowledged count is estimated; macOS honors the request and
 TCP_CONNECTION_INFO reports current and smoothed RTT with an
 estimated acknowledged count. A lifetime-minimum baseline is
-confirmed only by recent samples and expires to the smallest
-recent sample after 30 seconds unconfirmed, on an unloaded
-window: a loaded recent sample carries queueing delay the
+confirmed only by recent samples and expires to the current
+recent sample after 30 seconds unconfirmed, on a mature
+unloaded window — never on a warmup window, and never to a
+stale minimum from an earlier transient: a loaded recent
+sample carries queueing delay the
 buffer itself holds, and expiring on it would ratchet the
 baseline up to the queued RTT. A long-RTT path is therefore
 not capped at the starting buffer divided by the RTT for more
@@ -1607,7 +1645,7 @@ on exact values, only on the bounds):
 | Trunk idle close | 180 s at the server, and the client default (`idle_timeout_sec` may set the client's own close shorter or longer, but never extends the server's 180 s); client anchored at last meaningful inbound frame | this section |
 | UDP session idle close (server) | 120 s without accepted authenticated activity (replays and malformed datagrams do not refresh it); keepalive ACKs refresh the session, not streams | Section 9.8 |
 | Stream idle timeout | 180 s, activity on that stream in either direction; trunk keepalive does not refresh it | this section |
-| ASSOCIATE destination expiry | 120 s with no traffic in either direction | Section 12 |
+| ASSOCIATE destination expiry | 120 s with no queued traffic in either direction at the server; 125 s for the client's mux routing entry | Section 12 |
 | Migration candidate lifetime | 10 s from the first challenge (re-challenges do not extend it), ≤3 challenges per candidate, ≤1/s per session | Section 9.7 |
 | STATUS re-request (client) | every 500 ms until STATUS | Section 9.5 |
 | STATUS resend rate limit (server) | once per 50 ms | Sections 9.5, 9.8 |
@@ -2741,7 +2779,13 @@ The ASSOCIATE stash is bounded (the reference server holds
 eight datagrams; past the bound is ordinary UDP loss), each
 stashed sequence is recorded seen at stash time so a replay
 after migration forwards nothing twice, and a trigger from an
-address that is not the candidate stashes nothing. Bulk
+address that is not the candidate stashes nothing. Order is
+kept against a stashed RST: only datagrams that preceded the
+close are forwarded when the path is proven, and one stashed
+after it forwards nothing. The seen set itself is pruned to
+the duplicate-suppression window on the stash path as on the
+peer path, so suppressed triggers cannot grow it without
+bound. Bulk
 traffic continues to the old address. An unexpired candidate
 is not replaced
 by a different address. Its expiry is 10 seconds from the
@@ -3059,8 +3103,15 @@ expires or its association ends. A reply is delivered only
 when exactly one association could own it — an exact canonical
 IP match, or a live domain destination at the reply's port —
 and delivery refreshes that destination's routing entry, so
-reply traffic alone keeps it live; a trunk carrying a single
-association delivers to it regardless. Single-mode and
+reply traffic alone keeps it live. A reply matching no live
+destination is dropped even when the trunk carries a single
+association: it may be a stale reply to a destination an
+earlier association held on that trunk, and the sole current
+association never sent to its source. The client's routing
+entry expires 125 seconds after its last traffic, a few
+seconds past the server destination expiry below, so a reply
+queued at the server just before that expiry still finds its
+entry when it reaches the client. Single-mode and
 udp-dgram associations each own their session and NAT table
 and need no such admission.
 
@@ -3076,9 +3127,15 @@ to resolved addresses, and a datagram whose destination is blocked,
 unresolvable, or over a cap is silently dropped — ASSOCIATE has no
 per-datagram error reply. At most 64 destinations per table are
 held; a destination expires 120 seconds after its last traffic
-in either direction, traffic in either direction refreshes that
-instant, and the expiry deadline is that instant itself, not a
-fresh window from whenever the reply pump last woke. Replies
+in either direction, and the expiry deadline is that instant
+itself, not a fresh window from whenever the reply pump last
+woke. Only a datagram actually queued — outbound toward the
+destination, or as a reply toward the client — refreshes that
+instant: a datagram dropped for a cap, pacing, size, or a full
+queue never reaches the peer, and refreshing on it would keep
+the destination alive past the client's routing entry, so
+later replies would arrive with no entry to route them by.
+Replies
 carry the source as an IP-literal address in the same
 encoding, unmapped; a domain destination's replies are addressed
 by its resolved IP, not by the name.

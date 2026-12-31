@@ -190,6 +190,179 @@ func TestMuxDGSameIPAndUndo(t *testing.T) {
 	}
 }
 
+// A reply matching no live destination is dropped even
+// when the trunk carries a single association: it may
+// be a stale reply to a destination an earlier
+// association held on this trunk, and the sole current
+// association never sent to its source.
+func TestMuxDGSingleSinkUnmatchedDropped(t *testing.T) {
+	a, b := &recordingDGSink{}, &recordingDGSink{}
+	trunk := newDGTrunk(t, a)
+	if admitted, _ := trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 53)); !admitted {
+		t.Fatal("destination refused")
+	}
+	// A source the sole association never sent to.
+	trunk.deliverDG(append(dgIPv4Addr("192.0.2.9", 53),
+		'x'))
+	trunk.deliverDG(append(dgIPv4Addr("192.0.2.1", 5353),
+		'x'))
+	if len(a.got) != 0 {
+		t.Fatalf("unmatched reply delivered to sole "+
+			"sink: %d", len(a.got))
+	}
+	// The earlier association ends and a new sole
+	// association registers; a stale reply to the
+	// earlier destination is not the new one's.
+	trunk.unregisterDG(a)
+	if !trunk.registerDG(b) {
+		t.Fatal("registerDG refused a live trunk")
+	}
+	trunk.deliverDG(append(dgIPv4Addr("192.0.2.1", 53),
+		'x'))
+	if len(b.got) != 0 {
+		t.Fatalf("stale reply delivered to new sole "+
+			"sink: %d", len(b.got))
+	}
+	if admitted, _ := trunk.noteDest(b,
+		dgIPv4Addr("192.0.2.2", 53)); !admitted {
+		t.Fatal("new destination refused")
+	}
+	trunk.deliverDG(append(dgIPv4Addr("192.0.2.2", 53),
+		'y'))
+	if len(b.got) != 1 {
+		t.Fatalf("matched reply not delivered: %d",
+			len(b.got))
+	}
+}
+
+// The routing entry outlives the server destination's
+// 120-second expiry, so a reply queued at the server
+// just before that expiry still routes on arrival; it
+// does expire shortly after.
+func TestMuxDGRoutingEntryOutlivesServerExpiry(t *testing.T) {
+	a := &recordingDGSink{}
+	trunk := newDGTrunk(t, a)
+	if admitted, _ := trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 53)); !admitted {
+		t.Fatal("destination refused")
+	}
+	key, _, _, ok := canonicalDGDest(
+		dgIPv4Addr("192.0.2.1", 53))
+	if !ok {
+		t.Fatal("destination did not canonicalize")
+	}
+	entry := trunk.dgByDest[key]
+	entry.seen = time.Now().Add(-122 * time.Second)
+	trunk.dgByDest[key] = entry
+	trunk.deliverDG(append(dgIPv4Addr("192.0.2.1", 53),
+		'x'))
+	if len(a.got) != 1 {
+		t.Fatal("reply at 122s idle not routed")
+	}
+	entry = trunk.dgByDest[key]
+	entry.seen = time.Now().Add(-126 * time.Second)
+	trunk.dgByDest[key] = entry
+	trunk.deliverDG(append(dgIPv4Addr("192.0.2.1", 53),
+		'x'))
+	if len(a.got) != 1 {
+		t.Fatal("reply past routing expiry delivered")
+	}
+}
+
+// A sink that is not registered on the trunk records
+// no destination: admission after teardown would block
+// conflicting destinations and route replies to an
+// association that no longer exists.
+func TestMuxDGNoteDestUnregisteredSink(t *testing.T) {
+	a, b := &recordingDGSink{}, &recordingDGSink{}
+	trunk := newDGTrunk(t, a)
+	if admitted, _ := trunk.noteDest(b,
+		dgIPv4Addr("192.0.2.1", 53)); admitted {
+		t.Fatal("unregistered sink admitted")
+	}
+	if len(trunk.dgByDest) != 0 {
+		t.Fatal("unregistered sink recorded a destination")
+	}
+	trunk.unregisterDG(a)
+	if admitted, _ := trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 53)); admitted {
+		t.Fatal("torn-down sink admitted")
+	}
+	if len(trunk.dgByDest) != 0 {
+		t.Fatal("torn-down sink recorded a destination")
+	}
+}
+
+// Rolling back an admission that evicted the sink's
+// oldest entry at the cap restores that entry, so a
+// datagram that then fails to send does not strand
+// the evicted destination's replies; an entry another
+// association claimed meanwhile is not overwritten.
+func TestMuxDGEvictionUndo(t *testing.T) {
+	a, b := &recordingDGSink{}, &recordingDGSink{}
+	trunk := newDGTrunk(t, a, b)
+	now := time.Now()
+	oldestKey := ""
+	for i := 0; i < dgDestCap; i++ {
+		addr := dgIPv4Addr("192.0.2.1", 1000+i)
+		key, _, port, ok := canonicalDGDest(addr)
+		if !ok {
+			t.Fatal("destination did not canonicalize")
+		}
+		if i == 0 {
+			oldestKey = key
+		}
+		trunk.dgByDest[key] = dgDestEntry{
+			sink: a, port: port,
+			seen: now.Add(-100*time.Second +
+				time.Duration(i)*50*time.Millisecond),
+		}
+	}
+	admitted, undo := trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 60000))
+	if !admitted {
+		t.Fatal("destination at the cap refused")
+	}
+	if _, present := trunk.dgByDest[oldestKey]; present {
+		t.Fatal("oldest entry not evicted at the cap")
+	}
+	undo()
+	if entry, present := trunk.dgByDest[oldestKey]; !present ||
+		entry.sink != a {
+		t.Fatal("evicted entry not restored by undo")
+	}
+	newKey, _, _, _ := canonicalDGDest(
+		dgIPv4Addr("192.0.2.1", 60000))
+	if _, present := trunk.dgByDest[newKey]; present {
+		t.Fatal("rolled-back destination still recorded")
+	}
+
+	// Evict again, let the other association claim the
+	// evicted destination, then roll back: its entry
+	// stands.
+	admitted, undo = trunk.noteDest(a,
+		dgIPv4Addr("192.0.2.1", 60000))
+	if !admitted {
+		t.Fatal("destination at the cap refused again")
+	}
+	// Free one cap slot so the claim itself is admitted.
+	otherKey, _, _, _ := canonicalDGDest(
+		dgIPv4Addr("192.0.2.1", 2000))
+	delete(trunk.dgByDest, otherKey)
+	if admitted, _ := trunk.noteDest(b,
+		dgIPv4Addr("192.0.2.1", 1000)); !admitted {
+		t.Fatal("evicted destination not claimable")
+	}
+	undo()
+	if entry := trunk.dgByDest[oldestKey]; entry.sink != b {
+		t.Fatal("undo overwrote a claimed destination")
+	}
+	if _, present := trunk.dgByDest[newKey]; present {
+		t.Fatal("rolled-back destination still recorded")
+	}
+}
+
 func resetTicketPruneState(t *testing.T) {
 	t.Helper()
 	ticketMu.Lock()
