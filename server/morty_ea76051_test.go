@@ -113,49 +113,62 @@ func TestPlainAckStatusCrossNeedAndWinShed(t *testing.T) {
 }
 
 // An execute-only ancestor directory refuses the open
-// the writable check relies on; the check fails closed
-// instead of validating a directory others can replace
-// entries in.
+// the writable check relies on, but execute without
+// write cannot replace entries: 0711 and 0300 are safe,
+// while write-and-execute 0733 grants replacement and
+// is refused. A directory that cannot even be stat'ed
+// fails closed.
 func TestDirWritableExecuteOnlyFailsClosed(t *testing.T) {
 	if !dirWritableByOthers(filepath.Join(t.TempDir(), "missing")) {
-		t.Fatal("unopenable directory reported safe")
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("root opens execute-only directories")
+		t.Fatal("unstatable directory reported safe")
 	}
 	dir := filepath.Join(t.TempDir(), "ancestor")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	defer os.Chmod(dir, 0o700)
-	if dirWritableByOthers(dir) {
-		t.Fatal("plain 0755 directory reported writable")
-	}
-	if err := os.Chmod(dir, 0o300); err != nil {
-		t.Fatal(err)
-	}
-	if !dirWritableByOthers(dir) {
-		t.Fatal("execute-only directory reported safe")
-	}
-	if err := os.Chmod(dir, 0o733); err != nil {
-		t.Fatal(err)
-	}
-	if !dirWritableByOthers(dir) {
-		t.Fatal("group/world write-execute directory reported safe")
+	for _, tc := range []struct {
+		mode os.FileMode
+		want bool
+	}{
+		{0o755, false},
+		{0o711, false},
+		{0o300, false},
+		{0o733, true},
+		{0o777, true},
+		{os.ModeSticky | 0o777, false},
+	} {
+		if err := os.Chmod(dir, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		if got := dirWritableByOthers(dir); got != tc.want {
+			t.Fatalf("mode %o writable=%v, want %v",
+				tc.mode, got, tc.want)
+		}
 	}
 }
 
 // The migration ACK charges the existing exempt balance
-// instead of seeding it to the ACK need, so repeated
-// migrations cannot mint the deficit each time.
+// exactly once instead of seeding it to the ACK need, so
+// repeated migrations cannot mint the deficit each time
+// and one confirming ACK is not billed twice when the
+// balance covers the gate.
 func TestMigrationAckChargesExistingBalance(t *testing.T) {
 	s, _, _ := slowExemptSession(t)
-	s.urgentTokens = udpMaxDatagram
+	s.urgentTokens = s.urgentTokenCap()
 	s.urgentLast = time.Now()
 	s.sendMigrationACK()
-	if s.urgentTokens >= udpMaxDatagram ||
-		s.urgentTokens < udpMaxDatagram-256 {
-		t.Fatalf("migration ACK tokens=%v, want one wire charge below %d",
-			s.urgentTokens, udpMaxDatagram)
+	if s.urgentTokens < 4095 || s.urgentTokens > 4097 {
+		t.Fatalf("migration ACK tokens=%v, want one 128-byte charge below 4224",
+			s.urgentTokens)
+	}
+	// Below the gate the charge still lands once,
+	// against the existing balance.
+	s.urgentTokens = 0
+	s.urgentLast = time.Now()
+	s.sendMigrationACK()
+	if s.urgentTokens < -129 || s.urgentTokens > -127 {
+		t.Fatalf("migration ACK below gate tokens=%v, want one charge into debt",
+			s.urgentTokens)
 	}
 }

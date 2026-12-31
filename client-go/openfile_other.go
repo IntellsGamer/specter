@@ -36,3 +36,17 @@ func readRegularFile(path string, limit int64) ([]byte, error) {
 	}
 	return data, nil
 }
+
+// prepareMigratedTemp restricts a config migration temp
+// file to the owner-only mode before config bytes are
+// written into it.
+func prepareMigratedTemp(tmp *os.File, target string,
+	before os.FileInfo, mode os.FileMode) error {
+	return tmp.Chmod(mode)
+}
+
+// prepareTicketTemp restricts a ticket cache temp file to
+// the owner before ticket bytes are written into it.
+func prepareTicketTemp(tmp *os.File) error {
+	return tmp.Chmod(0600)
+}

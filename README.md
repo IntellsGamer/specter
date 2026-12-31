@@ -401,7 +401,15 @@ served state stands until the retransmission hold drains,
 even if the essential flush spends the served WIN turn or new
 credit makes it stale, so the retransmission is never
 stranded above the bucket cap and no further WIN packet
-re-waives the gate to skim the share refill. While essential
+re-waives the gate to skim the share refill. The owed WIN turn
+is per retransmission episode: when one gated droppable
+retransmission sends while another remains gated, the next
+episode is owed its own WIN first packet — exempt from the
+retransmission hold and from the packed-WIN reserve, with
+other lanes leaving its gate affordable — so two maximum-size
+retransmissions and re-granted shed WIN credit cannot cycle
+with neither lane able to progress. One WIN send ends the
+owed state, so a WIN supply still cannot skim the refill. While essential
 frames or held WIN
 credit wait, packed droppable frames are split to the budget
 currently available instead of filling a maximum-size packet
@@ -583,8 +591,11 @@ PSK; every ancestor directory of the link and its target must
 be owned by root or the server user and must not let others
 replace entries in it (a sticky directory owned by root or the
 server user, which still protects another owner's file from
-replacement, does not count; a directory that cannot be
-opened, such as an execute-only ancestor, fails the check
+replacement, does not count; an execute-only ancestor with no
+group/other write bit, such as mode 0711, cannot replace
+entries and passes, while a write-and-execute ancestor that
+cannot be opened for reading, such as mode 0733, is refused,
+and a directory that cannot be stat'ed fails the check
 closed), and the file identity is
 re-checked after loading so a symlink swapped mid-read is
 refused. A dangling symlink beside the binary is treated as a
@@ -803,11 +814,20 @@ identity and contents immediately before the rename; a change
 inside that final window can still be lost, since no portable
 atomic compare-and-rename exists. The temporary file is
 owner-only before any config bytes land in it in both clients,
-so the PSK never sits in a wider-mode temp file. The Go client
-leaves the rewritten file owner-only (group and world access and
-the original inode's ACLs and ownership are not carried over);
-the Python client restores the original file mode after the
-rename (ACLs and ownership are not carried over there either).
+so the PSK never sits in a wider-mode temp file. On Unix the Go
+client leaves the rewritten file owner-only (group and world
+access and the original inode's ACLs and ownership are not
+carried over) and the Python client restores the original file
+mode after the rename (ACLs and ownership are not carried over
+there either). On Windows both clients copy the original
+owner and access ACL (DACL, protected from inheritance) onto
+the temporary file before writing any config bytes, and refuse
+the migration — original untouched, warning only — if that
+cannot be done, so the rewritten file is never readable by
+directory grantees who could not read the original. Config and
+ticket files on Windows are opened as reparse points and must
+resolve, hop by hop, to a regular disk file; a link swapped to
+a pipe or device is refused without ever connecting to it.
 
 | Field | Default | Meaning |
 |-------|---------|---------|

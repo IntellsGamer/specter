@@ -382,26 +382,39 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			}
 		}
 		// Recheck mode and ACL on the opened file right
-		// before reading: a chmod after the checks above
-		// must not leave the refusal based on stale mode
-		// bits while the file on disk is now writable or,
-		// for an auto-discovered config, readable by
-		// group or others.
-		if fi2, err := f.Stat(); err != nil {
+		// before and after reading: a chmod or ACL grant
+		// after the checks above, or during the read
+		// itself, must not leave the refusal based on
+		// stale mode bits while the file on disk is now
+		// writable or, for an auto-discovered config,
+		// readable by group or others.
+		recheck := func() error {
+			fi2, err := f.Stat()
+			if err != nil {
+				return fmt.Errorf("read PSK file: %w", err)
+			}
+			if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
+				return fmt.Errorf("PSK file %s is group/world writable (mode %o); chmod 600 it", file, fi2.Mode().Perm())
+			}
+			if autoConfig && configSourcedFile &&
+				(fi2.Mode().Perm()&0o077 != 0 || aclGrantsFile(f, 0o4)) {
+				return fmt.Errorf("PSK file %s named by an auto-discovered config is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", file, fi2.Mode().Perm())
+			}
+			return nil
+		}
+		if err := recheck(); err != nil {
 			f.Close()
-			return nil, fmt.Errorf("read PSK file: %w", err)
-		} else if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
-			f.Close()
-			return nil, fmt.Errorf("PSK file %s is group/world writable (mode %o); chmod 600 it", file, fi2.Mode().Perm())
-		} else if autoConfig && configSourcedFile &&
-			(fi2.Mode().Perm()&0o077 != 0 || aclGrantsFile(f, 0o4)) {
-			f.Close()
-			return nil, fmt.Errorf("PSK file %s named by an auto-discovered config is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", file, fi2.Mode().Perm())
+			return nil, err
 		}
 		b, err := io.ReadAll(io.LimitReader(f, 16385))
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("read PSK file: %w", err)
+		}
+		err = recheck()
 		f.Close()
 		if err != nil {
-			return nil, fmt.Errorf("read PSK file: %w", err)
+			return nil, err
 		}
 		if len(b) > 16384 {
 			return nil, errors.New("PSK file too large")
@@ -572,18 +585,19 @@ func identityOf(fi os.FileInfo) (fileIdentity, bool) {
 	}, true
 }
 
-// aclGrants reports whether the POSIX access ACL on path grants
-// perm (4 read, 2 write) to anyone beyond the owner: a named
-// user or group, the owning group, or others. Mode bits alone
-// do not show named-user/group grants, and the group mode bits
-// show the ACL mask rather than the owning-group entry, so a
-// file can be writable by another account while its mode looks
-// private. Entries are masked by the mask entry when present.
-func aclGrants(path string, perm uint16) bool {
-	// Read the ACL from an opened descriptor rather than
-	// by pathname twice (size query, then read), so the
-	// two reads name the same inode. An open failure
-	// fails closed.
+// aclGrantsIdentity reports whether the POSIX access ACL
+// on path grants perm (4 read, 2 write) to anyone beyond
+// the owner: a named user or group, the owning group, or
+// others. Mode bits alone do not show named-user/group
+// grants, and the group mode bits show the ACL mask
+// rather than the owning-group entry, so a file can be
+// writable by another account while its mode looks
+// private. Entries are masked by the mask entry when
+// present. The ACL read is bound to one file identity:
+// it must name the inode the caller already validated,
+// not whatever a swapped pathname resolves to afterwards.
+// A mismatch or an open failure fails closed.
+func aclGrantsIdentity(path string, id fileIdentity, perm uint16) bool {
 	fd, err := unix.Open(path,
 		unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -591,6 +605,14 @@ func aclGrants(path string, perm uint16) bool {
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	if fid, ok := identityOf(fi); !ok ||
+		fid.dev != id.dev || fid.ino != id.ino {
+		return true
+	}
 	return aclGrantsFile(f, perm)
 }
 
@@ -725,28 +747,49 @@ func aclHasGroupEntry(buf []byte) bool {
 
 // pathWritableByOthers reports whether group or others can
 // write the file at path, by mode bits or by ACL grant.
+// The ACL read is bound to fi's identity: checking the
+// pathname alone validated a clean replacement swapped
+// in after fi was stat'ed, while the file actually read
+// kept its grant.
 func pathWritableByOthers(path string, fi os.FileInfo) bool {
-	return fi.Mode().Perm()&0o022 != 0 || aclGrants(path, 0o2)
+	if fi.Mode().Perm()&0o022 != 0 {
+		return true
+	}
+	id, ok := identityOf(fi)
+	if !ok {
+		return true
+	}
+	return aclGrantsIdentity(path, id, 0o2)
 }
 
 // dirWritableByOthers reports whether group or others can
 // replace entries in dir. A sticky directory still protects
 // files owned by someone else from replacement, so it does
-// not count. A directory that cannot be opened fails
-// closed: an execute-only ancestor (write and execute, no
-// read) refuses the open while still letting others
-// replace entries, and its ACL cannot be read either.
+// not count. A directory that cannot be opened is judged
+// by its mode bits: execute-only for group and others
+// (0711) refuses the open but grants no write, so entries
+// cannot be replaced, while write-and-execute (0733)
+// refuses the open and does grant replacement. Mode bits
+// also bound ACL grants: a named-user or group write
+// grant is effective only through the mask, which is the
+// group write bit, and the other entry is the other write
+// bit, so no group/other write bit means no effective
+// ACL write grant either. Anything that cannot even be
+// stat'ed fails closed.
 func dirWritableByOthers(dir string) bool {
 	// Check the opened directory, not the pathname: a
 	// swap between stat and ACL read must not validate a
 	// clean replacement for a writable directory.
 	f, err := os.Open(dir)
 	if err != nil {
-		if fi, serr := os.Stat(dir); serr == nil &&
-			fi.IsDir() && fi.Mode()&os.ModeSticky != 0 {
+		fi, serr := os.Stat(dir)
+		if serr != nil || !fi.IsDir() {
+			return true
+		}
+		if fi.Mode()&os.ModeSticky != 0 {
 			return false
 		}
-		return true
+		return fi.Mode().Perm()&0o022 != 0
 	}
 	defer f.Close()
 	fi, err := f.Stat()
@@ -985,17 +1028,38 @@ func (lc *loadedConfig) unchanged() bool {
 	if fi.Mode().Perm() != lc.mode {
 		return false
 	}
-	f, _, err := openRegularFile(lc.path)
+	f, ofi, err := openRegularFile(lc.path)
 	if err != nil {
 		return false
 	}
+	defer f.Close()
+	// The opened file itself must be the loaded inode:
+	// a pathname swapped between the stat above and
+	// this open would otherwise compare the
+	// replacement's content and ACL against the loaded
+	// values and could pass on identical bytes.
+	if id, ok := identityOf(ofi); !ok || id != lc.id {
+		return false
+	}
 	if !bytes.Equal(readACLFile(f), lc.acl) {
-		f.Close()
 		return false
 	}
 	cur, err := io.ReadAll(io.LimitReader(f, 65537))
-	f.Close()
-	return err == nil && bytes.Equal(cur, lc.orig)
+	if err != nil || !bytes.Equal(cur, lc.orig) {
+		return false
+	}
+	// ACL, mode, and identity again after the content
+	// read: a change landing during it must not leave
+	// migration applying the stale captured values.
+	if !bytes.Equal(readACLFile(f), lc.acl) {
+		return false
+	}
+	fi, err = os.Stat(lc.path)
+	if err != nil || fi.Mode().Perm() != lc.mode {
+		return false
+	}
+	id, ok := identityOf(fi)
+	return ok && id == lc.id
 }
 
 // migratedBytes renders the config with defaults filled in.
@@ -1126,10 +1190,27 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	}
 	acl := readACLFile(f)
 	b, err := io.ReadAll(io.LimitReader(f, 65537))
-	f.Close()
 	if err != nil {
+		f.Close()
 		return nil, fmt.Errorf("config file %s: %w", path, err)
 	}
+	// Recheck mode and ACL on the opened file after the
+	// read, and capture the ACL as it stands then: a
+	// grant added during the read must not leave the
+	// refusal, the PSK readability warning, or the
+	// migration ACL based on stale values from before
+	// the content was read.
+	if fi2, serr := f.Stat(); serr != nil {
+		f.Close()
+		return nil, fmt.Errorf("config file %s: %w", path, serr)
+	} else if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
+		f.Close()
+		return nil, fmt.Errorf("config file %s is group/world writable (mode %o); chmod 600 it", path, fi2.Mode().Perm())
+	} else {
+		fi = fi2
+		acl = readACLFile(f)
+	}
+	f.Close()
 	if len(b) > 65536 {
 		return nil, fmt.Errorf("config file %s is too large", path)
 	}
@@ -1475,14 +1556,22 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		if autoConfig && fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" {
 			// Fresh mode and ACL, not the values captured
 			// at load: a chmod since then must not leave
-			// the refusal based on stale bits.
-			mode := lc.mode
-			if fi, err := os.Stat(path); err == nil {
-				if id, ok := identityOf(fi); ok && id == lc.id {
-					mode = fi.Mode().Perm()
-				}
+			// the refusal based on stale bits. Both reads
+			// are bound to the loaded file's identity; a
+			// pathname swapped since the load fails
+			// closed instead of validating the
+			// replacement's clean bits against the PSK
+			// actually read.
+			fi, err := os.Stat(path)
+			if err != nil {
+				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
 			}
-			if mode&0o077 != 0 || aclGrants(path, 0o4) {
+			id, ok := identityOf(fi)
+			if !ok || id != lc.id {
+				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
+			}
+			mode := fi.Mode().Perm()
+			if mode&0o077 != 0 || aclGrantsIdentity(path, lc.id, 0o4) {
 				return c, fmt.Errorf("auto-discovered config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", path, mode)
 			}
 		}
@@ -9179,10 +9268,13 @@ type udpSession struct {
 	// the essential flush spending that turn, or new
 	// credit making it stale, must not strand the gated
 	// retransmission above the bucket cap with the share
-	// waiver already spent. The record stands until the
-	// droppable hold drains, so a WIN supply cannot
+	// waiver already spent. The record is per
+	// retransmission episode: it stands until that packet
+	// sends or the hold drains, so a WIN supply cannot
 	// re-waive the share gate and skim the refill ahead
-	// of the retransmission in the meantime.
+	// of it, and serving WIN against one gated packet
+	// does not strand the next gated packet behind a
+	// turn it never received.
 	droppableRetxWinServed bool
 	// WIN credit shed at the urgent bound, re-granted once
 	// urgent volume drains. Dropping it outright loses the
@@ -9653,6 +9745,26 @@ func (s *udpSession) shareFirstAllowedWin(dropCharge int, hasWin bool) bool {
 		s.droppableRetxShareGate()
 }
 
+// winFirstTurnOwed reports whether a WIN first
+// transmission is owed the next share turn against the
+// droppable retransmission hold: a droppable
+// retransmission has served since the last droppable
+// first send, and the next gated retransmission leaves
+// a smallest WIN packet's share charge affordable, so
+// it cannot progress until a WIN packet sends. The
+// owed packet must not shed behind the hold or leave
+// the retransmission gate affordable in the aggregate
+// bucket: a maximum-size packet leaving that gate
+// needs more than the bucket cap, and the held credit
+// re-granting and shedding again on every tick while
+// the retransmission waits for its share turn is a
+// deadlock, not alternation. One WIN send ends the
+// owed state, so a WIN supply cannot skim behind it.
+func (s *udpSession) winFirstTurnOwed() bool {
+	return s.droppableRetxWaiting && s.shareRetxServed &&
+		!s.shareFirstServed
+}
+
 // shedWinFirstTurn reports whether held shed WIN credit
 // is owed a first-transmission turn against the
 // droppable retransmission hold: a retransmission has
@@ -9663,8 +9775,7 @@ func (s *udpSession) shareFirstAllowedWin(dropCharge int, hasWin bool) bool {
 // and the hold together, and the held credit shed
 // behind both forever.
 func (s *udpSession) shedWinFirstTurn() bool {
-	return len(s.shedWin) > 0 && s.shareRetxServed &&
-		!s.shareFirstServed
+	return len(s.shedWin) > 0 && s.winFirstTurnOwed()
 }
 
 // droppableRetxShareGate is the share charge of the
@@ -10015,13 +10126,14 @@ func (s *udpSession) sendACKMode(migration bool) {
 	// deadline is the refill time for the actual deficit,
 	// so the ACK sends from the refill it waited for
 	// instead of escaping the aggregate bound.
-	charged := false
 	if migration {
+		// Charge the existing balance once, without
+		// waiting for the gate. Running the gate check
+		// as well charged a second time whenever the
+		// balance covered the gate.
 		s.urgentRefill(time.Now())
 		s.urgentTokens -= float64(len(wire))
-		charged = true
-	}
-	if ok, deficit := s.chargeExemptGate(len(wire)); !charged && !ok {
+	} else if ok, deficit := s.chargeExemptGate(len(wire)); !ok {
 		s.ackWaiting = true
 		// A newly waiting ACK has not served a turn; a
 		// stale served flag from an earlier episode must
@@ -11524,15 +11636,22 @@ func (s *udpSession) retxAllowWin(now time.Time, n, dropCharge int, hasWin bool)
 	if s.essentialWaiting {
 		reserve = ackExemptFloor()
 	}
-	if !hasWin && s.winWaiting() && !s.winTurnValid() &&
-		!s.droppableRetxWinServed && s.winGate() > reserve {
+	if !hasWin && s.winWaiting() &&
+		(s.winFirstTurnOwed() ||
+			(!s.winTurnValid() && !s.droppableRetxWinServed)) &&
+		s.winGate() > reserve {
 		// A WIN packet already served against the
-		// droppable hold releases this reserve until the
-		// hold drains, even if the flush spent the
-		// served turn or new credit made it stale:
-		// re-imposing the gate then put a maximum
-		// retransmission above the bucket cap with no
-		// WIN send left able to release it.
+		// droppable hold releases this reserve for that
+		// episode, even if the flush spent the served
+		// turn or new credit made it stale: re-imposing
+		// the gate then put a maximum retransmission
+		// above the bucket cap with no WIN send left
+		// able to release it. An owed WIN first turn
+		// re-imposes it for the next episode: other
+		// retransmissions spending to the plain reserve
+		// on every refill kept a packed WIN packet
+		// below its gate while the gated packet waited
+		// for that WIN send to progress at all.
 		reserve = s.winGate()
 	}
 	if hasWin && s.shedWinFirstTurn() {
@@ -11712,6 +11831,19 @@ func (s *udpSession) chargeRetransmit(pkt *udpPkt, dropCharge int) {
 		s.markWinServed()
 	} else {
 		s.consumeWinTurn()
+	}
+	if dropCharge > 0 && s.droppableRetxWaiting {
+		// Another droppable retransmission is gated
+		// behind this one: a new episode, owed its own
+		// WIN turn. A WIN packet that served against
+		// this packet, or a WIN frame this packet
+		// carried, must not leave the next packet
+		// share-gated behind a WIN first transmission
+		// that sheds behind the served record, with
+		// held credit re-granting and shedding again
+		// on every tick at full buckets.
+		s.droppableRetxWinServed = false
+		s.essentialFairServedWin = false
 	}
 }
 
@@ -12972,7 +13104,15 @@ func (s *udpSession) flushEssentialRetry() {
 		budget = min
 	}
 	reserve := 0.0
-	if s.winWaiting() && !s.winTurnValid() {
+	if s.winWaiting() &&
+		(!s.winTurnValid() || s.winFirstTurnOwed()) {
+		// An owed WIN first turn leaves the packed WIN
+		// gate affordable even when an earlier WIN
+		// packet served a turn: spending to the
+		// retransmission gate on every tick kept a
+		// maximum-size WIN packet below its gate while
+		// the gated retransmission waited for that
+		// WIN send.
 		reserve = ackExemptFloorWaiting()
 	}
 	if s.retxCompetingWaiting(now) &&
@@ -13264,10 +13404,16 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		if r := s.statusReserve(); r > dropReserve {
 			dropReserve = r
 		}
-		// Once WIN has served its turn, droppable progress
-		// leaves a waiting retransmission gate affordable
-		// instead of skimming below it packet after packet.
-		if payloadHasWin(payload) &&
+		// Once WIN has served its turn for the gated
+		// episode, droppable progress leaves a waiting
+		// retransmission gate affordable instead of
+		// skimming below it packet after packet. The
+		// WIN packet owed the next episode's first turn
+		// is exempt: a maximum-size packet leaving that
+		// gate needs more than the bucket cap, and the
+		// gated retransmission cannot progress until
+		// this packet sends.
+		if payloadHasWin(payload) && !s.winFirstTurnOwed() &&
 			(s.winTurnValid() || s.droppableRetxWinServed) &&
 			s.retxCompetingWaiting(now) &&
 			s.droppableRetxGateMax() > dropReserve {
@@ -13292,10 +13438,16 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// being skimmed by a WIN supply. The flush
 		// spending the served turn does not reopen the
 		// exemption: the retransmission, not another WIN
-		// packet, is next.
+		// packet, is next. When that retransmission has
+		// served and the next gated packet is share-gated
+		// behind a WIN first turn, the owed WIN packet
+		// does not shed: held credit re-granted by tick
+		// and shed again here at full buckets, while the
+		// gated packet waits for the WIN send, is a
+		// deadlock across the two episodes.
 		retxHold := s.droppableRetxWaiting &&
 			(!payloadHasWin(payload) || s.droppableRetxWinServed) &&
-			!(payloadHasWin(payload) && s.shedWinFirstTurn())
+			!(payloadHasWin(payload) && s.winFirstTurnOwed())
 		if droppable && (retxHold || keepaliveOnly ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
 			s.droppableTokens < float64(dropCharge) ||
@@ -13356,7 +13508,8 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 				mixedReserve = statusRes
 			}
 			if !payloadHasWin(payload) && s.winWaiting() &&
-				!s.winTurnValid() && s.winGate() > mixedReserve {
+				(!s.winTurnValid() || s.winFirstTurnOwed()) &&
+				s.winGate() > mixedReserve {
 				mixedReserve = s.winGate()
 			}
 			if ((s.droppableRetxWaiting || s.essentialWaiting) &&
@@ -13453,7 +13606,8 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 			// credit never reached the larger gate. A
 			// packet carrying WIN is the WIN lane itself.
 			if !payloadHasWin(payload) && s.winWaiting() &&
-				!s.winTurnValid() && s.winGate() > essentialReserve {
+				(!s.winTurnValid() || s.winFirstTurnOwed()) &&
+				s.winGate() > essentialReserve {
 				essentialReserve = s.winGate()
 			}
 			if s.droppableRetxWaiting &&
@@ -13504,7 +13658,7 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// surviving essential frames proceed alone.
 		if dropCharge > 0 && ((s.droppableRetxWaiting &&
 			(!payloadHasWin(payload) || s.droppableRetxWinServed) &&
-			!(payloadHasWin(payload) && s.shedWinFirstTurn())) ||
+			!(payloadHasWin(payload) && s.winFirstTurnOwed())) ||
 			(!payloadHasWin(payload) &&
 				(winRemaining > 0 || s.winWaiting())) ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
@@ -14315,6 +14469,25 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			// raises the bucket cap and refill to the
 			// probe rate for the elapsed interval.
 			s.urgentRefill(time.Now())
+			// A measured rate below the probe rate
+			// (initial window over initial RTO) carries
+			// over as the ceiling until fresh samples
+			// prove the new path: resetting it raised
+			// the exempt cap and refill, pacing, and
+			// the droppable share to the probe rate on
+			// every migration, and repeated migrations
+			// with ACKs withheld kept the session at
+			// probe refill indefinitely on a path
+			// already measured slow. A measured rate at
+			// or above the probe rate resets to the
+			// probe, so a fast path cannot burst into
+			// a slower one either. Fresh delivery
+			// samples grow a carried-over estimate at
+			// the usual bounded rate.
+			measuredRate := 0.0
+			if s.estRate > 0 || s.srtt > 0 {
+				measuredRate = s.effectiveRate()
+			}
 			s.cwnd = 16 << 10
 			s.ssthresh = 2 << 20
 			s.srtt = 0
@@ -14322,8 +14495,15 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.rto = time.Second
 			s.minRTT = 0
 			s.minRTTAt = time.Time{}
-			s.estRate = 0
-			s.estPeakAt = time.Time{}
+			if measuredRate > 0 && measuredRate < 16<<10 {
+				if s.estRate <= 0 {
+					s.estPeakAt = time.Now()
+				}
+				s.estRate = measuredRate
+			} else {
+				s.estRate = 0
+				s.estPeakAt = time.Time{}
+			}
 			s.resetAckWin()
 			s.lastDelayCut = time.Time{}
 			// The exempt balance carries over: seeding

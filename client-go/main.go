@@ -446,10 +446,12 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	// which a concurrent edit or a swapped path could be
 	// clobbered; a portable atomic compare-and-rename does
 	// not exist, so a change inside that final window can
-	// still be lost. The rewritten file is owner-only: it
-	// contains the PSK, so group and world access and the
-	// original inode's ACLs and ownership are not carried
-	// over by the rename.
+	// still be lost. The rewritten file is never more
+	// readable than the original: it contains the PSK, so
+	// the temp file is restricted before any config bytes
+	// land in it (owner-only mode, or on Windows the
+	// original owner and DACL copied over, refusing the
+	// rewrite when they cannot be preserved).
 	target := path
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		target = resolved
@@ -471,8 +473,8 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	defer func() { _ = os.Remove(tmpName) }()
 	// Restrict the temp file before any config bytes land
 	// in it, so the PSK never sits in a file broader than
-	// the final owner-only mode.
-	if err := tmp.Chmod(mode); err != nil {
+	// the original.
+	if err := prepareMigratedTemp(tmp, target, before, mode); err != nil {
 		_ = tmp.Close()
 		return false, err
 	}
@@ -822,7 +824,19 @@ func persistTickets() {
 				snapshot[k] = append([]byte(nil), v...)
 			}
 			ticketMu.Unlock()
-			writeTicketFile(snapshot)
+			if !writeTicketFile(snapshot) {
+				// The write failed (a swapped path, a
+				// full disk): restore the dirty flag so
+				// the next save retries instead of the
+				// tickets being silently dropped, and
+				// stop here rather than spinning on a
+				// persistently failing file.
+				ticketMu.Lock()
+				ticketDirty = true
+				ticketMu.Unlock()
+				ticketFileMu.Unlock()
+				return
+			}
 		}
 		ticketFileMu.Unlock()
 		ticketMu.Lock()
@@ -864,7 +878,13 @@ func pruneTicketCache(m map[string]string, keep map[string][]byte) {
 	}
 }
 
-func writeTicketFile(snapshot map[string][]byte) {
+// writeTicketFile persists the snapshot merged into the
+// cache file and reports whether the file was written, so
+// the caller can keep the dirty flag on failure. A
+// symlinked cache file is followed to its target, which is
+// what gets replaced, so the link itself survives the save
+// the same way it survives a load.
+func writeTicketFile(snapshot map[string][]byte) bool {
 	m := map[string]string{}
 	if data, err := readRegularFile(ticketFile(), 64<<10); err == nil {
 		if json.Unmarshal(data, &m) != nil || m == nil {
@@ -877,29 +897,42 @@ func writeTicketFile(snapshot map[string][]byte) {
 	pruneTicketCache(m, snapshot)
 	out, err := json.Marshal(m)
 	if err != nil {
-		return
+		return false
+	}
+	target := ticketFile()
+	if fi, err := os.Lstat(target); err == nil &&
+		fi.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return false
+		}
+		if st, err := os.Lstat(resolved); err != nil ||
+			!st.Mode().IsRegular() {
+			return false
+		}
+		target = resolved
 	}
 	// Random exclusive temp name: a predictable one can be
 	// planted as a symlink and the write would follow it.
-	tmp, err := os.CreateTemp(filepath.Dir(ticketFile()),
+	tmp, err := os.CreateTemp(filepath.Dir(target),
 		".specter-tickets-*.tmp")
 	if err != nil {
-		return
+		return false
 	}
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
-	if err := tmp.Chmod(0600); err != nil {
+	if err := prepareTicketTemp(tmp); err != nil {
 		_ = tmp.Close()
-		return
+		return false
 	}
 	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
-		return
+		return false
 	}
 	if err := tmp.Close(); err != nil {
-		return
+		return false
 	}
-	_ = os.Rename(tmpName, ticketFile())
+	return os.Rename(tmpName, target) == nil
 }
 
 type keySet struct {

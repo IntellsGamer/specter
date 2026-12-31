@@ -626,6 +626,37 @@ class ConfigMigrationTest(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         client.load_config([path])
 
+    def test_deeply_nested_config_is_config_error(self):
+        # Deeply nested JSON exhausts the parser stack; it
+        # must surface as a config error with the file left
+        # untouched, never as a RecursionError crash.
+        content = ('{"server": ' + "[" * 5000 + "]" * 5000
+                   + ', "psk": "%s"}' % ("ab" * 32))
+        path = self._write(content)
+        with self._clean_env():
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+        with self.assertRaises(OSError):
+            client._migrate_config(path, {})
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), content)
+
+    def test_windows_device_paths_rejected(self):
+        for path in (r"\\.\pipe\evil", r"\\?\pipe\evil",
+                     r"\??\pipe\evil", r"C:\dir\NUL",
+                     r"C:\dir\com1.json", r"config.json:stream",
+                     "CON"):
+            with self.assertRaises(OSError, msg=path):
+                client._reject_windows_device_path(path)
+        for path in (r"C:\dir\config.json",
+                     r"\\server\share\config.json",
+                     r"\\?\C:\dir\config.json",
+                     r"\\?\UNC\server\share\config.json",
+                     "config.json"):
+            client._reject_windows_device_path(path)
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "no mkfifo")
     def test_fifo_config_refused(self):
         d = tempfile.mkdtemp()
@@ -856,6 +887,69 @@ class CondFinZeroizeTest(unittest.TestCase):
         s2.fin_pending = True
         s2.queue_data(b"abc")
         self.assertEqual(bytes(s2.out_buf), b"abc")
+
+    def test_cookie_hello_after_early_retire_refuses(self):
+        # The cookie form was never built before the reply
+        # retired (zeroized) the early keys: building it now
+        # would seal the target under an all-zero hello key.
+        # It must refuse, cache nothing, and leave the cached
+        # seq-0 datagram byte-identical.
+        s = make_udp_session()
+        first = s._hello_datagram()
+        s.early_retired = True
+        s._zeroize_early()
+        s.cookie = (int(time.time()) + 60, bytes([5]) * 32)
+        with self.assertRaises(ValueError):
+            s._hello_datagram()
+        self.assertIsNone(s._hello_dg1)
+        s.cookie = None
+        self.assertEqual(s._hello_datagram(), first)
+        # Early DATA seals refuse the same way.
+        self.assertIsNone(s._seal(client.DG_DATA, 1, b"x" * 24,
+                                  early=True))
+
+    def test_retry_after_reply_and_retire_sends_nothing(self):
+        # A RETRY racing the reply: once the reply landed and
+        # the early keys retired, the cookie is not accepted
+        # and no hello is sealed or sent, and the established
+        # status is not clobbered by a stale hello send.
+        s = make_udp_session()
+        s.peer = ("127.0.0.1", 43117)
+        s.sock = _FakeSock()
+        s._send_hello()
+        self.assertEqual(len(s.sock.sent), 1)
+        s.reply_event.set()
+        s.status = 0
+        s.early_retired = True
+        s._zeroize_early()
+        retry = bytearray(b"\xAB" * s.hello_total)
+        retry[0:16] = s.sid
+        retry[16] = client.DG_RETRY
+        retry[17:25] = bytes(8)
+        struct.pack_into(">I", retry, 25, int(time.time()) + 60)
+        s.last_hello_at = time.monotonic() - 1
+        s._handle_retry(bytes(retry), s.peer, 0, time.monotonic())
+        self.assertIsNone(s.cookie)
+        self.assertEqual(len(s.sock.sent), 1)
+        s.cookie = (int(time.time()) + 60, bytes([6]) * 32)
+        s._send_hello()
+        self.assertEqual(len(s.sock.sent), 1)
+        self.assertEqual(s.status, 0)
+        self.assertFalse(s.dead.is_set())
+
+    def test_recv_fin_notifies_cond(self):
+        # With our FIN already acked, the peer FIN completes
+        # the session; the send loop must wake on the
+        # transition, not on its wait timeout.
+        s = make_udp_session()
+        thread, woke = self._waiter(s)
+        with s.lock:
+            out = s._deliver_locked(1, client.DG_FIN, b"",
+                                    time.monotonic())
+        self.assertEqual(out, [(client.DG_FIN, b"")])
+        thread.join(timeout=1)
+        self.assertTrue(woke.is_set())
+        self.assertTrue(s.recv_fin)
 
     def test_queue_data_blocked_wakes_on_dead(self):
         s = make_udp_session()

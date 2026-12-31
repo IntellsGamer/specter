@@ -187,9 +187,176 @@ def _object_no_duplicates(pairs):
     return obj
 
 
+def _reject_windows_device_path(path):
+    """Refuse a Windows device-namespace or reserved-device
+    path before any open: opening one can connect to a named
+    pipe or block on a device instead of reading a file.
+    Ordinary drive, UNC and long-path forms pass."""
+    p = path.replace("/", "\\")
+    lower = p.lower()
+    if lower.startswith("\\\\.\\") or lower.startswith("\\??\\"):
+        raise OSError("not a regular file: %s" % path)
+    if lower.startswith("\\\\?\\"):
+        rest = p[4:]
+        drive = (len(rest) >= 3 and rest[1] == ":"
+                 and rest[2] == "\\" and rest[0].isalpha())
+        if not drive and not rest.lower().startswith("unc\\"):
+            raise OSError("not a regular file: %s" % path)
+    base = p.rsplit("\\", 1)[-1]
+    if ":" in base:
+        # An alternate data stream or a drive-relative name,
+        # never the plain file the caller named.
+        raise OSError("not a regular file: %s" % path)
+    name = base.rstrip(". ").split(".", 1)[0].upper()
+    if name in ("CON", "PRN", "AUX", "NUL") or (
+            len(name) == 4 and name[:3] in ("COM", "LPT")
+            and name[3] in "123456789"):
+        raise OSError("not a regular file: %s" % path)
+
+
+def _win_create_file(path, access):
+    """CreateFileW with FILE_FLAG_OPEN_REPARSE_POINT: the
+    handle names the object at path itself, never the target
+    of a link swapped in after a check, so a link to a pipe
+    or device is inspected instead of connected to."""
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p]
+    handle = kernel32.CreateFileW(
+        path, access, 0x1 | 0x2 | 0x4, None, 3,  # OPEN_EXISTING
+        0x00200000 | 0x02000000, None)  # OPEN_REPARSE_POINT|BACKUP
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _win_file_attributes(handle):
+    import ctypes
+
+    class _Info(ctypes.Structure):
+        _fields_ = [("attrs", ctypes.c_uint32),
+                    ("created", ctypes.c_uint64),
+                    ("accessed", ctypes.c_uint64),
+                    ("written", ctypes.c_uint64),
+                    ("volume", ctypes.c_uint32),
+                    ("size_high", ctypes.c_uint32),
+                    ("size_low", ctypes.c_uint32),
+                    ("links", ctypes.c_uint32),
+                    ("index_high", ctypes.c_uint32),
+                    ("index_low", ctypes.c_uint32)]
+
+    info = _Info()
+    kernel32 = ctypes.windll.kernel32
+    if not kernel32.GetFileInformationByHandle(
+            ctypes.c_void_p(handle), ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return info
+
+
+def _win_open_regular_fd(path):
+    """Open a regular file on Windows without ever following
+    a link into a pipe or device: each hop is opened as a
+    reparse point, links are resolved by name and rechecked,
+    and the final handle must be a disk file, not a
+    directory, pipe or device. Bounded hops refuse loops."""
+    import ctypes
+    import msvcrt
+    kernel32 = ctypes.windll.kernel32
+    cur = path
+    for _hop in range(40):
+        _reject_windows_device_path(cur)
+        handle = _win_create_file(cur, 0x80000000)  # GENERIC_READ
+        try:
+            info = _win_file_attributes(handle)
+            if info.attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                resolved = os.path.realpath(cur)
+                if resolved == cur:
+                    raise OSError("not a regular file: %s" % path)
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+                handle = None
+                cur = resolved
+                continue
+            if info.attrs & 0x10:  # FILE_ATTRIBUTE_DIRECTORY
+                raise OSError("not a regular file: %s" % path)
+            if kernel32.GetFileType(ctypes.c_void_p(handle)) != 1:
+                raise OSError("not a regular file: %s" % path)
+            return msvcrt.open_osfhandle(
+                handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except BaseException:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            raise
+    raise OSError("too many symbolic links: %s" % path)
+
+
+def _win_preserve_acl(target, ident, tmp_path, tmp_fd):
+    """Copy the owner and DACL of the verified config file
+    onto the migration temp file before any config bytes are
+    written, so the rewrite is never more readable than the
+    original (a fresh temp file would otherwise inherit the
+    directory ACL). Any failure raises OSError and the
+    caller leaves the original untouched."""
+    import ctypes
+    import msvcrt
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+    src_fd = _win_open_regular_fd(target)
+    try:
+        st = os.fstat(src_fd)
+        if (st.st_dev, st.st_ino, st.st_mtime_ns,
+                st.st_size) != ident:
+            raise OSError("config changed since it was read; "
+                          "not rewriting")
+        owner = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = advapi32.GetSecurityInfo(
+            ctypes.c_void_p(msvcrt.get_osfhandle(src_fd)), 1,
+            0x1 | 0x4, ctypes.byref(owner), None,
+            ctypes.byref(dacl), None, ctypes.byref(sd))
+        if rc:
+            raise OSError(rc, "cannot read config ACL")
+        try:
+            # The temp handle from mkstemp may not carry
+            # WRITE_DAC/WRITE_OWNER; reopen by name as a
+            # reparse point and verify it is the same file
+            # before changing its security.
+            handle = _win_create_file(
+                tmp_path, 0x20000 | 0x40000 | 0x80000)
+            try:
+                info = _win_file_attributes(handle)
+                tmp_st = os.fstat(tmp_fd)
+                index = (info.index_high << 32) | info.index_low
+                if info.attrs & (0x400 | 0x10) \
+                        or info.volume != tmp_st.st_dev \
+                        or index != tmp_st.st_ino:
+                    raise OSError("migration temp file changed; "
+                                  "not rewriting")
+                flags = 0x4 | 0x80000000  # DACL, protected
+                if owner:
+                    flags |= 0x1  # OWNER
+                rc = advapi32.SetSecurityInfo(
+                    ctypes.c_void_p(handle), 1, flags, owner,
+                    None, dacl, None)
+                if rc:
+                    raise OSError(rc, "cannot preserve config ACL")
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        finally:
+            kernel32.LocalFree(sd)
+    finally:
+        os.close(src_fd)
+
+
 def _open_regular(path):
     """Open path without blocking on a FIFO or device swapped
     in after a stat check; the opened file must be regular."""
+    if os.name == "nt":
+        return os.fdopen(_win_open_regular_fd(path),
+                         encoding="utf-8")
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
         if not statmod.S_ISREG(os.fstat(fd).st_mode):
@@ -218,8 +385,10 @@ def _migrate_config(path, cfg):
     merged.update(fill)
     # Rewrite the resolved target so a symlinked config stays a
     # symlink, and refuse when the file changed since it was
-    # read so a concurrent edit is never clobbered. The mode is
-    # preserved; ACLs and ownership are not carried over.
+    # read so a concurrent edit is never clobbered. The mode
+    # is capped owner-only; on Windows the original owner and
+    # DACL are copied to the temp file instead, and migration
+    # is refused when they cannot be preserved.
     target = os.path.realpath(path)
     try:
         # Stat before opening so a FIFO or device swapped in
@@ -232,7 +401,7 @@ def _migrate_config(path, cfg):
             if json.load(f, object_pairs_hook=_object_no_duplicates) != cfg:
                 raise OSError("config changed since it was read; "
                               "not rewriting")
-    except ValueError:
+    except (ValueError, RecursionError):
         raise OSError("config changed since it was read; not rewriting")
     mode = before.st_mode & 0o777
     ident = (before.st_dev, before.st_ino, before.st_mtime_ns,
@@ -240,23 +409,32 @@ def _migrate_config(path, cfg):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(target)),
                                prefix=".config-", suffix=".tmp")
     try:
-        # mkstemp creates the temp file owner-only; keep it that
-        # way while it holds the PSK, whatever the final mode is.
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
+        if os.name == "nt":
+            # Before any config bytes land: the temp file
+            # inherits the directory ACL at creation, so copy
+            # the original owner and DACL onto it first.
+            _win_preserve_acl(target, ident, tmp, fd)
+        else:
+            # mkstemp creates the temp file owner-only; keep it
+            # that way while it holds the PSK, whatever the
+            # final mode is.
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(merged, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
             # Final mode on the temp fd before rename, capped
             # owner-only like the Go client: a pathname chmod
-            # after rename could widen a swapped-in file.
-            try:
-                os.fchmod(f.fileno(), (mode & 0o600) | 0o400)
-            except (AttributeError, OSError):
-                pass
+            # after rename could widen a swapped-in file. On
+            # Windows the copied ACL governs instead.
+            if os.name != "nt":
+                try:
+                    os.fchmod(f.fileno(), (mode & 0o600) | 0o400)
+                except (AttributeError, OSError):
+                    pass
             os.fsync(f.fileno())
         # Re-check identity and the symlink target immediately
         # before the rename, narrowing the window in which a
@@ -281,6 +459,13 @@ def _migrate_config(path, cfg):
                 os.close(dfd)
         except OSError:
             pass
+    except RecursionError:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise OSError("config is nested too deeply; not rewriting")
     except BaseException:
         if tmp is not None:
             try:
@@ -380,6 +565,10 @@ def load_config(argv):
                     f, object_pairs_hook=_object_no_duplicates,
                     parse_constant=lambda s: (_ for _ in ()).throw(
                         ValueError(s)))
+        except RecursionError:
+            # Deeply nested JSON exhausts the parser stack;
+            # that is a config error, not a crash.
+            _fatal("cannot parse %s (must be valid JSON)." % path)
         except ValueError as e:
             if str(e).startswith("duplicate config key"):
                 _fatal("%s in %s." % (e, path))
@@ -1421,6 +1610,12 @@ class UDPSession:
         self._crypto_lock = threading.Lock()
         self._closed = False  # close() cleanup has run
         self._keys_zeroized = False
+        # Set under the crypto lock when the early keys are
+        # zeroized (retirement or close), and checked inside
+        # the same lock by every early/hello seal and open:
+        # a seal that loses the race refuses instead of
+        # running under an all-zero key.
+        self._early_zeroized = False
         self.dead = threading.Event()
         self.reply_event = threading.Event()
         self.status_event = threading.Event()
@@ -1564,8 +1759,14 @@ class UDPSession:
                 ad = make_ad(TR_UDP, self.mode, 0, DG_HELLO, seq,
                              self.sid)
                 with self._crypto_lock:
-                    if self._keys_zeroized:
-                        raise ValueError("session closed")
+                    if self._keys_zeroized or self._early_zeroized:
+                        # Closed, or the early keys retired
+                        # after a reply while this cookie hello
+                        # was still unbuilt: never seal the
+                        # target under a zeroed hello key. A
+                        # cached datagram above is resent
+                        # byte-identically instead.
+                        raise ValueError("early keys retired")
                     ct = aead_seal(self.early["hello_key"],
                                    make_nonce(self.early["hello_iv"],
                                               seq),
@@ -1622,12 +1823,20 @@ class UDPSession:
         # fallback seq-0 hello cannot be overtaken by a stale
         # cookie hello. The socket timeout bounds the send.
         with self._hello_lock:
+            if self.dead.is_set() or self.reply_event.is_set():
+                # The handshake already resolved (reply) or
+                # the session died: a hello built now could
+                # only seal under retired early keys, and a
+                # cached one has nowhere useful to go.
+                return
             cookie = self.cookie
             try:
                 self.sock.sendto(self._hello_datagram(), self.peer)
             except OSError:
                 pass
             except ValueError as e:
+                if self.dead.is_set() or self.reply_event.is_set():
+                    return
                 # A target over the longest hello form can
                 # never build; fail honestly instead of
                 # retrying the same build until timeout.
@@ -1665,6 +1874,15 @@ class UDPSession:
         the session is already dead."""
         self.dead.set()
         self.cond.notify_all()
+
+    def _zeroize_early(self):
+        """Zeroize the early keys and bar every later early
+        or hello seal/open, atomically with the seals and
+        opens that check the flag under the crypto lock."""
+        with self._crypto_lock:
+            self._early_zeroized = True
+            if getattr(self, "early", None) is not None:
+                _zeroize(self.early)
 
     # -- sealing --
     def _ack_fields(self):
@@ -1707,9 +1925,12 @@ class UDPSession:
                                            full)
         ad = make_ad(TR_UDP, self.mode, 0, typ, seq, self.sid)
         with self._crypto_lock:
-            if self._keys_zeroized:
-                # close() has run: never seal under a zeroed
-                # key. _send_raw drops a None datagram.
+            if self._keys_zeroized or (early
+                                       and self._early_zeroized):
+                # close() has run, or the early keys retired:
+                # never seal under a zeroed key. _send_raw
+                # drops a None datagram, and an unacked early
+                # packet is re-sealed under FS keys instead.
                 return None
             if early:
                 key = self.early["early_c2s_key"]
@@ -1867,6 +2088,7 @@ class UDPSession:
         # running under a zeroed key.
         with self._crypto_lock:
             self._keys_zeroized = True
+            self._early_zeroized = True
             if self.keys is not None:
                 _zeroize(self.keys)
             if getattr(self, "early", None) is not None:
@@ -2117,8 +2339,7 @@ class UDPSession:
                 if (not self.early_retired and self.reply_at is not None
                         and now - self.reply_at > 2):
                     self.early_retired = True
-                    with self._crypto_lock:
-                        _zeroize(self.early)
+                    self._zeroize_early()
                 wait_hint = None
                 if self.mode == MODE_UDP_STREAM:
                     wait_hint = self._packetize_locked(now)
@@ -2342,6 +2563,10 @@ class UDPSession:
             if cur_typ == DG_FIN:
                 self.recv_fin = True
                 self.fin_hole_since = None
+                # Wake the send loop at once: with our FIN
+                # already acked, this transition completes
+                # the session, and nothing else notifies.
+                self.cond.notify_all()
                 # Anything buffered past FIN is discarded, never spliced
                 # into the stream after EOF.
                 self.pending.clear()
@@ -2453,6 +2678,12 @@ class UDPSession:
         # change; a concurrent retransmit either precedes it
         # entirely or sends the cookie form.
         with self._hello_lock:
+            if self.reply_event.is_set() or self.dead.is_set():
+                # The reply (and early-key retirement) or
+                # close raced the checks above: a cookie
+                # accepted now would seal its hello under
+                # zeroized early keys.
+                return
             if self.cookie is not None:
                 # First cookie wins. RETRY is unauthenticated, so a
                 # stream of distinct bogus cookies must not replace
@@ -2551,6 +2782,7 @@ class UDPSession:
                     pt = None
             if pt is None and typ == DG_DATA and addr == self.peer \
                     and not self.early_retired \
+                    and not self._early_zeroized \
                     and not self._keys_zeroized:
                 early_ok = (
                     self.early_recv_dgrams < EARLY_MAX_DGRAMS
@@ -2625,8 +2857,7 @@ class UDPSession:
             if not used_early and self.keys is not None:
                 if not self.early_retired:
                     self.early_retired = True
-                    with self._crypto_lock:
-                        _zeroize(self.early)
+                    self._zeroize_early()
             self.last_recv_at = now
             if typ in (DG_DATA, DG_FIN):
                 send_ts, ack_next, sack, rwnd = struct.unpack(

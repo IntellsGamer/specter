@@ -553,7 +553,11 @@ terminates the session; an idle trunk is not exempt.
 On the first FS message, early and hello keys are zeroized and
 messages sealed under them are rejected, including retransmissions of
 early datagrams still in flight; such data is recovered by FS
-retransmission instead. Unacknowledged early data is re-sent under
+retransmission instead. A sender must never seal a new datagram
+under a retired or zeroized early or hello key: retirement and
+the validity check are atomic with sealing, a cookie hello not
+yet built when the keys retire is not built or sent, and only a
+previously sealed hello datagram may be resent, byte-identical. Unacknowledged early data is re-sent under
 FS keys reusing its original sequence numbers; the first new FS data
 continues after the highest early sequence number sent. If early
 data was not accepted (`earlyAccepted` 0), its sequence numbers are
@@ -1243,7 +1247,15 @@ Sender rules:
   spends the served WIN turn or new credit makes it stale,
   so the retransmission is never stranded above the bucket
   cap and no further WIN packet re-waives the gate to skim
-  the share refill. A keepalive-only packet
+  the share refill. The owed WIN turn is per retransmission
+  episode: when one gated droppable retransmission sends
+  while another remains gated, the next episode is owed its
+  own WIN first packet, exempt from the retransmission hold
+  and from the packed-WIN reserve with other lanes leaving
+  its gate affordable, so two maximum-size retransmissions
+  and re-granted shed WIN credit cannot cycle with neither
+  lane able to progress; one WIN send ends the owed state.
+  A keepalive-only packet
   likewise sheds behind waiting WIN credit instead of skimming
   the share bucket ahead of it. While essential frames or held
   WIN credit wait, packed droppable frames are split to the
@@ -1757,9 +1769,13 @@ one incremented. The client answers with PATHRESP echoing the nonce
 under FS keys from the candidate address; only a fresh PATHRESP
 with a matching nonce before expiry moves the session peer address,
 and congestion window and RTT estimates reset. The exempt-bucket
-balance carries over and the confirming ACK charges it instead
-of waiting for the gate, so repeated migrations cannot mint
-exempt tokens. The client never
+balance carries over and the confirming ACK charges it exactly
+once instead of waiting for the gate, so repeated migrations
+cannot mint exempt tokens. A measured rate estimate below the
+probe rate carries over as a ceiling until fresh samples prove
+the new path faster (bounded growth), rather than resetting to
+the probe rate on every migration; an estimate at or above the
+probe rate still resets to the probe rate. The client never
 moves its pinned server address on its own; if the server address
 changes, the client re-establishes the session.
 
