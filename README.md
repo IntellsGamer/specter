@@ -115,8 +115,11 @@ PSK and cannot link a deployment across client addresses: hello
 padding and reply padding are each uniform in 16–590 bytes, the UDP
 hello datagram total is uniform in `[max(576, need), 1214]` (where
 `need` is the smallest total that fits the hello, its tag, the
-session id and header, the AEAD tag, the target, and the appended
-expiry and cookie), and a RETRY total is uniform in 576–1214
+session id and header, the AEAD tag, a longest-form target, and
+the appended expiry and cookie, reserving the longest target
+form regardless of the actual target so the total length
+distribution does not leak the target length), and a RETRY total
+is uniform in 576–1214
 truncated at the hello length. The padding one-bit ratio target is
 drawn per packet (per connection for the hello and reply pads) from
 400–600 permille, so no fixed per-PSK ratio is measurable from a
@@ -366,9 +369,12 @@ the WIN turn and only a retransmission serves the
 retransmission turn; a PING/PONG or data send, and a packet
 shed or dropped before the wire, serve nothing. A gated
 droppable retransmission holds priority across ticks until
-it is served or acknowledged: droppable first transmissions
-shed behind it, other retransmissions and essential control
-leave its gate affordable (2560 bytes, or 3840 while
+it is served or acknowledged: non-WIN droppable first
+transmissions shed behind it, a WIN first transmission sends
+and serves the turn that releases one gated retransmission
+below the WIN gate (a gated retransmission is never exempt
+from that reserve), other retransmissions and essential
+control leave its gate affordable (2560 bytes, or 3840 while
 essential frames wait), and a keepalive-only packet sheds
 behind waiting WIN credit. Droppable retransmissions spend the
 share bucket in sequence order: while an older droppable packet
@@ -546,10 +552,13 @@ blocking or swap the PSK. An auto-discovered file must pass
 more: the resolved file must be regular, owned by root or the
 server user, not group/world-writable by mode or ACL, and mode
 0600 (no group/world access by mode or ACL) when it contains a
-PSK; the directories holding the link and its target must not
-let others replace entries in them (a sticky directory, which
-still protects another owner's file from replacement, does not
-count). A dangling symlink beside the binary is treated as a
+PSK; every ancestor directory of the link and its target must
+be owned by root or the server user and must not let others
+replace entries in it (a sticky directory owned by root or the
+server user, which still protects another owner's file from
+replacement, does not count), and the file identity is
+re-checked after loading so a symlink swapped mid-read is
+refused. A dangling symlink beside the binary is treated as a
 discovered config and refused loudly, never silently skipped
 as if no file existed. Pass `-config` explicitly to use a file
 that fails the auto-discovery ownership, directory, or
@@ -717,14 +726,18 @@ python3 client/client.py [path/to/config.json]
 
 ### Client configuration
 
-Config parsing is strict in both clients: malformed JSON, unknown
+Config parsing is strict in both clients: malformed JSON, a
+non-object document, trailing data after the object, unknown
 fields, wrong types and out-of-range values are fatal when
 effective, not silently ignored, and duplicate keys are fatal
 whether or not an environment override masks the duplicated
-key. A file that fails to parse or validate is left
+key. A config path that is not a regular file is refused rather
+than opened. A file that fails to parse or validate is left
 byte-identical. A config file containing a
-PSK that is group/world-readable draws a warning
-(`SPECTER_STRICT_CONFIG=1` makes it fatal). An environment
+PSK that is group/world-readable draws a warning even when the
+environment overrides the PSK
+(`SPECTER_STRICT_CONFIG=1` makes it fatal; the variable accepts
+only `0` or `1`). An environment
 variable set to an empty value is fatal in both clients, never a
 silent fallback to the file.
 

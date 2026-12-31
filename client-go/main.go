@@ -160,6 +160,10 @@ const (
 var logLevel = logInfo
 
 func initLog() {
+	if v, ok := os.LookupEnv("SPECTER_LOG"); ok &&
+		strings.TrimSpace(v) == "" {
+		log.Fatal("SPECTER_LOG is set but empty")
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("SPECTER_LOG"))) {
 	case "", "info":
 		logLevel = logInfo
@@ -274,8 +278,13 @@ func parseConfigFields(data []byte) (map[string]json.RawMessage, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
-	if dec.More() {
-		return nil, errors.New("trailing data after config object")
+	// More reports false before a stray } or ], so trailing
+	// data is detected by requiring EOF, not by More.
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("trailing data after config object")
+		}
+		return nil, err
 	}
 	return fields, nil
 }
@@ -500,17 +509,35 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 }
 
 func loadConfig() {
+	// SPECTER_STRICT_CONFIG is a security knob: anything
+	// other than 0 or 1 is fatal instead of silently
+	// disabling strict mode.
+	if v, ok := os.LookupEnv("SPECTER_STRICT_CONFIG"); ok &&
+		v != "0" && v != "1" {
+		log.Fatal("SPECTER_STRICT_CONFIG must be 0 or 1")
+	}
 	cfgPath = configFilePath()
-	data, err := os.ReadFile(cfgPath)
+	// Stat before opening so a FIFO or device is refused
+	// instead of blocking startup forever.
+	var data []byte
+	var err error
+	if st, serr := os.Stat(cfgPath); serr == nil {
+		if !st.Mode().IsRegular() {
+			log.Fatalf("config %s is not a regular file", cfgPath)
+		}
+		data, err = os.ReadFile(cfgPath)
+	} else {
+		err = serr
+	}
 	var configData []byte
 	if err == nil {
 		configData = data
-		// Duplicate keys are fatal at load, not only refused
-		// by migration: which value was meant is ambiguous,
-		// and an environment override for the duplicated key
-		// does not make the file unambiguous. Other shape
-		// errors keep their existing handling below.
-		if _, err := parseConfigFields(data); errors.Is(err, errDuplicateConfigKey) {
+		// Shape errors are fatal at load, not only refused
+		// by migration: duplicate keys are ambiguous about
+		// which value was meant, a non-object document is
+		// not a config, and trailing data must not be
+		// silently carried or dropped by a later rewrite.
+		if _, err := parseConfigFields(data); err != nil {
 			log.Fatalf("config %s: %v", cfgPath, err)
 		}
 		dec := json.NewDecoder(bytes.NewReader(data))
@@ -518,7 +545,7 @@ func loadConfig() {
 		if err := dec.Decode(&cfg); err != nil {
 			log.Fatalf("config %s: %v", cfgPath, err)
 		}
-		if dec.More() {
+		if _, err := dec.Token(); err != io.EOF {
 			log.Fatalf("config %s: trailing data after JSON object", cfgPath)
 		}
 		if runtime.GOOS != "windows" && cfg.Psk != "" {
@@ -567,7 +594,8 @@ func loadConfig() {
 		"SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
 		"SPECTER_TRANSPORT", "SPECTER_MUX", "SPECTER_SOCKS_LISTEN",
 		"SPECTER_SOCKS_USER", "SPECTER_SOCKS_PASS",
-		"SPECTER_UDP_MBPS", "SPECTER_UDP_CC",
+		"SPECTER_UDP_MBPS", "SPECTER_UDP_CC", "SPECTER_LOG",
+		"SPECTER_STRICT_CONFIG",
 	} {
 		if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) == "" {
 			log.Fatalf("%s is set but empty", name)
@@ -1839,9 +1867,9 @@ func establishSingle(target []byte) (*singleConn, error) {
 		}
 		switch typ {
 		case recStatus:
-			if len(data) < 1 {
+			if len(data) != 1 {
 				_ = c.Close()
-				return nil, errors.New("short STATUS")
+				return nil, errors.New("bad STATUS length")
 			}
 			if data[0] != 0 {
 				_ = c.Close()
@@ -3330,10 +3358,15 @@ func (t *muxTrunk) keepaliveLoop() {
 			now.Sub(time.Unix(0, t.lastPing.Load())) < 25*time.Second {
 			continue
 		}
-		t.lastPing.Store(now.UnixNano())
 		var d [8]byte
 		binary.BigEndian.PutUint64(d[:], uint64(now.UnixNano()))
-		t.sendControl(muxFrame(0, muxPING, 0, d[:]))
+		// Record the attempt only when the PING queues: a
+		// droppable-queue drop must not delay the next
+		// keepalive by a full interval.
+		if !t.sendControl(muxFrame(0, muxPING, 0, d[:])) {
+			continue
+		}
+		t.lastPing.Store(now.UnixNano())
 		t.rttMu.Lock()
 		logf(logInfo, "mux trunk RTT last=%v min=%v ema=%v streams=%d queued=%d",
 			t.rttLast, t.rttMin, t.rttEMA, t.streamCount(), t.queued.Load())
@@ -6932,7 +6965,10 @@ func (u *udpSession) applySendTransitionLocked(tr sendTransition) {
 	if tr.serveDroppable {
 		u.droppableReserveServed = true
 	}
-	if tr.retxSend {
+	// A WIN retransmission both retransmits and serves the
+	// reserve turn for the next retransmission; it must not
+	// consume the turn it just served.
+	if tr.retxSend && !tr.serveDroppable {
 		u.droppableReserveServed = false
 	}
 	switch tr.essentialLane {
@@ -7698,8 +7734,23 @@ func (u *udpSession) sendLoop() {
 			// indefinitely. The transition is
 			// recorded on the item so a failed write
 			// rolls the turn back with the packet.
-			if droppableOnly && item.first && anyRetxWaiting &&
-				(p.win || winSeq == 0) {
+			// A WIN-carrying send serves the reserve in
+			// every form it can take: droppable-only first
+			// transmission, mixed essential+WIN first
+			// transmission, and WIN retransmission.
+			// Serving only the droppable-only first form
+			// let mixed WIN churn, or a WIN retransmission
+			// supply, keep the reserve unserved forever:
+			// on a slow link the droppable floor exceeds
+			// the whole exempt burst, so data and
+			// essential retransmissions could never leave
+			// it affordable and starved to the retry
+			// deadline. A non-WIN droppable first send
+			// serves only when no WIN packet waits.
+			if anyRetxWaiting &&
+				((droppableOnly && item.first &&
+					(p.win || winSeq == 0)) ||
+					(p.urgent && p.win && p.dropByt > 0)) {
 				transition.serveDroppable = true
 			}
 			transition.retxSend = !item.first
@@ -8206,13 +8257,19 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	if h.udpHelloTotal == 0 {
 		// Draw from the part of the accepted range that
 		// fits the hello, its tag, the sid and header,
-		// the AEAD tag, the target and the appended
-		// expiry|cookie. The widest hello padding draw
-		// keeps that part non-empty even for a
-		// longest-form target. A target longer than the
-		// protocol admits draws above the range rather
-		// than truncating the datagram.
-		need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 + len(target)
+		// the AEAD tag, a longest-form target and the
+		// appended expiry|cookie. Reserving the longest
+		// target form regardless of the actual target
+		// keeps the draw's lower bound, and so the total
+		// length distribution, independent of the target
+		// length: drawing against the actual target made
+		// the minimum total leak it whenever the need
+		// exceeded the range minimum. The plaintext
+		// padding absorbs the difference. The widest
+		// hello padding draw keeps that part non-empty
+		// even for a longest-form target.
+		need := len(h.helloC) + helloTagLen + 16 + 9 + 16 + 36 + 2 +
+			max(maxHelloTarget, len(target))
 		lo := max(udpHelloMin, need)
 		hi := max(udpHelloMax, need)
 		h.udpHelloTotal = drawInRange(lo, hi)

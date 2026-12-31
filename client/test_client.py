@@ -110,6 +110,20 @@ class HelloTest(unittest.TestCase):
         # UDP amplification cap may cut below the minimum.
         self.assertEqual(verify(0, sid=bytes(16))[3], 0)
 
+    def test_early_accepted_only_one_means_accepted(self):
+        hello_c, _ = client.build_hello(
+            PSK, client.TR_TCP, client.MODE_SINGLE, os.urandom(16),
+            os.urandom(32), bytes(24))
+        for byte, want in ((0, 0), (1, 1), (2, 0), (255, 0)):
+            eph_s = os.urandom(32)
+            masked = 200 ^ int.from_bytes(eph_s[0:2], "big")
+            reply = (bytes((client.WIRE_VER,)) + eph_s + bytes(24)
+                     + bytes((byte,)) + masked.to_bytes(2, "big"))
+            tag = hmac.new(PSK, b"specter-v4 server-hello" + hello_c
+                           + reply, hashlib.sha256).digest()[:16]
+            early = client.verify_reply(PSK, hello_c, b"", reply, tag)[2]
+            self.assertEqual(early, want)
+
 
 class UDPHelloTest(unittest.TestCase):
     def _session(self, psk, target):
@@ -568,6 +582,30 @@ class ConfigMigrationTest(unittest.TestCase):
                     client.load_config([path])
         with open(path, "rb") as f:
             self.assertEqual(f.read(), content.encode())
+
+    def test_strict_config_env_validated(self):
+        # A security knob set to anything but 0 or 1 is fatal,
+        # never a silent disable.
+        path = self._write(json.dumps(
+            {"server": "203.0.113.10", "psk": "ab" * 32}))
+        for value in ("", "true", "yes", "2"):
+            with self._clean_env():
+                with mock.patch.dict(
+                        os.environ,
+                        {"SPECTER_STRICT_CONFIG": value}):
+                    with self.assertRaises(SystemExit):
+                        client.load_config([path])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no mkfifo")
+    def test_fifo_config_refused(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, d)
+        path = os.path.join(d, "config.json")
+        os.mkfifo(path)
+        self.addCleanup(os.unlink, path)
+        with self._clean_env():
+            with self.assertRaises(SystemExit):
+                client.load_config([path])
 
 
 if __name__ == "__main__":

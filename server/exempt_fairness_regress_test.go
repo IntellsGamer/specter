@@ -369,18 +369,28 @@ func TestDroppableRetxPriorityOverFirstTransmissions(t *testing.T) {
 		t.Fatal("gated droppable retransmit did not hold priority")
 	}
 
-	// New WIN and PING first transmissions shed behind it
-	// even with aggregate tokens available.
+	// A WIN first transmission sends once and serves its
+	// turn; a PING first transmission and further WIN
+	// packets shed behind the hold until the
+	// retransmission is served.
 	s.droppableTokens = s.droppableBurst()
 	s.droppableLast = time.Now()
-	s.queueMuxCtrlChunk(chunkOf(
+	win := chunkOf(
 		[][]byte{muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0})},
-		[]essentialIdentity{{queue: q, gen: q.gen}}))
+		[]essentialIdentity{{queue: q, gen: q.gen}})
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != 2 {
+		t.Fatalf("WIN first transmission shed behind droppable retx: unacked=%d",
+			len(s.unacked))
+	}
 	s.queueMuxCtrlChunk(ping)
-	if len(s.unacked) != 1 || s.shedWin[3].credit == 0 {
-		t.Fatalf("first transmissions skimmed droppable retx: unacked=%d credit=%d",
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != 2 || s.shedWin[3].credit == 0 {
+		t.Fatalf("first transmissions skimmed droppable retx after WIN turn: unacked=%d credit=%d",
 			len(s.unacked), s.shedWin[3].credit)
 	}
+	s.droppableTokens = s.droppableBurst()
+	s.droppableLast = time.Now()
 
 	// Once the share affords it, the retransmission is
 	// admitted and charges both buckets, clearing the

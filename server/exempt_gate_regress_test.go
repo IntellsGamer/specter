@@ -253,18 +253,37 @@ func TestDroppableRetxWaitingPersistsAcrossTick(t *testing.T) {
 		t.Fatal("tick cleared the droppable retransmit hold")
 	}
 
-	// WIN and PING first transmissions shed behind it
-	// even with both buckets refilled.
+	// A WIN first transmission does not shed behind the
+	// hold: gated retransmissions leave its gate
+	// affordable, and its send serves the turn that
+	// releases one of them. A PING first transmission
+	// still sheds behind the hold.
 	s.urgentTokens = s.urgentTokenCap()
 	s.urgentLast = time.Now()
 	s.droppableTokens = s.droppableBurst()
 	s.droppableLast = time.Now()
+	before := len(s.unacked)
 	s.queueMuxCtrlChunk(chunkOf(
 		[][]byte{muxEncode(3, muxWIN, 0, []byte{0, 1, 0, 0})},
 		[]essentialIdentity{{queue: q, gen: q.gen}}))
-	if s.shedWin[3].credit == 0 {
-		t.Fatal("WIN first transmission skimmed droppable retransmit")
+	if len(s.unacked) != before+1 || s.shedWin[3].credit != 0 {
+		t.Fatal("WIN first transmission shed behind droppable retransmit")
 	}
+	if !s.essentialFairServedWin {
+		t.Fatal("WIN first transmission did not serve the WIN turn")
+	}
+	s.queueMuxCtrlChunk(chunkOf(
+		[][]byte{muxEncode(0, muxPING, 0,
+			[]byte{1, 2, 3, 4, 5, 6, 7, 8})},
+		[]essentialIdentity{{}}))
+	if len(s.unacked) != before+1 {
+		t.Fatal("PING first transmission skimmed droppable retransmit")
+	}
+	// Restore full buckets for the gate checks below.
+	s.urgentTokens = s.urgentTokenCap()
+	s.urgentLast = time.Now()
+	s.droppableTokens = s.droppableBurst()
+	s.droppableLast = time.Now()
 
 	// Fast and persist retransmissions of a maximum-size
 	// data packet leave the droppable gate (3840 bytes

@@ -86,7 +86,7 @@ inclusive range, independently of the PSK in use:
 |-------|------------|
 | hello padding length | 16–590 |
 | reply padding length | 16–590 (Section 3.2 for the UDP cap) |
-| UDP hello datagram total | `[max(576, need), 1214]`, where `need` is the smallest total that fits the hello, its tag, the sid and header, the AEAD tag, the target, and the appended expiry and cookie (Section 9.3) |
+| UDP hello datagram total | `[max(576, need), 1214]`, where `need` is the smallest total that fits the hello, its tag, the sid and header, the AEAD tag, a longest-form target (259 bytes, reserved regardless of the actual target), and the appended expiry and cookie (Section 9.3) |
 | RETRY datagram total | 576–1214, truncated at the hello length (Section 3.5) |
 | padding one-bit ratio target | 400–600 permille, drawn per packet (per connection for the hello and reply pads) |
 
@@ -301,8 +301,8 @@ cookie = HMAC-SHA256(cookieKey,
 under a server-held cookie key; `expiry` is 60 seconds after issue.
 `clientIP` is the 4- or 16-byte address form with IPv4-mapped IPv6
 addresses unmapped, in both the ticket and cookie formulas. For
-modes with an empty target (udp-dgram, udp-mux, and udp-stream
-ASSOCIATE), `target` is zero bytes, so `SHA256(target)` is the hash
+modes with an empty target (udp-dgram and udp-mux), `target` is
+zero bytes, so `SHA256(target)` is the hash
 of the empty string; the cookie then binds address, port, nonce,
 ephemeral, sid, and mode, but no destination — there is none to
 bind, and per-destination policy still applies at dial/forward time. The client re-sends the HELLO datagram with
@@ -920,7 +920,8 @@ on exact values, only on the bounds):
 | Handshake completion (server) | 10 s | Section 13 |
 | Mux PING when trunk idle | 25 s | this section |
 | UDP session keepalive ACK | 25 s idle | this section |
-| Trunk/session idle close | 180 s (server and client default; client `idle_timeout_sec`) | this section |
+| Trunk idle close | 180 s (server and client default; client `idle_timeout_sec`) | this section |
+| UDP session idle close (server) | 120 s without authenticated activity; keepalive ACKs refresh the session, not streams | Section 9.8 |
 | Stream idle timeout | 180 s, activity either direction | this section |
 | ASSOCIATE destination expiry | 120 s idle | Section 12 |
 | Migration candidate lifetime | 10 s, ≤3 challenges, ≤1/s | Section 9.7 |
@@ -1066,11 +1067,14 @@ the stream. FIN may still be sent when the window is closed.
 The total length `T` is drawn once per handshake, uniformly from
 `[max(576, need), 1214]` (Section 3.1), and both forms use that
 same total. Let `H = len(helloC) = 79 + padLen` with `padLen`
-uniform in 16–590. `need = H + 95 + len(target)` is the smallest
+uniform in 16–590. `need = H + 95 + 259` is the smallest
 total that still leaves room for the tag, sid, header, AEAD tag,
-the target, and the appended expiry and cookie; the widest
-padding draw with a longest-form target needs 1023 bytes, so the
-range is never empty for a protocol-admissible target. Byte
+a longest-form target, and the appended expiry and cookie. The
+longest target form is reserved regardless of the actual
+target, so the draw range and the total length distribution are
+independent of the target length; the plaintext padding absorbs
+the difference. The widest padding draw needs 1023 bytes, so
+the range is never empty for a protocol-admissible target. Byte
 offsets (0-based, ranges inclusive):
 
 Initial hello (seq 0, no cookie):
@@ -1199,8 +1203,11 @@ Sender rules:
   first transmission or retransmission, is charged its
   whole wire length to that share bucket, and a gated
   droppable retransmission holds priority across ticks
-  until it is served or acknowledged: droppable first
-  transmissions shed behind it, other retransmissions and
+  until it is served or acknowledged: non-WIN droppable
+  first transmissions shed behind it, a WIN first
+  transmission sends and serves the turn that releases one
+  gated retransmission below the WIN gate, other
+  retransmissions and
   essential control leave its gate affordable (2560 bytes,
   or 3840 bytes while essential frames wait), and the tick
   retransmit pass attempts it again as soon as refill
@@ -1257,9 +1264,17 @@ Sender rules:
   share-bounded batch), so one served turn cannot be skimmed
   behind repeatedly; after WIN serves, droppable progress in
   turn leaves a waiting retransmission gate affordable. The
-  oldest gated droppable retransmission is exempt from the WIN
-  reserve once gated, since WIN first transmissions shed behind
-  its hold and holding both would deadlock the two lanes. The
+  gated droppable retransmission is never exempt from the WIN
+  reserve: it leaves the WIN gate affordable until WIN serves
+  its turn, and the WIN first transmission that serves the turn
+  does not shed behind the retransmission hold, so the lanes
+  alternate instead of deadlocking or draining the bucket to
+  the plain floor on every tick. On the client, a WIN-carrying
+  send serves the retransmit reserve turn in every form
+  (droppable-only first transmission, mixed essential+WIN first
+  transmission, WIN retransmission), so mixed WIN churn cannot
+  keep the reserve unserved while data and essential
+  retransmissions wait below a floor larger than the burst. The
   pacer budgets full wire length
   including header, tag, and padding. Before any rate
   estimate exists, the server exempt budget is 16 KiB and
@@ -1659,8 +1674,11 @@ ignored; the target comes only from the hello. A dial failure may also be
 reported by RST whose data is empty or a single reason-code byte
 (Section 10).
 
-The client waits for STATUS before reporting connection success to the
-application, unless optimistic reply is configured. Datagrams that
+The first STATUS the client accepts is final: the server's result
+is latched and re-sends carry the identical code, so later STATUS
+datagrams are ignored. The client waits for STATUS before
+reporting connection success to the application, unless optimistic
+reply is configured. Datagrams that
 arrive before the reply (STATUS above all) are buffered raw from the
 pinned server address only, capped at 64 datagrams (Go client) or
 64 datagrams / 128 KiB (Python client), and replayed through normal

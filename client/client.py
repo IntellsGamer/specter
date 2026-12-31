@@ -36,6 +36,7 @@ import random
 import secrets
 import select
 import socket
+import stat as statmod
 import struct
 import sys
 import tempfile
@@ -208,6 +209,11 @@ def _migrate_config(path, cfg):
     # preserved; ACLs and ownership are not carried over.
     target = os.path.realpath(path)
     try:
+        # Stat before opening so a FIFO or device swapped in
+        # is refused instead of blocking the rewrite.
+        if not statmod.S_ISREG(os.stat(target).st_mode):
+            raise OSError("config is not a regular file; "
+                          "not rewriting")
         with open(target, encoding="utf-8") as f:
             before = os.fstat(f.fileno())
             if json.load(f, object_pairs_hook=_object_no_duplicates) != cfg:
@@ -346,6 +352,14 @@ def load_config(argv):
     raw_cfg = {}
     cfg_from_file = False
     if os.path.exists(path):
+        # Stat before opening so a FIFO or device is refused
+        # instead of blocking startup forever.
+        try:
+            regular = statmod.S_ISREG(os.stat(path).st_mode)
+        except OSError:
+            regular = False
+        if not regular:
+            _fatal("config file %s is not a regular file." % path)
         try:
             with open(path, encoding="utf-8") as f:
                 # Reject NaN/Infinity literals: they are not
@@ -387,9 +401,15 @@ def load_config(argv):
                  "SPECTER_TRANSPORT", "SPECTER_MUX",
                  "SPECTER_SOCKS_LISTEN", "SPECTER_SOCKS_USER",
                  "SPECTER_SOCKS_PASS", "SPECTER_UDP_MBPS",
-                 "SPECTER_UDP_CC", "SPECTER_LOG"):
+                 "SPECTER_UDP_CC", "SPECTER_LOG",
+                 "SPECTER_STRICT_CONFIG"):
         if name in env and not env[name].strip():
             _fatal("%s is set but empty." % name)
+    # SPECTER_STRICT_CONFIG is a security knob: anything
+    # other than 0 or 1 is fatal instead of silently
+    # disabling strict mode.
+    if env.get("SPECTER_STRICT_CONFIG") not in (None, "0", "1"):
+        _fatal("SPECTER_STRICT_CONFIG must be 0 or 1.")
     c.server = env.get("SPECTER_SERVER") or cfg.get("server", "")
     _check_type("server", c.server, str)
     raw_psk = env.get("SPECTER_PSK") or cfg.get("psk", "")
@@ -403,7 +423,9 @@ def load_config(argv):
         _fatal("psk is not valid hex (need 64 hex chars).")
     if len(c.psk) != 32:
         _fatal("psk must decode to exactly 32 bytes.")
-    if cfg_from_file and "psk" in cfg and not env.get("SPECTER_PSK"):
+    # Warn whenever the file holds a PSK, even when the
+    # environment overrides it: the file copy is still on disk.
+    if cfg_from_file and cfg.get("psk"):
         try:
             mode = os.stat(path).st_mode
         except OSError:
@@ -840,7 +862,9 @@ def verify_reply(psk, hello_c, sid, reply, tag_s):
     if pad_len > REPLY_PAD_MAX \
             or (not sid and pad_len < REPLY_PAD_MIN):
         raise ValueError("reply pad length outside accepted range")
-    return reply[1:33], reply[33:57], reply[57], pad_len
+    # Only 0x01 means accepted; any other value is treated
+    # as not accepted, never as truthy.
+    return reply[1:33], reply[33:57], 1 if reply[57] == 1 else 0, pad_len
 
 
 def derive_fs(psk, hello_c, eph_s, sid, shared):
@@ -1475,11 +1499,17 @@ class UDPSession:
                 if drew_total:
                     # Draw from the part of the accepted range that
                     # fits the hello, its tag, the sid and header,
-                    # the AEAD tag, the target and the appended
-                    # expiry|cookie. The widest hello padding draw
+                    # the AEAD tag, a longest-form target and the
+                    # appended expiry|cookie. Reserving the
+                    # longest target form regardless of the
+                    # actual target keeps the total length
+                    # distribution independent of the target
+                    # length; the plaintext padding absorbs the
+                    # difference. The widest hello padding draw
                     # keeps that part non-empty even for a
                     # longest-form target.
-                    need = len(header) + 16 + 36 + 2 + len(self.target)
+                    need = (len(header) + 16 + 36 + 2
+                            + max(MAX_HELLO_TARGET, len(self.target)))
                     lo = max(UDP_HELLO_MIN, need)
                     if lo > UDP_HELLO_MAX:
                         raise ValueError("hello does not fit the "
@@ -1760,8 +1790,17 @@ class UDPSession:
             return True
         return False
 
-    def _packetize_locked(self, now):
+    def _packetize_locked(self, now, budget=64):
+        # Bounded per call: sealing and sending a whole token
+        # burst under cond stalls ACK processing and app
+        # queueing behind it. Returns True when the budget
+        # ran out with work remaining, so the caller releases
+        # cond and retries at once instead of waiting.
+        sent = 0
         while not self.dead.is_set():
+            if sent >= budget:
+                return bool(self.out_buf) or (
+                    self.fin_pending and not self.fin_sent)
             if self.out_buf:
                 typ = DG_DATA
             elif self.fin_pending and not self.fin_sent:
@@ -1818,6 +1857,7 @@ class UDPSession:
             self.unacked[pkt.seq] = pkt
             self.unacked_bytes += len(data) + DATA_PREFIX
             self._transmit_locked(pkt, now, early)
+            sent += 1
             if persist_probe:
                 self.last_persist_at = now
             self.cond.notify_all()
@@ -1908,8 +1948,9 @@ class UDPSession:
                         and now - self.reply_at > 2):
                     self.early_retired = True
                     _zeroize(self.early)
+                more_work = False
                 if self.mode == MODE_UDP_STREAM:
-                    self._packetize_locked(now)
+                    more_work = self._packetize_locked(now)
                     # FIN with a hole older than 4*RTO: RST, never splice.
                     if (self.fin_hole_since is not None
                             and now - self.fin_hole_since > 4 * self.rto):
@@ -1972,7 +2013,12 @@ class UDPSession:
                     self.dead.set()
                     self.on_rst()
                     break
-                self.cond.wait(0.005)
+                # Packetize budget exhausted with work left:
+                # release cond and retry at once so ACK
+                # processing and app queueing interleave with
+                # the burst instead of waiting behind it.
+                if not more_work:
+                    self.cond.wait(0.005)
 
     def _send_rst_locked(self):
         if self.keys:

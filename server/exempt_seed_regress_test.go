@@ -224,12 +224,16 @@ func TestDroppableRetransmitShareGate(t *testing.T) {
 	if pkt.retries != 0 || !s.droppableRetxWaiting {
 		t.Fatal("gated droppable retransmit did not hold priority")
 	}
-	// A droppable first transmission that could afford
-	// its own share sheds behind the waiting
-	// retransmission, credit held.
+	// A WIN first transmission sends once and serves its
+	// turn; further WIN packets shed behind the waiting
+	// retransmission, credit held, until it is served.
 	s.queueMuxCtrlChunk(win)
-	if len(s.unacked) != 1 || s.shedWin[3].credit == 0 {
-		t.Fatal("droppable first transmission skimmed ahead of retransmission")
+	if len(s.unacked) != 2 {
+		t.Fatal("WIN first transmission shed behind waiting retransmission")
+	}
+	s.queueMuxCtrlChunk(win)
+	if len(s.unacked) != 2 || s.shedWin[3].credit == 0 {
+		t.Fatal("WIN supply skimmed ahead of retransmission after its turn")
 	}
 	// Other retransmissions also leave the refill to
 	// accumulate for the waiting packet.

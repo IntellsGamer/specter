@@ -11,13 +11,24 @@ ExecStart=/usr/local/bin/specter-server
 # ExecStart=/usr/local/bin/specter-server -config /etc/specter/specter-server.json
 # Without -config, specter-server.json beside the binary (never
 # the working directory) is used when present; it must be owned by
-# root or the service user, not group/world writable, and mode 0600
-# if it contains a PSK. Environment variables override config file
-# values. A config file missing keys is rewritten once with
-# defaults filled in; under ProtectSystem=strict that rewrite needs
-# a writable path (for example a ReadWritePaths= entry for its
-# directory), otherwise startup warns and continues with in-memory
-# defaults. See server/env.example for the keys.
+# root or the service user, not group/world writable, under
+# ancestor directories owned by root or the service user that
+# others cannot replace entries in, and with no group/world access
+# (mode or ACL) if it contains a PSK. An explicit -config file
+# containing a PSK only warns on group/world access.
+# Environment variables override config file values key by key:
+# the SPECTER_LISTEN and SPECTER_TRANSPORT lines below override
+# the JSON listen and transport keys. The LoadCredential PSK
+# below always wins over a config psk or psk_file, so a PSK put
+# only in the JSON is not used while the credential exists.
+# A config file missing keys is rewritten once with defaults
+# filled in; under ProtectSystem=strict that rewrite needs a
+# writable path, for example ReadWritePaths=/etc/specter for a
+# config there (a writable directory lets the service replace
+# the config; do not make the binary directory writable for an
+# auto-discovered config beside it). Without one, startup warns
+# and continues with in-memory defaults. See server/env.example
+# for the keys.
 DynamicUser=yes
 LoadCredential=specter-psk:/etc/specter/psk
 Environment=SPECTER_LISTEN=:43117

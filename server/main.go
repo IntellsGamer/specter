@@ -1099,37 +1099,63 @@ func parseConfig(configPath string) config {
 	return c
 }
 
-// checkAutoConfig validates an auto-discovered config path:
-// the resolved file must be regular, owned by root or the
-// effective user, and not writable by group or others; the
-// directories holding the link and the target must not let
-// others replace the entry.
-func checkAutoConfig(path string) error {
+// checkAutoConfig validates an auto-discovered config path
+// and returns the resolved file's identity: the file must be
+// regular, owned by root or the effective user, and not
+// writable by group or others. Every ancestor directory of
+// the link and of the target must likewise be owned by root
+// or the effective user and must not let others replace
+// entries: checking only the immediate directory left a
+// writable or foreign-owned ancestor free to rename the
+// whole subtree and plant a config (block_private=false, a
+// swapped PSK) the operator never named. A sticky ancestor
+// owned by root or the effective user still protects the
+// entries below it from replacement by others.
+func checkAutoConfig(path string) (fileIdentity, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return fmt.Errorf("auto-discovered config file %s: %w", path, err)
+		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
 	}
 	fi, err := os.Stat(resolved)
 	if err != nil {
-		return fmt.Errorf("auto-discovered config file %s: %w", path, err)
+		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
 	}
 	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("auto-discovered config file %s is not a regular file", path)
+		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is not a regular file", path)
 	}
-	if id, ok := identityOf(fi); ok {
-		if euid := os.Geteuid(); int(id.uid) != 0 && int(id.uid) != euid {
-			return fmt.Errorf("auto-discovered config file %s is owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, id.uid, euid)
-		}
+	id, idOK := identityOf(fi)
+	euid := os.Geteuid()
+	if idOK && int(id.uid) != 0 && int(id.uid) != euid {
+		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, id.uid, euid)
 	}
 	if pathWritableByOthers(resolved, fi) {
-		return fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
+		return fileIdentity{}, fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
 	}
-	for _, dir := range []string{filepath.Dir(path), filepath.Dir(resolved)} {
-		if dirWritableByOthers(dir) {
-			return fmt.Errorf("auto-discovered config file %s sits in group/world-writable directory %s; pass -config explicitly to use it", path, dir)
+	for _, start := range []string{filepath.Dir(path), filepath.Dir(resolved)} {
+		dir, err := filepath.Abs(start)
+		if err != nil {
+			return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
+		}
+		for {
+			dfi, err := os.Stat(dir)
+			if err != nil {
+				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s: %w", path, err)
+			}
+			if did, ok := identityOf(dfi); ok &&
+				int(did.uid) != 0 && int(did.uid) != euid {
+				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under directory %s owned by uid %d, not root or uid %d; pass -config explicitly to use it", path, dir, did.uid, euid)
+			}
+			if dirWritableByOthers(dir) {
+				return fileIdentity{}, fmt.Errorf("auto-discovered config file %s sits under group/world-writable directory %s; pass -config explicitly to use it", path, dir)
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
 		}
 	}
-	return nil
+	return id, nil
 }
 
 func parseConfigInternal(configPath string, searchDirs []string, getenv func(string) (string, bool)) (config, error) {
@@ -1150,7 +1176,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		// mode or ACL, and sit in directories others cannot
 		// replace entries in.
 		log.Printf("warn: using auto-discovered config file %s (pass -config to choose explicitly)", path)
-		if err := checkAutoConfig(path); err != nil {
+		if _, err := checkAutoConfig(path); err != nil {
 			return c, err
 		}
 	}
@@ -1164,6 +1190,21 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		}
 		loaded = lc
 		fc = lc.fc
+		if autoConfig {
+			// Re-validate after the load and require the
+			// same file identity: a symlink or ancestor
+			// swapped between the first check and the open
+			// must not substitute a config the checks never
+			// saw.
+			id, err := checkAutoConfig(path)
+			if err != nil {
+				return c, err
+			}
+			if id.dev != lc.id.dev || id.ino != lc.id.ino ||
+				id.uid != lc.id.uid {
+				return c, fmt.Errorf("auto-discovered config file %s changed while it was being read; pass -config explicitly to use it", path)
+			}
+		}
 		if autoConfig && fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" &&
 			(lc.mode&0o077 != 0 || aclGrants(lc.path, 0o4)) {
 			return c, fmt.Errorf("auto-discovered config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it or pass -config explicitly", path, lc.mode)
@@ -10950,13 +10991,17 @@ func (s *udpSession) retransmitGate(pkt *udpPkt) (int, bool) {
 		s.markRetxWaiting(pkt, dropCharge)
 		return dropCharge, false
 	}
-	// A droppable retransmission already gated and oldest
-	// in its lane is exempt from the WIN reserve: WIN
-	// first transmissions shed behind its hold, so WIN
-	// cannot serve the turn that would release it, and
-	// holding both would deadlock the two lanes. A first
-	// attempt still leaves the WIN gate affordable.
-	exemptWin := hasWin || (dropCharge > 0 && s.retxWaiting[pkt.seq])
+	// A gated droppable retransmission keeps leaving the
+	// WIN gate affordable until WIN serves its turn. A
+	// standing exemption for any packet gated once let a
+	// supply of droppable retransmissions drain the bucket
+	// to the plain floor on every tick, so neither a
+	// maximum WIN packet nor the essential gate was ever
+	// reached. WIN first transmissions do not shed behind
+	// the droppable hold, so WIN can serve the turn that
+	// releases one retransmission below the gate, and the
+	// lanes alternate instead of deadlocking.
+	exemptWin := hasWin
 	if !s.retxAllowWin(time.Now(), len(pkt.wire), dropCharge, exemptWin) ||
 		(dropCharge > 0 && s.droppableTokens < float64(dropCharge)) {
 		s.markRetxWaiting(pkt, dropCharge)
@@ -12554,7 +12599,22 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		keepaliveOnly := dropCharge > 0 && !payloadHasWin(payload) &&
 			(winRemaining > 0 || s.winWaiting() ||
 				s.retxCompetingWaiting(now))
-		if droppable && (s.droppableRetxWaiting || keepaliveOnly ||
+		// A WIN-carrying first transmission does not shed
+		// behind the droppable retransmission hold until
+		// WIN has served its turn: gated retransmissions
+		// leave its gate affordable, and its send serves
+		// the turn that releases one of them. Shedding it
+		// behind the hold while retransmissions were exempt
+		// from its reserve deadlocked credit return behind
+		// a retransmission supply. Once the turn is served,
+		// further WIN packets shed behind the hold again
+		// (and the reserve above rises to the
+		// retransmission gate), so the share refill reaches
+		// the waiting retransmission instead of being
+		// skimmed by a WIN supply.
+		retxHold := s.droppableRetxWaiting &&
+			(!payloadHasWin(payload) || s.winTurnValid())
+		if droppable && (retxHold || keepaliveOnly ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
 			s.droppableTokens < float64(dropCharge) ||
 			s.urgentPkts >= urgentMaxPkts/2 ||
@@ -12749,7 +12809,8 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 		// against the surviving payload: shed the
 		// WIN/PING/PONG frames, credit held, and let any
 		// surviving essential frames proceed alone.
-		if dropCharge > 0 && (s.droppableRetxWaiting ||
+		if dropCharge > 0 && ((s.droppableRetxWaiting &&
+			(!payloadHasWin(payload) || s.winTurnValid())) ||
 			(!payloadHasWin(payload) &&
 				(winRemaining > 0 || s.winWaiting())) ||
 			s.urgentTokens < float64(wireLen)+dropReserve ||
@@ -13376,8 +13437,12 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 		}
 		target := s.earlyTarget
 		if len(target) == 0 {
-			s.statusCode = statusOK
-			resend(statusOK)
+			// udp-stream has no empty-target form: the
+			// ASSOCIATE carriers are mux, udp-mux, single,
+			// and udp-dgram. Success here would blackhole
+			// stream data behind a session with no dial.
+			s.statusCode = statusGeneral
+			resend(statusGeneral)
 			return
 		}
 		host, port, consumed, ok := parseAddr(target)
