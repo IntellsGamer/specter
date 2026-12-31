@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-func envMap(m map[string]string) func(string) string {
-	return func(k string) string { return m[k] }
+func envMap(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
 }
 
 func writeConfig(t *testing.T, dir, name, body string, mode os.FileMode) string {

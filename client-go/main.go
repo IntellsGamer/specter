@@ -250,7 +250,15 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 	}
 	missing := false
 	for key, def := range configDefaults {
-		if _, ok := fields[key]; !ok {
+		raw, ok := fields[key]
+		// A present null or zero value reads as the default
+		// at load; normalize it in the file so the effective
+		// value is what the file shows.
+		if ok && (string(raw) == "null" || string(raw) == "0" ||
+			string(raw) == `""`) && def != `""` && def != "false" {
+			ok = false
+		}
+		if !ok {
 			fields[key] = json.RawMessage(def)
 			missing = true
 		}
@@ -263,11 +271,24 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		return false, err
 	}
 	out = append(out, '\n')
+	// Rewrite the resolved target so a symlinked config stays a
+	// symlink, and refuse when the file changed since it was
+	// read so a concurrent edit is never clobbered with stale
+	// contents. The mode is preserved; ACLs and ownership of
+	// the original inode are not carried over by the rename.
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	if cur, err := os.ReadFile(target); err != nil ||
+		!bytes.Equal(cur, data) {
+		return false, errors.New("config changed since it was read; not rewriting")
+	}
 	mode := os.FileMode(0600)
-	if st, err := os.Stat(path); err == nil {
+	if st, err := os.Stat(target); err == nil {
 		mode = st.Mode().Perm()
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".config-*.tmp")
 	if err != nil {
 		return false, err
 	}
@@ -281,11 +302,19 @@ func migrateConfigFile(path string, data []byte) (bool, error) {
 		_ = tmp.Close()
 		return false, err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmpName, target); err != nil {
 		return false, err
+	}
+	if d, err := os.Open(filepath.Dir(target)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return true, nil
 }
@@ -343,6 +372,26 @@ func loadConfig() {
 	}
 	if v := os.Getenv("SPECTER_SOCKS_PASS"); v != "" {
 		cfg.SocksPass = v
+	}
+	// An environment variable set to an empty value is an
+	// error, never a silent fallback to the config file.
+	for _, name := range []string{
+		"SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
+		"SPECTER_TRANSPORT", "SPECTER_MUX", "SPECTER_SOCKS_LISTEN",
+		"SPECTER_SOCKS_USER", "SPECTER_SOCKS_PASS",
+		"SPECTER_UDP_MBPS", "SPECTER_UDP_CC",
+	} {
+		if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) == "" {
+			log.Fatalf("%s is set but empty", name)
+		}
+	}
+	if v := os.Getenv("SPECTER_UDP_MBPS"); v != "" {
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) ||
+			f < 1 || f > 10000 {
+			log.Fatal("SPECTER_UDP_MBPS must be a number 1..10000 (Mbit/s)")
+		}
+		cfg.UdpMbps = f
 	}
 	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
 	if cfg.Transport == "" {
@@ -685,14 +734,18 @@ func profileForPSK(psk []byte) handshakeProfile {
 	u16 := func(off int) int {
 		return int(binary.BigEndian.Uint16(seed[off : off+2]))
 	}
+	// Ranges are wide and heavily overlapping across PSKs:
+	// narrow per-PSK ranges would let an observer link the
+	// same deployment across client addresses from pad-length
+	// distributions alone.
 	return handshakeProfile{
-		helloPadMin:  32 + int(seed[0])%128,
-		helloPadSpan: 128 + u16(1)%256,
-		replyPadMin:  32 + int(seed[3])%128,
-		replyPadSpan: 128 + u16(4)%256,
-		udpHelloMin:  576 + int(seed[6])%192,
-		udpHelloSpan: 192 + u16(7)%256,
-		onesPermille: 350 + u16(9)%301,
+		helloPadMin:  16 + int(seed[0])%64,
+		helloPadSpan: 192 + u16(1)%320,
+		replyPadMin:  16 + int(seed[3])%64,
+		replyPadSpan: 192 + u16(4)%320,
+		udpHelloMin:  576 + int(seed[6])%128,
+		udpHelloSpan: 256 + u16(7)%256,
+		onesPermille: 400 + u16(9)%201,
 		firstChunk:   768 + u16(11)%433,
 	}
 }
@@ -721,7 +774,9 @@ func profileLen(min, span int) int {
 
 // shapedPad returns n random bytes whose one-bit ratio sits within
 // about two percent of onesPermille/1000. The padding is never a
-// run of zero bytes.
+// run of zero bytes. Bit selection uses a splitmix generator
+// seeded from the pad bytes themselves: one batched random read
+// per pad, never a random read per flipped bit.
 func shapedPad(n, onesPermille int) []byte {
 	if n <= 0 {
 		return nil
@@ -730,12 +785,22 @@ func shapedPad(n, onesPermille int) []byte {
 	if _, err := rand.Read(pad); err != nil {
 		panic(err)
 	}
+	rngState := uint64(n) ^ 0x9e3779b97f4a7c15
+	for i := 0; i < n && i < 8; i++ {
+		rngState = rngState<<8 | uint64(pad[i])
+	}
+	fastIntn := func(m int) int {
+		if m <= 1 {
+			return 0
+		}
+		return int(splitmix(&rngState) % uint64(m))
+	}
 	bits := n * 8
 	target := (bits*onesPermille + 500) / 1000
 	// Jitter the target by up to one percent of the bits so the
 	// ratio is near the profile value without being exact.
 	if jitter := bits / 100; jitter > 0 {
-		target += randIntn(2*jitter+1) - jitter
+		target += fastIntn(2*jitter+1) - jitter
 	}
 	if target < 0 {
 		target = 0
@@ -762,7 +827,7 @@ func shapedPad(n, onesPermille int) []byte {
 			}
 		}
 		for i := len(pos) - 1; i > 0; i-- {
-			j := randIntn(i + 1)
+			j := fastIntn(i + 1)
 			pos[i], pos[j] = pos[j], pos[i]
 		}
 		if need > len(pos) {
@@ -792,10 +857,10 @@ func shapedPad(n, onesPermille int) []byte {
 			j++
 		}
 		for k := i + 3; k < j; k += 4 {
-			pad[k] = 1 << uint(randIntn(8))
+			pad[k] = 1 << uint(fastIntn(8))
 			ones++
 			for t := 0; t < 64; t++ {
-				idx := randIntn(n)
+				idx := fastIntn(n)
 				if idx != k && popcount8(pad[idx]) >= 2 {
 					for bit := 0; bit < 8; bit++ {
 						if pad[idx]&(1<<uint(bit)) != 0 {
@@ -834,6 +899,14 @@ type helloState struct {
 	// udpHelloTotal is the datagram length drawn for the first UDP
 	// hello; the cookie-retry hello reuses it. Zero until drawn.
 	udpHelloTotal int
+	// Cached sealed hello datagrams. Retransmissions resend these
+	// byte-identically: rebuilding would seal fresh shaped padding
+	// under the same early hello key and seq, reusing the AEAD
+	// nonce with different plaintext. helloDG1 is the sealed
+	// cookie-retry form without the appended expiry|cookie, which
+	// travels outside the AEAD and may differ per RETRY.
+	helloDG0 []byte
+	helloDG1 []byte
 }
 
 func makeHello(transport, mode byte) (*helloState, error) {
@@ -942,6 +1015,16 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	if !hmac.Equal(mac.Sum(nil)[:16], tag) {
 		return false, 0, errors.New("bad reply tag (wrong PSK?)")
 	}
+	// The pad length is tagged, but its range is still checked
+	// before any pad bytes are consumed: an inflated length
+	// would stall or desync the record stream. On UDP the
+	// amplification cap may cut the draw below the profile
+	// minimum, so only the maximum binds there.
+	padLen := replyPadLen(reply)
+	if padLen > h.profile.replyPadMin+h.profile.replyPadSpan ||
+		(h.transport == transportTCP && padLen < h.profile.replyPadMin) {
+		return false, 0, fmt.Errorf("reply pad length %d outside profile range", padLen)
+	}
 	ephS := reply[1:33]
 	shared, err := curve25519.X25519(h.priv, ephS)
 	if err != nil {
@@ -959,7 +1042,7 @@ func (h *helloState) verifyReply(replyTag, sid []byte) (bool, int, error) {
 	clear(shared)
 	h.discard()
 	saveTicket(reply[33:57], h.transport, h.mode)
-	return reply[57] == 1, replyPadLen(reply), nil
+	return reply[57] == 1, padLen, nil
 }
 
 func nonceFor(iv []byte, seq uint64) []byte {
@@ -4022,6 +4105,7 @@ type udpSession struct {
 	ackDue        time.Time
 	ackFirstDue   time.Time // first time the pending ACK became due
 	ackDeferUntil time.Time // deferred ACK sends no earlier than this
+	ackCapUntil   time.Time // frozen deferral cap deadline
 	ackPending    bool
 	dataSinceAck  int
 	lastEchoTs    uint32
@@ -4203,11 +4287,32 @@ func (u *udpSession) getDGHandler() func([]byte) {
 	return u.dgHandler
 }
 
+// chargeControlDatagram charges a standalone control datagram
+// (STATUS request, RST) to both token buckets like an ACK, so
+// re-requests cannot ride free beside the aggregate budget and
+// elicit uncharged server control in return.
+func (u *udpSession) chargeControlDatagram(n int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	rate := u.paceRateLocked()
+	u.tokens -= float64(n)
+	if floor := ccDebtFloor(rate); u.tokens < floor {
+		u.tokens = floor
+	}
+	u.exemptTokens -= float64(n)
+	reserve := ccEssentialReserve(ccExemptBurst(rate, u.cwnd))
+	if u.exemptTokens < -reserve {
+		u.exemptTokens = -reserve
+	}
+}
+
 func (u *udpSession) sendRST(code byte) {
 	u.ctrlWriteMu.Lock()
 	defer u.ctrlWriteMu.Unlock()
 	dg := u.seal(udpRST, u.nextCtrlSeq(), []byte{code}, false)
-	_, _ = u.conn.Write(dg)
+	if _, err := u.conn.Write(dg); err == nil {
+		u.chargeControlDatagram(len(dg))
+	}
 }
 
 // sendStatusRequest asks the server to dial (when early was not
@@ -4218,6 +4323,7 @@ func (u *udpSession) sendStatusRequest() {
 	_, err := u.conn.Write(dg)
 	u.ctrlWriteMu.Unlock()
 	if err == nil {
+		u.chargeControlDatagram(len(dg))
 		u.mu.Lock()
 		u.lastSend = time.Now()
 		u.mu.Unlock()
@@ -6034,12 +6140,19 @@ func (u *udpSession) sendAckMode(force bool) {
 			}
 			share, gate := u.ackDeferPartsLocked(exemptNeed,
 				dataNeed, exemptCompeting, dataCompeting)
+			// Freeze the cap deadline at the first
+			// deferral: recomputing it from the current
+			// rate lets a mid-deferral estimate collapse
+			// slide the cap out to the floor value.
+			if u.ackCapUntil.IsZero() {
+				u.ackCapUntil = u.ackFirstDue.Add(5 * share)
+			}
 			until := u.ackFirstDue.Add(share)
 			if g := now.Add(gate); g.After(until) {
 				until = g
 			}
-			if capUntil := u.ackFirstDue.Add(5 * share); until.After(capUntil) {
-				until = capUntil
+			if until.After(u.ackCapUntil) {
+				until = u.ackCapUntil
 			}
 			u.ackDeferUntil = until
 			if now.Before(u.ackDeferUntil) {
@@ -6064,6 +6177,7 @@ func (u *udpSession) sendAckMode(force bool) {
 	u.ackPending = false
 	u.ackFirstDue = time.Time{}
 	u.ackDeferUntil = time.Time{}
+	u.ackCapUntil = time.Time{}
 	u.dataSinceAck = 0
 	u.mu.Unlock()
 	dg := u.seal(udpAck, seq, data, false)
@@ -7075,6 +7189,16 @@ func (u *udpSession) sendLoop() {
 					!u.droppableReserveServed {
 					continue
 				}
+				// Droppable retransmissions also send in
+				// allocation order: a small PING/PONG
+				// retransmission spending share and
+				// aggregate refill ahead of a maximum WIN
+				// retransmission keeps the WIN packet
+				// below both gates on every cycle.
+				if !p.sentAt.IsZero() && droppableRetxSeq != 0 &&
+					p.seq != droppableRetxSeq {
+					continue
+				}
 				// Droppable control leaves the retransmit
 				// reserve as well as the essential reserve,
 				// and spends from its share bucket. The
@@ -7101,6 +7225,22 @@ func (u *udpSession) sendLoop() {
 				if !essentialAllowed(p.wireEstimate()) ||
 					u.droppableTokens-dropWire < -droppableBurst ||
 					u.exemptTokens-dropWire < -essentialReserve {
+					continue
+				}
+			} else if mixed && !p.sentAt.IsZero() {
+				// A mixed packet retransmission carries its
+				// droppable portion through the same bounded
+				// overdraw as its first transmission:
+				// exempting retransmissions let the share
+				// bucket go unboundedly negative (forgiven
+				// at the debt clamp each pass), so WIN
+				// credit packed with essential frames rode
+				// the essential lane at no share cost on
+				// every retransmission cycle.
+				dropWire := p.droppableWireEstimate()
+				if u.droppableTokens-dropWire < -droppableBurst ||
+					u.exemptTokens-dropWire < -essentialReserve ||
+					!u.exemptAllowedLocked(false, essentialReserve) {
 					continue
 				}
 			} else if essentialFirst && !essentialAllowed(p.wireEstimate()) {
@@ -7717,6 +7857,11 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	seq := uint64(0)
 	if cookie != nil {
 		seq = 1
+		if h.helloDG1 != nil {
+			return append(append([]byte(nil), h.helloDG1...), cookie...)
+		}
+	} else if h.helloDG0 != nil {
+		return append([]byte(nil), h.helloDG0...)
 	}
 	if h.udpHelloTotal == 0 {
 		// Draw from the part of the profile range that fits the
@@ -7751,14 +7896,41 @@ func buildHelloDatagram(h *helloState, sid []byte, mode byte, target, cookie []b
 	helloAEAD, helloIV := h.ks.helloSnapshot()
 	out = helloAEAD.Seal(out, nonceFor(helloIV, seq), pt,
 		adFor(transportUDP, mode, 0, udpHello, seq, sid))
-	out = append(out, cookie...)
+	if cookie != nil {
+		h.helloDG1 = append([]byte(nil), out...)
+		out = append(out, cookie...)
+	} else {
+		h.helloDG0 = append([]byte(nil), out...)
+	}
 	return out
 }
 
 // parseRetry validates a RETRY datagram: 128..1280 bytes, sid
 // match, type 2, zero seq, plausible expiry. The padding after the
 // cookie is shaped random bytes and is not inspected. It returns
-// the expiry||cookie bytes to append to the hello.
+// the expiry||cookie bytes to append to the hello. Callers with a
+// profile and hello length use parseRetryProfile, which also
+// bounds the total to the range the server draws from: RETRY is
+// unauthenticated, so an arbitrary length is a watermark channel
+// and a stall lever.
+func parseRetryProfile(dg, sid []byte, profile handshakeProfile, helloLen int) ([]byte, bool) {
+	lo := profile.udpHelloMin
+	if lo > helloLen {
+		lo = helloLen
+	}
+	if lo < 128 && helloLen >= 128 {
+		lo = 128
+	}
+	hi := profile.udpHelloMin + profile.udpHelloSpan
+	if hi > helloLen {
+		hi = helloLen
+	}
+	if len(dg) < lo || len(dg) > hi {
+		return nil, false
+	}
+	return parseRetry(dg, sid)
+}
+
 func parseRetry(dg, sid []byte) ([]byte, bool) {
 	if len(dg) < 128 || len(dg) > udpMaxTotal ||
 		!bytes.Equal(dg[:16], sid) || dg[16] != udpRetry {
@@ -7847,7 +8019,7 @@ func establishUDP(mode byte, target, earlyData []byte) (*udpSession, error) {
 		// handshake. A different cookie may replace the current one
 		// only after it has had a fair chance (NAT rebind: the server
 		// answers the new source address with a fresh RETRY).
-		if c, ok := parseRetry(dg, sid); ok {
+		if c, ok := parseRetryProfile(dg, sid, h.profile, len(hello)); ok {
 			accept := retryAccepted < 16 && (cookie == nil ||
 				(!bytes.Equal(c, cookie) && cookieTries >= 2 &&
 					time.Since(cookieSince) > 500*time.Millisecond))
@@ -7890,7 +8062,7 @@ handshake:
 	for {
 		if time.Now().After(deadline) {
 			_ = conn.Close()
-			return nil, errors.New("udp handshake timeout (UDP blocked?)")
+			return nil, errors.New("udp handshake timeout (UDP blocked, wrong PSK, or server wire version mismatch? both ends must run the same 4.x wire version)")
 		}
 		if !time.Now().Before(nextHelloWrite) {
 			// Pace hello writes: a flood of bogus RETRY datagrams

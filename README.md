@@ -18,6 +18,9 @@ padded hello/reply) also requires both ends on 4.1.0+: a 4.1.0 client
 cannot talk to a 4.0.x server or vice versa, and the `udp-mux` mode
 added in 4.1.0 likewise needs a 4.1.0+ server (an older server
 silently rejects it and the client fails honestly, with no fallback).
+A version mismatch therefore looks like a handshake timeout on the
+client; the server logs the rejected wire version, rate-limited,
+so the operator can tell it apart from a blocked port.
 
 **Downloads:** see [Releases](https://github.com/IntellsGamer/specter/releases):
 
@@ -109,10 +112,12 @@ Handshake sizes come from a per-PSK profile, so different PSKs
 produce differently sized handshakes. Both peers derive it from
 `seed = HMAC-SHA256(PSK, "specter-v4 profile")` (the server uses
 the PSK that matched the hello tag): hello and reply padding
-minimums are each 32–159 with spans of 128–383, the UDP hello
-datagram total minimum is 576–767 with a span of 192–447 (so
+minimums are each 16–79 with spans of 192–511, the UDP hello
+datagram total minimum is 576–703 with a span of 256–511 (so
 576–1214 across PSKs), and the padding one-bit ratio target
-(`onesPermille`) is 350–650. Each length is drawn uniformly from
+(`onesPermille`) is 400–600. The ranges are wide and heavily
+overlapping across PSKs, so pad-length distributions link a
+deployment across client addresses only weakly. Each length is drawn uniformly from
 its inclusive `[min, min+span]` range for the PSK in use. The
 profile also derives a `firstChunk` value (768–1200); it is not
 applied to DATA chunking, which still uses the 1200-byte cap.
@@ -153,10 +158,16 @@ length. On UDP the hello datagram total is drawn from the profile
 UDP hello range, the cookie-retry hello reuses that same total
 with a 36-byte-shorter AEAD plaintext (the appended
 expiry and cookie take the room), and the hello plaintext padding
-is shaped padding, not zero padding. A RETRY datagram is
-variable-length too: drawn from the same profile range, capped at
-the hello length so it never amplifies, floored at 128 bytes, with
-shaped padding after the cookie; clients accept 128–1280 bytes.
+is shaped padding, not zero padding. Hello retransmissions resend
+the cached sealed datagram byte-identically; rebuilding would
+reuse the AEAD nonce under the same hello key and sequence. A
+RETRY datagram is variable-length too: drawn uniformly from the
+same profile range truncated at the hello length so it never
+amplifies, floored at 128 bytes, with shaped padding after the
+cookie; clients accept only totals in that truncated range for
+their hello, and range-check the reply `padLen` against the
+profile before consuming padding. Pad content is unauthenticated
+and not inspected.
 
 (`sid` here is the 16-byte session id on UDP and zero bytes on TCP —
 `sidOrEmpty` in the spec; the transcript hash below uses the same
@@ -484,14 +495,19 @@ The server is configured by environment variables (see
 `server/env.example`), by an optional JSON config file, or both.
 With `-config path` the file at that path is used and must exist;
 without it, `specter-server.json` beside the binary is used when
-present, else `specter-server.json` in the working directory when
-present. The server never creates a config file unasked: with no
-file present it runs on environment variables and defaults alone.
-Environment variables override config file values, key by key.
-Configuration parsing is strict: unknown config keys, unknown or
-malformed values are fatal at startup, with the valid values named
-— a typo can no longer silently enable a transport you meant to
-disable. An existing config file that is missing keys is
+present (its use is logged, and a group/world-writable
+auto-discovered file is refused). The working directory is never
+searched, so a stray config there cannot silently shadow the
+operator's configuration. The server never creates a config file
+unasked: with no file present it runs on environment variables
+and defaults alone. Environment variables override config file
+values, key by key; an environment variable set to an empty value
+is fatal rather than a silent fallback to the file.
+Configuration parsing is strict: unknown config keys are fatal,
+and a malformed value is fatal when it is the effective value
+(an environment override makes the file value inert) — a typo can
+no longer silently enable a transport you meant to disable. An
+existing config file that is missing keys is
 auto-migrated once, after the whole configuration validates: the
 missing keys are filled with their defaults and the file is
 rewritten atomically as pretty JSON, preserving existing values
@@ -602,11 +618,11 @@ Windows). Or build: `go build -o specter-client ./client-go`.
 **Python client (legacy, portable, slower):** `client/client.py` — same
 config file, with one change: it speaks single-stream TCP and UDP modes
 and has **no mux at all** — neither TCP mux nor UDP mux — and no trunk
-pool, so set `"mux": "off"` for it. The
-shared `config.example.json` ships `"mux": "on"` (the Go client
-default); the Python client refuses to start with `mux:"on"` rather
-than silently downgrading (`mux:"auto"` runs single-stream with a
-warning). Uses `cryptography` if installed (fast AEAD and
+pool. The `mux` key means the same in the shared file for both
+clients: `"on"` and `"auto"` select mux in the Go client and
+single-stream (with a warning) in the Python client, `"off"`
+selects single-stream in both, so one file serves either client.
+Uses `cryptography` if installed (fast AEAD and
 constant-time X25519), else a pure-Python fallback (browsing only; the
 pure-Python X25519 ladder is not constant-time, though low-order points
 are rejected either way — do not use that path on a machine with
@@ -631,8 +647,12 @@ and the file mode, so the defaults are visible in the file.
 `server` and `psk` have no defaults and are never
 filled in. A complete file is left untouched, and a file that
 fails to parse or validate is never rewritten. (The filled `mux`
-default is each client's own: `"on"` for the Go client, `"off"`
-for the Python client.)
+default is `"on"` from the Go client and `"auto"` from the
+Python client; both read as mux in the Go client and
+single-stream in the Python client, so migration by either
+client never changes the other's behavior.) Migration rewrites
+a symlinked config's target and refuses to overwrite a file
+that changed since it was read.
 
 | Field | Default | Meaning |
 |-------|---------|---------|

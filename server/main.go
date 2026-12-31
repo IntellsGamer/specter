@@ -240,8 +240,14 @@ func statReport() {
 	}
 }
 
-func envLower(getenv func(string) string, name string) string {
-	return strings.ToLower(strings.TrimSpace(getenv(name)))
+func envLower(getenv func(string) (string, bool), name string) string {
+	v, _ := getenv(name)
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+func envVal(getenv func(string) (string, bool), name string) string {
+	v, _ := getenv(name)
+	return v
 }
 
 // loadPSKs resolves the PSK source. Environment (including a
@@ -249,15 +255,31 @@ func envLower(getenv func(string) string, name string) string {
 // either environment source is set, the file keys are ignored.
 // Within one source, psk and psk_file are mutually exclusive. A
 // relative config psk_file resolves beside the config file.
-func loadPSKs(getenv func(string) string, fc *fileConfig, configDir string) ([][]byte, error) {
-	file := strings.TrimSpace(getenv("SPECTER_PSK_FILE"))
-	env := strings.TrimSpace(getenv("SPECTER_PSK"))
-	if file == "" {
-		if dir := getenv("CREDENTIALS_DIRECTORY"); dir != "" {
-			p := filepath.Join(dir, "specter-psk")
-			if _, err := os.Stat(p); err == nil {
-				file = p
+func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir string) ([][]byte, error) {
+	fileRaw, fileSet := getenv("SPECTER_PSK_FILE")
+	envRaw, envSet := getenv("SPECTER_PSK")
+	file := strings.TrimSpace(fileRaw)
+	env := strings.TrimSpace(envRaw)
+	// An environment variable set to an empty value is an
+	// operator error, not an unset variable: silently falling
+	// through to the config file could resurrect a PSK (or a
+	// block_private=false) the environment meant to replace.
+	if fileSet && file == "" {
+		return nil, errors.New("SPECTER_PSK_FILE is set but empty")
+	}
+	if envSet && env == "" {
+		return nil, errors.New("SPECTER_PSK is set but empty")
+	}
+	if file == "" && env == "" {
+		if dir, ok := getenv("CREDENTIALS_DIRECTORY"); ok && strings.TrimSpace(dir) != "" {
+			// A credentials directory without the credential
+			// is a deployment error; falling through to a
+			// config-file PSK would mask it.
+			p := filepath.Join(strings.TrimSpace(dir), "specter-psk")
+			if _, err := os.Stat(p); err != nil {
+				return nil, fmt.Errorf("CREDENTIALS_DIRECTORY is set but %s is missing: %w", p, err)
 			}
+			file = p
 		}
 	}
 	if file == "" && env == "" && fc != nil {
@@ -487,6 +509,14 @@ type loadedConfig struct {
 	path    string
 	mode    os.FileMode
 	missing bool
+	// errs holds per-key decode errors. A key whose value does
+	// not decode (for example "udp_mbps": "NaN") is fatal only
+	// when it is the effective value; an environment override
+	// for that key makes the file value inert.
+	errs map[string]error
+	// orig is the exact bytes read, so migration can refuse to
+	// overwrite a file that changed since it was read.
+	orig []byte
 }
 
 // migrate rewrites the file once with defaults filled in and
@@ -497,9 +527,25 @@ func (lc *loadedConfig) migrate() {
 	if lc == nil || !lc.missing {
 		return
 	}
+	if cur, err := os.ReadFile(lc.path); err != nil ||
+		!bytes.Equal(cur, lc.orig) {
+		log.Printf("warn: config file %s changed since it was read; not rewriting it with defaults", lc.path)
+		return
+	}
 	mode := lc.mode
 	if mode == 0 {
 		mode = 0o600
+	}
+	// A non-finite rate that the environment overrode cannot
+	// marshal as JSON; the rewrite carries the default instead.
+	d := defaultFileConfig()
+	if lc.fc.UDPMbps != nil &&
+		(math.IsNaN(float64(*lc.fc.UDPMbps)) || math.IsInf(float64(*lc.fc.UDPMbps), 0)) {
+		lc.fc.UDPMbps = d.UDPMbps
+	}
+	if lc.fc.UDPGlobalMbps != nil &&
+		(math.IsNaN(float64(*lc.fc.UDPGlobalMbps)) || math.IsInf(float64(*lc.fc.UDPGlobalMbps), 0)) {
+		lc.fc.UDPGlobalMbps = d.UDPGlobalMbps
 	}
 	if err := rewriteConfigFile(lc.path, lc.fc, mode); err != nil {
 		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
@@ -536,27 +582,64 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	if len(b) > 65536 {
 		return nil, fmt.Errorf("config file %s is too large", path)
 	}
-	var fc fileConfig
+	// Decode per key so one undecodable value does not fail
+	// startup when the environment overrides that key. Unknown
+	// keys and trailing data stay hard errors. A null value
+	// counts as missing and migrates to the default.
+	var raw map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&fc); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("config file %s: %w", path, err)
 	}
 	if dec.More() {
 		return nil, fmt.Errorf("config file %s: trailing data after JSON object", path)
 	}
+	if raw == nil {
+		return nil, fmt.Errorf("config file %s: must be a JSON object", path)
+	}
+	var fc fileConfig
+	errs := map[string]error{}
+	fields := map[string]interface{}{
+		"psk": &fc.PSK, "psk_file": &fc.PSKFile, "listen": &fc.Listen,
+		"transport": &fc.Transport, "mux": &fc.Mux,
+		"block_private": &fc.BlockPrivate, "log": &fc.Log,
+		"stats_sec": &fc.StatsSec, "udp_cc": &fc.UDPCC,
+		"udp_mbps": &fc.UDPMbps, "udp_global_mbps": &fc.UDPGlobalMbps,
+	}
+	for key, msg := range raw {
+		dst, ok := fields[key]
+		if !ok {
+			return nil, fmt.Errorf("config file %s: unknown key %q", path, key)
+		}
+		if string(msg) == "null" {
+			continue
+		}
+		if err := json.Unmarshal(msg, dst); err != nil {
+			errs[key] = err
+		}
+	}
 	if fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" && fi.Mode().Perm()&0o077 != 0 {
 		log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o)", path, fi.Mode().Perm())
 	}
 	missing := fc.fillMissingDefaults()
-	return &loadedConfig{fc: &fc, path: rewritePath, mode: fi.Mode().Perm(), missing: missing}, nil
+	if len(errs) > 0 {
+		// The migration rewrite replaces undecodable values
+		// with defaults; it only runs after effective-value
+		// validation succeeds.
+		missing = true
+	}
+	return &loadedConfig{fc: &fc, path: rewritePath, mode: fi.Mode().Perm(), missing: missing, errs: errs, orig: b}, nil
 }
 
 const defaultConfigName = "specter-server.json"
 
-// findDefaultConfig returns the first existing default config:
-// beside the binary, then in the working directory. It returns ""
-// when neither exists; no file is created.
+// findDefaultConfig returns the default config beside the
+// binary when it exists, else "". The working directory is
+// deliberately not searched: a stray specter-server.json in
+// whatever directory the server happens to start in must not
+// silently shadow the operator's configuration (it could carry
+// block_private=false or a different PSK). A config elsewhere
+// requires an explicit -config.
 func findDefaultConfig(searchDirs []string) string {
 	for _, dir := range searchDirs {
 		if dir == "" {
@@ -575,9 +658,6 @@ func defaultConfigSearchDirs() []string {
 	if exe, err := os.Executable(); err == nil {
 		dirs = append(dirs, filepath.Dir(exe))
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		dirs = append(dirs, cwd)
-	}
 	return dirs
 }
 
@@ -593,21 +673,34 @@ func parseMbps(s string, lo, hi float64) (float64, bool) {
 
 // parseConfig loads configuration for startup. An explicit
 // -config path must exist; without one, specter-server.json
-// beside the binary or in the working directory is used when
-// present. Environment variables override config file values.
+// beside the binary (never the working directory) is used when
+// present and its use is logged. Environment variables
+// override config file values.
 func parseConfig(configPath string) config {
-	c, err := parseConfigInternal(configPath, defaultConfigSearchDirs(), os.Getenv)
+	c, err := parseConfigInternal(configPath, defaultConfigSearchDirs(), os.LookupEnv)
 	if err != nil {
 		log.Fatal(err)
 	}
 	return c
 }
 
-func parseConfigInternal(configPath string, searchDirs []string, getenv func(string) string) (config, error) {
+func parseConfigInternal(configPath string, searchDirs []string, getenv func(string) (string, bool)) (config, error) {
 	var c config
 	path := strings.TrimSpace(configPath)
+	autoConfig := false
 	if path == "" {
 		path = findDefaultConfig(searchDirs)
+		autoConfig = path != ""
+	}
+	if autoConfig {
+		// An auto-discovered config is never silent, and one
+		// writable by group or others is refused: anyone who
+		// can write it could set block_private=false or swap
+		// the PSK without the operator naming the file.
+		log.Printf("warn: using auto-discovered config file %s (pass -config to choose explicitly)", path)
+		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o022 != 0 {
+			return c, fmt.Errorf("auto-discovered config file %s is group/world writable (mode %o); chmod 600 it or pass -config explicitly", path, fi.Mode().Perm())
+		}
 	}
 	var fc *fileConfig
 	var loaded *loadedConfig
@@ -625,6 +718,48 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			configDir = filepath.Dir(path)
 		}
 	}
+	// An environment variable set to an empty value is an
+	// error, never a silent fallback to the config file: an
+	// empty SPECTER_BLOCK_PRIVATE must not resurrect a file's
+	// block_private=false.
+	for _, name := range []string{
+		"SPECTER_LISTEN", "SPECTER_TRANSPORT", "SPECTER_MUX",
+		"SPECTER_BLOCK_PRIVATE", "SPECTER_LOG", "SPECTER_STATS_SEC",
+		"SPECTER_UDP_CC", "SPECTER_UDP_MBPS", "SPECTER_UDP_GLOBAL_MBPS",
+	} {
+		if v, ok := getenv(name); ok && strings.TrimSpace(v) == "" {
+			return c, fmt.Errorf("%s is set but empty", name)
+		}
+	}
+	// An undecodable config value is fatal only when it would
+	// be effective. When the environment overrides that key,
+	// the file value is inert and migration replaces it with
+	// the default.
+	if loaded != nil {
+		keyEnv := map[string]string{
+			"listen": "SPECTER_LISTEN", "transport": "SPECTER_TRANSPORT",
+			"mux": "SPECTER_MUX", "block_private": "SPECTER_BLOCK_PRIVATE",
+			"log": "SPECTER_LOG", "stats_sec": "SPECTER_STATS_SEC",
+			"udp_cc": "SPECTER_UDP_CC", "udp_mbps": "SPECTER_UDP_MBPS",
+			"udp_global_mbps": "SPECTER_UDP_GLOBAL_MBPS",
+		}
+		for key, derr := range loaded.errs {
+			if key == "psk" || key == "psk_file" {
+				if _, ok := getenv("SPECTER_PSK"); ok {
+					continue
+				}
+				if _, ok := getenv("SPECTER_PSK_FILE"); ok {
+					continue
+				}
+				if _, ok := getenv("CREDENTIALS_DIRECTORY"); ok {
+					continue
+				}
+			} else if _, ok := getenv(keyEnv[key]); ok {
+				continue
+			}
+			return c, fmt.Errorf("config file %s: key %q: %w", path, key, derr)
+		}
+	}
 	psks, err := loadPSKs(getenv, fc, configDir)
 	if err != nil {
 		return c, err
@@ -635,7 +770,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	// config value, else the default, with a label naming the
 	// source for error messages.
 	pickString := func(envName, key string, fileVal *string, def string) (string, string) {
-		if v := strings.TrimSpace(getenv(envName)); v != "" {
+		if v := strings.TrimSpace(envVal(getenv, envName)); v != "" {
 			return v, envName
 		}
 		if fc != nil && fileVal != nil && strings.TrimSpace(*fileVal) != "" {
@@ -697,7 +832,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	}
 	c.logLevel = lvl
 	c.statsEvery = 300 * time.Second
-	if s := strings.TrimSpace(getenv("SPECTER_STATS_SEC")); s != "" {
+	if s := strings.TrimSpace(envVal(getenv, "SPECTER_STATS_SEC")); s != "" {
 		n, err := strconv.Atoi(s)
 		if err != nil || n < 5 || n > 86400 {
 			return c, errors.New("SPECTER_STATS_SEC must be an integer 5-86400")
@@ -711,7 +846,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		c.statsEvery = time.Duration(n) * time.Second
 	}
 	c.udpMbps = 400
-	if s := strings.TrimSpace(getenv("SPECTER_UDP_MBPS")); s != "" {
+	if s := strings.TrimSpace(envVal(getenv, "SPECTER_UDP_MBPS")); s != "" {
 		f, ok := parseMbps(s, 1, 10000)
 		if !ok {
 			return c, errors.New("SPECTER_UDP_MBPS must be a number 1-10000 (Mbit/s)")
@@ -725,7 +860,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		c.udpMbps = f
 	}
 	c.udpGlobalMbps = 1600
-	if s := strings.TrimSpace(getenv("SPECTER_UDP_GLOBAL_MBPS")); s != "" {
+	if s := strings.TrimSpace(envVal(getenv, "SPECTER_UDP_GLOBAL_MBPS")); s != "" {
 		f, ok := parseMbps(s, 0, 100000)
 		if !ok {
 			return c, errors.New("SPECTER_UDP_GLOBAL_MBPS must be a number 0-100000 (Mbit/s, 0=off)")
@@ -2166,14 +2301,18 @@ func profileForPSK(psk []byte) handshakeProfile {
 	u16 := func(off int) int {
 		return int(binary.BigEndian.Uint16(seed[off : off+2]))
 	}
+	// Ranges are wide and heavily overlapping across PSKs:
+	// narrow per-PSK ranges would let an observer link the
+	// same deployment across client addresses from pad-length
+	// distributions alone.
 	return handshakeProfile{
-		helloPadMin:  32 + int(seed[0])%128,
-		helloPadSpan: 128 + u16(1)%256,
-		replyPadMin:  32 + int(seed[3])%128,
-		replyPadSpan: 128 + u16(4)%256,
-		udpHelloMin:  576 + int(seed[6])%192,
-		udpHelloSpan: 192 + u16(7)%256,
-		onesPermille: 350 + u16(9)%301,
+		helloPadMin:  16 + int(seed[0])%64,
+		helloPadSpan: 192 + u16(1)%320,
+		replyPadMin:  16 + int(seed[3])%64,
+		replyPadSpan: 192 + u16(4)%320,
+		udpHelloMin:  576 + int(seed[6])%128,
+		udpHelloSpan: 256 + u16(7)%256,
+		onesPermille: 400 + u16(9)%201,
 		firstChunk:   768 + u16(11)%433,
 	}
 }
@@ -2202,7 +2341,11 @@ func profileLen(min, span int) int {
 
 // shapedPad returns n random bytes whose one-bit ratio sits within
 // about two percent of onesPermille/1000. The padding is never a
-// run of zero bytes.
+// run of zero bytes. Bit selection uses a splitmix generator
+// seeded from the pad bytes themselves: one batched random read
+// per pad, never a random read per flipped bit, so a replayed
+// hello cannot amplify into hundreds of thousands of random
+// reads per second.
 func shapedPad(n, onesPermille int) []byte {
 	if n <= 0 {
 		return nil
@@ -2211,12 +2354,22 @@ func shapedPad(n, onesPermille int) []byte {
 	if _, err := rand.Read(pad); err != nil {
 		panic(err)
 	}
+	rng := splitmix{state: uint64(n) ^ 0x9e3779b97f4a7c15}
+	for i := 0; i < n && i < 8; i++ {
+		rng.state = rng.state<<8 | uint64(pad[i])
+	}
+	fastIntn := func(m int) int {
+		if m <= 1 {
+			return 0
+		}
+		return int(rng.next() % uint64(m))
+	}
 	bits := n * 8
 	target := (bits*onesPermille + 500) / 1000
 	// Jitter the target by up to one percent of the bits so the
 	// ratio is near the profile value without being exact.
 	if jitter := bits / 100; jitter > 0 {
-		target += randIntn(2*jitter+1) - jitter
+		target += fastIntn(2*jitter+1) - jitter
 	}
 	if target < 0 {
 		target = 0
@@ -2244,7 +2397,7 @@ func shapedPad(n, onesPermille int) []byte {
 			}
 		}
 		for i := len(pos) - 1; i > 0; i-- {
-			j := randIntn(i + 1)
+			j := fastIntn(i + 1)
 			pos[i], pos[j] = pos[j], pos[i]
 		}
 		if need > len(pos) {
@@ -2271,10 +2424,10 @@ func shapedPad(n, onesPermille int) []byte {
 			j++
 		}
 		for k := i + 3; k < j; k += 4 {
-			pad[k] = 1 << uint(randIntn(8))
+			pad[k] = 1 << uint(fastIntn(8))
 			ones++
 			for t := 0; t < 64; t++ {
-				idx := randIntn(n)
+				idx := fastIntn(n)
 				if idx != k && popcount8(pad[idx]) >= 2 {
 					// Clear one set bit in a byte that
 					// stays nonzero.
@@ -2292,7 +2445,7 @@ func shapedPad(n, onesPermille int) []byte {
 		i = j
 	}
 	if ones == 0 {
-		pad[randIntn(n)] = 1 << uint(randIntn(8))
+		pad[fastIntn(n)] = 1 << uint(fastIntn(8))
 	}
 	return pad
 }
@@ -2399,35 +2552,46 @@ func buildReply(psk, helloC, sid, ephS []byte, clientIP netip.Addr, earlyAccepte
 
 // replyPadLenForUDP draws a reply padding length from the profile
 // range, capped so the whole reply datagram (sid plus reply) stays
-// within three times the hello datagram. A cap below the profile
-// minimum wins over the minimum; the pad never goes negative.
+// within three times the hello datagram. The draw is uniform over
+// the truncated range: clamping a draw to the cap would pile all
+// probability mass above it onto exactly the cap.
 func replyPadLenForUDP(profile handshakeProfile, helloLen int) int {
 	capPad := 3*helloLen - 16 - replyFixedLen
 	if capPad < 0 {
 		return 0
 	}
-	if capPad < profile.replyPadMin {
-		return capPad
+	lo := profile.replyPadMin
+	if capPad < lo {
+		lo = 0
 	}
 	hi := profile.replyPadMin + profile.replyPadSpan
 	if hi > capPad {
 		hi = capPad
 	}
-	return profile.replyPadMin + randIntn(hi-profile.replyPadMin+1)
+	return lo + randIntn(hi-lo+1)
 }
 
-// retryTotalLen draws a RETRY datagram length from the profile UDP
-// hello range, capped at the hello length so a RETRY never
-// amplifies, with a floor of 128 bytes when the hello allows it.
+// retryTotalLen draws a RETRY datagram length uniformly from the
+// profile UDP hello range truncated at the hello length, so a
+// RETRY never amplifies and no probability mass piles onto
+// exactly the hello length. The floor is 128 bytes when the
+// hello allows it.
 func retryTotalLen(profile handshakeProfile, helloLen int) int {
-	total := profileLen(profile.udpHelloMin, profile.udpHelloSpan)
-	if total > helloLen {
-		total = helloLen
+	lo := profile.udpHelloMin
+	if lo > helloLen {
+		lo = helloLen
 	}
-	if total < 128 && helloLen >= 128 {
-		total = 128
+	if lo < 128 && helloLen >= 128 {
+		lo = 128
 	}
-	return total
+	hi := profile.udpHelloMin + profile.udpHelloSpan
+	if hi > helloLen {
+		hi = helloLen
+	}
+	if hi < lo {
+		hi = lo
+	}
+	return lo + randIntn(hi-lo+1)
 }
 
 // ---- TCP record layer ----
@@ -7704,6 +7868,13 @@ func handleTCP(c net.Conn, releaseUnauth func()) {
 	br := bufio.NewReaderSize(c, 64<<10)
 	c.SetReadDeadline(acceptTime.Add(handshakeTimeout))
 	if first, err := br.Peek(1); err != nil || first[0] != wireVer {
+		// Silent on the wire (no version oracle), but logged
+		// rate-limited so an operator can see a mismatched
+		// client instead of a bare timeout.
+		if err == nil {
+			logRL("hs_version", logWarn, time.Minute,
+				"tcp hello with wire version %#x rejected (this server speaks %#x; both ends must run the same 4.x wire version)", first[0], wireVer)
+		}
 		statInc("tcp_hs_reject")
 		c.Close()
 		return
@@ -8571,8 +8742,20 @@ func payloadHasWin(payload []byte) bool {
 // reserve. It reports whether the datagram may send and
 // the token deficit when it may not.
 func (s *udpSession) chargeExemptGate(wireLen int) (bool, float64) {
+	return s.chargeExemptGateAbove(wireLen, 0)
+}
+
+// chargeExemptGateAbove is chargeExemptGate with the tokens
+// after the charge required to stay at or above floor.
+// STATUS and RST pass the ACK gate while an ACK waits: their
+// smaller wire length otherwise lets them skim the refill a
+// deferred ACK is waiting for, on every re-request cycle.
+func (s *udpSession) chargeExemptGateAbove(wireLen int, floor float64) (bool, float64) {
 	s.urgentRefill(time.Now())
 	need := s.ackChargeFloor() + float64(wireLen)
+	if f := floor + float64(wireLen); f > need {
+		need = f
+	}
 	if s.urgentTokens < need {
 		return false, need - s.urgentTokens
 	}
@@ -8619,6 +8802,11 @@ func (s *udpSession) sendACK() {
 		return
 	}
 	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
+		// Standalone control pays pacer debt like a
+		// retransmission: exempt refill plus uncharged
+		// pacer floor otherwise sums past the effective
+		// rate on a collapsed estimate.
+		s.pacerTakeUrgent(len(wire))
 		s.ackWaiting = false
 		s.ackCount = 0
 		s.ackDeadline = time.Time{}
@@ -8639,12 +8827,19 @@ func (s *udpSession) sendStatus(code byte) {
 	// bypassing the bucket rode free beside a full bucket
 	// of retransmissions and urgent control. Below the
 	// gate the datagram is dropped; the peer re-requests
-	// STATUS and the refill admits the retry.
-	if ok, _ := s.chargeExemptGate(len(wire)); !ok {
+	// STATUS and the refill admits the retry. While an ACK
+	// waits, STATUS leaves the ACK gate affordable.
+	floor := 0.0
+	if s.ackWaiting {
+		floor = s.ackGate()
+	}
+	if ok, _ := s.chargeExemptGateAbove(len(wire), floor); !ok {
 		statInc("udp_status_exempt_deferred")
 		return
 	}
-	if sent, attempted := s.sendControlAttempted(wire, s.peer); !sent && !attempted {
+	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
+		s.pacerTakeUrgent(len(wire))
+	} else if !attempted {
 		s.refundExemptGate(len(wire))
 	}
 }
@@ -8654,12 +8849,19 @@ func (s *udpSession) sendRST(code byte) {
 	// Gated and charged on the same path as ACK and
 	// STATUS. Below the gate the datagram is dropped and
 	// the session teardown that follows the RST stands;
-	// the peer recovers by timeout or a fresh hello.
-	if ok, _ := s.chargeExemptGate(len(wire)); !ok {
+	// the peer recovers by timeout or a fresh hello. While
+	// an ACK waits, RST leaves the ACK gate affordable.
+	floor := 0.0
+	if s.ackWaiting {
+		floor = s.ackGate()
+	}
+	if ok, _ := s.chargeExemptGateAbove(len(wire), floor); !ok {
 		statInc("udp_rst_exempt_deferred")
 		return
 	}
-	if sent, attempted := s.sendControlAttempted(wire, s.peer); !sent && !attempted {
+	if sent, attempted := s.sendControlAttempted(wire, s.peer); sent {
+		s.pacerTakeUrgent(len(wire))
+	} else if !attempted {
 		s.refundExemptGate(len(wire))
 	}
 }
@@ -10029,6 +10231,24 @@ func (s *udpSession) retxAllowDrop(now time.Time, n, dropCharge int) bool {
 	reserve := float64(udpMaxDatagram)
 	if s.essentialWaiting {
 		reserve = ackExemptFloor()
+		// A small retransmission must not skim the bucket
+		// below the gate a waiting WIN packet and the
+		// essential retry flush both need: at the floor
+		// reserve alone, repeated small retransmissions
+		// pinned tokens under that gate on every refill,
+		// so WIN credit never afforded its packet, the
+		// flush never admitted, and the retry deadline
+		// closed the session. Leaving the waiting gate
+		// affordable bounds the skim share to the tokens
+		// above it; a maximum-size retransmission is the
+		// competing lane itself and keeps the floor
+		// reserve, since its gate plus the waiting gate
+		// exceeds the bucket cap.
+		if s.winWaiting() && !s.essentialFairServedWin &&
+			n < udpMaxDatagram &&
+			ackExemptFloorWaiting() > reserve {
+			reserve = ackExemptFloorWaiting()
+		}
 	}
 	if s.ackWaiting && s.ackGate() > reserve {
 		reserve = s.ackGate()
@@ -12076,6 +12296,10 @@ func (s *udpSession) openDatagram(typ byte, seq uint64, ct []byte) ([]byte, bool
 	return nil, false, false
 }
 
+// parsePtData parses a session datagram plaintext: padding
+// after the data is zero bytes, verified here. The UDP hello
+// plaintext is the shaped-padding exception and uses
+// parseHelloPtData.
 func parsePtData(pt []byte) ([]byte, bool) {
 	if len(pt) < 2 {
 		return nil, false
@@ -12084,8 +12308,22 @@ func parsePtData(pt []byte) ([]byte, bool) {
 	if 2+dlen > len(pt) {
 		return nil, false
 	}
-	// Padding after the data is shaped random bytes; the AEAD tag
-	// already authenticates it, so any bytes are accepted here.
+	for _, b := range pt[2+dlen:] {
+		if b != 0 {
+			return nil, false
+		}
+	}
+	return pt[2 : 2+dlen], true
+}
+
+func parseHelloPtData(pt []byte) ([]byte, bool) {
+	if len(pt) < 2 {
+		return nil, false
+	}
+	dlen := int(binary.BigEndian.Uint16(pt[0:2]))
+	if 2+dlen > len(pt) {
+		return nil, false
+	}
 	return pt[2 : 2+dlen], true
 }
 
@@ -13095,7 +13333,7 @@ func handleUDPHello(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) {
 		statInc("udp_hello_reject")
 		return
 	}
-	targetData, ok := parsePtData(pt)
+	targetData, ok := parseHelloPtData(pt)
 	if !ok {
 		statInc("udp_hello_reject")
 		return
@@ -13367,7 +13605,7 @@ func udpLoop(conn *net.UDPConn) {
 
 func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
-	configPath := flag.String("config", "", "path to JSON config file (default: specter-server.json beside the binary or in the working directory, if present)")
+	configPath := flag.String("config", "", "path to JSON config file (default: specter-server.json beside the binary, if present)")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected arguments: %q\n", flag.Args())

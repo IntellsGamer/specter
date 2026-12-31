@@ -24,10 +24,10 @@ PSK = bytes([0xAB]) * 32
 class ProfileTest(unittest.TestCase):
     def test_exact_profile_for_known_psk(self):
         self.assertEqual(client.profile_for_psk(PSK), {
-            "hello_pad_min": 110, "hello_pad_span": 192,
-            "reply_pad_min": 32, "reply_pad_span": 349,
-            "udp_hello_min": 634, "udp_hello_span": 226,
-            "ones_permille": 540, "first_chunk": 1062,
+            "hello_pad_min": 30, "hello_pad_span": 256,
+            "reply_pad_min": 16, "reply_pad_span": 349,
+            "udp_hello_min": 634, "udp_hello_span": 290,
+            "ones_permille": 483, "first_chunk": 1062,
         })
 
     def test_profile_variance_and_bounds(self):
@@ -35,13 +35,13 @@ class ProfileTest(unittest.TestCase):
         for _ in range(64):
             p = client.profile_for_psk(os.urandom(32))
             seen.add(tuple(sorted(p.items())))
-            self.assertTrue(32 <= p["hello_pad_min"] <= 159)
-            self.assertTrue(128 <= p["hello_pad_span"] <= 383)
-            self.assertTrue(32 <= p["reply_pad_min"] <= 159)
-            self.assertTrue(128 <= p["reply_pad_span"] <= 383)
-            self.assertTrue(576 <= p["udp_hello_min"] <= 767)
-            self.assertTrue(192 <= p["udp_hello_span"] <= 447)
-            self.assertTrue(350 <= p["ones_permille"] <= 650)
+            self.assertTrue(16 <= p["hello_pad_min"] <= 79)
+            self.assertTrue(192 <= p["hello_pad_span"] <= 511)
+            self.assertTrue(16 <= p["reply_pad_min"] <= 79)
+            self.assertTrue(192 <= p["reply_pad_span"] <= 511)
+            self.assertTrue(576 <= p["udp_hello_min"] <= 703)
+            self.assertTrue(256 <= p["udp_hello_span"] <= 511)
+            self.assertTrue(400 <= p["ones_permille"] <= 600)
             self.assertTrue(768 <= p["first_chunk"] <= 1200)
         self.assertGreaterEqual(len(seen), 60)
 
@@ -116,29 +116,39 @@ class UDPHelloTest(unittest.TestCase):
             self.assertEqual(len(retry), len(first))
 
     def test_retry_variable_totals(self):
-        for total in (128, 300, 576, 1280):
+        # Totals are bounded to the profile range truncated at
+        # the hello length; arbitrary lengths are rejected.
+        psk = bytes([0xAB]) * 32
+        profile = client.profile_for_psk(psk)
+        lo = profile["udp_hello_min"]
+        hi = lo + profile["udp_hello_span"]
+
+        def session():
             s = client.UDPSession(client.MODE_UDP_STREAM, b"")
             s.peer = ("127.0.0.1", 43117)
-            now = time.monotonic()
-            s.last_hello_at = now
+            s.profile = profile
+            s.hello_total = hi
+            s.last_hello_at = time.monotonic()
+            return s
+
+        for total in (lo, (lo + hi) // 2, hi):
+            s = session()
             dg = bytearray(b"\xAB" * total)
             dg[0:16] = s.sid
             dg[16] = client.DG_RETRY
             dg[17:25] = bytes(8)
             struct.pack_into(">I", dg, 25, int(time.time()) + 60)
-            s._handle_retry(bytes(dg), s.peer, 0, now)
+            s._handle_retry(bytes(dg), s.peer, 0, time.monotonic())
             self.assertIsNotNone(s.cookie, "total %d rejected" % total)
-        for total, seq in ((127, 0), (1281, 0), (300, 1)):
-            s = client.UDPSession(client.MODE_UDP_STREAM, b"")
-            s.peer = ("127.0.0.1", 43117)
-            now = time.monotonic()
-            s.last_hello_at = now
+        for total, seq in ((128, 0), (lo - 1, 0), (hi + 1, 0),
+                           ((lo + hi) // 2, 1)):
+            s = session()
             dg = bytearray(b"\xAB" * total)
             dg[0:16] = s.sid
             dg[16] = client.DG_RETRY
             dg[17:25] = struct.pack(">Q", seq)
             struct.pack_into(">I", dg, 25, int(time.time()) + 60)
-            s._handle_retry(bytes(dg), s.peer, seq, now)
+            s._handle_retry(bytes(dg), s.peer, seq, time.monotonic())
             self.assertIsNone(s.cookie,
                               "total %d seq %d accepted" % (total, seq))
 
@@ -196,6 +206,57 @@ class ConfigMigrationTest(unittest.TestCase):
             fields = json.load(f)
         for key, value in old.items():
             self.assertEqual(fields[key], value)
+
+    def test_migration_symlink_and_stale(self):
+        old = {"server": "203.0.113.10", "psk": "ab" * 32}
+        target = self._write(json.dumps(old))
+        link = target + ".link"
+        os.symlink(target, link)
+        self.assertTrue(client._migrate_config(link, dict(old)))
+        self.assertTrue(os.path.islink(link))
+        with open(target, encoding="utf-8") as f:
+            self.assertIn("mux", json.load(f))
+        # A file changed since it was read is never clobbered.
+        stale = {"server": "203.0.113.11", "psk": "cd" * 32}
+        path = self._write(json.dumps(old))
+        with self.assertRaises(OSError):
+            client._migrate_config(path, stale)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), old)
+
+    def test_shared_mux_semantics(self):
+        # mux=on (Go client value) and a missing mux both load
+        # here as single-stream; migration writes "auto", which
+        # the Go client reads as mux on.
+        for body in ({"mux": "on"}, {}):
+            cfg_body = {"server": "203.0.113.10", "psk": "ab" * 32}
+            cfg_body.update(body)
+            path = self._write(json.dumps(cfg_body))
+            with self._clean_env():
+                cfg = client.load_config([path])
+            self.assertIn(cfg.mux, ("on", "auto"))
+            with open(path, encoding="utf-8") as f:
+                fields = json.load(f)
+            self.assertIn(fields["mux"], ("on", "auto"))
+
+    def test_hello_retransmit_byte_identical(self):
+        s = client.UDPSession(client.MODE_UDP_STREAM, b"\x03\x04a.b\x00P")
+        s.profile = client.profile_for_psk(PSK)
+        s.nonce = os.urandom(16)
+        s.hello_c, s.hello_tag = client.build_hello(
+            PSK, client.TR_UDP, s.mode, s.nonce, os.urandom(32),
+            bytes(24))
+        s.early = client.derive_early(PSK, s.hello_c, s.nonce)
+        first = s._hello_datagram()
+        for _ in range(4):
+            self.assertEqual(s._hello_datagram(), first)
+        s.cookie = (int(time.time()) + 60, bytes([1]) * 32)
+        retry_a = s._hello_datagram()
+        s.cookie = (int(time.time()) + 61, bytes([2]) * 32)
+        retry_b = s._hello_datagram()
+        self.assertEqual(retry_a[:-36], retry_b[:-36])
+        s.cookie = None
+        self.assertEqual(s._hello_datagram(), first)
 
     def test_parse_error_never_overwritten(self):
         broken = '{"server": '

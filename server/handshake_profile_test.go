@@ -53,13 +53,13 @@ func TestProfileDerivationAndVariance(t *testing.T) {
 	seed := hmacSHA256(psk, []byte("specter-v4 profile"))
 	u16 := func(off int) int { return int(binary.BigEndian.Uint16(seed[off : off+2])) }
 	want := handshakeProfile{
-		helloPadMin:  32 + int(seed[0])%128,
-		helloPadSpan: 128 + u16(1)%256,
-		replyPadMin:  32 + int(seed[3])%128,
-		replyPadSpan: 128 + u16(4)%256,
-		udpHelloMin:  576 + int(seed[6])%192,
-		udpHelloSpan: 192 + u16(7)%256,
-		onesPermille: 350 + u16(9)%301,
+		helloPadMin:  16 + int(seed[0])%64,
+		helloPadSpan: 192 + u16(1)%320,
+		replyPadMin:  16 + int(seed[3])%64,
+		replyPadSpan: 192 + u16(4)%320,
+		udpHelloMin:  576 + int(seed[6])%128,
+		udpHelloSpan: 256 + u16(7)%256,
+		onesPermille: 400 + u16(9)%201,
 		firstChunk:   768 + u16(11)%433,
 	}
 	if got := profileForPSK(psk); got != want {
@@ -79,13 +79,13 @@ func TestProfileDerivationAndVariance(t *testing.T) {
 		helloMins[p.helloPadMin] = true
 		udpMins[p.udpHelloMin] = true
 		ones[p.onesPermille] = true
-		if p.helloPadMin < 32 || p.helloPadMin > 159 ||
-			p.helloPadSpan < 128 || p.helloPadSpan > 383 ||
-			p.replyPadMin < 32 || p.replyPadMin > 159 ||
-			p.replyPadSpan < 128 || p.replyPadSpan > 383 ||
-			p.udpHelloMin < 576 || p.udpHelloMin > 767 ||
-			p.udpHelloSpan < 192 || p.udpHelloSpan > 447 ||
-			p.onesPermille < 350 || p.onesPermille > 650 ||
+		if p.helloPadMin < 16 || p.helloPadMin > 79 ||
+			p.helloPadSpan < 192 || p.helloPadSpan > 511 ||
+			p.replyPadMin < 16 || p.replyPadMin > 79 ||
+			p.replyPadSpan < 192 || p.replyPadSpan > 511 ||
+			p.udpHelloMin < 576 || p.udpHelloMin > 703 ||
+			p.udpHelloSpan < 256 || p.udpHelloSpan > 511 ||
+			p.onesPermille < 400 || p.onesPermille > 600 ||
 			p.firstChunk < 768 || p.firstChunk > 1200 {
 			t.Fatalf("profile out of bounds: %+v", p)
 		}
@@ -252,13 +252,13 @@ func TestAmplificationCaps(t *testing.T) {
 			}
 		}
 	}
-	// A cap below the profile minimum wins over the minimum.
+	// A cap below the profile minimum wins over the minimum,
+	// drawn uniformly under the cap rather than clamped to it.
 	profile := handshakeProfile{replyPadMin: 100, replyPadSpan: 100}
-	if pad := replyPadLenForUDP(profile, 50); pad != 58 {
-		t.Fatalf("capped pad %d want 58 (3*50-92)", pad)
-	}
-	if pad := replyPadLenForUDP(profile, 31); pad != 1 {
-		t.Fatalf("capped pad %d want 1", pad)
+	for trial := 0; trial < 50; trial++ {
+		if pad := replyPadLenForUDP(profile, 50); pad < 0 || pad > 58 {
+			t.Fatalf("capped pad %d outside 0..58 (3*50-92)", pad)
+		}
 	}
 	if pad := replyPadLenForUDP(profile, 30); pad != 0 {
 		t.Fatalf("capped pad %d want 0", pad)
@@ -270,9 +270,19 @@ func TestParsePtDataShapedPadding(t *testing.T) {
 	pt := []byte{0, byte(len(target))}
 	pt = append(pt, target...)
 	pt = append(pt, shapedPad(200, 420)...)
-	data, ok := parsePtData(pt)
+	// Shaped padding is the hello exception; session
+	// datagrams carry zero padding, verified on receipt.
+	data, ok := parseHelloPtData(pt)
 	if !ok || !bytes.Equal(data, target) {
-		t.Fatalf("shaped padding rejected: ok=%v data=%v", ok, data)
+		t.Fatalf("hello shaped padding rejected: ok=%v data=%v", ok, data)
+	}
+	if _, ok := parsePtData(pt); ok {
+		t.Fatal("session shaped padding accepted")
+	}
+	zero := append([]byte{0, byte(len(target))}, target...)
+	zero = append(zero, make([]byte, 200)...)
+	if data, ok := parsePtData(zero); !ok || !bytes.Equal(data, target) {
+		t.Fatalf("session zero padding rejected: ok=%v data=%v", ok, data)
 	}
 	if _, ok := parsePtData([]byte{0, 5, 1, 2}); ok {
 		t.Fatal("overlong dlen accepted")

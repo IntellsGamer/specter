@@ -9,8 +9,8 @@ Type=exec
 ExecStart=/usr/local/bin/specter-server
 # Optional JSON config instead of (or under) the environment below:
 # ExecStart=/usr/local/bin/specter-server -config /etc/specter/specter-server.json
-# Without -config, specter-server.json beside the binary or in the
-# working directory is used when present. Environment variables
+# Without -config, specter-server.json beside the binary (never
+# the working directory) is used when present. Environment variables
 # override config file values. A config file missing keys is
 # rewritten once with defaults filled in; under ProtectSystem=strict
 # that rewrite needs a writable path (for example a ReadWritePaths=

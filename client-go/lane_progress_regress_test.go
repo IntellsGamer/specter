@@ -324,6 +324,7 @@ func TestAckDeferralBoundedAfterRateCollapse(t *testing.T) {
 	// A stale ready time past the bound expires: the ACK
 	// sends even while the WIN packet still waits.
 	u.ackFirstDue = now.Add(-10 * time.Second)
+	u.ackCapUntil = now.Add(-9 * time.Second)
 	u.ackDeferUntil = now.Add(4 * time.Second)
 	u.mu.Unlock()
 	u.sendAck()

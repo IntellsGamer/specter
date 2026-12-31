@@ -8,8 +8,9 @@ Config: config.json next to this file (see config.example.json), or
   python3 client.py other.json
 Env overrides: SPECTER_SERVER/PORT/PSK/TRANSPORT/MUX/SOCKS_USER/
   SPECTER_SOCKS_PASS/SPECTER_SOCKS_LISTEN/SPECTER_UDP_MBPS/SPECTER_LOG/
-  SPECTER_STRICT_CONFIG. Mux defaults to "off" in this client (the shared
-  example config sets "on" for the Go client; set SPECTER_MUX=off here).
+  SPECTER_STRICT_CONFIG. The config file is shared with the Go client:
+  mux "on"/"auto" mean mux there and single-stream here (with a
+  warning), mux "off" means single-stream in both.
 AEAD/X25519: uses `cryptography` if installed, else embedded pure-Python
 fallback (the pure-Python X25519 ladder is not constant-time).
 Not audited crypto.
@@ -31,6 +32,7 @@ import ipaddress
 import json
 import math
 import os
+import random
 import secrets
 import select
 import socket
@@ -144,11 +146,14 @@ _ALLOWED_KEYS = {
 
 # Built-in defaults for every config key that has one. server and
 # psk have no default and are never filled in. The mux default is
-# this client's "off".
+# "auto", the value both clients read the same way in a shared
+# file: mux in the Go client, single-stream here. Migrating in
+# "off" would silently disable mux for the Go client, and "on"
+# must not be fatal here.
 _CONFIG_DEFAULTS = {
     "port": DEFAULT_PORT,
     "transport": "auto",
-    "mux": "off",
+    "mux": "auto",
     "mux_trunks": 4,
     "early_reply": False,
     "socks_listen": "127.0.0.1:10867",
@@ -173,18 +178,41 @@ def _migrate_config(path, cfg):
         return False
     merged = dict(cfg)
     merged.update(missing)
+    # Rewrite the resolved target so a symlinked config stays a
+    # symlink, and refuse when the file changed since it was
+    # read so a concurrent edit is never clobbered. The mode is
+    # preserved; ACLs and ownership are not carried over.
+    target = os.path.realpath(path)
     try:
-        mode = os.stat(path).st_mode & 0o777
+        with open(target, encoding="utf-8") as f:
+            if json.load(f) != cfg:
+                raise OSError("config changed since it was read; "
+                              "not rewriting")
+    except ValueError:
+        raise OSError("config changed since it was read; not rewriting")
+    try:
+        mode = os.stat(target).st_mode & 0o777
     except OSError:
         mode = 0o600
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)),
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(target)),
                                prefix=".config-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(merged, f, indent=2, sort_keys=True)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        os.replace(tmp, target)
+        try:
+            dfd = os.open(os.path.dirname(os.path.abspath(target)),
+                          os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
     except BaseException:
         try:
             os.unlink(tmp)
@@ -268,7 +296,11 @@ def load_config(argv):
     if os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as f:
-                cfg = json.load(f)
+                # Reject NaN/Infinity literals: they are not
+                # JSON and would migrate back into the file.
+                cfg = json.load(
+                    f, parse_constant=lambda s: (_ for _ in ()).throw(
+                        ValueError(s)))
         except (OSError, ValueError):
             _fatal("cannot parse %s (must be valid JSON)." % path)
         cfg_from_file = True
@@ -277,11 +309,33 @@ def load_config(argv):
         unknown = sorted(set(cfg) - _ALLOWED_KEYS)
         if unknown:
             _fatal("unknown config key(s): %s" % ", ".join(unknown))
+        # A null or zero value for a defaulted key reads as
+        # the default, matching the Go client; migration
+        # normalizes it in the file.
+        for key, default in _CONFIG_DEFAULTS.items():
+            if key in cfg and (cfg[key] is None
+                               or (cfg[key] == 0
+                                   and isinstance(default, (int, float))
+                                   and not isinstance(default, bool)
+                                   and default != 0)
+                               or (cfg[key] == ""
+                                   and isinstance(default, str)
+                                   and default != "")):
+                del cfg[key]
     elif arg_path:
         _fatal("config file not found: %s" % arg_path)
 
     c = Config()
     env = os.environ
+    # An environment variable set to an empty value is an
+    # error, never a silent fallback to the config file.
+    for name in ("SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
+                 "SPECTER_TRANSPORT", "SPECTER_MUX",
+                 "SPECTER_SOCKS_LISTEN", "SPECTER_SOCKS_USER",
+                 "SPECTER_SOCKS_PASS", "SPECTER_UDP_MBPS",
+                 "SPECTER_UDP_CC", "SPECTER_LOG"):
+        if name in env and not env[name].strip():
+            _fatal("%s is set but empty." % name)
     c.server = env.get("SPECTER_SERVER") or cfg.get("server", "")
     _check_type("server", c.server, str)
     raw_psk = env.get("SPECTER_PSK") or cfg.get("psk", "")
@@ -325,17 +379,18 @@ def load_config(argv):
     if c.transport not in ("tcp", "udp", "auto"):
         _fatal('transport must be "tcp", "udp" or "auto".')
 
-    # Python has no mux; default is "off" (unlike the Go client's "on").
-    mux = env.get("SPECTER_MUX") or cfg.get("mux", "off")
+    # Python has no mux. The shared config semantics: "on" and
+    # "auto" select mux in the Go client and single-stream here,
+    # "off" selects single-stream in both. Neither value is fatal
+    # here, so one file serves both clients.
+    mux = env.get("SPECTER_MUX") or cfg.get("mux", "auto")
     _check_type("mux", mux, str)
     mux = mux.strip().lower()
     if mux not in ("off", "auto", "on"):
         _fatal('mux must be "off", "auto" or "on".')
-    if mux == "on":
-        _fatal("mux is not supported by the Python client; use mux=off/auto "
-               "(SPECTER_MUX=off) or the Go client.")
-    if mux == "auto":
-        log("warn", "mux=auto: Python client has no mux, using single-stream")
+    if mux in ("on", "auto"):
+        log("warn", "mux=%s: Python client has no mux, using "
+                    "single-stream" % mux)
     c.mux = mux
     c.mux_trunks = cfg.get("mux_trunks", 4)
     _check_type("mux_trunks", c.mux_trunks, int)
@@ -372,8 +427,8 @@ def load_config(argv):
     c.idle_timeout = cfg.get("idle_timeout_sec", 180)
     _check_type("idle_timeout_sec", c.idle_timeout, (int, float))
     if not math.isfinite(c.idle_timeout) \
-            or not 5 <= c.idle_timeout <= 86400:
-        _fatal("idle_timeout_sec must be 5..86400.")
+            or not 10 <= c.idle_timeout <= 86400:
+        _fatal("idle_timeout_sec must be 10..86400.")
 
     udp_mbps = env.get("SPECTER_UDP_MBPS") or cfg.get("udp_mbps", 400)
     try:
@@ -625,14 +680,18 @@ def profile_for_psk(psk):
     applied to DATA chunking yet."""
     seed = hmac.new(psk, b"specter-v4 profile", hashlib.sha256).digest()
     u16 = lambda off: int.from_bytes(seed[off:off + 2], "big")
+    # Ranges are wide and heavily overlapping across PSKs:
+    # narrow per-PSK ranges would let an observer link the same
+    # deployment across client addresses from pad-length
+    # distributions alone.
     return {
-        "hello_pad_min": 32 + seed[0] % 128,
-        "hello_pad_span": 128 + u16(1) % 256,
-        "reply_pad_min": 32 + seed[3] % 128,
-        "reply_pad_span": 128 + u16(4) % 256,
-        "udp_hello_min": 576 + seed[6] % 192,
-        "udp_hello_span": 192 + u16(7) % 256,
-        "ones_permille": 350 + u16(9) % 301,
+        "hello_pad_min": 16 + seed[0] % 64,
+        "hello_pad_span": 192 + u16(1) % 320,
+        "reply_pad_min": 16 + seed[3] % 64,
+        "reply_pad_span": 192 + u16(4) % 320,
+        "udp_hello_min": 576 + seed[6] % 128,
+        "udp_hello_span": 256 + u16(7) % 256,
+        "ones_permille": 400 + u16(9) % 201,
         "first_chunk": 768 + u16(11) % 433,
     }
 
@@ -644,17 +703,20 @@ def profile_len(minimum, span):
 
 def shaped_pad(n, ones_permille):
     """n random bytes whose one-bit ratio sits within about two
-    percent of ones_permille/1000. Never a run of zero bytes."""
+    percent of ones_permille/1000. Never a run of zero bytes.
+    Bit selection uses a PRNG seeded from the pad bytes: one
+    batched random read per pad, never one per flipped bit."""
     if n <= 0:
         return b""
     pad = bytearray(os.urandom(n))
+    rng = random.Random(int.from_bytes(pad[:8], "big") ^ n)
     bits = n * 8
     target = (bits * ones_permille + 500) // 1000
     # Jitter the target by up to one percent of the bits so the
     # ratio is near the profile value without being exact.
     jitter = bits // 100
     if jitter:
-        target += secrets.randbelow(2 * jitter + 1) - jitter
+        target += rng.randrange(2 * jitter + 1) - jitter
     target = max(0, min(bits, target))
     ones = sum(bin(b).count("1") for b in pad)
     while ones != target:
@@ -662,9 +724,7 @@ def shaped_pad(n, ones_permille):
         need = abs(target - ones)
         pos = [i for i in range(bits)
                if ((pad[i // 8] >> (i % 8)) & 1 == 1) != want_one]
-        for i in range(len(pos) - 1, 0, -1):
-            j = secrets.randbelow(i + 1)
-            pos[i], pos[j] = pos[j], pos[i]
+        rng.shuffle(pos)
         need = min(need, len(pos))
         if not need:
             break
@@ -682,10 +742,10 @@ def shaped_pad(n, ones_permille):
         while j < n and pad[j] == 0:
             j += 1
         for k in range(i + 3, j, 4):
-            pad[k] = 1 << secrets.randbelow(8)
+            pad[k] = 1 << rng.randrange(8)
             ones += 1
             for _ in range(64):
-                idx = secrets.randbelow(n)
+                idx = rng.randrange(n)
                 if idx != k and bin(pad[idx]).count("1") >= 2:
                     for bit in range(8):
                         if pad[idx] & (1 << bit):
@@ -747,7 +807,17 @@ def verify_reply(psk, hello_c, sid, reply, tag_s):
                     + reply, hashlib.sha256).digest()[:16]
     if not hmac.compare_digest(want, tag_s):
         raise ValueError("bad reply tag")
-    return reply[1:33], reply[33:57], reply[57], reply_pad_len(reply)
+    # The pad length is tagged, but its range is still checked
+    # before any pad bytes are consumed: an inflated length
+    # would stall or desync the record stream. On UDP the
+    # amplification cap may cut the draw below the profile
+    # minimum, so only the maximum binds there.
+    pad_len = reply_pad_len(reply)
+    profile = profile_for_psk(psk)
+    if pad_len > profile["reply_pad_min"] + profile["reply_pad_span"] \
+            or (not sid and pad_len < profile["reply_pad_min"]):
+        raise ValueError("reply pad length outside profile range")
+    return reply[1:33], reply[33:57], reply[57], pad_len
 
 
 def derive_fs(psk, hello_c, eph_s, sid, shared):
@@ -1339,6 +1409,13 @@ class UDPSession:
         self.hello_started = None
         self.profile = None  # handshake profile, set in start()
         self.hello_total = None  # drawn hello datagram length
+        # Cached sealed hello datagrams, resent byte-identically:
+        # rebuilding would seal fresh shaped padding under the
+        # same early hello key and seq, reusing the AEAD nonce
+        # with different plaintext. _hello_dg1 excludes the
+        # appended expiry|cookie, which travels outside the AEAD.
+        self._hello_dg0 = None
+        self._hello_dg1 = None
 
     # -- handshake --
     def _hello_datagram(self):
@@ -1347,6 +1424,11 @@ class UDPSession:
         # two different plaintexts never share a key+seq pair. Both forms
         # share the total drawn from the profile UDP hello range; the
         # plaintext padding absorbs the appended expiry|cookie.
+        if self.cookie and self._hello_dg1 is not None:
+            return (self._hello_dg1
+                    + struct.pack(">I", self.cookie[0]) + self.cookie[1])
+        if not self.cookie and self._hello_dg0 is not None:
+            return self._hello_dg0
         seq = 1 if self.cookie else 0
         header = (self.hello_c + self.hello_tag + self.sid
                   + bytes((DG_HELLO,)) + struct.pack(">Q", seq))
@@ -1373,7 +1455,10 @@ class UDPSession:
                        make_nonce(self.early["hello_iv"], seq), pt, ad)
         dg = header + ct
         if self.cookie:
+            self._hello_dg1 = dg
             dg += struct.pack(">I", self.cookie[0]) + self.cookie[1]
+        else:
+            self._hello_dg0 = dg
         assert len(dg) == self.hello_total
         return dg
 
@@ -2021,13 +2106,23 @@ class UDPSession:
         # by the cookie hello going unanswered (see _send_loop).
         if addr != self.peer or self.reply_event.is_set():
             return
-        # 128..1280 bytes; the padding after the cookie is shaped
-        # random bytes and is not inspected.
-        if not 128 <= len(dg) <= UDP_MAX_TOTAL or seq != 0:
+        # Total bounded to the range the server draws from
+        # (profile range truncated at the hello length): RETRY
+        # is unauthenticated, so an arbitrary length is a
+        # watermark channel and a stall lever. The padding
+        # content after the cookie is not inspected.
+        if seq != 0 or self.profile is None or not self.hello_total:
+            return
+        lo = min(self.profile["udp_hello_min"], self.hello_total)
+        if lo < 128 <= self.hello_total:
+            lo = 128
+        hi = min(self.profile["udp_hello_min"]
+                 + self.profile["udp_hello_span"], self.hello_total)
+        if not lo <= len(dg) <= hi:
             return
         expiry = struct.unpack(">I", dg[25:29])[0]
         wall = time.time()
-        if not wall < expiry <= wall + 600:
+        if not wall < expiry <= wall + 120:
             return
         cookie = dg[29:61]
         if cookie == b"\x00" * 32:

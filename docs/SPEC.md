@@ -85,20 +85,25 @@ Each length field is drawn uniformly from the inclusive range
 
 | Field | Derivation | Range across PSKs |
 |-------|------------|-------------------|
-| helloPadMin | `32 + seed[0] % 128` | 32–159 |
-| helloPadSpan | `128 + u16(seed[1:3]) % 256` | 128–383 |
-| replyPadMin | `32 + seed[3] % 128` | 32–159 |
-| replyPadSpan | `128 + u16(seed[4:6]) % 256` | 128–383 |
-| udpHelloMin | `576 + seed[6] % 192` | 576–767 |
-| udpHelloSpan | `192 + u16(seed[7:9]) % 256` | 192–447 |
-| onesPermille | `350 + u16(seed[9:11]) % 301` | 350–650 |
+| helloPadMin | `16 + seed[0] % 64` | 16–79 |
+| helloPadSpan | `192 + u16(seed[1:3]) % 320` | 192–511 |
+| replyPadMin | `16 + seed[3] % 64` | 16–79 |
+| replyPadSpan | `192 + u16(seed[4:6]) % 320` | 192–511 |
+| udpHelloMin | `576 + seed[6] % 128` | 576–703 |
+| udpHelloSpan | `256 + u16(seed[7:9]) % 256` | 256–511 |
+| onesPermille | `400 + u16(seed[9:11]) % 201` | 400–600 |
 | firstChunk | `768 + u16(seed[11:13]) % 433` | 768–1200 |
 
 So a hello padding length lies in
 `[helloPadMin, helloPadMin+helloPadSpan]`, a reply padding length
 in `[replyPadMin, replyPadMin+replyPadSpan]`, and a UDP hello
 datagram total in `[udpHelloMin, udpHelloMin+udpHelloSpan]`
-(576–1214 across PSKs). `firstChunk` is derived as part of the
+(576–1214 across PSKs). The ranges are wide and heavily
+overlapping across PSKs: narrow per-PSK ranges would let an
+observer link the same deployment across client addresses from
+pad-length distributions alone. The fixed first bytes
+(ver/transport/mode) and the ticket at its fixed offset remain
+visible; the profile does not hide those. `firstChunk` is derived as part of the
 profile but is not applied to DATA chunking: stream data is still
 chunked at the 1200-byte cap of Section 9.1.
 
@@ -183,8 +188,14 @@ reply datagram stays within three times the hello datagram length
 datagram whose total is not exactly `92 + padLen` for its masked
 `padLen` is not a reply.
 
-The client verifies `tagS` before using any reply field, and rejects
-a reply whose `ver` is not 0x05 even if the tag verifies. On UDP the
+The client verifies `tagS` before using any reply field, rejects
+a reply whose `ver` is not 0x05 even if the tag verifies, and
+range-checks `padLen` against the profile reply range before
+consuming any padding (on UDP only the maximum binds, since the
+amplification cap may cut the draw below the minimum). The pad
+content itself is unauthenticated and not inspected; an on-path
+rewriter can watermark it, which the length check bounds but
+does not eliminate. On UDP the
 client additionally binds the reply to the server address it sent
 the hello to: datagrams from any other source address or port are
 ignored before tag verification (the reference clients use a
@@ -270,16 +281,22 @@ offset 29–60  cookie(32)
 offset 61–end shaped pad (Section 3.1)
 ```
 
-The total length is variable: drawn from the profile UDP hello
-range (Section 3.1), capped at the length of the hello datagram
-that triggered it so a RETRY never amplifies, with a floor of 128
-bytes when the hello length allows it. Note the RETRY header
+The total length is variable: drawn uniformly from the profile
+UDP hello range (Section 3.1) truncated at the length of the
+hello datagram that triggered it, so a RETRY never amplifies
+and no probability mass piles onto exactly the hello length,
+with a floor of 128 bytes when the hello length allows it. A
+replayed captured hello can therefore elicit a RETRY of at most
+the hello length (1214 bytes at most) toward a spoofed source:
+1:1 reflection, bounded by the per-address handshake rate
+limit, not amplification. Note the RETRY header
 layout differs from the HELLO layout (Section 9.3): there is no
 helloC/tagC prefix, so the type byte is at offset 16, not
 `111 + padLen`. The client accepts a RETRY only when the sid
 matches its hello, the type is 2, the sequence is 0, the total
-length is 128–1280 bytes, and it arrives from the pinned server
-address; anything else is ignored, so a forged RETRY
+length lies in that same truncated range for its hello, the
+expiry is at most 120 seconds out, and it arrives from the
+pinned server address; anything else is ignored, so a forged RETRY
 can at most cause one wasted cookie round trip, never a dial. The
 cookie is
 
@@ -1103,6 +1120,15 @@ The AEAD plaintext is `dlen u16 || data || shaped pad`
 (Section 5.2), padded inside the plaintext to the length above.
 The data is the target address (udp-stream) or empty (udp-dgram,
 udp-mux), sealed under the hello key.
+
+Hello retransmissions resend the cached sealed datagram
+byte-identically, and a cookie-retry hello reuses the same sealed
+bytes with only the appended expiry and cookie differing:
+rebuilding would seal fresh shaped padding under the same hello
+key and sequence, reusing the AEAD nonce with different
+plaintext. The hello total (576–1214 bytes) can IP-fragment on
+paths with a smaller MTU; there is no shrink-and-retry fallback,
+since the server drops totals below the profile minimum.
 
 Early DATA datagrams under the early client-to-server key, sequence
 1 and above, may follow immediately, subject to Section 5.
@@ -1945,13 +1971,13 @@ shared       = 606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f
 sid          = 808182838485868788898a8b8c8d8e8f
 ```
 
-The profile for this PSK (Section 3.1) is helloPadMin 128,
-helloPadSpan 258, replyPadMin 46, replyPadSpan 170, udpHelloMin
-633, udpHelloSpan 362, onesPermille 565, firstChunk 843. The
-hello below uses `padLen` 128 (the profile minimum), so
+The profile for this PSK (Section 3.1) is helloPadMin 48,
+helloPadSpan 450, replyPadMin 30, replyPadSpan 298, udpHelloMin
+633, udpHelloSpan 426, onesPermille 501, firstChunk 843. The
+hello below uses `padLen` 128 (inside the profile range), so
 `padLenMasked = 128 XOR 0x1011 = 0x1091`, and its shaped padding
 is the fixed 128 bytes at the end of `helloC` (one-bit ratio
-0.565). `helloC` is 207 bytes; with the tag, the complete hello
+0.507). `helloC` is 207 bytes; with the tag, the complete hello
 is 223 bytes.
 
 Hello layout (Section 3.1) and tag:
@@ -1959,36 +1985,36 @@ Hello layout (Section 3.1) and tag:
 ```
 helloC = 05020510910304101112131415161718191a1b1c1d1e1f202122232425262728
          292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000000
-         000000000000000000000000000000b5b9f003bdfdf3297586ff1b16f4325db3
-         43bb9647da5b5fbd52227d6c9fd2707dd491f996b7fa0bcb7c38972bf9b77e90
-         7fddc2fed06c39b125d1059bb68912739ecfdab87fe2da2fc73fdb598df03e5b
-         e6156e7bf1a5d81a48fbfa5ac01b75cc8faea8ea6aaf26f9bf0ee464aeab2d17
-         1b2330a7832ead165fd96de1ff389d
-tagC   = a9860e23c397b5c5728188c780f978e7
+         0000000000000000000000000000007da4b8b25f9098ce32ef2491b1953c0fe
+         37c31bde6aa9588215c2b9e803f6ff3acc4ffa27f661f94afb25cae224494c39
+         0d5e83cdda6e10eef2b4b32866556dbd0d9362b30c8c312120765007c5eda83f
+         d5cfdc9d89116b4c938b2167831a863718977c1db7e8c852cd6cc7a519d06b78
+         e23b4d81e69dec84ed92b7b85aa2dcf
+tagC   = 69ebbc6ddc1b2bd65b705d49c4da04e1
 ```
 
 Session keys (Section 4.1):
 
 ```
-TH      = f51692bc0f46bab3cde0acfdf38688868d43fdff440bf8f30832682e31408c27
-PRK     = 9aebbb77c837eb50de89f9c95f7190a77a78d239cb8447dd10c98acdad4bf296
-c2s key = 7678f29f7abaf728a758d3a2243322f7d3846123c8b7c59fcab528e4160f9227
-c2s iv  = 2da2088b984b0f707fa69560
-s2c key = f79a51b39d13c77defba7f48927fecc1843239631240e0d8c80c271de7d008fe
-s2c iv  = 38c4b6c9d4e0d56a01e6b6ce
+TH      = 3ba6d92bcc1b66c4209bd4f843ea7a881519644a00ba1e1170fe100ea7f847cc
+PRK     = 4ed924cfefd1a3d3c1bbcd5369d43990970815d645f2e69e361f7f8a9dc34a3f
+c2s key = 13f35af23b7da73ceb0af854552aeb2850c828c2053627ca9f317bbacf7a1520
+c2s iv  = cacf99a98847f134a6c1c82e
+s2c key = 4d9186eefcfdbddc211d703c0204043163c9d32aae9975b2344fe37f78c0da33
+s2c iv  = 8809310aa53193cde9b9466e
 ```
 
 Early keys (Section 4.2):
 
 ```
-SHA256(helloC) = ea92ef387c284d7649742136ba1bd99ec11f5b1cd258af91a5e0c5db14fa68a4
-EHK            = 9a93ba8c69f674c6aacb1eab40161cbd8b1d3f15de1479b1e4baf2c13f02d257
-early c2s key  = f84dd395818fd8c4b37fd840be856a2e514f6f97610c28516014e74cf2211285
-early c2s iv   = 8bfb8122a041a318b17d82b7
-early s2c key  = b372f289503bc763b3ad546b227b6291d66ab9d9c3df7240b9226eb189ff8755
-early s2c iv   = 5f06639f5641f331b3d9d68a
-hello key      = aed3d1941641d59fabc2c7f165ca8ee698aa4f75795c5fdfd0899c52cbdaafd0
-hello iv       = e351f284bd2f7f736e7ec2b2
+SHA256(helloC) = d436600067a9914e8fb67db2c340748ff58c5c9bd7e58f279fc691f1a1ce788d
+EHK            = 95adf3fb6ef6b4bde19a54625f11ab20c0c11a1f545944a00e238e66781de03d
+early c2s key  = 0e5b84fe18787c699c2fc29a851672a414c02276b1a6d5bb91f4a0368f9346b7
+early c2s iv   = ddae8c9dc9f8b24bbc9b4b98
+early s2c key  = 7756b65b36696be518f58e9e3b8784316d9824571c8b50c594c58cff1390ddca
+early s2c iv   = 0ef4866b2db82f5487e67e5c
+hello key      = 6ab347822ec87e8e0d5e4632cfcc94af09d4de2a708479b807e8c7ba58cad4b0
+hello iv       = b9abbfb11a20057b8723adcd
 ```
 
 AEAD: FS client-to-server DATA datagram, type 3, seq 1. The `data`
@@ -2004,11 +2030,11 @@ plaintext  = 001d || 24 zero bytes || 68656c6c6f ("hello")
              || 56 zero bytes                      (87 bytes)
 AD         = 737065637465722d763405020500030000000000000001
              808182838485868788898a8b8c8d8e8f
-AEAD nonce = 2da2088b984b0f707fa69561
-ciphertext = 0b12d268c414bbd451c3420944704ed69c26106cd9ad1ae955162d9223c6535f
-             92299960756fb444436c91927a4471910b9ee917d1dd406a7301bff162a9689a
-             741cda7d5445f5b67025a658f8d68364085e6eaf41e53214c5d279ad3f21a89b
-             ff3f980a159df6
+AEAD nonce = cacf99a98847f134a6c1c82f
+ciphertext = 687c450bcf697df897e2de8804d8b022be47d7849f5797d39bd8df90f2d02
+             1a75b3716688810372f4c228e37cf2b796c39f30f282cc5874379fe1dfe3b
+             d2c9c6af69024abd4b3130b05ee736c83cbd78907a0e200d8bc68b04a3846
+             6f88fe66bcf7de5643d709a
 ```
 
 AEAD: initial UDP hello sealing, type 1 (HELLO), seq 0, empty target,
@@ -2022,9 +2048,9 @@ and last 16 bytes:
 ```
 AD            = 737065637465722d763405020500010000000000000000
                 808182838485868788898a8b8c8d8e8f
-AEAD nonce    = e351f284bd2f7f736e7ec2b2
-ciphertext[0:32]    = 8288dda7ee81d68d65ba49e9f79fd6f5870f2c663236eec8d4a93f91dd3d6d20
-ciphertext[369:385] = e5ef0f142af6385c48d1271304af3452
+AEAD nonce    = b9abbfb11a20057b8723adcd
+ciphertext[0:32]    = 45a1e75fc9295f3486e78a6b8483137fe8050fcd6ccdd17bba02b12ddb08b2ab
+ciphertext[369:385] = 961cfe05aa3c89742c8406bc1d3f5ee6
 ```
 
 Framing: a mux DATA frame, sid 0x01020304, flags FIN (0x01), payload

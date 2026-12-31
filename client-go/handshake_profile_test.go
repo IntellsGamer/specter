@@ -14,10 +14,10 @@ import (
 func TestHandshakeProfileVariance(t *testing.T) {
 	// Exact values for a known PSK lock the derivation layout.
 	want := handshakeProfile{
-		helloPadMin: 110, helloPadSpan: 192,
-		replyPadMin: 32, replyPadSpan: 349,
-		udpHelloMin: 634, udpHelloSpan: 226,
-		onesPermille: 540, firstChunk: 1062,
+		helloPadMin: 30, helloPadSpan: 256,
+		replyPadMin: 16, replyPadSpan: 349,
+		udpHelloMin: 634, udpHelloSpan: 290,
+		onesPermille: 483, firstChunk: 1062,
 	}
 	if got := profileForPSK(bytes.Repeat([]byte{0xab}, 32)); got != want {
 		t.Fatalf("profile for known PSK = %+v, want %+v", got, want)
@@ -42,17 +42,17 @@ func TestHandshakeProfileVariance(t *testing.T) {
 			spanLo int
 			spanHi int
 		}{
-			{"helloPad", p.helloPadMin, p.helloPadSpan, 32, 159, 128, 383},
-			{"replyPad", p.replyPadMin, p.replyPadSpan, 32, 159, 128, 383},
-			{"udpHello", p.udpHelloMin, p.udpHelloSpan, 576, 767, 192, 447},
+			{"helloPad", p.helloPadMin, p.helloPadSpan, 16, 79, 192, 511},
+			{"replyPad", p.replyPadMin, p.replyPadSpan, 16, 79, 192, 511},
+			{"udpHello", p.udpHelloMin, p.udpHelloSpan, 576, 703, 256, 511},
 		}
 		for _, b := range bounds {
 			if b.min < b.minLo || b.min > b.minHi || b.span < b.spanLo || b.span > b.spanHi {
 				t.Fatalf("%s min %d span %d outside design bounds", b.name, b.min, b.span)
 			}
 		}
-		if p.onesPermille < 350 || p.onesPermille > 650 {
-			t.Fatalf("onesPermille %d outside 350..650", p.onesPermille)
+		if p.onesPermille < 400 || p.onesPermille > 600 {
+			t.Fatalf("onesPermille %d outside 400..600", p.onesPermille)
 		}
 		if p.firstChunk < 768 || p.firstChunk > 1200 {
 			t.Fatalf("firstChunk %d outside 768..1200", p.firstChunk)
