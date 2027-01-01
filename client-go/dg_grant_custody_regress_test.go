@@ -243,11 +243,11 @@ func TestDGSettlementIdempotentGenBound(t *testing.T) {
 
 // Three idle streams at the maximum window must not
 // pin a new bulk stream at the minimum window
-// forever. Admission sweeps the idle windows, taking
-// earned credit immediately and recording the fair
-// share as their decay target, and growth may spend
-// the future-slot reserve down to half the fair
-// share inside the promised budget.
+// forever. Admission sweeps the idle windows,
+// shrinking their charged windows to the minimum
+// immediately by the unused part while the ceiling
+// keeps granted credit usable, and records the fair
+// share as their stale decay target.
 func TestClientGrantIdleIncumbency(t *testing.T) {
 	trunk := initialShareTrunk()
 	defer trunk.kill()
@@ -281,9 +281,9 @@ func TestClientGrantIdleIncumbency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bulk.recvTgt != muxMinWin {
-		t.Fatalf("new bulk window %d, want minimum %d",
-			bulk.recvTgt, muxMinWin)
+	if bulk.recvTgt != muxInitWin {
+		t.Fatalf("new bulk window %d, want initial %d",
+			bulk.recvTgt, muxInitWin)
 	}
 	fair := trunk.fairRecvTgt()
 	for _, s := range idle {
@@ -296,11 +296,14 @@ func TestClientGrantIdleIncumbency(t *testing.T) {
 		}
 	}
 	idle[0].mu.Lock()
-	if idle[0].recvTgt != muxMaxWin-(512<<10) ||
-		idle[0].consumed != 0 {
-		t.Fatalf("swept window %d consumed %d, want %d/0",
-			idle[0].recvTgt, idle[0].consumed,
-			muxMaxWin-(512<<10))
+	if idle[0].recvTgt != muxMinWin ||
+		idle[0].ceilLocked() != muxMaxWin ||
+		idle[0].consumed != 512<<10 {
+		t.Fatalf("swept window %d ceiling %d consumed %d, "+
+			"want %d/%d/%d",
+			idle[0].recvTgt, idle[0].ceilLocked(),
+			idle[0].consumed,
+			muxMinWin, muxMaxWin, 512<<10)
 	}
 	idle[0].mu.Unlock()
 	// The active stream is not swept.

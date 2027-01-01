@@ -128,8 +128,70 @@ func TestTrickleDecayWithholdsAll(t *testing.T) {
 	if pending != 0 {
 		t.Fatalf("trickle re-granted credit: %d", pending)
 	}
-	if s.targetWin != (4<<20)-(64<<10) {
-		t.Fatalf("trickle decay targetWin=%d", s.targetWin)
+	if s.targetWin != 1<<20 {
+		t.Fatalf("trickle decay targetWin=%d, want decay target %d",
+			s.targetWin, 1<<20)
+	}
+	if s.ceilLocked() != (4<<20)-(64<<10) {
+		t.Fatalf("trickle decay ceiling=%d, want %d",
+			s.ceilLocked(), (4<<20)-(64<<10))
+	}
+}
+
+// A trickle sender holding a window far above its
+// fair share shrinks to that share within a minute:
+// the charged window moves immediately by its unused
+// part instead of at the consumption rate, while
+// credit already granted stays usable through the
+// ceiling.
+func TestTrickleWindowShrinksToFairWithinMinute(t *testing.T) {
+	trunk, w := regateWriter(t, 0)
+	trunk.udpOut = nil
+	trunk.streams = map[uint32]*muxStream{}
+	trunk.pending = map[uint32]*muxPending{}
+	tok := newAdmissionReservation(trunk)
+	if !tok.add(15<<20, minOutReserve) {
+		t.Fatal("setup reservation refused")
+	}
+	defer tok.release()
+	s := &muxStream{
+		id: 1, trunk: trunk, inQ: newInboundQueue(15 << 20),
+		outQ: newOutQueue(), dead: make(chan struct{}),
+		targetWin: 15 << 20, winCeil: 15 << 20,
+		outReserved: minOutReserve,
+		reservation: tok, winCounted: true,
+		lastAutotune: time.Now(),
+	}
+	trunk.streams[1] = s
+	w.register(1, s.outQ)
+	defer s.outQ.drain()
+	fair := trunk.fairWindowCap(0)
+	seconds := 0
+	for seconds = 1; seconds <= 60; seconds++ {
+		s.mu.Lock()
+		s.receivedSince = 5 << 10
+		s.grantPending = 5 << 10
+		s.lastAutotune = time.Now().Add(-time.Second)
+		s.mu.Unlock()
+		s.maybeGrant(true)
+		if s.targetWin <= fair {
+			break
+		}
+	}
+	if seconds > 60 {
+		t.Fatalf("window %d still above fair %d after 60s",
+			s.targetWin, fair)
+	}
+	if s.ceilLocked() <= fair {
+		t.Fatalf("ceiling %d dropped to fair %d with the "+
+			"charged window; granted credit must stay usable",
+			s.ceilLocked(), fair)
+	}
+	w.mu.Lock()
+	pending := w.winPending[1]
+	w.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("trickle re-granted credit: %d", pending)
 	}
 }
 
@@ -304,8 +366,9 @@ func TestBulkThenTrickleDecayAssesses(t *testing.T) {
 
 // Bulk decay withholding carries the fractional half
 // across grants: a thousand one-byte grants shrink
-// the window by about half the earned bytes instead
-// of re-granting every byte.
+// the ceiling by about half the earned bytes instead
+// of re-granting every byte, while the charged
+// window sits at the decay target.
 func TestBulkDecaySmallFrameWithholdCarry(t *testing.T) {
 	trunk, w := regateWriter(t, 0)
 	trunk.udpOut = nil
@@ -338,9 +401,13 @@ func TestBulkDecaySmallFrameWithholdCarry(t *testing.T) {
 		s.mu.Unlock()
 		s.maybeGrant(true)
 	}
-	if got := (4 << 20) - s.targetWin; got != 500 {
-		t.Fatalf("1000 one-byte bulk grants shrank %d, want 500",
+	if got := (4 << 20) - s.ceilLocked(); got != 500 {
+		t.Fatalf("1000 one-byte bulk grants shrank ceiling %d, want 500",
 			got)
+	}
+	if s.targetWin != 1<<20 {
+		t.Fatalf("charged window %d, want decay target %d",
+			s.targetWin, 1<<20)
 	}
 }
 

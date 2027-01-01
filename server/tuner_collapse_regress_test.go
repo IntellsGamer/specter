@@ -87,11 +87,20 @@ func TestTunerExpiryLoadedAgainstUsable(t *testing.T) {
 		dir.minRTT != 850*time.Millisecond; i++ {
 		now = now.Add(250 * time.Millisecond)
 		dir.start = now.Add(-250 * time.Millisecond)
-		// 207KB/s at 700ms is a 145KiB BDP: past the
-		// 128KiB level, inside its 160KiB usable window.
-		dir.bytes = 51_750
+		// Demand of 207KB/s at 700ms is a 145KiB
+		// BDP: past the 128KiB level, inside its
+		// 160KiB usable window. The admitted rate
+		// is what that window carries at the 850ms
+		// sample, so rate and sample stay physically
+		// consistent.
+		rate := 207_000.0
+		if capRate := trunkUsableRatio *
+			float64(dir.level) / 0.85; capRate < rate {
+			rate = capRate
+		}
+		dir.bytes = int64(rate / 4)
 		dir.last = now
-		acked += 51_750
+		acked += uint64(dir.bytes)
 		tuner.observeAtSample(nil, 0, true, now,
 			trunkInfoSample{
 				minRTT:    185 * time.Millisecond,

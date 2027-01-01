@@ -176,7 +176,26 @@ func TestGitignoreMatrix(t *testing.T) {
 		"CONFIG", "TICKET", "Specter-AMD64",
 		"Ticket Copy", ".ssh/id_ed25519", ".gnupg/x",
 		".aws/credentials", ".kube/config", "ssh/id",
-		"ENV~1", "CREDEN~1", "SPECTE~1", "CONFIG~1")
+		"ENV~1", "CREDEN~1", "SPECTE~1", "CONFIG~1",
+		"ENV~2", "CREDEN~2", "SPECTE~2", "CONFIG~2",
+		"SECRET~2", "TICKET~2",
+		// Singular secret-bearing names and pass.txt
+		// with copy spellings.
+		"credential", "credential2", "credential.txt",
+		"credential.bak", "credential.copy",
+		"credential.", "credential ", "credential:stream",
+		"credential.log_test.go",
+		"private", "private2", "private.txt",
+		"private.bak", "private.copy", "private.",
+		"private ", "private:stream",
+		"private.log_test.go",
+		"keys", "keys2", "keys.txt", "keys.bak",
+		"keys.copy", "keys.", "keys ", "keys:stream",
+		"keys.log_test.go",
+		"auth", "auth2", "auth.bak", "auth.copy",
+		"auth.", "auth ", "auth:stream",
+		"auth.log_test.go",
+		"pass.txt", "pass.txt.bak", "pass.txt2")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -190,7 +209,12 @@ func TestGitignoreMatrix(t *testing.T) {
 		"config_test.go", "ticket_test.go",
 		"tickets_test.go", "config-foo.go",
 		"ticket-foo.go", "config.go", "ticket.go",
-		"database.md", "registry.go"}
+		"database.md", "registry.go",
+		"secret_test.go", "token_test.go",
+		"password_test.go", "credential_test.go",
+		"credentials_test.go", "auth_test.go",
+		"auth.go", "private.go", "keys.go",
+		"pass.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

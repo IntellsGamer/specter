@@ -612,7 +612,8 @@ drain:
 }
 
 // Pre-FS standalone ACK is owed only for accepted early
-// DATA in udp-stream mode; other triggers latch nothing.
+// DATA in udp-stream or udp-mux mode; other triggers
+// latch nothing and sequence nothing.
 func TestPreFSACKTrigger(t *testing.T) {
 	s, conn := regressMigSession(t)
 	defer conn.Close()
@@ -621,14 +622,67 @@ func TestPreFSACKTrigger(t *testing.T) {
 	s.earlyDgramsIn = 0
 	s.helloTime = time.Now()
 	s.sendACKMode(false)
-	if s.ackWaiting {
-		t.Fatal("ACK latched with no accepted early DATA")
+	if s.ackWaiting || s.ctrlSeq != 0 {
+		t.Fatal("ACK sent with no accepted early DATA")
 	}
+	// udp-mux with accepted early DATA: the ACK is owed.
 	s.mode = modeUDPMux
 	s.earlyDgramsIn = 1
 	s.sendACKMode(false)
-	if s.ackWaiting {
-		t.Fatal("ACK latched outside udp-stream mode")
+	if s.ctrlSeq == 0 && !s.ackWaiting {
+		t.Fatal("ACK withheld for accepted udp-mux early DATA")
+	}
+	// A cookie alone never early-accepts, so it owes no
+	// pre-FS ACK in udp-mux.
+	s2, conn2 := regressMigSession(t)
+	defer conn2.Close()
+	s2.fsProven = false
+	s2.mode = modeUDPMux
+	s2.earlyAccept = false
+	s2.cookieValid = true
+	s2.earlyDgramsIn = 1
+	s2.helloTime = time.Now()
+	s2.sendACKMode(false)
+	if s2.ackWaiting || s2.ctrlSeq != 0 {
+		t.Fatal("ACK sent on cookie-only udp-mux session")
+	}
+}
+
+// Early server-to-client DATA in udp-mux rides the byte
+// stream under the early keys when the hello was
+// early-accepted, and pauses until FS proof otherwise.
+func TestEarlyMuxSendGate(t *testing.T) {
+	s, conn := regressMigSession(t)
+	defer conn.Close()
+	s.fsProven = false
+	s.mode = modeUDPMux
+	s.earlyAccept = true
+	s.canSendEarly = true
+	s.pacerTokens = 1 << 20
+	s.nextSeq = 1
+	s.helloTime = time.Now()
+	s.sendBuf = []byte("synack-frame-bytes")
+	s.trySend()
+	if s.earlyDgramsOut != 1 || len(s.sendBuf) != 0 {
+		t.Fatalf("early mux DATA not sent: out=%d buf=%d",
+			s.earlyDgramsOut, len(s.sendBuf))
+	}
+	if pkt := s.unacked[1]; pkt == nil || !pkt.early {
+		t.Fatal("early mux packet not sealed as early")
+	}
+	// Cookie-only: nothing leaves before FS proof.
+	s2, conn2 := regressMigSession(t)
+	defer conn2.Close()
+	s2.fsProven = false
+	s2.mode = modeUDPMux
+	s2.cookieValid = true
+	s2.pacerTokens = 1 << 20
+	s2.nextSeq = 1
+	s2.helloTime = time.Now()
+	s2.sendBuf = []byte("synack-frame-bytes")
+	s2.trySend()
+	if s2.earlyDgramsOut != 0 || len(s2.sendBuf) == 0 {
+		t.Fatal("cookie-only mux DATA sent before FS proof")
 	}
 }
 

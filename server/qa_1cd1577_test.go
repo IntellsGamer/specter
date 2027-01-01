@@ -301,6 +301,7 @@ func TestEarlyRetransmitWindow(t *testing.T) {
 	s.conn = capture
 	s.validated = true
 	s.canDialEarly = true
+	s.canSendEarly = true
 	s.helloTime = time.Now()
 	s.replyTime = time.Now()
 	s.urgentLast = time.Now()

@@ -1416,10 +1416,12 @@ many stream slots remain), so early streams at their fair share
 cannot make a later stream's 64 KiB minimum fail. Inbound and
 outbound admission are independent dimensions: filling one never
 vetoes the other's minimum. A large autotuned
-window whose sender uses only a small slice of it decays by
-withholding earned-but-ungranted credit, so even a trickle
-sender's window shrinks and frees its reservation, and idle
-windows decay without waiting for admission pressure. A trickle
+window whose sender uses only a small slice of it decays
+toward its target immediately by its unused part, so even a
+trickle sender's charged window shrinks to its fair share
+and frees its reservation within an assessment instead of
+at the consumption rate, and idle windows decay without
+waiting for admission pressure. A trickle
 sender's earned credit is withheld in full; a bulk sender, whose
 rate a long path caps near the starting socket buffer per RTT so
 it reads as a trickle against its autotuned window, has at most
@@ -1446,19 +1448,21 @@ sender activity, the target only moves down while decay runs, and
 the reservation only shrinks while it runs; renewed activity does
 not disarm it or regrow the window past the target, and regrowth
 after decay completes needs fresh sustained demand rather than
-activity accumulated while shrinking. Promised credit is never
-revoked: decay and reclaim take only earned-but-ungranted credit
-and unpromised growth, so the sender's usable window never drops
-below queued bytes plus credit already granted and unused, and a
-stream holding no earned-but-ungranted credit frees nothing by
-withholding until credit is earned again. Idle reclaim (reference:
+activity accumulated while shrinking. Credit already granted
+stays usable: decay and reclaim shrink the charged window by
+its unused part, never below queued bytes, while an acceptance
+ceiling of queued bytes plus credit already granted and unused
+keeps accepting data sent against that credit, and withholding
+earned-but-ungranted credit lowers the ceiling toward the
+charged window. Idle reclaim (reference:
 after 10 s quiet) shrinks the reservation immediately toward the
-minimum/promised floor, but records the fair share, not the
+minimum/queued floor, but records the fair share, not the
 minimum, as the decay target that persists through renewed
 activity, so a stream that wakes is withheld toward its fair
-share rather than punished down to the minimum; the decay target,
-the reservation, and the sender's promised credit are three
-different quantities and are not conflated. The first grant
+share rather than punished down to the minimum in usable
+credit; the decay target, the reservation, and the sender's
+promised credit are three different quantities and are not
+conflated. The first grant
 after an idle interval starts no new decay assessment on the
 stale counters from before the gap — the assessment window
 restarts — while a decay already running keeps withholding,
@@ -1490,28 +1494,31 @@ budget as admission, leaving the 64 KiB minimum for every
 free stream slot, with admission and growth claims
 serialized so the bound holds however they race. That
 reserve must not pin an active stream at the minimum
-while idle incumbents hold maxed windows they are not
-using — three such windows plus the reserve already pass
-the budget — so growth may spend the reserve down to
-half the fair share, still inside the promised budget
-itself, and admission runs a rate-limited idle sweep
-(reference: after 10 s quiet in both directions) that
-shrinks an idle window immediately by its
-earned-but-ungranted credit toward the minimum and
-records the fair share as a stale decay target, on the
-same promised-credit floor as the server, so the idle
-share returns as the stream earns credit again instead
-of holding incumbency until a grant it never makes. A
+while incumbents hold windows they are not using, so
+growth may spend the reserve down to half the fair
+share, but only within the headroom the queue cap
+leaves after the minimum for every free slot: spending
+it against the budget alone lets the promised sum plus
+those future minimums pass the cap, and the admissions
+that follow then promise past it. Admission also runs
+a rate-limited idle sweep (reference: after 10 s quiet
+in both directions) that shrinks an idle charged window
+immediately by its unused part toward the minimum and
+records the fair share as a stale decay target, with
+the same acceptance ceiling as the server, so the idle
+share returns at once instead of holding incumbency
+until a grant it never makes. A
 growth anchor from before an idle or trickle stretch
 re-anchors on the first grant after bulk resumes instead
 of diluting the measured rate over the stretch. A window
 above its fair share, or one whose sender uses only a
 small slice of it, decays toward
-the lower of half the window and the fair share by
-withholding earned-but-ungranted credit — in full for a
-trickle sender, half for a bulk sender, carried fractionally
-across grants — with the same rate/BDP floor, monotonic
-target, and promised-credit floor as the server. The
+the lower of half the window and the fair share immediately
+by its unused part, withholding earned-but-ungranted credit
+— in full for a trickle sender, half for a bulk sender,
+carried fractionally across grants — to lower the acceptance
+ceiling toward it, with the same rate/BDP floor and monotonic
+target as the server. The
 propagation delay in that floor and in the growth cap does
 not evaporate under bulk: PINGs go out only on an idle
 trunk, so the client's PING minimum expires two minutes
@@ -1526,13 +1533,13 @@ instead of vanishing at a cliff. Without
 it, four streams at a fixed quarter share promised exactly
 the whole trunk queue cap and the next in-credit DATA frame
 past a full queue reset its stream.
-Under admission pressure the server reclaims only
-earned-but-ungranted credit and outbound queue space above queued
+Under admission pressure the server reclaims the unused
+part of charged windows and outbound queue space above queued
 bytes, from the requesting trunk and same-address trunks only
 (bounded, rotating, rate-limited scans; other tenants are never
 stripped for one address's failed SYN); credit already
-granted to a sender is never revoked, and outbound caps regrow with
-activity. SYNFAIL emission is rate-bounded per trunk (reference:
+granted to a sender stays usable through the acceptance
+ceiling, and outbound caps regrow with activity. SYNFAIL emission is rate-bounded per trunk (reference:
 100/s); excess failed SYNs fail by client timeout. Address migration moves reservations, queued-byte charges,
 and demand atomically under the admission lock, or not at all when the
 destination address is over budget. Growth is granted as
@@ -1635,16 +1642,19 @@ self-capped by rate-only sizing at either end. Jump and probe
 growth past the BDP want requires saturation evidence, the
 measured BDP nearing the usable window (reference marks: past
 92% of the usable window is strong saturation; past 75% on
-three consecutive mature windows is weak saturation; past 48%
-is the deep tier for a rate depressed further under the
-window cap, judged by the raw unquantized want so a want
-quantizing back to the level it just reached does not pin
-there, with persistence scaled by the depression (reference:
-ten mature windows past 60% with the want under the level or
-at the floor, thirty in the quantization trap at a level a
-deep probe reached or between 55% and 60%, forty down to
-48%, and far longer at a settled level no deep probe
-reached), and its probe steps one finer level rather than
+three consecutive mature windows is weak saturation; past
+about 34% is the deep tier for a rate depressed further
+under the window cap, judged by the raw unquantized want so
+a want quantizing back to the level it just reached does
+not pin there, with persistence scaled by the depression
+(reference: ten mature windows past 60% with the want under
+the level or at the floor, thirty in the quantization trap
+at a level a deep probe reached or between 55% and 60%,
+forty down to 48%, far longer at a settled level no deep
+probe reached, and minutes of mature windows between about
+34% and 48%, where a depressed cap is indistinguishable in
+one window from a genuinely slow path at the same rate),
+and its probe steps one finer level rather than
 doubling, including just under the 100 ms probe floor where
 only the deep tier may probe): when the measured rate
 also clocks the current level more than four times per second
@@ -1795,21 +1805,22 @@ times the expected movement), since a small step beside a
 large queue other traffic holds stands still under either;
 an insensitive flat step gates as a queue verdict instead. A
 flat sample inside the queue allowance past the baseline
-does not expire it up. A down step whose sample falls with
+does not expire it up, and excess magnitude alone does not
+refuse expiry past the allowance where the step separates
+route from queue. A down step whose sample falls with
 the window at a held rate drains further (reference: to
 about three quarters of the level per step) only while queue
-stands past the sizing allowance beyond the want, the sample
-sits under the baseline, or regrowth to the want would stand
-in excess far past the allowance (reference: predicted
-excess at the held rate past 75 ms, scaled to a quarter of
-the baseline on a long path): a sample inside the allowance
-at the want is the want standing as sized, and draining it
-to the floor would gate a clean path under its link rate,
-while a route shortened under its standing queue is
+stands past the sizing allowance beyond the raw want, or
+the sample sits under the baseline: a sample inside the
+allowance at the want is the want standing as sized, and
+draining it further would overshoot a clean path to a level
+the window caps, from which regrowth repeats the probe
+cycle, while a route shortened under its standing queue is
 indistinguishable from that queue while the window stands
-full, and only the drain learns it; the drain step likewise
-stops at the raw sizing want unless the baseline is proven
-stale-high. A drained sample far under the baseline
+full, and only the periodic drain step learns it; the drain
+step likewise stops at the raw sizing want unless the
+baseline is proven stale-high. A drained sample far under
+the baseline
 (reference: past the confirmation band and 100 ms) that
 cannot drain further expires the baseline down to it. A route verdict expires the baseline, down as
 well as up, and recovery is BDP-want growth, gated at the
@@ -1818,7 +1829,7 @@ excess does not re-arm the probe in a cycle. A queue verdict
 gates expiry and re-probing near the level and sample it was
 reached at, with its rate and the queue part of its sample
 scaled to the standing level, for a cooldown (reference:
-five minutes, or thirty seconds where regrowth to the sizing
+five minutes, or two minutes where regrowth to the sizing
 want would stand in excess past the allowance and its
 quantization, reference predicted excess past 75 ms, with
 probe suppression to ten minutes). Explained is keyed to

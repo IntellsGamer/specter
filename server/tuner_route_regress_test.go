@@ -148,8 +148,12 @@ func TestTunerRouteShorteningExpiresDown(t *testing.T) {
 }
 
 // A rate depressed to about two thirds of the window
-// cap leaves the floor on the deep saturation tier,
-// while a genuinely slow path never probes.
+// cap leaves the floor on the deep saturation tier.
+// A genuinely slow path excursions at most once in
+// ten minutes: the ultra-long tier cannot tell it
+// from a cap depressed under half the window, and
+// escaping that depression is worth the one bounded
+// excursion, which returns to the floor.
 func TestTunerDepressedRateDeepTier(t *testing.T) {
 	for _, rtt := range []time.Duration{
 		185 * time.Millisecond, 700 * time.Millisecond} {
@@ -164,9 +168,9 @@ func TestTunerDepressedRateDeepTier(t *testing.T) {
 	s := newTunerRouteSim(185 * time.Millisecond)
 	s.run(600, 50_000, 1, 185*time.Millisecond)
 	if s.tuner.read.level != trunkBufMin ||
-		s.tuner.read.probes != 0 {
+		s.tuner.read.probes > 1 {
 		t.Fatalf("slow path level %d probes %d, "+
-			"want floor with no probes",
+			"want floor with at most one excursion",
 			s.tuner.read.level, s.tuner.read.probes)
 	}
 }

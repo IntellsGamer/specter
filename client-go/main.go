@@ -4144,6 +4144,17 @@ type muxStream struct {
 	finFlushed bool // FIN batch actually written to the trunk socket
 	credit     int64
 	recvTgt    int64
+	// recvCeil is the acceptance ceiling for inbound
+	// DATA: queued bytes plus credit already granted
+	// to the sender and not yet earned back. Decay
+	// shrinks recvTgt, the window charged to the
+	// promised sum, toward its target immediately by
+	// the unused part of the window, while recvCeil
+	// keeps accepting data sent against credit
+	// granted before the shrink; withholding earned
+	// credit then lowers recvCeil toward recvTgt.
+	// Zero means recvTgt (streams built without it).
+	recvCeil int64
 	// recvCounted marks recvTgt as charged to the
 	// trunk promised-window sum.
 	recvCounted bool
@@ -4258,16 +4269,48 @@ func (t *muxTrunk) initialRecvWin(n int64) int64 {
 	return win
 }
 
+// ceilLocked is the inbound acceptance ceiling,
+// never below the charged window. Caller holds s.mu.
+func (s *muxStream) ceilLocked() int64 {
+	if s.recvCeil < s.recvTgt {
+		return s.recvTgt
+	}
+	return s.recvCeil
+}
+
+// shrinkTgtLocked lowers the charged window toward
+// target immediately, by at most the unused part of
+// the window: queued bytes stay charged, and the
+// acceptance ceiling is untouched, so data sent
+// against credit granted before the shrink still
+// lands. Caller holds s.mu.
+func (s *muxStream) shrinkTgtLocked(target int64) {
+	if target < int64(s.inBytes) {
+		target = int64(s.inBytes)
+	}
+	if s.recvTgt <= target {
+		return
+	}
+	s.recvCeil = s.ceilLocked()
+	shrink := s.recvTgt - target
+	s.recvTgt = target
+	if s.recvCounted {
+		s.trunk.promisedRecv.Add(-shrink)
+	}
+}
+
 // grantLocked turns earned-but-ungranted credit
 // (s.consumed) into the WIN grant to send, applying
 // decay withholding and autotune growth. Caller holds
 // s.mu and has decided a grant is due; the returned
 // grant may be smaller than the earned credit, never
-// larger except by a growth step. Promised credit is
-// never revoked: decay withholds only earned credit,
-// shrinking recvTgt by the withheld amount, so the
-// sender's usable window stays queued bytes plus
-// credit already granted and unused.
+// larger except by a growth step. Decay shrinks the
+// charged window toward its target immediately by
+// the unused part, so a trickle sender does not hold
+// its share of the promised sum at the consumption
+// rate; credit already granted stays usable through
+// the acceptance ceiling, which withholding earned
+// credit lowers toward the charged window.
 func (s *muxStream) grantLocked(now time.Time) int64 {
 	grant := s.consumed
 	s.consumed = 0
@@ -4332,7 +4375,7 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 		// fair target stale, so withholding on
 		// resume is at most half until sustained
 		// rate judges it.
-		if s.recvTgt > fair &&
+		if s.ceilLocked() > fair &&
 			(s.decayTarget == 0 || fair < s.decayTarget) {
 			s.decayTarget = fair
 			s.decayStale = true
@@ -4340,11 +4383,16 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 	} else if elapsed >= time.Second {
 		s.recvRate = float64(s.receivedSince) /
 			elapsed.Seconds()
+		// The assessment judges the ceiling, the
+		// window the sender actually holds, not the
+		// charged window decay may already have
+		// shrunk below it.
+		ceil := s.ceilLocked()
 		var desired int64
 		switch {
-		case s.recvTgt > muxMinWin &&
-			s.recvRate < float64(s.recvTgt)/2:
-			desired = s.recvTgt / 2
+		case ceil > muxMinWin &&
+			s.recvRate < float64(ceil)/2:
+			desired = ceil / 2
 			floor := int64(2 * s.recvRate)
 			if rtt := s.trunk.grantRTT(now); rtt > 0 {
 				if bdp := int64(4 * s.recvRate *
@@ -4358,12 +4406,12 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 			if desired > fair {
 				desired = fair
 			}
-		case s.recvTgt > fair:
+		case ceil > fair:
 			desired = fair
 		}
 		if s.decayStale &&
-			s.recvRate*2 >= float64(s.recvTgt) &&
-			s.recvTgt <= fair {
+			s.recvRate*2 >= float64(ceil) &&
+			ceil <= fair {
 			// Sustained rate uses at least half
 			// the window per second: the window
 			// is filling a path, and the stale
@@ -4376,7 +4424,7 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 			if desired < muxMinWin {
 				desired = muxMinWin
 			}
-			if desired < s.recvTgt &&
+			if desired < ceil &&
 				(s.decayTarget == 0 ||
 					desired < s.decayTarget ||
 					s.decayStale) {
@@ -4385,7 +4433,7 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 				// a current one only moves down.
 				s.decayTarget = desired
 			} else if s.decayStale &&
-				desired >= s.recvTgt {
+				desired >= ceil {
 				s.decayTarget = 0
 				s.decayCarry = 0
 			}
@@ -4394,9 +4442,16 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 		s.receivedSince = 0
 		s.lastAssess = now
 	}
-	if s.decayTarget > 0 && s.recvTgt > s.decayTarget &&
+	// A judged decay target shrinks the charged
+	// window immediately by its unused part; a stale
+	// target waits for the assessment on resumed
+	// traffic, withholding at most half meanwhile.
+	if s.decayTarget > 0 && !s.decayStale {
+		s.shrinkTgtLocked(s.decayTarget)
+	}
+	if s.decayTarget > 0 && s.ceilLocked() > s.decayTarget &&
 		grant > 0 {
-		withhold := s.recvTgt - s.decayTarget
+		withhold := s.ceilLocked() - s.decayTarget
 		if withhold > grant {
 			withhold = grant
 		}
@@ -4422,28 +4477,33 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 		} else {
 			s.decayCarry = 0
 		}
-		if s.recvTgt-withhold < int64(s.inBytes) {
-			withhold = s.recvTgt - int64(s.inBytes)
+		if ceil := s.ceilLocked(); ceil-withhold < int64(s.inBytes) {
+			withhold = ceil - int64(s.inBytes)
 		}
 		if withhold > 0 {
-			s.recvTgt -= withhold
-			if s.recvCounted {
-				s.trunk.promisedRecv.Add(-withhold)
-			}
+			s.recvCeil = s.ceilLocked() - withhold
 			grant -= withhold
+			// The charged window follows down
+			// where it still stands above the
+			// target (queued bytes held it up,
+			// or the target is stale).
+			if floor := s.recvTgt - withhold; floor > s.decayTarget {
+				s.shrinkTgtLocked(floor)
+			} else {
+				s.shrinkTgtLocked(s.decayTarget)
+			}
 		}
-		if s.recvTgt <= s.decayTarget {
-			s.decayTarget = 0
-			s.decayCarry = 0
-			s.decayStale = false
-			// Regrowth needs fresh sustained
-			// demand, not activity accumulated
-			// while shrinking.
-			s.growthRead = s.totalRead
-			s.growthAt = now
-			s.receivedSince = 0
-			s.lastAssess = now
-		}
+	}
+	if s.decayTarget > 0 && s.ceilLocked() <= s.decayTarget {
+		s.decayTarget = 0
+		s.decayCarry = 0
+		s.decayStale = false
+		// Regrowth needs fresh sustained demand,
+		// not activity accumulated while shrinking.
+		s.growthRead = s.totalRead
+		s.growthAt = now
+		s.receivedSince = 0
+		s.lastAssess = now
 	}
 	// Autotune growth: the queue drained while bulk is
 	// flowing, so the application is keeping up and
@@ -4517,21 +4577,22 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 				// however they race. The reserve
 				// alone must not pin an active
 				// stream at the minimum while
-				// idle incumbents hold maxed
-				// windows they are not using:
-				// three such windows plus the
-				// reserve for every free slot
-				// already pass the budget, so a
-				// new bulk stream admitted at
-				// the minimum could never grow.
-				// Growth may therefore spend
-				// the reserve down to half the
-				// fair share, still inside the
-				// promised budget itself, and
-				// the idle sweep admission runs
-				// records decay on the idle
-				// windows so their share returns
-				// as they earn credit again.
+				// incumbents hold windows they
+				// are not using, so growth may
+				// spend the reserve down to half
+				// the fair share, but only within
+				// the headroom the queue cap
+				// leaves after the minimum for
+				// every free slot: spending it
+				// against the budget alone lets
+				// the promised sum plus those
+				// future minimums pass the cap,
+				// and the admissions that follow
+				// then promise past it. The idle
+				// sweep admission runs shrinks
+				// idle windows immediately, so
+				// their share returns without
+				// spending the reserve at all.
 				s.trunk.promisedMu.Lock()
 				if s.recvCounted {
 					free := int64(muxMaxStreams) -
@@ -4545,10 +4606,14 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 						free*int64(muxMinWin)
 					maxTgt := s.recvTgt + avail
 					if floorTgt := fair / 2; maxTgt < floorTgt {
-						if budgetTgt := s.recvTgt +
-							int64(muxRecvBudget) - promised; budgetTgt < floorTgt {
-							maxTgt = budgetTgt
-						} else {
+						headroomTgt := s.recvTgt +
+							int64(muxTrunkQueueCap) -
+							promised -
+							free*int64(muxMinWin)
+						if headroomTgt > maxTgt {
+							maxTgt = headroomTgt
+						}
+						if maxTgt > floorTgt {
 							maxTgt = floorTgt
 						}
 					}
@@ -4557,7 +4622,15 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 					}
 				}
 				if newTgt > s.recvTgt {
-					grant += newTgt - s.recvTgt
+					// Growth back toward a
+					// ceiling decay shrank the
+					// charged window below
+					// grants no new credit: the
+					// sender already holds it.
+					if ceil := s.ceilLocked(); newTgt > ceil {
+						grant += newTgt - ceil
+						s.recvCeil = newTgt
+					}
 					if s.recvCounted {
 						s.trunk.promisedRecv.Add(newTgt - s.recvTgt)
 					}
@@ -4584,15 +4657,16 @@ const muxIdleWindowAfter = 10 * time.Second
 // budget indefinitely, since decay assessment runs
 // only on grants the idle stream never makes, and a
 // new bulk stream stays at the minimum window the
-// incumbents left it. Earned-but-ungranted credit
-// shrinks the window immediately toward the minimum,
-// never below queued bytes and never revoking credit
-// already promised to the sender; the fair share is
-// recorded as a stale decay target, so a stream that
-// wakes is withheld toward its fair share, at most
-// half its earned credit until sustained rate judges
-// the target, rather than punished down to the
-// minimum. Admission runs the sweep rate-limited;
+// incumbents left it. The charged window shrinks
+// immediately toward the minimum by its unused part,
+// never below queued bytes, while the acceptance
+// ceiling keeps credit already granted to the sender
+// usable; the fair share is recorded as a stale
+// decay target, so a stream that wakes is withheld
+// toward its fair share, at most half its earned
+// credit until sustained rate judges the target,
+// rather than punished down to the minimum in usable
+// credit. Admission runs the sweep rate-limited;
 // the snapshot is taken under the trunk lock and each
 // stream is then judged under its own lock, with
 // activity rechecked there, so a stream that woke
@@ -4622,40 +4696,37 @@ func (t *muxTrunk) reclaimIdleWindows(now time.Time) int64 {
 		}
 		if s.dead || s.recvFIN || last == 0 ||
 			now.Sub(time.Unix(0, last)) < muxIdleWindowAfter ||
-			s.recvTgt <= muxMinWin {
+			(s.recvTgt <= muxMinWin &&
+				s.ceilLocked() <= fair) {
 			s.mu.Unlock()
 			continue
 		}
-		// Immediate shrink takes only earned credit,
-		// floored at the minimum window and at the
-		// queued bytes the sender already filled.
+		// Immediate shrink takes the unused part of
+		// the charged window, floored at the minimum
+		// window and at the queued bytes the sender
+		// already filled. Earned credit stays
+		// standing: withholding on the next grant
+		// lowers the ceiling by it.
 		floor := int64(muxMinWin)
 		if int64(s.inBytes) > floor {
 			floor = int64(s.inBytes)
 		}
-		shrink := s.consumed
-		if maxShrink := s.recvTgt - floor; shrink > maxShrink {
-			shrink = maxShrink
-		}
-		if shrink < 0 {
-			shrink = 0
-		}
 		decayed := false
-		if shrink > 0 {
-			s.recvTgt -= shrink
-			s.consumed -= shrink
+		if shrink := s.recvTgt - floor; shrink > 0 {
+			s.recvCeil = s.ceilLocked()
+			s.recvTgt = floor
 			if s.recvCounted {
 				t.promisedRecv.Add(-shrink)
 			}
 			freed += shrink
 			decayed = true
 		}
-		if fair < s.recvTgt &&
+		if fair < s.ceilLocked() &&
 			(s.decayTarget == 0 || fair < s.decayTarget) {
 			s.decayTarget = fair
 			decayed = true
 		}
-		if s.decayTarget > 0 && s.decayTarget < s.recvTgt {
+		if s.decayTarget > 0 && s.decayTarget < s.ceilLocked() {
 			// A target standing from before the idle
 			// gap is judged on resumed rate, not
 			// treated as current evidence.
@@ -4911,7 +4982,7 @@ func (s *muxStream) pushInbound(data []byte, fin bool) bool {
 		return false
 	}
 	if len(data) > 0 {
-		if int64(s.inBytes+len(data)) > s.recvTgt+(16<<10) ||
+		if int64(s.inBytes+len(data)) > s.ceilLocked()+(16<<10) ||
 			s.trunk.queued.Load()+int64(len(data)) > muxTrunkQueueCap {
 			return false
 		}
@@ -6446,16 +6517,23 @@ type trunkBufTuner struct {
 	queueDrain   bool
 	// queueInvalidWindows counts consecutive mature
 	// windows whose rate collapsed under the scaled
-	// verdict rate with excess standing. A severe
-	// collapse, or a sample far past any route the
-	// baseline could expire to, persists far longer
-	// before it re-arms the probe: other traffic
-	// swinging across the bottleneck collapses the
-	// rate and inflates the sample together for a
-	// few seconds at a time, and re-probing every
-	// swing churned the level without learning
-	// anything the verdict had not already judged.
+	// verdict rate with excess standing, and
+	// queueInvalidMin and queueInvalidMax bound
+	// that run's sample: a sample swinging far
+	// outside the run's range restarts it, since
+	// other traffic swinging across the bottleneck
+	// collapses the rate and inflates the sample
+	// together for a few seconds at a time, and
+	// re-probing every swing churned the level
+	// without learning anything the verdict had
+	// not already judged. A severe collapse, or a
+	// sample far past any route the baseline could
+	// expire to, persists far longer before it
+	// re-arms the probe; a lengthened route stands
+	// collapsed at a stable sample through it.
 	queueInvalidWindows int
+	queueInvalidMin     time.Duration
+	queueInvalidMax     time.Duration
 	// queueCap records a queue verdict, as opposed
 	// to a flat verdict that proved the baseline:
 	// only a queue verdict holds the want at its
@@ -7204,7 +7282,12 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// route: either it is below every lifetime minimum
 	// reported before (the route is shorter than it
 	// has ever been), or a recent sample confirms a
-	// value near it. The unconditional accept this
+	// value near it, within the same confirmation
+	// band the baseline itself uses. A wider band
+	// confirms the lifetime minimum from a route
+	// lengthened by up to that width, undoing every
+	// upward expiry to it on the next window. The
+	// unconditional accept this
 	// replaces undid every upward expiry on the next
 	// window, because the lifetime minimum keeps
 	// reporting the old route forever: the baseline
@@ -7223,7 +7306,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		}
 		recentConfirms := sample.recentRTT > 0 &&
 			sample.recentRTT <=
-				sample.minRTT+sample.minRTT/4
+				sample.minRTT+trunkBaselineBand(sample.minRTT)
 		if b.minRTT == 0 ||
 			(sample.minRTT < b.minRTT &&
 				(newLifeLow || recentConfirms)) {
@@ -7235,6 +7318,24 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		}
 	}
 	expireBaseline := func(to time.Duration) {
+		// The lifetime minimum floors expiry while
+		// the platform still reports it: a recent
+		// sample under it is a jitter dip under a
+		// propagation delay the path has already
+		// proved, and expiring to the dip sizes
+		// the want from a delay that does not
+		// exist and collapses the level. A route
+		// genuinely shorter than every previous
+		// one lowers the lifetime minimum itself
+		// first, through the reseed rule above;
+		// with no minimum sample reporting, a
+		// sustained sample under the remembered
+		// minimum is that shortening evidence and
+		// expiry learns it.
+		if b.lifeMinRTT > 0 && to < b.lifeMinRTT &&
+			sample.minRTT >= b.lifeMinRTT {
+			to = b.lifeMinRTT
+		}
 		b.minRTT, b.minRTTAt, b.recentMin = to, now, 0
 		b.suspectWindows, b.downWindows = 0, 0
 		b.suspectMin, b.driftWindows = 0, 0
@@ -7492,20 +7593,34 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				b.recentMin = sample.recentRTT
 			}
 			// Expiry takes the current sample on
-			// a mature unloaded window, not the
-			// smallest sample since confirmation
-			// stopped: that minimum can be a
-			// stale transient the path has moved
-			// past, and expiring to it restarts
-			// the 30-second clock short of the
-			// route the current sample proves.
+			// a mature unloaded window, bounded
+			// by the smallest sample since
+			// confirmation stopped plus the
+			// confirmation band: a stable
+			// lengthened route expires to its
+			// sample in one step, while a
+			// jittered sample standing above
+			// every recent minimum by more than
+			// the band is a jitter peak, and
+			// expiring to the peak ratchets the
+			// baseline through the jitter. The
+			// bound is not the minimum itself:
+			// that can be a stale transient the
+			// path has moved past, and expiring
+			// to it restarts the 30-second
+			// clock short of the route.
 			// A warmup window never expires the
 			// baseline; its sample can carry the
 			// resumed burst's queue.
 			if b.warm &&
 				expiryOK(sample.recentRTT-b.minRTT) &&
 				now.Sub(b.minRTTAt) > 30*time.Second {
-				expireBaseline(sample.recentRTT)
+				to := sample.recentRTT
+				if bound := b.recentMin +
+					trunkBaselineBand(b.minRTT); bound < to {
+					to = bound
+				}
+				expireBaseline(to)
 			}
 		}
 	} else if sample.minRTT > 0 &&
@@ -7531,11 +7646,22 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// or stands still with it once demand is met.
 	// The verdict waits about one route RTT of
 	// mature windows for the step to clock through,
-	// and a probe no sample answers within ten
-	// seconds is abandoned to the ordinary rules.
+	// and a probe no sample answers within its
+	// verdict span is abandoned to the ordinary
+	// rules. The span scales with the sample:
+	// mature windows are spaced by about the
+	// baseline RTT, so on a long baseline the
+	// verdict windows themselves take well past
+	// ten seconds, and abandoning the probe
+	// there let saturation growth stack on the
+	// step the verdict was still reading.
 	if b.routeFromLevel > 0 {
+		verdictSpan := 10 * time.Second
+		if span := 12 * b.routeRecent; span > verdictSpan {
+			verdictSpan = span
+		}
 		switch {
-		case now.Sub(b.routeAt) > 10*time.Second:
+		case now.Sub(b.routeAt) > verdictSpan:
 			b.routeFromLevel = 0
 			b.routeRate = 0
 			b.routeRecent = 0
@@ -7588,6 +7714,33 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				b.routeWindows >= 3 {
 				needed = 3
 			}
+			if b.routeRecent > b.minRTT+
+				700*time.Millisecond {
+				// A sample that far past the
+				// baseline is as consistent with
+				// other traffic standing in a
+				// deep queue for a few seconds
+				// as with a route lengthened
+				// past the old expiry cap, and
+				// the two separate only over a
+				// span a queue swing does not
+				// stand still through. The
+				// verdict persists about six
+				// seconds of mature windows
+				// before it may expire the
+				// baseline to it.
+				hugeNeeded := int(6000 *
+					time.Millisecond / spacing)
+				if hugeNeeded < 8 {
+					hugeNeeded = 8
+				}
+				if hugeNeeded > 32 {
+					hugeNeeded = 32
+				}
+				if needed < hugeNeeded {
+					needed = hugeNeeded
+				}
+			}
 			if b.routeWindows >= needed {
 				delta := float64(b.routeDelta)
 				if delta < 0 {
@@ -7619,10 +7772,20 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				// standing sample, so jitter
 				// alone neither makes a queue
 				// look flat nor keeps a flat
-				// route from its verdict.
+				// route from its verdict. The
+				// tolerance is also capped: at a
+				// low verdict rate the expected
+				// movement is seconds, and a
+				// sixteenth of it called a deep
+				// queue's sample movement across
+				// the step flat and expired the
+				// baseline through it.
 				flatTol := expected / 16
 				if flatTol < 5*time.Millisecond {
 					flatTol = 5 * time.Millisecond
+				}
+				if flatTol > 10*time.Millisecond {
+					flatTol = 10 * time.Millisecond
 				}
 				rangeTol := flatTol
 				if rangeTol < 60*time.Millisecond {
@@ -7666,10 +7829,18 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					moved > expected*3/4 ||
 					b.routeDelta < 0 &&
 						moved < -expected*3/4
+				// The rate thresholds sit inside
+				// the finer step's cap change: one
+				// level moves the cap by at most a
+				// quarter, and a step crossing the
+				// link rate moves it by less, so a
+				// threshold at the full step ratio
+				// is a rate movement the step
+				// itself can almost never prove.
 				rateMoved := b.routeDelta > 0 &&
-					avgRate >= b.routeRate*1.25 ||
+					avgRate >= b.routeRate*1.10 ||
 					b.routeDelta < 0 &&
-						avgRate <= b.routeRate*0.80
+						avgRate <= b.routeRate*0.90
 				// A sample drifting in the queue
 				// direction inside the flat
 				// tolerance is a smoothed sample
@@ -7700,9 +7871,88 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				sampleStable := movedAvg <= stableTol &&
 					movedAvg >= -stableTol &&
 					b.routeMax-b.routeMin <= rangeTol
+				// The expiry candidate must be a
+				// propagation delay the standing
+				// window can clock at the verdict
+				// rate: rate times candidate past
+				// the usable window means the
+				// sample carries queue or jitter
+				// the window alone does not hold,
+				// however flat the smoothed sample
+				// stood across the step, and
+				// expiring to it ratchets the
+				// baseline through that excess.
+				// A lengthened route clocks at or
+				// under the window over its delay,
+				// saturated or demand-limited.
+				toCandidate := avgSample
+				if b.routeRecent < toCandidate {
+					toCandidate = b.routeRecent
+				}
+				productConsistent := usableNow <= 0 ||
+					avgRate*toCandidate.Seconds() <=
+						usableNow*1.10
+				// A down step crossing the link
+				// BDP loses exactly the queue
+				// allowance the larger window
+				// held: the sample falls by that
+				// allowance, inside the drift
+				// guard, while the rate falls
+				// with the window and the sample
+				// then stands at the route delay.
+				// That is a lengthened route
+				// standing still, not a lagging
+				// sample, and gating it capped
+				// the level under the link rate
+				// at the drained level.
+				// The allowance step expires only
+				// a moderate lengthening: a deep
+				// queue other traffic holds falls
+				// by the same allowance across a
+				// down step, and expiring to it
+				// ratchets the baseline through
+				// that queue. A larger lengthening
+				// stands flat across a later step
+				// once the allowance is gone. Its
+				// stability is the sample standing
+				// still at its new value within a
+				// tight range, not the movement
+				// across the step: that movement
+				// is the allowance itself, and
+				// judging it by the flat tolerance
+				// gated the drained level under
+				// the link rate for the long gate.
+				tightRange := flatTol
+				if tightRange < 10*time.Millisecond {
+					tightRange = 10 * time.Millisecond
+				}
+				allowanceStep := b.routeDelta < 0 &&
+					rateMoved && productConsistent &&
+					b.routeMax-b.routeMin <=
+						tightRange-movedAvg &&
+					movedAvg < 0 &&
+					movedAvg >= -75*time.Millisecond &&
+					toCandidate <= b.minRTT*135/100
+				// Sensitivity by stability: an
+				// excess past the sensitive bound
+				// still expires where the sample
+				// stood still within a tight
+				// range while the rate moved with
+				// the window. A queue that large
+				// moves the sample by the step
+				// over the link rate; a sample
+				// that did not move at all, at a
+				// rate the candidate clocks, is
+				// the route.
+				sensitiveOrStable := stepSensitive ||
+					expected >= 20*time.Millisecond &&
+						rateMoved && sampleStable &&
+						b.routeMax-b.routeMin <= tightRange
 				switch {
-				case (flat || rateMoved && sampleStable) &&
-					!driftQueue && !queueMoved:
+				case (flat || rateMoved && sampleStable ||
+					allowanceStep) &&
+					(!driftQueue || allowanceStep) &&
+					(!queueMoved || allowanceStep):
 					to := avgSample
 					if b.routeRecent < to {
 						to = b.routeRecent
@@ -7722,10 +7972,24 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					// queue it reports is still
 					// draining, and expiring to
 					// it ratchets the baseline
-					// by allowance steps.
-					if stepSensitive &&
-						to > b.minRTT*115/100 &&
-						to <= b.minRTT+700*time.Millisecond &&
+					// by allowance steps. Past
+					// the allowance, excess
+					// magnitude alone does not
+					// refuse expiry: a step
+					// sensitive to the excess,
+					// with the sample standing
+					// still or the rate moving
+					// with the window, is the
+					// separation the probe
+					// exists to make, and capping
+					// the learnable excess left
+					// a route lengthened past
+					// the cap collapsed at the
+					// floor under renewing queue
+					// verdicts forever.
+					if sensitiveOrStable &&
+						productConsistent &&
+						to >= b.minRTT*115/100 &&
 						to > b.minRTT+
 							50*time.Millisecond ||
 						to < b.minRTT*85/100 {
@@ -7800,19 +8064,27 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 						// re-arming on the
 						// standing excess at
 						// once. A down step
-						// keeps the short drain
-						// gate: regrowth to the
-						// want can stand in
-						// excess a shortened
-						// route hides behind,
-						// and the periodic drain
-						// step at gate expiry,
-						// only while excess
-						// stands past the
+						// keeps the drain gate:
+						// regrowth to the want
+						// can stand in excess a
+						// shortened route hides
+						// behind, and the
+						// periodic drain step at
+						// gate expiry, only while
+						// excess stands past the
 						// allowance, is what
-						// learns it. An
-						// insensitive step with
-						// excess still standing
+						// learns it. The gate is
+						// minutes, not seconds:
+						// a clean want standing
+						// in its quantization
+						// excess is the common
+						// case here, and draining
+						// it on a short gate
+						// cycles the level under
+						// its link rate forever
+						// for a shortening that
+						// has not happened. An
+						// unseparated excess
 						// also keeps the want
 						// cap, since its queue
 						// was never separated.
@@ -7838,11 +8110,12 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 							// long gate instead
 							// of draining in a
 							// cycle.
-							gate = 30 * time.Second
+							gate = 2 * time.Minute
 						}
-						b.queueCap = !stepSensitive &&
-							avgSample > b.minRTT+
-								50*time.Millisecond
+						b.queueCap = avgSample >
+							b.minRTT+50*time.Millisecond &&
+							(!stepSensitive ||
+								!productConsistent)
 						b.queueDrain =
 							b.level > trunkBufMin
 						b.queueUntil = now.Add(gate)
@@ -7867,7 +8140,21 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					}
 				case queueMoved &&
 					(!rateMoved || queueStrong) ||
+					b.routeWindows >= needed &&
+						avgSample <= b.minRTT+
+							50*time.Millisecond &&
+						b.routeMax-b.routeMin <= rangeTol ||
 					b.routeWindows >= needed+5:
+					// A sample settled inside the
+					// allowance over the verdict
+					// windows is the queue verdict
+					// without waiting out the
+					// timeout span: on a long
+					// baseline those extra mature
+					// windows are seconds spent at
+					// the drained level under the
+					// link rate, or regrowing into
+					// the queue the step drained.
 					// A down step whose sample
 					// fell with the window at
 					// a held rate, and still
@@ -7893,7 +8180,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					// pinned a clean path
 					// under its link rate for
 					// the gate's whole span.
-					// Past the want, or under
+					// Past the raw want, or under
 					// the baseline where the
 					// want is sized by a
 					// stale-high baseline,
@@ -7902,66 +8189,38 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					// settles inside the
 					// allowance or stands
 					// still for a flat
-					// verdict. A sample inside
-					// the allowance under the
-					// want drains too where
-					// regrowth to that want
-					// would stand in excess
-					// far past the allowance:
-					// the want is sized by a
-					// baseline a shortened
-					// route hides behind, and
-					// gating there regrew the
-					// queue in a cycle. A
-					// clean want predicts only
-					// its allowance and
-					// quantization excess, and
-					// does not drain. The held-rate
-					// bound is loose: the wire
-					// rate across a route
-					// transition understates
-					// the rate the drain is
-					// holding, and a tight
-					// bound cancelled the
+					// verdict. At or under the
+					// raw want with the sample
+					// inside the allowance the
+					// drain stops and the queue
+					// verdict below gates the
+					// level it landed on:
+					// draining further on the
+					// excess regrowth to the
+					// quantized want predicts
+					// overshot a clean want to
+					// a level the window caps,
+					// from which the jump
+					// regrew past the want and
+					// the whole probe and drain
+					// cycle repeated with no
+					// verdict ever gating it.
+					// A shortened route hiding
+					// behind the want is learned
+					// by the verdict's periodic
+					// drain step instead. The
+					// held-rate bound is loose:
+					// the wire rate across a
+					// route transition
+					// understates the rate the
+					// drain is holding, and a
+					// tight bound cancelled the
 					// drain and expired the
 					// baseline to the queue
 					// sample instead.
 					wantRawVerdict := rate * (b.minRTT +
 						50*time.Millisecond).Seconds() /
 						trunkUsableRatio(factor)
-					// Predicted at the held rate,
-					// not the stepped level's
-					// window-capped rate: the
-					// depressed rate predicts a
-					// queue at its own want that
-					// regrowth at the held rate
-					// never stands in.
-					predictedRate := rate
-					if b.routeRate > 0 {
-						predictedRate = b.routeRate
-					}
-					predictedExcess := time.Duration(0)
-					if predictedRate > 0 {
-						predictedExcess = time.Duration(
-							trunkUsableRatio(factor)*
-								float64(trunkBufWantFactor(
-									predictedRate, b.minRTT,
-									factor))/predictedRate*
-								float64(time.Second)) -
-							b.minRTT
-					}
-					// The predicted-excess bound
-					// scales with the baseline: on
-					// a long path the allowance and
-					// one quantization step of queue
-					// predict well past 75ms at a
-					// clean want, and draining it
-					// cycled the level under its
-					// link rate.
-					predictedLimit := 75 * time.Millisecond
-					if b.minRTT/4 > predictedLimit {
-						predictedLimit = b.minRTT / 4
-					}
 					if queueMoved &&
 						(!rateMoved || queueStrong) &&
 						b.routeDelta < 0 &&
@@ -7972,14 +8231,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 							float64(b.level) >
 								wantRawVerdict ||
 							sample.recentRTT <
-								b.minRTT-trunkBaselineBand(b.minRTT)/2 ||
-							sample.recentRTT >= b.minRTT &&
-								float64(b.level) <
-									predictedRate*(b.minRTT+
-										50*time.Millisecond).Seconds()/
-										trunkUsableRatio(factor) &&
-								predictedExcess >
-									predictedLimit) {
+								b.minRTT-trunkBaselineBand(b.minRTT)/2) {
 						b.drainPending = true
 						b.drainRate = avgRate
 						b.routeFromLevel = 0
@@ -7993,7 +8245,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					// A drainable verdict, a
 					// level above the floor
 					// near its route sizing,
-					// re-probes on the short
+					// re-probes on the drain
 					// gate: while the window
 					// stands full a shortened
 					// route is indistinguishable
@@ -8002,6 +8254,14 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					// drain step learns it. A
 					// floor queue cannot drain
 					// and keeps the long gate.
+					// The drain gate is minutes:
+					// the clean want standing
+					// in quantization excess is
+					// the common verdict, and
+					// re-draining it on a short
+					// gate taxed the tail and
+					// churned the level in a
+					// permanent probe cycle.
 					// The drain step itself
 					// fires only while excess
 					// stands past the
@@ -8027,7 +8287,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 								float64(time.Second))-
 							b.minRTT >
 							75*time.Millisecond {
-						gate = 30 * time.Second
+						gate = 2 * time.Minute
 					}
 					// A drained sample under
 					// the baseline that cannot
@@ -8075,6 +8335,59 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					// drained level under the
 					// link rate.
 					b.queueCap = !expiredDown
+					if !expiredDown &&
+						avgSample <= b.minRTT+
+							50*time.Millisecond &&
+						b.routeRate > 0 &&
+						avgRate < b.routeRate*0.90 {
+						// The drain landed
+						// inside the allowance
+						// only because the
+						// window now caps the
+						// rate: capping the
+						// want at the drained
+						// level pins the path
+						// under the rate the
+						// step held. The
+						// verdict keys instead
+						// to the sizing want at
+						// the held rate and the
+						// sample that want
+						// predicts, regrowth to
+						// it proceeds, and the
+						// gate spaces the next
+						// drain check from
+						// there. Where the rate
+						// held at the drained
+						// level, that level
+						// serves the link inside
+						// the allowance and the
+						// cap holds it there
+						// instead of regrowing
+						// into quantization
+						// queue.
+						if wantLevel :=
+							trunkBufWantFactor(
+								b.routeRate,
+								b.minRTT,
+								factor); wantLevel >
+							b.level {
+							b.queueLevel =
+								wantLevel
+							b.queueRate =
+								b.routeRate
+							b.queueRecent =
+								time.Duration(
+									trunkUsableRatio(factor) *
+										float64(wantLevel) /
+										b.routeRate *
+										float64(time.Second))
+							b.queueCap = false
+							b.queueDrain = true
+							b.queueUntil = now.Add(
+								2 * time.Minute)
+						}
+					}
 					if until := now.Add(
 						10 * time.Minute); until.After(
 						b.probeSuppressUntil) {
@@ -8083,7 +8396,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 						b.probeSuppressRate =
 							avgRate
 						b.probeSuppressLevel =
-							b.level
+							b.queueLevel
 					}
 					b.routeFromLevel = 0
 					b.routeRate = 0
@@ -8209,18 +8522,60 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// records; a moderate collapse re-arms on a
 	// few windows, so a route that lengthened
 	// behind the gate is still learned in seconds.
+	// Scaling alone self-seals at a level drained
+	// under the verdict level on a lengthened
+	// route: the window-capped rate scales exactly
+	// with the level, so it never falls under the
+	// scaled verdict rate, however far under the
+	// verdict rate itself it collapsed. The sample
+	// separates that from the verdict's own drain,
+	// whose sample falls with the window: a rate
+	// collapsed under the unscaled verdict rate
+	// with the sample still standing at the
+	// verdict sample is invalid evidence too. It
+	// persists on the severe span: other traffic
+	// swinging across the bottleneck collapses
+	// the rate under the unscaled verdict rate
+	// with the sample standing for a few seconds
+	// at a time, and re-arming on the swing
+	// churned the probe on every swing, while a
+	// lengthened route stands collapsed through
+	// the whole span.
+	scaledInvalid := rate < scaledQueueRate*0.90
 	rawQueueInvalid := queueStanding && mature &&
 		suspectSample > b.minRTT+50*time.Millisecond &&
-		rate < scaledQueueRate*0.90
+		(scaledInvalid ||
+			b.level < b.queueLevel &&
+				rate < b.queueRate*0.90 &&
+				suspectSample >= b.queueRecent-
+					trunkBaselineBand(b.minRTT))
 	if rawQueueInvalid {
+		if b.queueInvalidWindows == 0 ||
+			suspectSample < b.queueInvalidMin-
+				trunkBaselineBand(b.minRTT) ||
+			suspectSample > b.queueInvalidMax+
+				trunkBaselineBand(b.minRTT) {
+			b.queueInvalidWindows = 0
+			b.queueInvalidMin = suspectSample
+			b.queueInvalidMax = suspectSample
+		}
+		if suspectSample < b.queueInvalidMin {
+			b.queueInvalidMin = suspectSample
+		}
+		if suspectSample > b.queueInvalidMax {
+			b.queueInvalidMax = suspectSample
+		}
 		b.queueInvalidWindows++
 	} else if mature {
 		b.queueInvalidWindows = 0
+		b.queueInvalidMin = 0
+		b.queueInvalidMax = 0
 	}
 	invalidNeeded := 3
 	if b.minRTT > 0 &&
 		(suspectSample > b.minRTT+700*time.Millisecond ||
-			rate < scaledQueueRate*0.6) {
+			rate < scaledQueueRate*0.6 ||
+			rawQueueInvalid && !scaledInvalid) {
 		invalidNeeded = int(6000 *
 			time.Millisecond / b.minRTT)
 		if invalidNeeded < 8 {
@@ -8251,21 +8606,35 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// under its link rate for the gate's span.
 	queueCapWant := queueExplained && b.queueCap &&
 		!windowCapped &&
-		b.level <= b.queueLevel &&
-		(suspectSample > b.minRTT+50*time.Millisecond ||
-			b.level <= trunkBufMin &&
-				suspectSample >= b.queueRecent)
+		b.level <= b.queueLevel
 	if queueCapWant && want > b.queueLevel {
-		// The cap holds only while excess stands,
-		// or at the floor under the verdict sample,
-		// and only at or under the verdict level:
-		// a sample confirming the baseline at a
-		// cap-limited rate is sizing growth the
-		// verdict level would otherwise pin under
-		// the link rate for its whole gate, and a
-		// level already regrown to its want is not
-		// shrunk back to the verdict level in a
+		// The cap holds at or under the verdict
+		// level, inside the allowance as well as
+		// past it: a drained level serving the
+		// link inside the allowance regrew to
+		// the quantized want's quantization
+		// queue, re-armed the probe there, and
+		// cycled. A cap-limited rate is exempt
+		// through windowCapped above, so sizing
+		// growth a rising rate proves is not
+		// pinned under the link rate, and a
+		// level already regrown past the verdict
+		// level is not shrunk back to it in a
 		// cycle.
+		want = b.queueLevel
+	}
+	if queueCapWant && want < b.queueLevel &&
+		rate >= scaledQueueRate*0.90 {
+		// The verdict level is also a floor
+		// while the rate it was reached at
+		// holds: a want sized by a baseline the
+		// verdict could not separate from queue
+		// shrank the level back under the rate
+		// the verdict level was serving, and
+		// the gate then renewed at the floor.
+		// A rate fallen away from the verdict
+		// rate releases the floor, so a demand
+		// drop still shrinks.
 		want = b.queueLevel
 	}
 	b.want = want
@@ -8325,9 +8694,25 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// rate depressed to about half the window cap
 	// still escapes without excursioning every
 	// demand-limited fixed point in the range.
-	// A genuinely slow path stays under that mark
-	// (50KB/s at 185ms is under half the floor's
-	// usable window) and never accumulates it.
+	// Below that mark an ultra-long tier reaches
+	// to about a third of the usable window: a
+	// rate depressed to two fifths of the cap sat
+	// at the floor forever under the old mark,
+	// indistinguishable in one window from a
+	// genuinely slow path at the same rate, so
+	// its persistence is minutes of mature
+	// windows, scaled to their spacing, and a
+	// demand-limited fixed point in the range
+	// excursions at most once in that span
+	// before suppression and a fresh persistence
+	// are owed. A step a deep probe reached
+	// re-earns the next on a far shorter
+	// persistence, so the escape climbs instead
+	// of restarting the minutes at every level.
+	// Deep evidence does not accumulate under
+	// probe suppression: counting it there made
+	// the next excursion fire the moment
+	// suppression lapsed.
 	// Young-anchor and unproven windows hold both
 	// counts, neither
 	// advancing nor clearing them, because their
@@ -8344,10 +8729,30 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		deepRatio = bdp / usable
 	}
 	deepSaturated := b.minRTT > 0 && !saturated &&
-		deepRatio > 0.48 && want <= b.level &&
+		deepRatio > 0.34 && want <= b.level &&
 		wantRaw < float64(b.level)
+	probeSuppressed := now.Before(b.probeSuppressUntil) &&
+		rate <= b.probeSuppressRate*2 &&
+		(b.level <= b.probeSuppressLevel ||
+			rate <= b.probeSuppressRate*1.25)
 	deepRequired := 10
 	switch {
+	case deepRatio <= 0.48:
+		spacing := b.minRTT
+		if spacing < 200*time.Millisecond {
+			spacing = 200 * time.Millisecond
+		}
+		persist := 180 * time.Second
+		if b.deepChain {
+			persist = 12 * time.Second
+		}
+		deepRequired = int(persist / spacing)
+		if deepRequired < 10 {
+			deepRequired = 10
+		}
+		if deepRequired > 900 {
+			deepRequired = 900
+		}
 	case deepRatio <= 0.55:
 		deepRequired = 40
 	case deepRatio <= 0.6:
@@ -8364,20 +8769,25 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		} else {
 			b.satWindows = 0
 		}
-		if deepSaturated {
+		if deepSaturated && !probeSuppressed {
 			b.deepSatWindows++
-		} else {
+		} else if !deepSaturated ||
+			deepRatio <= 0.48 {
 			b.deepSatWindows = 0
 		}
 	}
+	// A deep chain continues only where the rate
+	// rose with the step it reached: a demand-
+	// limited rate stands still across the
+	// excursion, and re-probing it on the chain
+	// persistence stacked a second excursion on
+	// the first before its return could judge it.
 	deepQualified := deepSaturated &&
-		b.deepSatWindows >= deepRequired
+		b.deepSatWindows >= deepRequired &&
+		(!b.deepChain || b.probeFromLevel == 0 ||
+			rate > b.probeRate*1.05)
 	probeSaturated := saturated || b.satWindows >= 3 ||
 		deepQualified
-	probeSuppressed := now.Before(b.probeSuppressUntil) &&
-		rate <= b.probeSuppressRate*2 &&
-		(b.level <= b.probeSuppressLevel ||
-			rate <= b.probeSuppressRate*1.25)
 	if !now.Before(b.probeSuppressUntil) {
 		// Only the deadline clears suppression. A
 		// rate above the recorded one bypasses it
@@ -8447,10 +8857,18 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// the baseline through the queue. The step
 	// verdict separates them at any ratio the
 	// window can explain.
+	// An excess inside the allowance plus its
+	// quantization margin does not re-arm on a
+	// fresh verdict's heels, but invalid evidence
+	// behind that verdict arms at any excess past
+	// the allowance: a moderate lengthening whose
+	// excess sits inside the margin was gated by
+	// the verdict it invalidated, forever.
 	ambiguousExcess := b.minRTT > 0 &&
 		suspectSample > 0 &&
 		suspectSample-b.minRTT > 50*time.Millisecond &&
 		(suspectSample-b.minRTT > 75*time.Millisecond ||
+			queueInvalid ||
 			b.queueUntil.IsZero() ||
 			now.After(b.queueUntil.Add(time.Minute))) &&
 		(suspectSample >
@@ -8529,44 +8947,26 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// over tens of seconds of mature-window
 		// spacing, and the sample response separates
 		// queue from route at the larger step as
-		// surely. The step stops at the sizing
+		// surely. The step stops at the raw sizing
 		// want while the sample does not prove the
 		// baseline stale-high: a three-quarter step
-		// past the want overshot a clean path to
-		// the floor, where the queue gate then
-		// pinned it under its link rate. A sample
-		// under the baseline, or a want whose
-		// regrowth would stand in excess far past
-		// the allowance, proves the want itself is
-		// sized by the stale baseline, and the
-		// drain steps past it as before.
+		// past the want overshot a clean path to a
+		// level the window caps, from which the
+		// jump regrew past the want and the probe
+		// cycle repeated. The excess regrowth to
+		// the quantized want predicts is its
+		// allowance and quantization queue, not
+		// proof the want is stale; a sample under
+		// the baseline is that proof, and only
+		// then does the drain step past the want.
 		b.drainPending = false
 		if rate >= b.drainRate*0.88 &&
 			b.level > trunkBufMin &&
 			sample.recentRTT > 0 {
 			routeTarget = trunkBufLevelDown(
 				b.level * 3 / 4)
-			predictedRate := rate
-			if b.drainRate > 0 {
-				predictedRate = b.drainRate
-			}
-			predictedExcess := time.Duration(0)
-			if predictedRate > 0 {
-				predictedExcess = time.Duration(
-					trunkUsableRatio(factor)*
-						float64(trunkBufWantFactor(
-							predictedRate, b.minRTT,
-							factor))/predictedRate*
-						float64(time.Second)) -
-					b.minRTT
-			}
-			predictedLimit := 75 * time.Millisecond
-			if b.minRTT/4 > predictedLimit {
-				predictedLimit = b.minRTT / 4
-			}
 			if sample.recentRTT >= b.minRTT-
-				trunkBaselineBand(b.minRTT)/2 &&
-				predictedExcess <= predictedLimit {
+				trunkBaselineBand(b.minRTT)/2 {
 				// Stop at the raw want, not
 				// its quantization: a want
 				// quantizing back to the
@@ -8934,7 +9334,10 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// standing.
 	case want < b.level && deepSaturated &&
 		!probeSuppressed && !routeShrinkRaised &&
-		!ambiguousExcess:
+		!ambiguousExcess &&
+		(!probePending || rate > b.probeRate*1.05) &&
+		(!b.deepChain || b.probeFromLevel == 0 ||
+			rate > b.probeRate*1.05):
 		// The BDP sits past the deep mark of the
 		// usable window while the want quantizes
 		// under the level: that is the depressed
@@ -8949,6 +9352,10 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// holding the shrink for deep evidence
 		// the excess blocks from probing would
 		// stand the queue for the gate's span.
+		// A deep chain whose rate did not rise
+		// with its step is demand-limited and
+		// cannot qualify, so its excursion
+		// returns instead of standing forever.
 	case want < b.level:
 		b.lowWindows++
 		// A probe the next windows do not prove
@@ -9036,10 +9443,25 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				// on every swing and each return
 				// shrink resets the clock short.
 				suppress := 30 * time.Second
+				suppressRate := rate
 				if b.probeFromLevel > 0 &&
 					got <= b.probeFromLevel &&
 					rate <= b.probeRate*1.25 {
 					suppress = 5 * time.Minute
+					// Suppression keys to the
+					// rate the probe was tried
+					// at, not the rate the
+					// return shrink happens to
+					// measure: bulk alternating
+					// with a trickle returned
+					// the probe in the trickle
+					// phase, and the next bulk
+					// phase bypassed suppression
+					// keyed to the trickle rate
+					// and re-probed every cycle.
+					if b.probeRate > suppressRate {
+						suppressRate = b.probeRate
+					}
 					b.probeFromLevel = 0
 					b.probeRate = 0
 				}
@@ -9057,7 +9479,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 						b.probeSuppressUntil) {
 						b.probeSuppressUntil =
 							until
-						b.probeSuppressRate = rate
+						b.probeSuppressRate =
+							suppressRate
 						b.probeSuppressLevel =
 							fromLevel
 					} else if fromLevel >
@@ -11596,8 +12019,9 @@ func (t *muxTrunk) openStream(target []byte, wait bool) (*muxStream, error) {
 	initWin := t.initialRecvWin(int64(len(t.streams) + 1))
 	s := &muxStream{
 		trunk: t, id: id, changed: make(chan struct{}),
-		recvTgt: initWin, recvCounted: true,
-		openRes: make(chan byte, 1),
+		recvTgt: initWin, recvCeil: initWin,
+		recvCounted: true,
+		openRes:     make(chan byte, 1),
 	}
 	// Idle is measured from admission until traffic
 	// moves either stamp, so a new stream is not

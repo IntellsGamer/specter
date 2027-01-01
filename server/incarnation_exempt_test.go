@@ -175,7 +175,8 @@ func TestSendBufStaleDataFinSpliced(t *testing.T) {
 // Decay persists while the sender is active at or above a
 // quarter of the window per second, withholding part of the
 // earned credit every grant (a bulk sender keeps credit
-// flowing) and shrinking the reservation monotonically.
+// flowing): the charged window shrinks to the target at
+// once and the ceiling follows monotonically.
 func TestTrickleDecayPersistsWhenActive(t *testing.T) {
 	trunk, w := regateWriter(t, 0)
 	trunk.streams = map[uint32]*muxStream{}
@@ -198,21 +199,26 @@ func TestTrickleDecayPersistsWhenActive(t *testing.T) {
 	w.register(1, stream.outQ)
 	defer stream.outQ.drain()
 
-	prev := stream.targetWin
+	prev := stream.ceilLocked()
 	for i := 0; i < 4; i++ {
 		stream.mu.Lock()
 		// Active at half the window per assessment second.
-		stream.receivedSince += stream.targetWin / 2
+		stream.receivedSince += stream.ceilLocked() / 2
 		stream.grantPending += 512 << 10
 		stream.mu.Unlock()
 		stream.maybeGrant(true)
-		if stream.targetWin >= prev {
-			t.Fatalf("active decay did not shrink: %d -> %d", prev, stream.targetWin)
+		if stream.ceilLocked() >= prev {
+			t.Fatalf("active decay ceiling did not shrink: %d -> %d",
+				prev, stream.ceilLocked())
+		}
+		if stream.targetWin != stream.decayTarget {
+			t.Fatalf("charged window %d, want decay target %d",
+				stream.targetWin, stream.decayTarget)
 		}
 		if stream.decayTarget == 0 {
 			t.Fatal("activity disarmed decay before target")
 		}
-		prev = stream.targetWin
+		prev = stream.ceilLocked()
 	}
 	w.mu.Lock()
 	pendingWin := w.winPending[1]

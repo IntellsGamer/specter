@@ -34,6 +34,12 @@ func newTunerQueueSim(prop time.Duration, link,
 }
 
 func (s *tunerQueueSim) step() float64 {
+	// The lifetime minimum follows a propagation
+	// delay shorter than any seen before, as the
+	// platform minimum does; it never rises.
+	if s.prop < s.lifeMin {
+		s.lifeMin = s.prop
+	}
 	usable := float64(trunkWindowClamp(s.tuner.read.level))
 	rate := s.demand
 	if s.link < rate {

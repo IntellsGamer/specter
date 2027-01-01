@@ -267,7 +267,11 @@ Early keys have no forward secrecy, so they are bounded hard:
   early dial and early server-to-client data in **udp-stream only**,
   without delivery of the client's early data. It never authorizes
   pre-proof SYN dialing in udp-mux — that requires a fresh nonce
-  with a valid ticket, or forward-secret proof — and in udp-dgram
+  with a valid ticket, or forward-secret proof; on those same
+  ticket terms an early SYNACK or SYNFAIL rides the udp-mux byte
+  stream as early server-to-client data within the early bounds,
+  and a standalone ACK is owed for accepted early data there —
+  and in udp-dgram
   and TCP mux modes the early flag is informational only, with no
   early dial or data behind it. Tickets are presented in the hello, refreshed in the
   reply to a fresh-nonce hello (a replayed hello's reply carries
@@ -441,11 +445,14 @@ client address, and global demand and client-side against the
 trunk queue budget with a minimum window reserved for every free
 stream slot, so a first stream cannot take the whole budget while
 others are pending, while growth may still spend that reserve
-down to half the fair share inside the budget and admission
-sweeps idle windows into decay, so maxed idle incumbents cannot
-pin a new bulk stream at the minimum; reclaim under pressure
-takes only ungranted credit, never credit already promised to
-a sender).
+down to half the fair share within the queue cap's headroom
+after those future minimums, and decay and admission sweeps
+shrink an idle or trickle window's charged share to its fair
+share immediately by its unused part, so maxed incumbents
+cannot pin a new bulk stream at the minimum; credit already
+granted to a sender stays usable through an acceptance
+ceiling that withholding earned credit lowers toward the
+charged window).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -500,15 +507,18 @@ buffer-limited direction may jump, and a long path may probe
 at most one doubling past the standing level, only with
 saturation evidence: a measured BDP past 92% of the usable
 window is the strong mark, past 75% on three consecutive
-mature windows the weak mark, and past 48% the deep mark for
-a rate depressed further under the window cap, judged by the
-raw unquantized want so a want quantizing back to the level
-it just reached does not pin there. Deep persistence scales
-with the depression — ten mature windows past 60% with the
-want under the level or at the floor, thirty in the
+mature windows the weak mark, and past about 34% the deep mark
+for a rate depressed further under the window cap, judged by
+the raw unquantized want so a want quantizing back to the
+level it just reached does not pin there. Deep persistence
+scales with the depression — ten mature windows past 60% with
+the want under the level or at the floor, thirty in the
 quantization trap at a level a deep probe reached or
-between 55% and 60%, forty down to 48%, and far longer at a
-settled level no deep probe reached — and its probe steps
+between 55% and 60%, forty down to 48%, far longer at a
+settled level no deep probe reached, and minutes of mature
+windows between about 34% and 48%, where a depressed cap is
+indistinguishable in one window from a genuinely slow path
+at the same rate — and its probe steps
 one finer level instead of doubling, including just under
 the 100 ms probe floor where only the deep tier may probe.
 Jump
@@ -633,18 +643,21 @@ step whose expected queue movement is sensitive to the
 excess it judges, since a small step beside a large queue
 other traffic holds stands still under either. A flat
 sample inside the queue allowance past the baseline does
-not expire it up. A down step whose sample falls with the
+not expire it up, and excess magnitude alone does not refuse
+expiry past the allowance where the step separates route
+from queue. A down step whose sample falls with the
 window at a held rate drains further only while queue
-stands past the sizing allowance beyond the want, the
-sample sits under the baseline, or regrowth to the want
-would stand in excess far past the allowance: a sample
+stands past the sizing allowance beyond the raw want, or
+the sample sits under the baseline: a sample
 inside the allowance at the want is the want standing as
-sized, and draining it to the floor would gate a clean
-path under its link rate, while a route shortened under
+sized, and draining it further would overshoot a clean
+path to a level the window caps, from which regrowth
+repeats the probe cycle, while a route shortened under
 its standing queue is indistinguishable from that queue
-while the window stands full, and only the drain learns
-it; the drain step likewise stops at the raw sizing want
-unless the baseline is proven stale-high. A drained
+while the window stands full, and only the periodic drain
+step learns it; the drain step likewise stops at the raw
+sizing want unless the baseline is proven stale-high. A
+drained
 sample far under the baseline that cannot drain further
 expires the baseline down to it.
 A route verdict expires the baseline, down as well as up,
@@ -653,7 +666,7 @@ and its allowance sample so the allowance excess does not
 re-arm the probe in a cycle. A queue verdict gates expiry
 and re-probing near the level and sample it was reached
 at, with its rate and the queue part of its sample scaled
-to the standing level — five minutes, or thirty seconds
+to the standing level — five minutes, or two minutes
 where regrowth to the sizing want would stand in excess
 past the allowance and its quantization, with probe
 suppression to ten minutes. Explained is keyed to level
@@ -1305,7 +1318,12 @@ overlay surfaces, a present NFSv4 ACL included), instead of
 failing closed on the filesystem class alone — an
 execute-only overlayfs ancestor still fails closed sticky
 or not, since the NFSv4 presence check needs a readable
-handle, while a readable one is judged by that check — so a file
+handle, while a readable one is judged by that check; that
+readable verdict trusts the ACL record the overlay surfaces,
+so a grant on the upper filesystem the overlay does not
+surface cannot be seen through it, and where that residual
+matters the remedy is the same move to a known local
+filesystem, with no separate opt-out switch — so a file
 whose parent and file sit on a known local filesystem is
 not refused for the container root above them, while an
 overlayfs parent and an overlayfs file still fail closed —
@@ -1804,7 +1822,10 @@ mask a named write grant would be effective through and a
 named grantee there can plant entries beside the file, which
 the sticky bit does not bound, while a sticky execute-only
 parent without the group write bit, such as mode 1711, and a
-sticky execute-only ancestor pass on their mode), and
+sticky execute-only ancestor pass on their mode when owned by
+someone else; the caller's own execute-only directory, mode
+1711 included, still fails closed in the Go client, since its
+latent ACL grants cannot be read), and
 an ACL that cannot be read or an unsupported ACL interface
 outside a filesystem with no ACL mechanism at all fail
 closed). Overlayfs is

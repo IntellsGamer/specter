@@ -174,10 +174,17 @@ func TestTrunkBufTuner(t *testing.T) {
 		t.Fatalf("shrink after sustained low: %d, want one level down",
 			tn3.level)
 	}
-	for i := 0; i < 24 && tn3.level > trunkBufMin; i++ {
-		tn3.start = time.Now().Add(-600 * time.Millisecond)
+	// Sustained low over simulated time reaches the
+	// floor: a level proven within the last few
+	// seconds holds its shrink hysteresis, so the
+	// windows must advance past it, as real windows
+	// do, rather than arriving at one instant.
+	simNow := time.Now()
+	for i := 0; i < 200 && tn3.level > trunkBufMin; i++ {
+		simNow = simNow.Add(600 * time.Millisecond)
+		tn3.start = simNow.Add(-600 * time.Millisecond)
 		tn3.bytes = 100
-		tn3.observe(nil, 0)
+		tn3.observeAt(nil, 0, simNow, trunkInfoSample{})
 	}
 	if tn3.level != trunkBufMin {
 		t.Fatalf("sustained low never reached floor: %d", tn3.level)

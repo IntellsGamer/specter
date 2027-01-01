@@ -1126,9 +1126,80 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [aA][wW][sS]/
 .[kK][uU][bB][eE]/
 [kK][uU][bB][eE]/
-[eE][nN][vV]~1*
-[cC][rR][eE][dD][eE][nN]~1*
-[sS][pP][eE][cC][tT][eE]~1*
-[cC][oO][nN][fF][iI][gG]~1*
-[sS][eE][cC][rR][eE][tT]~1*
-[tT][iI][cC][kK][eE][tT]~1*
+[eE][nN][vV]~[0-9]*
+[cC][rR][eE][dD][eE][nN]~[0-9]*
+[sS][pP][eE][cC][tT][eE]~[0-9]*
+[cC][oO][nN][fF][iI][gG]~[0-9]*
+[sS][eE][cC][rR][eE][tT]~[0-9]*
+[tT][iI][cC][kK][eE][tT]~[0-9]*
+
+# Singular secret-bearing names and pass.txt, with
+# copy, digit, trailing-dot/space, alternate-stream
+# and log-test spellings. Source files under these
+# stems (auth.go, private.go, keys.go, pass.go) stay
+# trackable: no bare extension wildcard is used.
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][0-9]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][-_ ]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL].[tT][xX][tT]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL].[bB][aA][kK]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL].[cC][oO][pP][yY]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][ .][ .]*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]:*
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]*
+[pP][rR][iI][vV][aA][tT][eE]
+[pP][rR][iI][vV][aA][tT][eE][0-9]*
+[pP][rR][iI][vV][aA][tT][eE][-_ ]*
+[pP][rR][iI][vV][aA][tT][eE].[tT][xX][tT]*
+[pP][rR][iI][vV][aA][tT][eE].[bB][aA][kK]*
+[pP][rR][iI][vV][aA][tT][eE].[cC][oO][pP][yY]*
+[pP][rR][iI][vV][aA][tT][eE][ .][ .]*
+[pP][rR][iI][vV][aA][tT][eE]:*
+[pP][rR][iI][vV][aA][tT][eE].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]*
+[kK][eE][yY][sS]
+[kK][eE][yY][sS][0-9]*
+[kK][eE][yY][sS][-_ ]*
+[kK][eE][yY][sS].[tT][xX][tT]*
+[kK][eE][yY][sS].[bB][aA][kK]*
+[kK][eE][yY][sS].[cC][oO][pP][yY]*
+[kK][eE][yY][sS][ .][ .]*
+[kK][eE][yY][sS]:*
+[kK][eE][yY][sS].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]*
+[aA][uU][tT][hH]
+[aA][uU][tT][hH][0-9]*
+[aA][uU][tT][hH][-_ ]*
+[aA][uU][tT][hH].[tT][xX][tT]*
+[aA][uU][tT][hH].[bB][aA][kK]*
+[aA][uU][tT][hH].[cC][oO][pP][yY]*
+[aA][uU][tT][hH][ .][ .]*
+[aA][uU][tT][hH]:*
+[aA][uU][tT][hH].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]*
+[pP][aA][sS][sS].[tT][xX][tT]*
+[pP][aA][sS][sS].[tT][xX][tT][._0-9 :-]*
+
+# Ordinary test source under secret-bearing stems
+# stays trackable; the log-test copy spellings above
+# and earlier remain ignored.
+![sS][eE][cC][rR][eE][tT]_[tT][eE][sS][tT].[gG][oO]
+![sS][eE][cC][rR][eE][tT][sS]_[tT][eE][sS][tT].[gG][oO]
+![tT][oO][kK][eE][nN]_[tT][eE][sS][tT].[gG][oO]
+![pP][aA][sS][sS][wW][oO][rR][dD]_[tT][eE][sS][tT].[gG][oO]
+![pP][aA][sS][sS][wW][dD]_[tT][eE][sS][tT].[gG][oO]
+![cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]_[tT][eE][sS][tT].[gG][oO]
+![cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_[tT][eE][sS][tT].[gG][oO]
+![aA][uU][tT][hH]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV][aA][tT][eE]_[tT][eE][sS][tT].[gG][oO]
+![kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]
+![pP][aA][sS][sS]_[tT][eE][sS][tT].[gG][oO]
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL].*
+[pP][rR][iI][vV][aA][tT][eE].*
+[kK][eE][yY][sS].*
+[aA][uU][tT][hH].*
+![cC][rR][eE][dD][eE][nN][tT][iI][aA][lL].[gG][oO]
+![pP][rR][iI][vV][aA][tT][eE].[gG][oO]
+![kK][eE][yY][sS].[gG][oO]
+![aA][uU][tT][hH].[gG][oO]
+![cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]_[tT][eE][sS][tT].[gG][oO]
+![aA][uU][tT][hH]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV][aA][tT][eE]_[tT][eE][sS][tT].[gG][oO]
+![kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]

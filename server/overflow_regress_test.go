@@ -452,10 +452,15 @@ func TestGrantDecayFloorAndAutotune(t *testing.T) {
 		t.Fatalf("decay target=%d, want rate floor near %d",
 			s.decayTarget, 220<<10)
 	}
-	// Bulk rate: half the earned grant is withheld,
-	// half keeps flowing.
-	if s.targetWin != 268<<10 {
-		t.Fatalf("target after withholding=%d", s.targetWin)
+	// Bulk rate: the charged window shrinks to the
+	// rate floor at once, half the earned grant is
+	// withheld from the ceiling, half keeps flowing.
+	if s.targetWin != s.decayTarget {
+		t.Fatalf("target after shrink=%d, want floor %d",
+			s.targetWin, s.decayTarget)
+	}
+	if s.ceilLocked() != 268<<10 {
+		t.Fatalf("ceiling after withholding=%d", s.ceilLocked())
 	}
 	s.grantPending = 64 << 10
 	s.maybeGrant(true)

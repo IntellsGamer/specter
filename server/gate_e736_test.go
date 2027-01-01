@@ -73,8 +73,9 @@ func TestAdmissionReservationsAllBudgets(t *testing.T) {
 }
 
 // HIGH: greedy idle streams cannot block admission; idle
-// windows reclaim earned-but-ungranted credit to the minimum,
-// active streams keep theirs, promised credit is never revoked.
+// charged windows shrink to the minimum immediately by
+// their unused part, active streams keep theirs, and
+// credit already granted stays usable through the ceiling.
 func TestGreedyIdleWindowReclaim(t *testing.T) {
 	trunk, w := regateWriter(t, 0)
 	trunk.streams = map[uint32]*muxStream{}
@@ -92,9 +93,8 @@ func TestGreedyIdleWindowReclaim(t *testing.T) {
 			targetWin: muxInitWindow, outReserved: out, winCounted: true,
 		}
 		s.outQ.capBytes = int(out)
-		// Earned but not yet granted: the only inbound
-		// credit reclaim may take. The remaining minimum
-		// is already promised to the sender.
+		// Earned but not yet granted; it stands until
+		// withholding on the next grant judges it.
 		s.grantPending = muxInitWindow - minInitialWin
 		s.lastActivity.Store(old.UnixNano())
 		trunk.streams[sid] = s
@@ -108,7 +108,8 @@ func TestGreedyIdleWindowReclaim(t *testing.T) {
 		}
 	}()
 	// One active stream keeps its window. One idle stream
-	// has no ungranted credit: its whole window is promised.
+	// has no ungranted credit: its whole window is
+	// granted and unused.
 	streams[0].touch()
 	streams[2].grantPending = 0
 	// Budget is full: a new minimum reservation fails, then
@@ -126,12 +127,15 @@ func TestGreedyIdleWindowReclaim(t *testing.T) {
 	if streams[1].targetWin != minInitialWin {
 		t.Fatalf("idle stream window=%d, want minimum", streams[1].targetWin)
 	}
-	if streams[1].grantPending != 0 {
-		t.Fatalf("grantPending=%d, want exactly the reclaimed amount removed",
+	if streams[1].grantPending != muxInitWindow-minInitialWin {
+		t.Fatalf("grantPending=%d, want earned credit standing",
 			streams[1].grantPending)
 	}
-	if streams[2].targetWin != muxInitWindow {
-		t.Fatal("reclaim revoked promised credit")
+	if streams[2].targetWin != minInitialWin ||
+		streams[2].ceilLocked() != muxInitWindow {
+		t.Fatalf("idle granted window target=%d ceiling=%d, "+
+			"want minimum charged and full ceiling usable",
+			streams[2].targetWin, streams[2].ceilLocked())
 	}
 	if !trunk.reserveAdmission(minInitialWin, minOutReserve) {
 		t.Fatal("admission still blocked after idle reclaim")
