@@ -933,7 +933,14 @@ was saturated does not become fresh when the cache later
 drains within the ticket and cookie validity window — a
 repeat presentation inside that window still reads not
 fresh, with no early acceptance, no early dial, no minted
-ticket and no cookie lift earned from the drain alone. A tombstone is
+ticket and no cookie lift earned from the drain alone. The
+saturation epoch mark (reference: 130 s from the refused
+recording) survives Bloom rotation and a still-full exact
+cache alike: a presentation whose tombstone records only
+after rotation freed room, or whose exact record lands only
+after space freed, still reads unknown-saturated and earns
+no cookie lift while the mark stands, since it may be the
+nonce whose recording saturation refused. A tombstone is
 probabilistic evidence, not an exact record, and a false
 positive never grants freshness, early acceptance, or an
 early dial; it can only withhold early acceptance or, for a
@@ -1652,7 +1659,21 @@ rounds accruing a share of the room left, so a share
 below one frame beside many streams delays a frame by
 rounds, not by gathers, and the batch fills instead of
 truncating to a guaranteed frame. Priority-lane service
-is charged to the stream's accrued credit. The Python
+is charged to the stream's accrued credit. In the reference
+server writer, priority-lane DATA slices to the credit
+standing and to a per-stream share of twice the batch's
+fair share (reference: 2 × batchCap / backlogged streams,
+floored at 16 bytes) counted across the lane and DRR
+service together while bulk waits, the remainder requeueing
+at the head; a non-large stream's DRR service slices to
+the same share, queued-large streams are exempt from the
+share cap in DRR service, a SYNACK head is exempt from the
+credit slice so setup is never queued behind debt (beside
+bulk it serves only through the lane), and with no bulk
+waiting the lane is work-conserving. Debt from a guarantee
+frame stands, guarantee frames included, and is repaid by
+accrual while the guarantee rotates, instead of being
+forgiven when priority shares filled the batch. The Python
 client has no mux writer and
 none of these batch numbers apply to it.
 TCP trunk socket buffers start at 16 KiB requested in each
@@ -1690,18 +1711,45 @@ rather than on the path. A counter estimate
 that dips when a burst queues neither bounds the window nor
 rebases the anchor. The proven rate sizes both the write
 level and the read level so the usable window holds about
-the bandwidth-delay product plus 50 ms of queue:
-rate × (minimum RTT + 50 ms) over the usable-window ratio
+the bandwidth-delay product plus a queue allowance over
+the usable-window ratio
 (reference: five quarters, 1.25, where the kernel doubles
 the request and the advertised window is clamped to five
-quarters of the read level, one where it does not). A write
+quarters of the read level, one where it does not). The
+reference endpoints size differently: the server keeps
+rate × (minimum RTT + 50 ms) rounded up to the next level,
+while the client sizes at rate × (minimum RTT + 35 ms) to
+the nearest level, never under the floor by sizing alone,
+since rounding up through the finer steps stood far more
+queue than the allowance meant to hold. Nearest sizing is
+the client's settled want only where it does not undershoot
+the window the rate clocks: where the raw want sits under
+the level (or the sample stands at the baseline at a level
+of at least 512 KiB) and the shape is a sample minimum
+confirming the baseline, excess past 50 ms plus the
+confirmation band, a full window (product past 75%) with
+excess past the band and past half the baseline, or a full
+window inside the band whose raw want reaches 85% of the
+level — and no queue verdict with its cap standing over
+unconfirmed excess — the client rounds up at the wider
+50 ms allowance instead, so the level a rate admits sizes
+a want at or above itself; a raw want reaching the level
+under excess past 50 ms plus the band likewise rounds up
+unless a queue verdict stands over that excess. Shrink has
+the matching hysteresis on the client: inside the
+confirmation band, a level past the floor whose raw 50 ms
+want fits inside it (past the next level down, at most the
+level) stands instead of shrinking to the nearest level
+and probing back at an unchanged rate. A write
 level sized by the effective-to-requested factor instead
 admits a rate whose next want quantizes a level down, and
 the coupled pair oscillates or collapses toward the floor.
 Sizing the read request by the effective buffer instead makes
 the window cap the measured rate below the rate that sized it,
-so the level collapses in closed loop. Both are clamped to
-[16 KiB, 1 MiB] requested; both reference endpoints
+so the level collapses in closed loop. Sizing is clamped to
+[16 KiB, 1 MiB] requested at both ends (the client's
+proven-slow drain below steps under the floor to 6 KiB;
+sizing alone never does); both reference endpoints
 apply the BDP term where a minimum RTT is available — platform
 TCP info at either end, and at the client its trunk PING/PONG
 samples where the platform reports none — and fall back to a
@@ -1734,8 +1782,9 @@ jump and probe combined grow the level at most fourfold in any
 one window, however the rules stack, and the next window
 re-proves the rate at the new level before it grows again. A
 shrink suppresses jump and probe for a cooldown (reference:
-30 s, or five minutes when the shrink returns a probe the next
-windows did not prove), keyed to the level shrunk from as well
+30 s, or, when the shrink returns a probe the next
+windows did not prove, ten minutes on the client and five
+minutes on the server), keyed to the level shrunk from as well
 as about the shrink rate, so demand oscillating past the rate
 bypass does not re-probe on every swing and a constant
 demand-limited rate does not cycle the level; only the
@@ -1945,11 +1994,27 @@ with excess past the allowance, instead of regrowing into
 the queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not drain.
 A queue verdict reached at the floor level gates there on
-the same terms: a slow link whose floor window holds its
-queue cannot drain below the floor to prove the verdict,
-so the gate stands at the floor instead of dissolving for
-want of a lower level, and expiry and re-probing wait
-behind it until its deadline or invalid evidence. A
+the same terms on the server: a slow link whose floor
+window holds its queue cannot drain below the floor to
+prove the verdict, so the gate stands at the floor instead
+of dissolving for want of a lower level, and expiry and
+re-probing wait behind it until its deadline or invalid
+evidence. The client carries finer levels under the floor
+(reference: 6, 8, 10, 12, and 14 KiB) for one proven-slow
+drain: a queue verdict with its cap standing at a level at
+or under the floor and past 6 KiB for at least ten seconds,
+excess past 120 ms but under 700 ms, raw want under 75% of
+the level, full-window product at most 1.10, rate at least
+90% of the scaled verdict rate, sample inside the verdict's
+explained bound, no proven share step standing, and no
+sample swing standing steps in one move to the level the
+rate sizes at a 100 ms allowance, at most one finer level
+down and never under 6 KiB, repeating while the excess
+stands and rekeying the verdict there if the sample falls
+with the window; sizing alone never goes under the floor,
+so a path that speeds up regrows through the ordinary want
+and saturation probe, and a demand-limited fixed point
+whose sample stands in its allowance never drains. A
 verdict whose sample was still moving monotonically
 across a large range when it fell due is inconclusive —
 the probe armed mid-transition and separated nothing —
@@ -1971,7 +2036,48 @@ level up: a sustained rate rise proves other traffic
 holds the rest of the queue and rekeys the verdict at
 the larger level, while no rise suppresses the next
 share probe for minutes, and a drain verdict's chain is
-never masked by a share step. At the floor, probe
+never masked by a share step. The share bounds differ by
+endpoint. On the client, stable excess at any depth
+qualifies above the floor up to 64 KiB: excess past 75 ms,
+the sample within 75 ms of its recent minimum, no sample
+minimum confirming the baseline, the raw want under 85% of
+the level but past a depth-scaled floor of it (reference:
+0.55, 0.35 past 250 ms of excess, 0.17 past 500 ms), a
+full-window product past 0.80 and at most 1.15, or 1.25
+past 250 ms of excess, rate at least 90% of the scaled
+verdict rate and at least half the verdict rate, the sample
+inside the verdict's explained bound, and no
+swing standing; cadence is 20 s, 8 s past 250 ms, 5 s past
+500 ms, a step that already bought rate re-earning in 8 s
+or 4 s in deep excess, and a drain verdict's chain waits
+90 s, 8 s, or 5 s by the same depths before share may step.
+On the server the ordinary share bounds stand (excess past
+50 ms and at most 250 ms, raw want under 85% and past 60%
+of the level, product past 0.80 and at most 1.15, rate at
+least 90% of the scaled verdict rate, level above the
+floor, 20 s cadence, 90 s after a drain verdict), and a
+deep tier relaxes them for a collapse past those bounds:
+excess to 2500 ms, raw want past 15% of the level, product
+to 1.35, rate at least 70% of the scaled verdict rate, and
+the floor level allowed, entered when excess passes 250 ms
+or the raw want falls to 45% of the level, with a verdict
+standing at least 60 s where no cap verdict stands, the
+90 s drain-verdict wait standing in the deep tier too; a deep
+step that bought rate (the share verdict's sustained rise)
+chains the next on a 5 s cadence, at most three deep steps
+per episode, the count resetting after ten minutes or when
+the excess clears. A client probe step that bought rate is
+likewise held instead of returned: at least 2% past the
+rate it was tried at for three mature windows with the
+want under the level — or a step past five quarters of its
+level holding at least 98% of that rate with the raw want
+past 62% of the level — records the level as a sizing floor
+at the bought rate while that rate stands (the want floored
+there while the rate holds at least 90% of it), releasing
+on a mature rate under 75% of the bought rate, under 97%
+with excess past 50 ms plus the confirmation band, or a
+sample past 300 ms of excess plus the band; a step that
+buys nothing returns and suppresses as above. At the floor, probe
 suppression holds the route probe while the judged rate
 stands, so a slow link dwells at the floor instead of
 cycling one level up into its own queue; a collapsed
@@ -1981,7 +2087,33 @@ minimum stands far below the baseline, a shortening the
 standing queue may be hiding is not left to the verdict's
 expiry alone — a drain step audits it, so a route that
 shortened under its queue is learned rather than gated at
-the stale-high baseline. Consecutive drain verdicts at an
+the stale-high baseline. Two further audits separate shapes
+no standing evidence can. On the client, a level the hold
+rules judge standing, its want reaching it, in stable
+excess past the 35 ms allowance
+plus the confirmation band, full-window product past 0.80
+and at most 1.10, the sample within 10 ms of its minimum,
+and no verdict inside 60 s drains one finer level at most
+every 240 s: quantization queue falls with the window and
+regrowth restores the level promptly, a route lengthened
+by about the allowance stands and the verdict expires the
+baseline to it. On the server, a queue verdict whose share
+steps have bought rate stably for at least 90 s (the
+verdict itself standing at least 20 s, no share step or
+chain in flight) at a moderate excess past 100 ms and at
+most 300 ms with product past 0.80 and at most 1.35 drains
+one finer level at most every ten minutes, so a route that
+lengthened behind the gate is learned instead of share
+steps buying window forever, bounded to moderate excess so
+a deep cross-traffic queue is not expired into the
+baseline. A server sample standing full by its product
+(reference: 90–110% of the usable window) counts as
+window-capped growth evidence out to 75 ms of excess, past
+the 50 ms allowance: at the floor, or past a probe rate by
+a quarter, with the sample past the confirmation band and
+the want at most the level, it probes on saturation terms
+even inside suppression a quarter past its rate.
+Consecutive drain verdicts at an
 unmoved sample expire the
 baseline to that sample on the second verdict instead of
 re-arming the gate at a lower level, and a drain verdict at
@@ -2002,7 +2134,21 @@ re-confirmed against the lifetime minimum before it stands
 as the new baseline, so a jitter peak the lifetime minimum
 still contradicts does not become the sizing delay — the
 audit runs against that minimum, not against the sample
-that proposed the expiry, and route probes dwell after a
+that proposed the expiry. On the client an upward expiry
+must also be product-consistent: the verdict rate times
+the candidate baseline (the smaller of the verdict average
+and the pre-step sample) at most 1.10 times the usable
+window, since a candidate the standing window cannot clock
+at that rate carries queue or jitter the window does not
+hold, however flat the sample stood across the step; and a
+down step whose average rate fell under 95% of the pre-step
+rate but past 1.10 times that rate scaled by the level
+ratio gates as queue instead of expiring, since other
+traffic expanding into the freed queue holds the rate up
+while the smoothed sample lags the queue the step drained,
+where a saturated lengthened route's rate falls with its
+window and a demand-limited one's does not fall at all.
+Route probes dwell after a
 verdict (reference:
 20 seconds, a minute under jitter confirmation) so traffic
 swinging across the bottleneck does not resize the level
@@ -2832,30 +2978,89 @@ Sender rules:
     baseline rises gradually toward fresh samples after the window
     so route changes re-baseline). Rotation and rise defer while
     queueing stands (reference: queueing within the last window,
-    deferral bounded by a five-minute memory), so queue-inflated
-    samples do not ratchet the baseline through a standing queue
-    and blind queueing detection, while a lengthened route still
-    re-baselines once the memory passes.
-  - Queueing shape: smoothed-RTT excess over the baseline must
-    exceed max(25 ms, minRTT/10) plus a jitter allowance of twice
-    the RTT variance capped at 150 ms. Positive jitter inflates
-    the smoothed RTT by roughly its mean with matching variance
-    and is not cut against; a standing queue inflates it with
-    little variance and crosses early. The delay cut scales
-    toward baseline plus target plus allowance.
+    deferral bounded by a five-minute memory at both ends), so
+    queue-inflated samples do not ratchet the baseline through a
+    standing queue and blind queueing detection, while a
+    lengthened route still re-baselines once the memory passes.
+    Both ends also re-baseline from the trough in seconds, on
+    different terms. Client: a slow-trough excess past
+    max(60 ms, minRTT/3) standing stable (a trough moving past
+    max(25 ms, excess/4) down or max(25 ms, excess/8) up re-arms
+    the suspect) re-baselines to the trough — after a span of
+    4×srtt clamped to [1 s, 4 s], at most every 10 s, when the
+    estimate stands under 85% of its proven peak (the peak
+    expiring after 60 s without a new one), and after a 30 s
+    span, at most every 60 s, with no collapse, so a stable
+    excess other traffic holds buys the new baseline a step at
+    a time; the window regrows to the new BDP and the peak
+    resets to the standing estimate, a peak more than twice it
+    kept 30 s as a recovery reference. Server: a trough past
+    the baseline band (below) for at least 2 s, at most once a
+    second, with the estimate under 0.6 of its recent peak
+    (peak memory two minutes) re-baselines toward the trough
+    less the queue the standing inflight explains at the peak
+    rate, that queue estimate capped at three quarters of the
+    excess; a healthy rate under a standing trough never
+    re-baselines, baseline rise is capped at the trough, and
+    the five-minute memory remains the outer bound. Each
+    server re-baseline counts `udp_cc_rebaseline` in the stats
+    summary.
+  - Queueing shape: judged by the trough sample, differently
+    at each end. Client: the trough is the minimum over a slow
+    300 ms window (current and previous, fresh for twice that)
+    and a fast ring of the last 64 samples spanning srtt/8
+    clamped to [30 ms, 75 ms], at least the last eight samples,
+    the fast trough standing while fresh within 2 s; queueing
+    is trough excess past 25 ms plus a jitter allowance of
+    min((srtt − trough)/2, 25 ms), falling back to smoothed-RTT
+    excess past 25 ms plus twice the RTT variance capped at
+    150 ms only with no fresh trough. Positive jitter inflates
+    the smoothed RTT while the trough returns to propagation
+    between delayed samples, and a standing queue holds the
+    trough itself inflated. Server: the trough is the smallest
+    sample of the current and previous epochs (an epoch is
+    srtt clamped to [200 ms, 1 s]); a trough fresh within
+    max(4×srtt, 1 s) and within the baseline band
+    max(25 ms, minRTT/10) of the baseline confirms no standing
+    queue, so neither the delay cut nor the estimate-rise ban
+    applies however far the smoothed RTT sits past the
+    baseline, and baseline rise does not install a sample past
+    the trough while it confirms. Without that confirmation
+    the server shape is smoothed-RTT excess past
+    max(25 ms, minRTT/10) plus twice the RTT variance capped
+    at 150 ms, and the delay cut scales toward baseline plus
+    target plus allowance.
   - Rate estimate: bottleneck delivery rate from ACK clocking —
     newly acknowledged bytes over windows clamped to [5 ms, 50 ms],
     app-limited and idle-spanning windows skipped, max-filtered
     upward (a delivered rate is proven capacity; lower samples do
     not decay a peak younger than 2 s, then decay toward the sample
-    at ×0.85 per window), clamped to the pacing ceiling. A rise
+    at ×0.85 per window on the server), clamped to the pacing
+    ceiling. A rise
     must be proven over an interval of half the smoothed RTT
     clamped to [5 ms, 250 ms] (shorter rise samples keep
-    accumulating), rises at most a probe gain (×1.25) per smoothed
-    RTT, and does not rise while queueing stands, so ACK bunching
-    behind jitter cannot inflate the estimate. Fast
-    retransmit loss does not decay the estimate; RTO loss trims it
-    ×0.85.
+    accumulating) at both ends, so ACK bunching
+    behind jitter cannot inflate the estimate. The rise bound
+    and its queueing terms differ: the client rises at most a
+    probe gain (×1.25) per window of max(srtt, 50 ms) and
+    queueing does not block the rise, since delivery proving
+    past the estimate under a standing trough is capacity not
+    yet learned and blocking it pinned pacing under a fast
+    path while jitter kept the verdict standing; the server
+    rises at most ×1.25 per window of max(srtt, 100 ms), does
+    not rise while its queueing shape stands (a confirming
+    trough lifts that ban), and rises at most ×2 per window
+    while the estimate stands collapsed under 0.6 of its
+    recent peak with a confirming trough or a re-baseline
+    inside 10 s. On the client a delivery sample under half
+    the estimate with trough excess past 100 ms decays the
+    estimate toward the sample on a max(srtt, 100 ms) time
+    constant, ahead of its max-filter hold, so pacing does not
+    stand at the old rate into a depression queue; otherwise
+    lower samples hold for max(8×srtt, 500 ms) and then decay
+    on a max(5×srtt, 250 ms) time constant. Fast
+    retransmit loss does not decay the estimate at either end;
+    on the server RTO loss trims it ×0.85.
   - Inflight cap (reference server): `estimatedRate * (minRTT +
     queue)` plus a floor, where `queue` is 25 ms on
     short-baseline paths and 0 when minRTT exceeds 25 ms, the
@@ -2863,19 +3068,42 @@ Sender rules:
     16 KiB], the cap never goes below 4 datagrams (4800 bytes)
     and never above the 2 MiB unacknowledged cap. Before any
     estimate exists the cap is 32 KiB, bounding slow start's
-    first flight. The reference client computes its cap
+    first flight. A collapsed estimate (under 0.6 of its
+    recent peak) under a confirming trough doubles that cap,
+    still at most the 2 MiB unacknowledged cap, and cwnd grows
+    at slow-start pace while it stands, since a cap sized by
+    the collapsed estimate clocked by a longer propagation
+    delay delivers exactly the collapsed rate and no sample
+    can prove more. The reference client computes its cap
     differently: before any estimate exists it applies no
     inflight cap; while queueing, the cap is
-    `estimatedRate * (minRTT + 25 ms)` (with a floor of 90% of
-    `estimatedRate * srtt` when minRTT is at most 25 ms) plus
-    two maximum chunks with prefixes (2448 bytes); while not
+    `estimatedRate * capTime`, where capTime is srtt less the
+    trough excess past 25 ms, floored at minRTT + 25 ms (with
+    a floor of 90% of `estimatedRate * srtt` when minRTT is at
+    most 25 ms), plus
+    two maximum chunks with prefixes (2448 bytes), so jitter
+    spread the trough does not carry does not throttle
+    delivery under the estimate while a standing queue with
+    no spread sizes to minRTT + 25 ms as before; while not
     queueing, it is `estimatedRate * max(srtt, minRTT) * 1.25`
     plus 4096 bytes; either form is clamped to 64 MiB before
     the added floor. Congestion control is implementation-defined
     on the wire, so the two formulas need not match.
-  - Pacing: estimated rate times a gain — server 2.89 while no
-    queueing is observed (startup probing), 1.25 normally, 1.0 while
-    queueing stands; client 1.25 probing, 0.9 while queueing — so
+  - Pacing: estimated rate times a gain — server 2.89 while
+    srtt stands within 25 ms of the baseline (startup
+    probing), 1.25 normally, 1.0 while queueing stands
+    unconfirmed by the trough, and the 2.89 startup gain again
+    while the estimate stands collapsed under 0.6 of its
+    recent peak with a confirming trough or a re-baseline
+    inside 10 s; client gain 1 + 25 ms/minRTT capped at 1.25
+    with no trough excess, falling linearly to 0.9 at 50 ms
+    of trough excess, trimmed up to 0.25 further as jitter
+    spread (srtt − trough) reaches 200 ms and floored at
+    0.85, the full 1.25 probe restored while the estimate
+    stands under 85% of a recovery peak inside 30 s with
+    trough excess at most 25 ms, and pacing capped at 1.25×
+    the delivered rate (an EWMA of proven delivery samples)
+    in trough excess past 250 ms — so
     the bottleneck queue drains, ceiling-capped, with a
     one-datagram-per-second floor so a collapsed estimate can still
     clock ACKs without a fixed-rate floor flooding a slow link.
@@ -3128,13 +3356,22 @@ Sender rules:
     return always progresses and a collapsed rate estimate
     cannot silence ACKs. A charge that leaves every waiting
     gate affordable is not contention and sends at once.
-  - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
-    and inflight exceeds the estimated BDP, `cwnd` and the rate
-    estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
-    0.95)`, at most once per max(srtt, 20 ms), never in the srtt
-    after a loss event, with a 4-datagram cwnd floor; slow start
-    exits (`ssthresh = cwnd`) on that signal. Loss handling is
-    otherwise unchanged.
+  - Delay cut: on the server, when the queueing shape above
+    stands unconfirmed by the trough and inflight exceeds the
+    estimated BDP, `cwnd` and the rate
+    estimate are multiplied by
+    `clamp((minRTT+25ms+allowance)/srtt, 0.5, 0.95)` with the
+    variance allowance above, at most once per max(srtt, 20 ms),
+    never in the srtt after a loss event, with a 4-datagram
+    cwnd floor. On the client, a trough queueing verdict on a
+    fresh RTT sample cuts `cwnd` toward
+    `estimatedRate * capTime` (the cap time above, with the
+    same 90% ACK-clock floor on short-baseline paths), by at
+    most half in one step and never under a four-chunk minimum
+    window, at most once per minRTT and never compounding a
+    loss cut inside the same srtt; the estimate itself is not
+    cut. Slow start exits (`ssthresh = cwnd`) on either
+    signal. Loss handling is otherwise unchanged.
   - Aggregation: all of this is per session. A pool of N udp-mux
     trunks runs N independent controllers, so aggregate inflight,
     pacing, and standing queue scale with trunk count; the
@@ -3771,11 +4008,17 @@ ceiling clamped to [8 KiB, 64 KiB], charged at wire size including
 address and framing overhead). Only a datagram that reaches
 the wire, forwarded toward the destination or sent as a reply
 toward the client, stays charged: gathering or queueing a
-reply settles neither its charge nor its destination refresh,
-both commit at the carrier write or at packetization into the
-reliable session, and every drop after queueing — age at
+reply settles neither its charge nor its destination refresh:
+both commit at the first successful wire send, not at
+packetization into the reliable session, so a packet dropped
+pre-wire and queued for retransmit has refreshed nothing,
+and every drop after queueing — age at
 emission, a stale or shed frame, a carrier failure — refunds
-the charge exactly once. A
+the charge exactly once. On a TCP carrier a partial write
+charges by the bytes written: records the write reached
+commit, records past the written prefix refund, and a
+single-record reply commits when any byte of it reached the
+wire. A
 datagram dropped for an empty or oversize payload, a blocked or
 unresolvable destination, a destination/pending/write-queue cap,
 or a closed table burns no allowance; a destination refused

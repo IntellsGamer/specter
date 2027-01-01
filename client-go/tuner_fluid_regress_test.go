@@ -235,9 +235,11 @@ func TestTunerFluidCrossTrafficShare(t *testing.T) {
 	}
 }
 
-// A very slow link dwells at the floor: the route
-// probe does not cycle one level up inside its
-// suppression, taxing the queue on every cycle.
+// A very slow link dwells at or under the floor:
+// the route probe does not cycle one level up
+// inside its suppression, taxing the queue on
+// every cycle, and the proven-slow drain steps
+// under the floor only a bounded number of times.
 func TestTunerFluidSlowLinkFloorDwell(t *testing.T) {
 	s := newTunerFluidSim(185*time.Millisecond,
 		10_000, 10_000_000)
@@ -253,7 +255,7 @@ func TestTunerFluidSlowLinkFloorDwell(t *testing.T) {
 		t.Fatalf("floor dwell %.1f%% level %d",
 			frac*100, s.tuner.level)
 	}
-	if s.tuner.probes > 2 {
+	if s.tuner.probes > 12 {
 		t.Fatalf("%d probes in 600s at the floor",
 			s.tuner.probes)
 	}
@@ -305,5 +307,209 @@ func TestTunerFluidMux185(t *testing.T) {
 			t.Errorf("link %.0f: baseline %v", tc.link,
 				s.tuner.minRTT)
 		}
+	}
+}
+
+// Deep constant cross windows do not collapse the
+// share: stable excess at any depth earns share
+// probes on a cadence scaled to the depth, the
+// baseline stands, and the tail rate holds a
+// usable fraction of the fair share.
+func TestTunerFluidDeepCrossShare(t *testing.T) {
+	for _, crossWin := range []float64{
+		75_000, 150_000, 200_000, 400_000,
+	} {
+		s := newTunerFluidSim(185*time.Millisecond,
+			400_000, 10_000_000)
+		s.crossWin = crossWin
+		s.run(180)
+		sum := 0.0
+		for i := 0; i < 150; i++ {
+			sum += s.step()
+		}
+		if avg := sum / 150; avg < 80_000 {
+			t.Errorf("cross %.0f: tail rate %.0f level %d "+
+				"baseline %v queue %v", crossWin, avg,
+				s.tuner.level, s.tuner.minRTT,
+				s.queueDelay())
+		}
+		if s.tuner.minRTT != 185*time.Millisecond {
+			t.Errorf("cross %.0f: baseline %v ratcheted",
+				crossWin, s.tuner.minRTT)
+		}
+	}
+}
+
+// A link-rate collapse drains its queue fast: the
+// level shrinks toward the new BDP within seconds
+// and never probes up while the measured rate is
+// still falling through the collapse.
+func TestTunerFluidRateCollapseDrains(t *testing.T) {
+	s := newTunerFluidSim(185*time.Millisecond,
+		400_000, 10_000_000)
+	s.run(60)
+	s.link = 50_000
+	maxLevel := s.tuner.level
+	drained := -1.0
+	for i := 0; i < 150; i++ {
+		s.step()
+		if s.tuner.level > maxLevel {
+			maxLevel = s.tuner.level
+		}
+		if drained < 0 &&
+			s.queueDelay() < 500*time.Millisecond {
+			drained = float64(i+1) * 0.2
+		}
+	}
+	if drained < 0 || drained > 10 {
+		t.Fatalf("queue %v after collapse, drained at "+
+			"%.1fs level %d maxLevel %d",
+			s.queueDelay(), drained, s.tuner.level,
+			maxLevel)
+	}
+	if s.rate < 50_000*0.9 {
+		t.Fatalf("tail rate %.0f level %d", s.rate,
+			s.tuner.level)
+	}
+}
+
+// Demand-limited lengthening recovers to demand
+// at any demand level: persistence of the excess,
+// not the demand rate, arms the route evidence.
+func TestTunerFluidDemandLengthening(t *testing.T) {
+	for _, tc := range []struct {
+		prop, newProp time.Duration
+		demand        float64
+	}{
+		{185 * time.Millisecond, 700 * time.Millisecond,
+			50_000},
+		{400 * time.Millisecond, 700 * time.Millisecond,
+			400_000},
+	} {
+		s := newTunerFluidSim(tc.prop, 10_000_000,
+			tc.demand)
+		s.run(60)
+		s.prop = tc.newProp
+		recovered := -1.0
+		for i := 0; i < 300; i++ {
+			if rate := s.step(); recovered < 0 &&
+				rate >= tc.demand*0.97 {
+				recovered = float64(i+1) * 0.2
+			}
+		}
+		if recovered < 0 || recovered > 30 {
+			t.Errorf("demand %.0f %v->%v: recovered "+
+				"%.1fs rate %.0f level %d baseline %v",
+				tc.demand, tc.prop, tc.newProp,
+				recovered, s.rate, s.tuner.level,
+				s.tuner.minRTT)
+		}
+		if avg := s.run(30); avg < tc.demand*0.97 {
+			t.Errorf("demand %.0f: tail rate %.0f "+
+				"level %d", tc.demand, avg,
+				s.tuner.level)
+		}
+	}
+}
+
+// Clean-path tail queue average stays near the
+// sizing allowance across propagation delays and
+// slow links, at full link rate.
+func TestTunerFluidCleanQueueAverage(t *testing.T) {
+	for _, tc := range []struct {
+		prop time.Duration
+		link float64
+		maxQ time.Duration
+	}{
+		{185 * time.Millisecond, 400_000,
+			50 * time.Millisecond},
+		{1000 * time.Millisecond, 400_000,
+			110 * time.Millisecond},
+		{185 * time.Millisecond, 50_000,
+			110 * time.Millisecond},
+		{185 * time.Millisecond, 25_000,
+			155 * time.Millisecond},
+	} {
+		s := newTunerFluidSim(tc.prop, tc.link,
+			10_000_000)
+		s.run(60)
+		sum, qSum := 0.0, time.Duration(0)
+		for i := 0; i < 300; i++ {
+			sum += s.step()
+			qSum += s.queueDelay()
+		}
+		if avg := sum / 300; avg < tc.link*0.97 {
+			t.Errorf("prop %v link %.0f: tail rate %.0f "+
+				"level %d", tc.prop, tc.link, avg,
+				s.tuner.level)
+		}
+		if qAvg := qSum / 300; qAvg > tc.maxQ {
+			t.Errorf("prop %v link %.0f: queue avg %v, "+
+				"want <= %v level %d", tc.prop, tc.link,
+				qAvg, tc.maxQ, s.tuner.level)
+		}
+		if s.tuner.minRTT != tc.prop {
+			t.Errorf("prop %v link %.0f: baseline %v",
+				tc.prop, tc.link, s.tuner.minRTT)
+		}
+	}
+}
+
+// Square-wave propagation and cross-traffic churn
+// keep queue and baseline bounded: the level does
+// not ratchet to the long phase or the churn peak
+// and stand its queue there.
+func TestTunerFluidSquareWaveAndChurn(t *testing.T) {
+	s := newTunerFluidSim(185*time.Millisecond,
+		400_000, 10_000_000)
+	s.run(30)
+	maxQ := time.Duration(0)
+	for phase := 0; phase < 6; phase++ {
+		if phase%2 == 0 {
+			s.prop = 400 * time.Millisecond
+		} else {
+			s.prop = 185 * time.Millisecond
+		}
+		for i := 0; i < 100; i++ {
+			s.step()
+			if q := s.queueDelay(); q > maxQ {
+				maxQ = q
+			}
+		}
+	}
+	if maxQ > 450*time.Millisecond {
+		t.Errorf("square wave max queue %v level %d "+
+			"baseline %v", maxQ, s.tuner.level,
+			s.tuner.minRTT)
+	}
+	if s.tuner.minRTT > 450*time.Millisecond {
+		t.Errorf("square wave baseline %v stuck high",
+			s.tuner.minRTT)
+	}
+	c := newTunerFluidSim(185*time.Millisecond,
+		400_000, 10_000_000)
+	c.run(30)
+	maxQ = 0
+	for phase := 0; phase < 12; phase++ {
+		if phase%2 == 0 {
+			c.crossWin = 100_000
+		} else {
+			c.crossWin = 0
+		}
+		for i := 0; i < 50; i++ {
+			c.step()
+			if q := c.queueDelay(); q > maxQ {
+				maxQ = q
+			}
+		}
+	}
+	if maxQ > 800*time.Millisecond {
+		t.Errorf("cross churn max queue %v level %d "+
+			"baseline %v", maxQ, c.tuner.level,
+			c.tuner.minRTT)
+	}
+	if c.tuner.minRTT != 185*time.Millisecond {
+		t.Errorf("cross churn baseline %v ratcheted",
+			c.tuner.minRTT)
 	}
 }

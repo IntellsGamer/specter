@@ -402,8 +402,8 @@ func TestTunerYoungAnchorLowsHold(t *testing.T) {
 // usable window.
 func TestTunerFinerLevels(t *testing.T) {
 	if got := trunkBufWantRTT(373_333,
-		185*time.Millisecond); got != 80<<10 {
-		t.Fatalf("want=%d, want 80KiB", got)
+		185*time.Millisecond); got != 64<<10 {
+		t.Fatalf("want=%d, want 64KiB", got)
 	}
 	if got := trunkBufLevelDown(70 << 10); got != 64<<10 {
 		t.Fatalf("levelDown=%d, want 64KiB", got)

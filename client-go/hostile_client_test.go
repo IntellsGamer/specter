@@ -148,8 +148,8 @@ func TestTrunkBufTuner(t *testing.T) {
 	if tn2.write {
 		t.Fatal("read tuner marked write")
 	}
-	if got := trunkBufWant(110_000); got != 32<<10 {
-		t.Fatalf("trunkBufWant(110KB/s) = %d, want 32KiB", got)
+	if got := trunkBufWant(110_000); got != 24<<10 {
+		t.Fatalf("trunkBufWant(110KB/s) = %d, want 24KiB", got)
 	}
 	// Sustained low rate shrinks, not in one window.
 	tn3 := trunkBufTuner{write: true, level: trunkBufMax}

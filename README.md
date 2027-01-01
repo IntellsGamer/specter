@@ -342,7 +342,13 @@ Early keys have no forward secrecy, so they are bounded hard:
   freshness or an early dial; it can only withhold early
   acceptance, or make a cookie-only presentation read consumed
   and establish nothing, at a bounded rate (about a tenth of a
-  percent per generation at the add cap). A tombstone is
+  percent per generation at the add cap). The saturation
+  epoch mark (130 s from the refused recording) survives
+  Bloom rotation and a still-full exact cache: a presentation
+  that records its tombstone only after rotation freed room
+  still reads unknown-saturated and earns no cookie lift,
+  since it may be the nonce whose recording saturation
+  refused. A tombstone is
   committed only for a presentation whose response actually
   reaches the wire or is otherwise admitted: a RETRY or reply
   that fails before any byte is sent does not burn the nonce.
@@ -509,6 +515,17 @@ An aged oversize UDP-associate frame that waited beside backlogged
 bulk may take one turn past the control share per gather while the
 batch is at most half full; that turn does not consume the WIN
 reserve, and the first pending WIN still rides the same batch.
+In the server writer, priority-lane DATA slices to the credit
+standing and to a per-stream share of twice the batch's fair
+share (batch over backlogged streams, floored at 16 bytes)
+counted across the lane and DRR service together while bulk
+waits, so a queue refilling one small frame per gather cannot
+take that frame whole at several times its share; queued-large
+streams are exempt from that share cap in DRR service, and
+with no bulk waiting the lane is work-conserving. Debt from a
+guarantee frame stands and is repaid by accrual instead of
+being forgiven when priority shares filled the batch, so the
+guarantee rotates instead of re-serving the same queue.
 TCP trunk socket buffers start at 16 KiB requested per direction
 and adapt per direction over 200 ms windows. On Linux the
 advertised receive window clamp (TCP_WINDOW_CLAMP) starts at
@@ -534,14 +551,33 @@ at any RTT, since windows close on a young anchor before one
 closes mature on a long path and the bound understates a
 steady rate by the anchor age over the RTT. The
 write and read levels are both sized so the usable window
-holds about the bandwidth-delay product plus 50 ms of queue
-(rate × (minimum RTT + 50 ms) over the usable-window ratio,
-five quarters where the kernel doubles the request) — sizing
+holds about the bandwidth-delay product plus a queue allowance
+over the usable-window ratio (five quarters where the kernel
+doubles the request) — sizing
 the read request by the effective buffer instead would make
 the window cap the measured rate below the rate that sized it
 and collapse the level in closed loop (rate × minimum RTT from
 platform TCP info; the Go client also falls back to its trunk
-PING/PONG samples), to at most 1 MiB requested. A
+PING/PONG samples), to at most 1 MiB requested. The two
+tuners no longer size alike: the server keeps rate ×
+(minimum RTT + 50 ms) rounded up to the next level, while the
+Go client sizes at rate × (minimum RTT + 35 ms) to the
+nearest level (never under the 16 KiB floor by sizing alone),
+because rounding up through the finer steps stood far more
+queue than the allowance meant to hold. Nearest sizing is
+only the settled want where it does not undershoot the window
+the rate clocks: in the undershoot shapes — a raw want under
+the level with the sample minimum confirming the baseline, or
+excess past the allowance and its band, or a full window
+whose raw want nearly reaches the level — the client instead
+rounds up at the wider 50 ms allowance, so the level a rate
+admits sizes a want at or above itself, and a queue verdict
+standing over the excess keeps the nearest want it judged.
+Shrink has the matching hysteresis: inside the confirmation
+band, a level whose raw 50 ms want fits inside it (past the
+next level down, at most the level) stands instead of
+shrinking to the nearest level and probing back at an
+unchanged rate. A
 buffer-limited direction may jump, and a long path may probe
 at most one doubling past the standing level, only with
 saturation evidence: a measured BDP past 92% of the usable
@@ -562,9 +598,10 @@ one finer level instead of doubling, including just under
 the 100 ms probe floor where only the deep tier may probe.
 Jump
 and probe combined grow the level at most fourfold per
-window. A shrink suppresses re-probing for 30 seconds, or
-five minutes when it returns a probe the next windows did
-not prove; suppression is keyed to the level shrunk from as
+window. A shrink suppresses re-probing for 30 seconds, or,
+when it returns a probe the next windows did not prove, ten
+minutes on the client and five minutes on the server;
+suppression is keyed to the level shrunk from as
 well as about the shrink rate, so demand oscillating past
 the rate bypass does not re-probe on every swing, while
 BDP-want growth is never suppressed, and a resumed rate at
@@ -751,12 +788,22 @@ excess past the allowance, instead of regrowing into the
 queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not
 drain. A queue verdict reached at the floor level gates
-there on the same terms: a slow link whose floor window
-holds its queue cannot drain below the floor to prove the
-verdict, so the gate stands at the floor instead of
-dissolving for want of a lower level, and expiry and
-re-probing wait behind it until its deadline or invalid
-evidence. A verdict whose sample was still moving
+there on the same terms on the server: a slow link whose
+floor window holds its queue cannot drain below the floor
+to prove the verdict, so the gate stands at the floor
+instead of dissolving for want of a lower level, and expiry
+and re-probing wait behind it until its deadline or invalid
+evidence. The client has finer levels under the floor
+(6, 8, 10, 12, and 14 KiB) for one proven-slow drain: a
+queue verdict standing at or under the floor for at least
+ten seconds, excess past 120 ms but under 700 ms, a raw
+want under three quarters of the level, a sample product
+inside the usable window, and no sample swing standing
+steps in one move to the level the rate sizes at a 100 ms
+allowance, at most one finer level down and never under
+6 KiB, repeating while the excess stands; sizing alone
+never goes under the floor, so a path that speeds up
+regrows through the ordinary want. A verdict whose sample was still moving
 monotonically across a large range when it fell due is
 inconclusive — the probe armed mid-transition and
 separated nothing — so it steps again from the settled
@@ -777,7 +824,37 @@ one level up: a sustained rate rise proves other traffic
 holds the rest of the queue and rekeys the verdict at
 the larger level, while no rise suppresses the next
 share probe for minutes, and a drain verdict's chain is
-never masked by a share step. At the floor, probe
+never masked by a share step. The share bounds differ by
+endpoint. On the client, stable excess at any depth
+qualifies above the floor up to 64 KiB: excess past 75 ms,
+the sample within 75 ms of its recent minimum, the raw
+want under 85% of the level but past a depth-scaled floor
+of it (0.55, 0.35 past 250 ms of excess, 0.17 past
+500 ms), and a full-window product at most 1.15, or 1.25
+in deep excess; cadence is 20 seconds, 8 past 250 ms, 5
+past 500 ms (a step that already bought rate re-earns in
+8 or 4 seconds in deep excess), and a drain verdict's
+chain waits 90, 8, or 5 seconds by the same depths before
+share may step. On the server the ordinary share bounds
+stand (excess at most 250 ms, raw want past 60% of the
+level, product at most 1.15, rate at least 90% of the
+scaled verdict rate, above the floor), and a deep tier
+relaxes them for a collapse past those bounds: excess to
+2500 ms, raw want past 15% of the level, product to 1.35,
+rate at least 70% of the scaled verdict rate, and the
+floor level allowed, entered when excess passes 250 ms or
+the raw want falls to 45% of the level; a deep step that
+bought rate chains the next on a 5-second cadence instead
+of 20, at most three deep steps per episode. A client
+probe step that bought rate is likewise held instead of
+returned: at least 2% past the rate it was tried at for
+three mature windows (or a step past five quarters of its
+level holding 98% of that rate with the raw want past 62%
+of the level) records the level as a sizing floor while
+that rate stands, releasing when the mature rate falls
+under 75% of the bought rate, or a few percent under it
+with excess past the allowance and its band, or the sample
+deepens past 300 ms of excess. At the floor, probe
 suppression holds the route probe while the judged rate
 stands, so a slow link dwells at the floor instead of
 cycling one level up into its own queue; a collapsed
@@ -787,7 +864,23 @@ the lifetime minimum stands far below the baseline, a
 shortening the standing queue may be hiding is not left
 to the verdict's expiry alone — a drain step audits it,
 so a route that shortened under its queue is learned
-rather than gated at the stale-high baseline.
+rather than gated at the stale-high baseline. Two further
+audits separate shapes no standing evidence can: on the
+client, a level at its sizing want in stable excess past
+the 35 ms allowance and its band, full-window product
+inside 1.10 and the sample within 10 ms of its minimum,
+drains one level at most every 240 seconds — quantization
+queue falls with the window and regrows, a route
+lengthened by about the allowance stands and expires the
+baseline; on the server, a queue verdict whose share steps
+have bought rate stably for 90 seconds at a moderate
+excess (past 100 ms, at most 300 ms) drains one level at
+most every ten minutes, so a route that lengthened behind
+the gate is learned instead of share steps buying window
+forever. A server sample standing full by its product
+(90–110% of the usable window) counts as window-capped
+growth evidence out to 75 ms of excess, past the 50 ms
+allowance.
 Consecutive drain verdicts at an unmoved sample
 expire the baseline to that sample on the second verdict
 instead of re-arming the gate lower, a drain verdict at a
@@ -802,7 +895,17 @@ against the lifetime minimum before it stands as the new
 baseline, so a jitter peak the lifetime minimum still
 contradicts does not become the sizing delay, and the
 audit runs against that minimum rather than against the
-sample that proposed the expiry, and route probes dwell
+sample that proposed the expiry. On the client an upward
+expiry must also be product-consistent — the verdict rate
+times the candidate baseline at most 1.10 times the usable
+window, since a candidate the standing window cannot clock
+at that rate carries queue or jitter the window does not
+hold — and a down step whose rate fell, but materially
+less than the window ratio (past 1.10 times the scaled
+rate, under 95% of the pre-step rate), gates as queue
+instead of expiring, since other traffic expanding into
+the freed queue holds the rate up while the sample lags.
+Route probes dwell
 after a verdict so swinging
 cross-traffic does not resize on every swing, and a
 deep-tier chain whose rate rose attributes its standing
@@ -1230,28 +1333,76 @@ overridable by the same env var). Loss-based AIMD alone fills a slow
 link's modem buffer until RTT inflates to seconds and throughput
 oscillates; delay mode instead tracks a windowed minimum RTT (10 s) as
 the propagation baseline — rotation and rise defer while a
-queue stands, bounded by a five-minute memory, so
-queue-inflated samples do not ratchet the baseline blind
-and a lengthened route still re-baselines — estimates
-bottleneck rate from ACK delivery rate (max-filtered; a
-rise must be proven over a meaningful fraction of the
-smoothed RTT and at most a probe gain per smoothed RTT,
-and never while a queue stands, so ACK bunching behind
-jitter cannot inflate the estimate), caps inflight near
-estimated BDP plus a small queue allowance (25 ms on short
-paths, none on long ones; floor of a few datagrams, never
-the old flat 16 KiB that alone was 320 ms of queue at
-400 kb/s), paces at the estimated rate (probing gain while
-no queue stands, at or below the estimate while one does,
-so the queue drains), and cuts window and estimate when
-RTT inflates past the baseline by more than
-max(25 ms, minRTT/10) plus a capped jitter allowance from
-the RTT variance — positive jitter inflates the smoothed
-RTT by roughly its mean with matching variance and is not
-cut against, while a standing queue inflates it with
-little variance and crosses early — before loss, and
-exiting slow start on that signal. Loss still halves the
-window. The first
+queue stands, bounded by a five-minute memory at both ends,
+so queue-inflated samples do not ratchet the baseline blind
+and a lengthened route still re-baselines — and estimates
+bottleneck rate from ACK delivery rate, max-filtered, a
+rise proven over a meaningful fraction of the smoothed RTT
+and at most a probe gain per smoothed RTT so ACK bunching
+behind jitter cannot inflate the estimate. Queueing itself
+is judged by the trough sample, not the smoothed RTT, and
+the two ends judge it differently. On the client the trough
+is the minimum over a slow 300 ms window and a fast ring of
+the last 64 samples spanning srtt/8 clamped to 30–75 ms
+(at least the last eight samples): positive jitter inflates
+the smoothed RTT while the trough returns to propagation
+between delayed samples, and a standing queue holds the
+trough itself inflated, so queueing is trough excess past
+25 ms plus min((srtt − trough)/2, 25 ms) of jitter spread.
+A slow trough standing past max(60 ms, minRTT/3) over the
+baseline that drain pacing does not move is a lengthened
+route: with the estimate collapsed under 85% of its proven
+peak (the peak expiring after 60 s) it re-baselines to the
+trough after a stable span of 4×srtt clamped to 1–4 s, at
+most every 10 s; with no collapse it re-baselines on a
+30 s stable span at most every 60 s, buying the new
+baseline a step at a time. The client's estimate rise is
+not blocked by queueing — delivery proving past the
+estimate under a standing trough is capacity not yet
+learned — bounded by the probe gain over a window floored
+at 50 ms; a delivery sample under half the estimate with
+trough excess past 100 ms decays the estimate on a
+max(srtt, 100 ms) time constant instead of holding the old
+rate into the depression queue. Its inflight cap and delay
+cut size from srtt less the trough excess past 25 ms,
+floored at minRTT + 25 ms, so jitter spread the trough
+does not carry does not throttle delivery under the
+estimate; pacing gain is 1 + 25 ms/minRTT capped at 1.25
+with no queue, falling to 0.9 at 50 ms of trough excess,
+trimmed up to 0.25 further by jitter spread and floored at
+0.85, restored to the full 1.25 probe while recovering
+under a proven peak with no queue standing, and capped at
+1.25× the delivered rate in trough excess past 250 ms.
+On the server the trough is the smallest sample of the
+current and previous epochs (an epoch is srtt clamped to
+200 ms–1 s): a fresh trough within max(25 ms, minRTT/10)
+of the baseline confirms no standing queue, so the delay
+cut and the estimate-rise ban both stand down however far
+the smoothed RTT sits past the baseline, and baseline rise
+is capped at the trough. A trough past that band for at
+least 2 s with the estimate under 0.6 of its recent peak
+re-baselines toward the trough less the queue the standing
+inflight explains at the peak rate, capped at three
+quarters of the excess; a healthy rate under a standing
+trough never re-baselines, and the five-minute memory is
+the outer bound. A collapsed estimate under a confirming
+trough probes: the inflight cap doubles, cwnd grows at
+slow-start pace, the estimate may rise 2× per window
+instead of a probe gain, and pacing takes the startup
+gain, since a cap sized by the collapsed estimate can
+prove no more than the collapsed rate. Otherwise the
+server caps inflight near estimated BDP plus a small queue
+allowance (25 ms on short paths, none on long ones; floor
+of a few datagrams, never the old flat 16 KiB that alone
+was 320 ms of queue at 400 kb/s), paces at the estimated
+rate (probing gain while no queue stands, at the estimate
+while one does, so the queue drains), and cuts window and
+estimate when smoothed RTT inflates past the baseline by
+more than max(25 ms, minRTT/10) plus a capped jitter
+allowance from the RTT variance, before loss, exiting slow
+start on that signal; the client cuts its window toward
+the cap time above on its trough verdict the same way.
+Loss still halves the window. The first
 rate seed is bounded against ACK compression (at most twice the
 window per effective RTT and at most 2 MiB/s), its numerator is
 one proven minimum window however large the completing chunk —
@@ -1360,6 +1511,16 @@ at 64 KiB (65536 bytes): a larger file is a startup error, and a
 migration rewrite that would expand the file past that bound is
 refused with a warning, leaving the original byte-identical, rather
 than writing a file the next start would refuse as too large.
+
+The server's flags are `-config path` (above) and `-version`,
+which prints `specter-server <version>` and exits without
+loading a config; `-h` and `-help` print the flag usage and
+exit the same way. The double-hyphen spellings (`--config`,
+`--version`, `--help`) and the `-config=path` form are accepted
+as well. Positional arguments are an error, including beside
+`-version`, and an explicitly empty `-config` value is an error
+even beside `-version`: only a flag-only invocation prints the
+version or the usage.
 
 A config file writable by group or others — by mode bits or by
 an ACL grant to a named user or group — is refused however it
@@ -1478,7 +1639,14 @@ auto-discovered config
 whose only PSK value is the placeholder is not refused for
 that readability alone, and draws no readable-PSK warning
 either; a list mixing a placeholder with a real key is not
-placeholder-only and keeps both. The placeholder is judged as the
+placeholder-only and keeps both. Readability is judged on
+the raw `psk` value as written, not the decoded string: a
+non-placeholder secret wrapped in an array or object, or a
+non-string scalar that could carry it in another spelling,
+counts as a PSK standing in the file for the refusal and
+the warning even under an environment override, while a
+value whose strings are all placeholders, or an empty
+container, is exempt on the same terms. The placeholder is judged as the
 invalid value below, fatal when effective and inert when
 an environment or credential PSK source overrides it, and
 the readability refusal applies once a real PSK stands in
@@ -1842,7 +2010,8 @@ cp client/config.example.json client/config.json
 **Go client (fast, use this):** download the `specter-client-*` binary for
 your platform, put it next to `config.json`, run it (double-click works on
 Windows). Or build: `(cd client-go && go build -o ../specter-client .)`.
-It takes at most one config path (`--` separates it from options).
+It takes at most one config path (`--` separates it from options):
+`specter-client [config.json] [--version | --help]`.
 Version and help print and exit without loading a config: the bare
 words `version` and `help` count only as the sole argument, while the
 flag spellings `-version`, `--version`, `-help`, `--help`, and `-h`
@@ -1885,12 +2054,15 @@ are rejected either way — do not use that path on a machine with
 untrusted local users, the ladder timing is a local side channel).
 
 ```bash
-python3 client/client.py [path/to/config.json]
+python3 client/client.py [path/to/config.json] [--version | --help]
 ```
 
 The Python client takes at most one config path (`--` separates
-it from options; `--version`/`--help` act only as the sole
-argument). Its values are validated strictly: the PSK must be
+it from options; version and help act only as the sole
+argument, in the spellings `-version`, `--version`, and
+`version`, and `-h`, `--help`, and `help` respectively — the
+`-help` spelling the Go client accepts is not one of them).
+Its values are validated strictly: the PSK must be
 exactly 64 hex characters, `server` and SOCKS credentials reject
 whitespace and control characters, and `port`/`udp_mbps` accept
 plain decimal only (no underscores, `nan`, or `inf`).
@@ -2481,7 +2653,9 @@ trackable; any file whose name contains
 `api_key`, or `apikey` in any
 letter case, and key files (`*.key`, `*.pem`, `*.p12`,
 `*.pfx`, `*.der`, `*.p8`, `*.asc`, `*.gpg`, `*.pgp`,
-`*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, suffix copies
+`*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, `*.p7` and
+`*.p7b`/`*.p7c`/`*.p7m`/`*.p7s` and their kin, `*.pkcs8`,
+`*.keyring`, suffix copies
 included, a plain `key`
 file, `id_rsa*` and friends); the plain-text and bare
 secret-bearing names `secret.txt`, `credentials` and
@@ -2496,8 +2670,10 @@ preshared and shared keys (`preshared-key`, `shared-key`,
 and separator-led `*-key` names generally), seed and
 mnemonic files (`seed.txt`, `mnemonic.txt`, `seed-phrase`,
 `recovery-phrase`, `backup-codes`), vault and wallet files
-(`vault`, `wallet`), histories (`history`, `.bash_history`
-and the other shell and tool history names), bearer, OTP
+(`vault`, `wallet`), histories (`history`, `.bash_history`,
+the shortened `.hist` form, shell session directories such as
+`.bash_sessions/` and `.zsh_sessions/` and `*.session`
+files, and the other shell and tool history names), bearer, OTP
 and TOTP, JWT, OAuth, htpasswd and passwd, and truststore
 names, and encrypted or key-set extensions (`*.enc`,
 `*.jwk`, `*.encrypted`, `*.cipher`, certificate and
@@ -2515,7 +2691,9 @@ source under those stems (`auth.go`, `private.go`,
 trackable with it;
 secret-bearing containers and credential files (`*.db`,
 `*.sqlite`, `*.sqlite3`, `*.plist`, `*.ppk`, `*.cnf`,
-`*.tfstate`, `*.tfvars`, `*.dat`, `*.bin`, `*.dump`, `*.hcl`,
+`*.tfstate`, `*.tfvars`, `*.tfplan`, `*.sst`, `*.dbtmp`,
+`*.leveldb` and the LevelDB directory files `CURRENT`,
+`LOCK`, `MANIFEST-*`, and `LOG`, `*.dat`, `*.bin`, `*.dump`, `*.hcl`,
 `*.reg`, `auth.txt`, and bare or dotfile `netrc`, `pgpass`,
 `npmrc`, `dockercfg`, and `pypirc`, suffix copies included,
 while a longer extension such as `database.md` or
@@ -2536,7 +2714,7 @@ backups (`.config-*`, `.#*`, `#*#`, `.specter-server.json.tmp-*`,
 `*.swp`, `*.swo`, `*.swx`, `thumbs.db`, `desktop.ini`,
 `.DS_Store`); env files in any letter case (`.env*`, `.ENV*`, `env`,
 `env.*`, `env-*`, `env_*`, a digit suffix such as `env2`,
-`*.env`, `envrc*`, and their case variants); crash dumps
+`*.env`, `envrc*`, `*.envrc`, and their case variants); crash dumps
 (`core`, `core.*`, `*.core`, `vgcore.*`,
 `*.dmp`, `*.mdmp`, `*.hprof`), which can carry key material
 from process memory; and
@@ -2544,7 +2722,10 @@ built binaries including release-style names with hyphen or
 underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
 `specter-client-*`, `specter-server_*`, `specter-client_*`,
-digit and `.copy` copies of either,
+digit and `.copy` copies of either, the underscore
+separator forms `specter_server-*` and `specter_client-*`,
+versioned release names such as
+`specter-v4.1.0-linux-amd64` and `specter_4.1.0_linux_amd64`,
 and the bare platform forms `specter-linux-*`,
 `specter-darwin-*`, `specter-windows-*` and their kin,
 the architecture-only and further-system forms
@@ -2559,7 +2740,12 @@ leaves behind (`specter` at the root, `server/server`,
 `client-go/client-go`, `main`, `a.out`), test binaries and
 build artifacts (`*.test`, `*.o`, `*.a`, `*.obj`, `*.lib`,
 `*.pdb`, `*.dSYM/`, `*.out`, `__pycache__/`, `*.pyc`,
-coverage and profile output);
+coverage and profile output, while coverage source and
+documentation — `coverage.go`, `coverage_test.go`, and
+`coverage.md` — stay trackable, as do source and
+documentation under the LevelDB and history stems above
+(`current.go`, `lock.go`, `manifest.md`, `log.go`,
+`hist.go`, `envrc.go`));
 and archives and installable packages (`*.zip`, `*.tar`,
 `*.tgz`, `*.gz`, `*.bz2`, `*.xz`, `*.zst`, `*.lz4`,
 `*.lzma`, `*.7z`, `*.rar`, `*.cab`, `*.jar`, `*.war`,
@@ -2671,8 +2857,15 @@ the server unresolved and resolved there.)
   queue drops it, the table closes, or the destination write
   fails, and a reply dropped after queueing — aged past five
   seconds at emission, shed, or lost with its carrier — is
-  refunded exactly once and refreshes no destination. The client's own ASSOCIATE pacing bucket follows the
-  same rule: tokens for a datagram then dropped — oversize, a
+  refunded exactly once and refreshes no destination. Reply
+  charges commit at the first successful wire send, not at
+  packetization into the reliable session: a packet dropped
+  pre-wire and queued for retransmit has refreshed nothing.
+  On a TCP carrier a partial write charges by the bytes
+  written: records the write reached commit, records past
+  the written prefix refund. The client's own ASSOCIATE pacing
+  bucket follows the same rule: tokens for a datagram then
+  dropped — oversize, a
   full droppable queue, no pinned client — are refunded, so
   dropped traffic cannot pace out datagrams that would have
   been forwarded. Empty-payload datagrams are dropped in both

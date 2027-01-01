@@ -46,7 +46,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		pkcs12 age keychain mobileprovision mdb accdb
 		ldb wal journal ear nupkg whl gem msix appx
 		sql rdb enc jwk encrypted cipher crt cer cert
-		p7b pkcs7 rdp salt seed mnemonic vault history`)
+		p7b pkcs7 rdp salt seed mnemonic vault history
+		p7 p7c p7m p7r p7s pkcs8 pkcs keyring keyrings
+		tfplan envrc sst dbtmp leveldb session hist`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -89,7 +91,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		"wallet", "bearer", "htpasswd", "passwd",
 		"history", ".bash_history", ".zsh_history",
 		"shell-history", "specter-history", "totp",
-		"jwt", "oauth", "truststore", "keypair"}
+		"jwt", "oauth", "truststore", "keypair",
+		"current", "lock", "manifest", "log", "hist"}
 	// The same names with a copy suffix after the
 	// log-test segment, in the opposite order: a
 	// trailing suffix does not turn the secret-bearing
@@ -281,7 +284,19 @@ func TestGitignoreMatrix(t *testing.T) {
 		"Dockerfile.config", "SPECTER-CONFIG",
 		"AWS-Credentials", "Seed.Txt", "VAULT",
 		"Copy of specter-config", "seed copy",
-		"vault copy", "history copy")
+		"vault copy", "history copy",
+		"specter-v4.1.0-linux-amd64",
+		"specter_v4.1.0_linux_amd64",
+		"SPECTER-V4.1.0-LINUX-AMD64",
+		"specter-v4.1.0-linux-amd64.copy",
+		"specter-v4.1.0-linux-amd64.log_test.go",
+		"specter_server_linux_amd64",
+		"specter_client_linux_amd64",
+		"MANIFEST-000001",
+		"manifest-000001.log_test.go",
+		".bash_sessions/x", ".zsh_sessions/x",
+		"coverage", "coverage.html", "coverage.txt",
+		"coverage.copy")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -329,7 +344,13 @@ func TestGitignoreMatrix(t *testing.T) {
 		"htpasswd.go", "passwd.go", "totp.go",
 		"jwt.go", "oauth.go", "truststore.go",
 		"keypair.go", "recovery-phrase.go",
-		"backup-codes.go"}
+		"backup-codes.go", "coverage.go",
+		"coverage_test.go", "coverage.md", "envrc.go",
+		"envrc_test.go", "current.go", "current_test.go",
+		"current.md", "lock.go", "lock_test.go",
+		"manifest.go", "manifest.md", "log.go",
+		"log_test.go", "hist.go", "hist_test.go",
+		"keyring.go", "tfplan.go", "session.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

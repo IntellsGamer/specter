@@ -1316,6 +1316,100 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 ![sS][sS][hH]_[kK][eE][yY][sS].[gG][oO]
 ![sS][sS][hH]_[kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]
 
+# Release-style binary names carrying a version, with
+# either separator and any platform, suffix-copy,
+# trailing-dot/space, alternate-stream or log-test
+# spelling after it, and the underscore separator
+# spelling of the server and client release names.
+# This block stands after the log-test and example
+# negations, so those spellings stay ignored here.
+[sS][pP][eE][cC][tT][eE][rR][-_][vV][0-9]*
+[sS][pP][eE][cC][tT][eE][rR][-_][0-9]*
+[sS][pP][eE][cC][tT][eE][rR][-_][sS][eE][rR][vV][eE][rR][-_ ]*
+[sS][pP][eE][cC][tT][eE][rR][-_][cC][lL][iI][eE][nN][tT][-_ ]*
+
+# Key, credential-store, plan, environment, database
+# and session extensions beyond the families above,
+# with suffix copies, trailing-dot/space, stream and
+# log-test spellings on the same terms: a PKCS#7 or
+# PKCS#8 container, a keyring, a saved plan, an
+# environment file under a dotted envrc name, a
+# LevelDB table or temporary, and a shell session
+# file carry the same material as the names above.
+# Ordinary source under these stems (keyring.go,
+# tfplan.go, session.go) stays trackable: no bare
+# extension wildcard is used.
+*.[pP]7
+*.[pP]7[._0-9 :-]*
+*.[pP]7[a-zA-Z]
+*.[pP]7[a-zA-Z][._0-9 :-]*
+*.[pP][kK][cC][sS]8
+*.[pP][kK][cC][sS]8[._0-9 :-]*
+*.[pP][kK][cC][sS]
+*.[pP][kK][cC][sS][._0-9 :-]*
+*.[kK][eE][yY][rR][iI][nN][gG]
+*.[kK][eE][yY][rR][iI][nN][gG][._0-9 :-]*
+*.[kK][eE][yY][rR][iI][nN][gG][sS]
+*.[kK][eE][yY][rR][iI][nN][gG][sS][._0-9 :-]*
+*.[tT][fF][pP][lL][aA][nN]
+*.[tT][fF][pP][lL][aA][nN][._0-9 :-]*
+*.[eE][nN][vV][rR][cC]
+*.[eE][nN][vV][rR][cC][._0-9 :-]*
+*.[sS][sS][tT]
+*.[sS][sS][tT][._0-9 :-]*
+*.[dD][bB][tT][mM][pP]
+*.[dD][bB][tT][mM][pP][._0-9 :-]*
+*.[lL][eE][vV][eE][lL][dD][bB]
+*.[lL][eE][vV][eE][lL][dD][bB][._0-9 :-]*
+*.[sS][eE][sS][sS][iI][oO][nN]
+*.[sS][eE][sS][sS][iI][oO][nN][._0-9 :-]*
+
+# LevelDB directory files and shell history and
+# session names beyond the families above, with
+# suffix copies, trailing-dot/space, stream and
+# log-test spellings on the same terms: the current,
+# lock, manifest and log files of a database
+# directory, a shortened history name, and a shell
+# session directory carry the same material as the
+# names above. Ordinary source and documentation
+# under these stems stays trackable on the same
+# terms as the stems above, as do coverage source
+# and documentation under the coverage output name.
+[cC][uU][rR][rR][eE][nN][tT]
+[cC][uU][rR][rR][eE][nN][tT][._0-9 :-]*
+[lL][oO][cC][kK]
+[lL][oO][cC][kK][._0-9 :-]*
+[mM][aA][nN][iI][fF][eE][sS][tT]
+[mM][aA][nN][iI][fF][eE][sS][tT][._0-9 :-]*
+[lL][oO][gG]
+[lL][oO][gG][._0-9 :-]*
+[hH][iI][sS][tT]
+[hH][iI][sS][tT][._0-9 :-]*
+*[._-][hH][iI][sS][tT]
+*[._-][hH][iI][sS][tT][._0-9 :-]*
+[sS][eE][sS][sS][iI][oO][nN][sS]/
+*[._-][sS][eE][sS][sS][iI][oO][nN][sS]/
+![cC][uU][rR][rR][eE][nN][tT].[gG][oO]
+![cC][uU][rR][rR][eE][nN][tT]_[tT][eE][sS][tT].[gG][oO]
+![cC][uU][rR][rR][eE][nN][tT].[mM][dD]
+![lL][oO][cC][kK].[gG][oO]
+![lL][oO][cC][kK]_[tT][eE][sS][tT].[gG][oO]
+![lL][oO][cC][kK].[mM][dD]
+![mM][aA][nN][iI][fF][eE][sS][tT].[gG][oO]
+![mM][aA][nN][iI][fF][eE][sS][tT]_[tT][eE][sS][tT].[gG][oO]
+![mM][aA][nN][iI][fF][eE][sS][tT].[mM][dD]
+![lL][oO][gG].[gG][oO]
+![lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+![lL][oO][gG].[mM][dD]
+![hH][iI][sS][tT].[gG][oO]
+![hH][iI][sS][tT]_[tT][eE][sS][tT].[gG][oO]
+![hH][iI][sS][tT].[mM][dD]
+![cC][oO][vV][eE][rR][aA][gG][eE].[gG][oO]
+![cC][oO][vV][eE][rR][aA][gG][eE]_[tT][eE][sS][tT].[gG][oO]
+![cC][oO][vV][eE][rR][aA][gG][eE].[mM][dD]
+![eE][nN][vV][rR][cC].[gG][oO]
+![eE][nN][vV][rR][cC]_[tT][eE][sS][tT].[gG][oO]
+
 # Config, credential, key, seed, vault, wallet and
 # history names beyond the families above, in any
 # letter case and under suffix copies, trailing-dot/

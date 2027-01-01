@@ -102,8 +102,8 @@ func TestGateLengtheningDemandJump(t *testing.T) {
 		s.demand = 10_000_000
 		s.run(20)
 		if avg := s.run(10); avg < 0.97*tc.link {
-			t.Fatalf("base %v delta %v: recovery avg %.0f of %.0f at 20-30s",
-				tc.base, tc.delta, avg, tc.link)
+			t.Fatalf("base %v delta %v: recovery avg %.0f of %.0f at 20-30s level %d base %v sample %v rate %.0f",
+				tc.base, tc.delta, avg, tc.link, s.tuner.read.level, s.tuner.read.minRTT, s.lastSamp, s.lastRate)
 		}
 		if avg := s.run(60); avg < 0.97*tc.link {
 			t.Fatalf("base %v delta %v: tail avg %.0f of %.0f",

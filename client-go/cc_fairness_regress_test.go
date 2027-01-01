@@ -294,7 +294,9 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 		cap > 1600*time.Millisecond {
 		t.Fatalf("ACK deferral cap for full-bucket deficit = %v, want near 1.5s", cap)
 	}
-	w.bwEst = 81920 // pacing rate 102400 with the probe gain
+	// Pacing rate 102400: the probe gain scales
+	// with the 900ms baseline to 1+25/900.
+	w.bwEst = 102400 / (1 + 25.0/900)
 	w.tokens, w.exemptTokens = 1<<20, 1<<20
 	if cap := w.ackDeferCapLocked(0, 0, false, false); cap != 5625*time.Microsecond {
 		t.Fatalf("ACK deferral cap at 102400 B/s = %v, want 5.625ms", cap)

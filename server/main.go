@@ -334,6 +334,57 @@ func pskListPlaceholderOnly(raw string) bool {
 	return true
 }
 
+// rawPSKSecretPresent judges the raw psk value as
+// written, not the decoded string: a secret wrapped
+// in an array or object fails string decoding, and
+// judging the decoded value alone let a readable
+// file carry it past the readability refusal and
+// warning under an environment override, with
+// migration preserving it verbatim. Any string in
+// the raw value that is not a placeholder counts,
+// as does a non-string scalar that could carry the
+// secret in another spelling; a value whose strings
+// are all placeholders, or an empty container, is
+// exempt on the same terms as a placeholder string.
+func rawPSKSecretPresent(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false
+	}
+	var v interface{}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return true
+	}
+	var walk func(v interface{}) bool
+	walk = func(v interface{}) bool {
+		switch t := v.(type) {
+		case string:
+			return strings.TrimSpace(t) != "" &&
+				!pskListPlaceholderOnly(t)
+		case []interface{}:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+			return false
+		case map[string]interface{}:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+			return false
+		case nil:
+			return false
+		default:
+			return true
+		}
+	}
+	return walk(v)
+}
+
 func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir string, autoConfig bool) ([][]byte, error) {
 	fileRaw, fileSet := getenv("SPECTER_PSK_FILE")
 	envRaw, envSet := getenv("SPECTER_PSK")
@@ -2190,6 +2241,11 @@ type loadedConfig struct {
 	// value or a default in their place.
 	invalid map[string]bool
 	raw     map[string]json.RawMessage
+	// pskSecretPresent judges the raw psk value: a
+	// non-placeholder secret wrapped in a non-string
+	// value still stands in the file for the
+	// readability refusal and warning.
+	pskSecretPresent bool
 	// orig is the exact bytes read, and id the file they were
 	// read from, so migration can refuse to overwrite a file
 	// that changed or was replaced since it was read.
@@ -2509,8 +2565,7 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 			errs[key] = err
 		}
 	}
-	if fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" &&
-		!pskListPlaceholderOnly(*fc.PSK) &&
+	if rawPSKSecretPresent(raw["psk"]) &&
 		(fi.Mode().Perm()&0o077 != 0 ||
 			aclGrantsBytesFor(acl, 0o4, id.uid,
 				uint32(os.Geteuid()))) {
@@ -2556,7 +2611,8 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	return &loadedConfig{
 		fc: &fc, path: rewritePath, mode: fullFileMode(fi.Mode()),
 		missing: missing, errs: errs, invalid: invalid, raw: raw,
-		orig: b, id: id, acl: acl, parentID: parentID,
+		pskSecretPresent: rawPSKSecretPresent(raw["psk"]),
+		orig:             b, id: id, acl: acl, parentID: parentID,
 		hardlinked: hardlinked,
 		noMigrate:  noMigrate || hardlinked,
 	}, nil
@@ -3193,9 +3249,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 				return c, fmt.Errorf("config file %s changed while it was being read", path)
 			}
 		}
-		if autoConfig && fc.PSK != nil &&
-			strings.TrimSpace(*fc.PSK) != "" &&
-			!pskListPlaceholderOnly(*fc.PSK) {
+		if autoConfig && lc.pskSecretPresent {
 			// A placeholder PSK is not a secret
 			// standing in the file, so it does not
 			// trigger the readability refusal; it is
@@ -3294,7 +3348,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 		// logged even when the file value is well-formed, so
 		// the file credential is never dropped silently.
 		if envPSKSource && fc != nil &&
-			((fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "") ||
+			(loaded.pskSecretPresent ||
 				(fc.PSKFile != nil && strings.TrimSpace(*fc.PSKFile) != "")) &&
 			!loaded.invalid["psk"] && !loaded.invalid["psk_file"] {
 			log.Printf("warn: config file %s: psk/psk_file overridden by the environment PSK source", path)
@@ -4581,6 +4635,15 @@ func (nc *nonceCacheT) checkAndRecordStateMode(
 			nc.markSaturatedLocked(now)
 			return nonceUnknownSaturated, 0
 		}
+		if nc.saturatedLocked(now) {
+			// The epoch mark stands while the
+			// filter has rotated room again:
+			// this may be a nonce whose
+			// recording saturation refused, so
+			// recording it now does not make
+			// the presentation one-time proof.
+			return nonceUnknownSaturated, 0
+		}
 		return nonceUnknownFull, 0
 	}
 	nc.next++
@@ -4784,6 +4847,17 @@ func (nc *nonceCacheT) checkAndRecordCookieState(nonce, identity []byte,
 			// and the epoch mark keeps it from
 			// reading fresh after the cache drains.
 			nc.markSaturatedLocked(now)
+			return nonceUnknownSaturated
+		}
+		if nc.saturatedLocked(now) {
+			// The epoch mark stands while the
+			// filter has rotated room again and
+			// the map is still full: this may be
+			// a nonce whose consumption
+			// saturation refused to record, and
+			// recording it now must not lift
+			// the amplification cap on the
+			// repeat presentation.
 			return nonceUnknownSaturated
 		}
 		return nonceUnknownFull
@@ -6814,6 +6888,23 @@ type trunkBufDir struct {
 	shareRate          float64
 	shareProveWindows  int
 	shareSuppressUntil time.Time
+	// shareChain records a share step that bought
+	// rate under a deep excess: the next step
+	// re-earns on a shorter cadence, so escaping a
+	// deep share collapse climbs instead of
+	// restarting the full stability span per level.
+	shareChain bool
+	// shareStableSince is when share steps first
+	// started buying rate under the standing
+	// excess; a verdict audit waits for that
+	// stability instead of draining the ramp.
+	shareStableSince time.Time
+	// shareDeepSteps bounds deep-tier steps per
+	// escape episode: past it the ordinary gates
+	// govern, so buying share does not become an
+	// unbounded window arms race against the queue.
+	shareDeepSteps int
+	shareDeepAt    time.Time
 	// suspectMin is the smallest suspect sample in
 	// the standing suspect run, and driftWindows
 	// counts consecutive unloaded low-rate windows
@@ -9778,7 +9869,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// where the step proved queue instead.
 	standingFull := fullRatio >= 0.90 &&
 		fullRatio <= 1.10 &&
-		suspectSample <= minRTT+50*time.Millisecond
+		suspectSample <= minRTT+75*time.Millisecond
 	ambiguousExcess := minRTT > 0 &&
 		suspectSample > 0 && !deepOwnQueue &&
 		(suspectSample-minRTT > 50*time.Millisecond ||
@@ -9856,6 +9947,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			dir.shareFromLevel = 0
 			dir.shareRate = 0
 			dir.shareProveWindows = 0
+			dir.shareChain = false
 		case dir.shareProveWindows >= 3:
 			dir.queueUntil = now.Add(5 * time.Minute)
 			dir.queueRate = rate
@@ -9871,12 +9963,23 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			dir.shareFromLevel = 0
 			dir.shareRate = 0
 			dir.shareProveWindows = 0
+			dir.shareChain = suspectSample >
+				dir.minRTT+250*time.Millisecond ||
+				wantRaw <= float64(dir.level)*0.45
+			if dir.shareChain {
+				dir.shareDeepSteps++
+				dir.shareDeepAt = now
+			}
+			if dir.shareStableSince.IsZero() {
+				dir.shareStableSince = now
+			}
 		case now.Sub(dir.shareAt) > 12*time.Second:
 			dir.shareSuppressUntil =
 				now.Add(5 * time.Minute)
 			dir.shareFromLevel = 0
 			dir.shareRate = 0
 			dir.shareProveWindows = 0
+			dir.shareChain = false
 		}
 	}
 	// A share probe qualifies only under a queue
@@ -9890,30 +9993,68 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// excess cap bounds the queue tax the step
 	// can add, and the cadence bounds how fast
 	// share can be bought.
-	shareQualified := queueStanding && dir.queueCap &&
+	// A deep collapse sits past those ordinary
+	// gates by construction: the excess stands far
+	// past the cap, the want a small fraction of
+	// the level, the rate under the verdict rate,
+	// the level at the floor. Gating the deep tier
+	// on the ordinary bounds sealed the share at
+	// the floor for as long as other traffic held
+	// the queue. The deep tier keeps the stability
+	// evidence (verdict age, stable sample, full
+	// window) and relaxes the magnitude bounds,
+	// and a step that bought rate chains the next
+	// on a shorter cadence, bounded per episode.
+	if suspectSample <= dir.minRTT+50*time.Millisecond {
+		dir.shareStableSince = time.Time{}
+		dir.shareChain = false
+		dir.shareDeepSteps = 0
+	}
+	if !dir.shareDeepAt.IsZero() &&
+		now.Sub(dir.shareDeepAt) > 10*time.Minute {
+		dir.shareDeepSteps = 0
+	}
+	deepShare := (suspectSample >
+		dir.minRTT+250*time.Millisecond ||
+		wantRaw <= float64(dir.level)*0.45) &&
+		dir.shareDeepSteps < 3
+	shareCadence := 20 * time.Second
+	if dir.shareChain && deepShare {
+		shareCadence = 5 * time.Second
+	}
+	shareQualified := queueStanding &&
+		(dir.queueCap || deepShare &&
+			now.Sub(dir.queueSince) >= 60*time.Second) &&
 		!sampleMinConfirms &&
 		(!dir.queueFromDrain ||
 			now.Sub(dir.queueSince) >= 90*time.Second) &&
 		dir.shareFromLevel == 0 &&
 		(!probePending ||
-			now.Sub(dir.queueSince) >= 20*time.Second) &&
+			now.Sub(dir.queueSince) >= shareCadence) &&
 		!dir.queueSince.IsZero() &&
-		(now.Sub(dir.queueSince) >= 20*time.Second ||
+		(now.Sub(dir.queueSince) >= shareCadence ||
 			dir.level < dir.queueLevel &&
 				suspectSample >= dir.queueRecent-
 					trunkBaselineBand(dir.minRTT)/2) &&
 		(dir.shareAt.IsZero() ||
-			now.Sub(dir.shareAt) >= 20*time.Second) &&
+			now.Sub(dir.shareAt) >= shareCadence) &&
 		now.After(dir.shareSuppressUntil) &&
 		dir.level <= trunkBufLevelUp(dir.queueLevel) &&
-		dir.level > trunkBufMin &&
+		(dir.level > trunkBufMin || deepShare) &&
 		dir.level < trunkBufMax &&
 		wantRaw < float64(dir.level)*0.85 &&
-		wantRaw > float64(dir.level)*0.60 &&
-		fullRatio > 0.80 && fullRatio <= 1.15 &&
+		(wantRaw > float64(dir.level)*0.60 ||
+			deepShare &&
+				wantRaw > float64(dir.level)*0.15) &&
+		fullRatio > 0.80 &&
+		(fullRatio <= 1.15 || deepShare && fullRatio <= 1.35) &&
 		suspectSample > dir.minRTT+50*time.Millisecond &&
-		suspectSample <= dir.minRTT+250*time.Millisecond &&
-		rate >= scaledQueueRate*0.90 &&
+		(suspectSample <= dir.minRTT+250*time.Millisecond ||
+			deepShare &&
+				suspectSample <=
+					dir.minRTT+2500*time.Millisecond) &&
+		(rate >= scaledQueueRate*0.90 ||
+			deepShare && rate >= scaledQueueRate*0.70) &&
 		suspectSample <= dir.queueRecent+
 			trunkBaselineBand(dir.minRTT)
 	if !wireYoung && wireProof {
@@ -10071,15 +10212,36 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// moderately above the lifetime minimum is
 	// ordinary lengthening evidence and does not
 	// audit.
+	// A queue verdict standing for minutes at a
+	// stable moderate excess may equally be a route
+	// that lengthened behind the gate: the sample
+	// and rate the verdict explains are then the
+	// lengthened route's own, and share steps buy
+	// rate by growing the window without ever
+	// learning the baseline. A periodic audit drain
+	// separates them, bounded to moderate excess
+	// so a deep cross-traffic queue, whose sample
+	// barely moves across the step, is not expired
+	// into the baseline.
+	verdictAudit := queueStanding && dir.queueCap &&
+		dir.shareFromLevel == 0 && !dir.shareChain &&
+		!dir.queueSince.IsZero() &&
+		now.Sub(dir.queueSince) >= 20*time.Second &&
+		!dir.shareStableSince.IsZero() &&
+		now.Sub(dir.shareStableSince) >= 90*time.Second &&
+		suspectSample > minRTT+100*time.Millisecond &&
+		suspectSample <= minRTT+300*time.Millisecond &&
+		fullRatio > 0.80 && fullRatio <= 1.35
 	if !routeShrinkRaised && !wireYoung && wireProof &&
 		dir.routeFromLevel == 0 && !probePending &&
 		!dir.deepChain &&
 		dir.level > trunkBufMin && dir.lifeMinRTT > 0 &&
-		minRTT > dir.lifeMinRTT+35*time.Millisecond &&
-		minRTT*100 > dir.lifeMinRTT*135 &&
-		suspectSample > dir.lifeMinRTT+
-			60*time.Millisecond &&
-		fullRatio > 0.80 && fullRatio <= 1.90 &&
+		(verdictAudit ||
+			minRTT > dir.lifeMinRTT+35*time.Millisecond &&
+				minRTT*100 > dir.lifeMinRTT*135 &&
+				suspectSample > dir.lifeMinRTT+
+					60*time.Millisecond &&
+				fullRatio > 0.80 && fullRatio <= 1.90) &&
 		!now.Before(dir.auditUntil) &&
 		(dir.routeVerdictAt.IsZero() ||
 			now.Sub(dir.routeVerdictAt) >=
@@ -10088,6 +10250,15 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			dir.auditRate = rate
 		}
 		dir.auditActive = true
+		if verdictAudit {
+			// One separating step per spacing:
+			// the verdict outcome may not set
+			// the spacing on every branch, and
+			// re-auditing each cadence drained
+			// a cross-traffic share to the
+			// floor a step at a time.
+			dir.auditUntil = now.Add(10 * time.Minute)
+		}
 		routeTarget = trunkBufLevelDown(dir.level - 1)
 		want = routeTarget
 		routeShrinkRaised = true
@@ -10284,9 +10455,11 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		suspectSample > minRTT+trunkBaselineBand(minRTT) &&
 		want <= dir.level
 	if (probeSaturated || standingGrow) &&
-		!probeSuppressed &&
+		(!probeSuppressed || standingGrow &&
+			rate > dir.probeSuppressRate*1.25) &&
 		!routeActive && !routeRaised &&
-		!routeShrinkRaised && !queueStandingSample &&
+		!routeShrinkRaised &&
+		(!queueStandingSample || standingGrow) &&
 		(minRTT >= 100*time.Millisecond ||
 			deepOnlyProbe || standingGrow) &&
 		want < dir.level*2 &&
@@ -10333,7 +10506,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	shareRaised := false
 	if shareQualified && !routeActive && !routeRaised &&
 		!routeShrinkRaised {
-		if up := trunkBufLevelUp(dir.level); up > dir.level {
+		up := trunkBufLevelUp(dir.level)
+		if up > dir.level {
 			want = up
 			shareRaised = true
 			probeRaised = true
@@ -10390,7 +10564,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		want = trunkBufMin
 	}
 	if queueStanding && !routeRaised && !shareRaised &&
-		want > dir.want {
+		!standingGrow && want > dir.want {
 		// Jump and saturation growth do not excursion
 		// past the sizing want a queue verdict
 		// already judged while that verdict stands;
@@ -12012,6 +12186,53 @@ func (q *outQueue) tryPop() (outItem, bool) {
 	return item, true
 }
 
+// tryPopSlice pops at most maxPayload payload bytes
+// of the head DATA frame, requeueing the remainder at
+// the head with the frame flags and completion
+// callback. Lane service slices to the credit and
+// per-stream share standing instead of borrowing a
+// whole frame past both. A non-DATA head, or a frame
+// that fits, pops whole.
+func (q *outQueue) tryPopSlice(maxPayload int) (outItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return outItem{}, false
+	}
+	item := q.items[0]
+	if maxPayload <= 0 || len(item.frame) < 8 ||
+		item.frame[4] != muxDATA ||
+		len(item.frame)-8 <= maxPayload {
+		q.items = q.items[1:]
+		q.bytes -= item.data
+		releaseQueued(q.owner, item.data)
+		q.signalSpace()
+		return item, true
+	}
+	sid := binary.BigEndian.Uint32(item.frame[0:4])
+	payload := item.frame[8:]
+	sliced := item
+	sliced.frame = muxEncode(sid, muxDATA, 0,
+		payload[:maxPayload])
+	sliced.onSent = nil
+	sliced.synack = false
+	rem := item
+	rem.frame = muxEncode(sid, muxDATA, item.frame[5],
+		payload[maxPayload:])
+	if item.data == len(payload) {
+		sliced.data = maxPayload
+		rem.data = item.data - maxPayload
+		q.bytes -= maxPayload
+		releaseQueued(q.owner, maxPayload)
+	} else {
+		sliced.data = 0
+	}
+	sliced.charge = nil
+	q.items[0] = rem
+	q.signalSpace()
+	return sliced, true
+}
+
 func (q *outQueue) peek() (outItem, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -12218,8 +12439,12 @@ const maxFrameWireLen = 21 + 8 + (drrQuantum - 8) + 510
 // frameWireLen is the worst-case on-wire length of one mux frame record,
 // including header, tag, and maximum padding.
 func frameWireLen(frame []byte) int {
-	total := 2 + 16 + 3 + len(frame)
-	return total + maxBucketPad(total, len(frame) >= muxRecordMaxData)
+	return frameWireLenN(len(frame))
+}
+
+func frameWireLenN(frameLen int) int {
+	total := 2 + 16 + 3 + frameLen
+	return total + maxBucketPad(total, frameLen >= muxRecordMaxData)
 }
 
 // frameCharge is what a frame costs its stream's
@@ -13297,6 +13522,7 @@ func (w *muxWriter) gather() []outItem {
 	var newSids []uint32
 	bulkSids := map[uint32]bool{}
 	largeBulkSids := map[uint32]bool{}
+	queuedLargeSids := map[uint32]bool{}
 	servedSids := map[uint32]bool{}
 	backloggedSids := map[uint32]bool{}
 	w.mu.Lock()
@@ -13319,8 +13545,18 @@ func (w *muxWriter) gather() []outItem {
 		if queued > 0 || headFIN {
 			backloggedSids[sid] = true
 		}
-		if queued > 4096 ||
-			(headData && frameWireLen(head.frame) > interactiveCap) {
+		if queued > 4096 {
+			bulkSids[sid] = true
+			largeBulkSids[sid] = true
+			queuedLargeSids[sid] = true
+		} else if headData &&
+			frameWireLen(head.frame) > interactiveCap {
+			// Large for guarantee purposes, but
+			// not queued-large: one frame past
+			// the lane is exactly the refill
+			// shape the per-stream share slices,
+			// and exempting it from that share
+			// served it whole every gather.
 			bulkSids[sid] = true
 			largeBulkSids[sid] = true
 		} else if (headData || headFIN) && w.waited[sid] == q {
@@ -13612,6 +13848,30 @@ func (w *muxWriter) gather() []outItem {
 	// from its fair share, not added on top.
 	interactiveBytes := 0
 	synackBytes := 0
+	// Per-stream lane share: at most twice the fair
+	// share of this batch while bulk waits, across
+	// the lane and the DRR service below. Gating the
+	// lane only on negative credit let a queue
+	// refilling one small frame per gather take that
+	// frame whole every gather, many times its fair
+	// share beside many bulk streams, with accrual
+	// rounds in the same gather repaying the debt.
+	// Lane frames slice to the credit and share
+	// standing, so priority is order, not bytes past
+	// the share. With no bulk waiting the lane is
+	// work-conserving as before.
+	lanePerStream := batchCap
+	if len(bulkSids) > 0 && len(backloggedSids) > 0 {
+		lanePerStream = 2 * batchCap / len(backloggedSids)
+		if lanePerStream < 16 {
+			lanePerStream = 16
+		}
+	}
+	laneSids := map[uint32]bool{}
+	for _, sid := range newSids {
+		laneSids[sid] = true
+	}
+	servedCharge := map[uint32]int{}
 	// SYNACKs share the lane bound in aggregate: exempting each
 	// one let a SYNACK flood (hundreds of streams resolving at
 	// once) fill the batch past the cap before DRR, and the
@@ -13637,49 +13897,65 @@ func (w *muxWriter) gather() []outItem {
 			w.mu.Unlock()
 			continue
 		}
-		// The lane borrows against fair-share
-		// credit: a stream whose credit is already
-		// negative takes the DRR path until accrual
-		// repays it, so a queue refilling one frame
-		// per gather cannot borrow the lane every
-		// gather at several times its fair share.
-		// The check is once per stream, so a SYNACK
-		// and the first DATA behind it still ride
-		// together; a SYNACK head is exempt so
-		// setup is never queued behind the debt.
-		if head, ok := q.peek(); ok && !head.synack &&
-			w.deficits[sid] < 0 {
-			w.mu.Unlock()
-			continue
-		}
 		for taken := 0; taken < 2; taken++ {
 			head, ok := q.peek()
 			if !ok {
 				break
 			}
+			// The lane spends only credit standing,
+			// sliced to it and to the per-stream
+			// share: a SYNACK head is exempt so
+			// setup is never queued behind debt,
+			// and the DATA behind it slices to
+			// whatever credit and share remain.
+			slice := 0
+			if !head.synack {
+				slice = w.deficits[sid]
+				if room := lanePerStream -
+					servedCharge[sid]; slice > room {
+					slice = room
+				}
+				if slice <= 0 {
+					break
+				}
+				if charge := frameCharge(head.frame); slice > charge {
+					slice = charge
+				}
+			}
 			wl := frameWireLen(head.frame)
+			if slice > 0 && len(head.frame) >= 8 &&
+				head.frame[4] == muxDATA {
+				wl = frameWireLenN(8 + slice)
+			}
 			if head.synack && synackBytes > 0 && synackBytes+wl > synackCap {
 				break
 			}
 			if total+wl > batchCap && len(frames) > 0 && !head.synack {
 				break
 			}
-			// No first-frame exemption: an interactive frame
-			// larger than the lane cap (a 4KiB frame against a
-			// 2KiB batch) served alone every gather refills the
-			// lane ahead of DRR forever, and DRR never runs
-			// because total already exceeds the batch. Oversize
-			// interactive frames take the DRR path instead,
-			// where deficit accounting is fair against bulk.
-			// SYNACKs are tiny and exempt so stream setup is
-			// never queued behind the lane cap.
 			if interactiveBytes+wl > interactiveCap && !head.synack {
-				break
+				// Slice to the lane room left
+				// instead of yielding the whole
+				// frame to DRR, where accrual
+				// rounds would mint credit for
+				// it whole beside bulk.
+				room := interactiveCap - interactiveBytes
+				if room <= 64 {
+					break
+				}
+				if slice > room-64 {
+					slice = room - 64
+				}
+				if slice <= 0 {
+					break
+				}
+				wl = frameWireLenN(8 + slice)
 			}
-			item, ok := q.tryPop()
+			item, ok := q.tryPopSlice(slice)
 			if !ok {
 				break
 			}
+			wl = frameWireLen(item.frame)
 			item.queue = q
 			item.gen = qGen
 			w.protectFrameLocked(item)
@@ -13696,6 +13972,8 @@ func (w *muxWriter) gather() []outItem {
 			if !item.synack {
 				dataChargeServed +=
 					frameCharge(item.frame)
+				servedCharge[sid] +=
+					frameCharge(item.frame)
 			}
 			if w.deficits[sid] < -4*drrQuantum {
 				w.deficits[sid] = -4 * drrQuantum
@@ -13706,6 +13984,7 @@ func (w *muxWriter) gather() []outItem {
 				// Advance the lane rotation on any
 				// new-stream serve, not only SYNACKs.
 				w.synackCursor = sid
+				break
 			}
 		}
 		w.mu.Unlock()
@@ -13776,8 +14055,23 @@ func (w *muxWriter) gather() []outItem {
 	if start >= len(order) {
 		start = 0
 	}
-	serveOneFloor := func(sid uint32, idx int,
-		floorDebt bool) bool {
+	// capSlice bounds one service of a non-large
+	// stream to its per-stream share of this gather
+	// while bulk waits, across lane and DRR alike.
+	capSlice := func(sid uint32, charge int) (int, bool) {
+		if queuedLargeSids[sid] || len(bulkSids) == 0 {
+			return charge, true
+		}
+		room := lanePerStream - servedCharge[sid]
+		if room <= 0 {
+			return 0, false
+		}
+		if charge > room {
+			charge = room
+		}
+		return charge, true
+	}
+	serveOne := func(sid uint32, idx int) bool {
 		w.mu.Lock()
 		q := w.queues[sid]
 		if q == nil {
@@ -13790,17 +14084,22 @@ func (w *muxWriter) gather() []outItem {
 			w.mu.Unlock()
 			return false
 		}
-		wl := frameWireLen(head.frame)
+		slice, ok := capSlice(sid, frameCharge(head.frame))
+		if !ok {
+			w.mu.Unlock()
+			return false
+		}
 		// Pop and protect under w.mu: the registered
 		// queue guards the generation until the frame
 		// leaves it, and the parked reference must be
 		// noted before unregister and churn can evict
 		// the generation in between.
-		item, ok := q.tryPop()
+		item, ok := q.tryPopSlice(slice)
 		if !ok {
 			w.mu.Unlock()
 			return false
 		}
+		wl := frameWireLen(item.frame)
 		// The queue is part of the frame's
 		// incarnation identity on every gather path;
 		// without it a shed SYNACK reads as stale at
@@ -13813,15 +14112,12 @@ func (w *muxWriter) gather() []outItem {
 		if w.deficits[sid] < -4*drrQuantum {
 			w.deficits[sid] = -4 * drrQuantum
 		}
-		if floorDebt && w.deficits[sid] < 0 {
-			// A guarantee frame past a batch the
-			// priority shares filled is not charged
-			// into debt: the bulk queue did not
-			// borrow its share, the shares took
-			// the batch, and debt would bar the
-			// guarantee on the next gather.
-			w.deficits[sid] = 0
-		}
+		// Debt stands, guarantee frames included:
+		// forgiving it when priority shares filled
+		// the batch let the same queue take the
+		// guarantee every gather at several times
+		// its fair share. Accrual repays it and
+		// the guarantee rotates meanwhile.
 		if item.synack {
 			w.noteSynackServedLocked(sid, q)
 		}
@@ -13832,6 +14128,7 @@ func (w *muxWriter) gather() []outItem {
 		if !item.synack {
 			dataServed = true
 			dataChargeServed += frameCharge(item.frame)
+			servedCharge[sid] += frameCharge(item.frame)
 			if waitedSnapshot[sid] == q &&
 				!largeBulkSids[sid] {
 				waitedServed = true
@@ -13842,9 +14139,6 @@ func (w *muxWriter) gather() []outItem {
 			}
 		}
 		return true
-	}
-	serveOne := func(sid uint32, idx int) bool {
-		return serveOneFloor(sid, idx, false)
 	}
 	// pick returns the highest-credit stream whose
 	// head frame passes accept, ties broken by the
@@ -13870,12 +14164,29 @@ func (w *muxWriter) gather() []outItem {
 				continue
 			}
 			head, ok := q.peek()
+			if !ok || head.synack &&
+				len(bulkSids) > 0 {
+				// Beside bulk, SYNACKs serve
+				// only through the lane share;
+				// DRR filling the batch
+				// remainder with them past that
+				// share breaks the bulk
+				// guarantee bound. With no bulk
+				// waiting a SYNACK head still
+				// needs DRR progress.
+				continue
+			}
+			charge := frameCharge(head.frame)
+			slice, ok := capSlice(sid, charge)
 			if !ok {
 				continue
 			}
 			wl := frameWireLen(head.frame)
-			if !accept(sid, deficits[sid], wl,
-				frameCharge(head.frame)) {
+			if slice < charge && len(head.frame) >= 8 &&
+				head.frame[4] == muxDATA {
+				wl = frameWireLenN(8 + slice)
+			}
+			if !accept(sid, deficits[sid], wl, slice) {
 				continue
 			}
 			if !found || deficits[sid] > bestDeficit {
@@ -13903,6 +14214,7 @@ func (w *muxWriter) gather() []outItem {
 	// paying any stream past its share of the room
 	// it actually contests. Credit caps at a quantum
 	// past one share each round, as the first accrual.
+	roundsLimit := 128
 	for round := 0; ; round++ {
 		for total < batchCap {
 			sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
@@ -13913,7 +14225,7 @@ func (w *muxWriter) gather() []outItem {
 				break
 			}
 		}
-		if total >= batchCap || round >= 128 {
+		if total >= batchCap || round >= roundsLimit {
 			break
 		}
 		remaining := batchCap - total
@@ -13924,7 +14236,8 @@ func (w *muxWriter) gather() []outItem {
 			if !ok {
 				continue
 			}
-			if frameWireLen(head.frame) <= remaining {
+			if frameWireLen(head.frame) <= remaining ||
+				!largeBulkSids[sid] {
 				still = append(still, sid)
 			}
 		}
@@ -13932,9 +14245,30 @@ func (w *muxWriter) gather() []outItem {
 			w.mu.Unlock()
 			break
 		}
-		share := remaining / len(still)
-		if share < 64 {
-			share = 64
+		// The share denominator counts every
+		// backlogged stream, not only heads that
+		// fit the room left: bulk frames too large
+		// for the remaining batch still contest
+		// the share, and dividing by fitting heads
+		// alone minted the whole remaining batch
+		// to a small-frame queue beside them.
+		denom := len(still)
+		if len(backloggedSids) > denom {
+			denom = len(backloggedSids)
+		}
+		share := remaining / denom
+		if share < 16 {
+			share = 16
+		}
+		if round == 0 {
+			// Minting past one quantum of credit
+			// cannot change service: every head
+			// its credit could cover already
+			// had the chance.
+			roundsLimit = drrQuantum/share + 2
+			if roundsLimit > 128 {
+				roundsLimit = 128
+			}
 		}
 		creditCap := drrQuantum + share
 		for _, sid := range still {
@@ -13966,12 +14300,10 @@ func (w *muxWriter) gather() []outItem {
 	// rotates to another queue or waits for accrual
 	// to repay it. That is the multi-gather
 	// progress guarantee for a frame larger than a
-	// rate-sized batch. Where priority shares
-	// filled the batch to within a third of the
-	// cap, the guarantee frame is not charged into
-	// debt: the shares took the batch, and debt
-	// would bar the guarantee on the next gather
-	// while the shares refill it. A queue in debt
+	// rate-sized batch. The charge stands into
+	// debt even where priority shares filled the
+	// batch: forgiving it let the same queue take
+	// the guarantee every gather. A queue in debt
 	// does not take the guarantee: it already
 	// borrowed its share. Overshoot stays bounded
 	// by the two guaranteed frames past the cap,
@@ -13980,10 +14312,16 @@ func (w *muxWriter) gather() []outItem {
 	priorityFilled := priorityTotal*3 >= batchCap*2
 	if total <= batchCap+batchCap/2 {
 		if sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
+			// A sole large queue has no peer to
+			// rotate the guarantee to; debt
+			// alone must not starve it beside
+			// small refill.
 			return largeBulkSids[sid] &&
-				needBulkSid(sid) && deficit >= 0
+				needBulkSid(sid) &&
+				(deficit >= 0 ||
+					len(largeBulkSids) == 1)
 		}); ok {
-			serveOneFloor(sid, idx, priorityFilled)
+			serveOne(sid, idx)
 		}
 	}
 	if priorityFilled {
@@ -14675,7 +15013,9 @@ func (w *muxWriter) run() {
 			continue
 		}
 		*buf = (*buf)[:0]
-		for _, f := range frames {
+		recordAt := make([]int, len(frames))
+		for i, f := range frames {
+			recordAt[i] = len(*buf)
 			*buf = w.rec.appendRecord(*buf, recData, f.frame)
 		}
 		if w.rec.exhausted {
@@ -14687,9 +15027,19 @@ func (w *muxWriter) run() {
 			return
 		}
 		w.trunk.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		if _, err := w.trunk.conn.Write(*buf); err != nil {
-			for _, f := range frames {
-				f.charge.refund()
+		if n, err := w.trunk.conn.Write(*buf); err != nil {
+			// A partial write already put the
+			// leading records on the wire:
+			// refunding their charges too leaks
+			// the bucket for datagrams that went
+			// out. Records the write reached
+			// commit; records past it refund.
+			for i, f := range frames {
+				if recordAt[i] < n {
+					f.charge.commit()
+				} else {
+					f.charge.refund()
+				}
 			}
 			w.releaseFrames(frames)
 			w.trunk.kill()
@@ -17457,8 +17807,15 @@ func (s *singleSession) sendRecordCharged(
 		return true
 	}
 	s.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-	if _, err := s.conn.Write(*buf); err != nil {
-		charge.refund()
+	if n, err := s.conn.Write(*buf); err != nil {
+		// A partial write put part of the reply on
+		// the wire; refunding its charge leaks the
+		// bucket for bytes that went out.
+		if n > 0 {
+			charge.commit()
+		} else {
+			charge.refund()
+		}
 		s.closeAll()
 		return true
 	}
@@ -18203,6 +18560,14 @@ type udpPkt struct {
 	// association. essentialFirst is their minimum.
 	essentialFirst  time.Time
 	essentialStamps map[essentialInFlightKey]time.Time
+	// charges are ASSOCIATE reply charges packetized
+	// into this packet. They commit at the first
+	// successful wire send, not at packetization: a
+	// pre-wire drop (amplification race, write
+	// failure) leaves the packet queued for
+	// retransmit, and committing there refreshed the
+	// destination for a reply that had not gone out.
+	charges []*natCharge
 }
 
 type deliverItem struct {
@@ -18378,8 +18743,26 @@ type udpSession struct {
 	// ratchet the baseline blind.
 	ccMinRTTFrozenSince time.Time
 	ccQueueStoodAt      time.Time
-	estRate             float64 // bottleneck delivery-rate estimate, bytes/s
-	estPeakAt           time.Time
+	// Trough RTT: the smallest sample of the current
+	// and previous short epochs. A trough at the
+	// baseline proves any queue drains to zero, so
+	// mean-sample excess is jitter or host delay, not
+	// standing queue; a trough far past the baseline
+	// for seconds, with the rate collapsed under its
+	// peak, is a lengthened route the baseline must
+	// follow instead of sealing the window against.
+	ccTroughCur       time.Duration
+	ccTroughPrev      time.Duration
+	ccTroughAt        time.Time
+	ccTroughHighSince time.Time
+	ccRebaseAt        time.Time
+	// ccEstPeak is the highest delivery-rate estimate
+	// reached recently; a collapse far under it bounds
+	// how long baseline rise may defer to a queue.
+	ccEstPeak   float64
+	ccEstPeakAt time.Time
+	estRate     float64 // bottleneck delivery-rate estimate, bytes/s
+	estPeakAt   time.Time
 	// Rise-rate bound for the estimate: the base it
 	// may rise a probe gain past, and when that
 	// window started.
@@ -19000,6 +19383,10 @@ func (s *udpSession) markSent(pkt *udpPkt, now time.Time) {
 	if pkt.seq > s.maxSentSeq {
 		s.maxSentSeq = pkt.seq
 	}
+	for _, charge := range pkt.charges {
+		charge.commit()
+	}
+	pkt.charges = nil
 }
 
 // nextCtrlSeq returns the wire seq for a control datagram: (type<<56)|counter.
@@ -21004,6 +21391,26 @@ func ccInflightCap(estRate float64, minRTT, srtt time.Duration) int {
 	return cap
 }
 
+// ccInflightCapNow is the session inflight cap with
+// probe headroom: a collapsed estimate under a
+// confirming trough doubles the cap, because a cap
+// sized by the collapsed estimate clocked by a
+// longer propagation delay delivers exactly the
+// collapsed rate and no sample can prove more. The
+// trough confirms no standing queue, so the extra
+// window probes delivery instead of queueing.
+func (s *udpSession) ccInflightCapNow(now time.Time) int {
+	capBytes := ccInflightCap(s.estRate, s.minRTT, s.srtt)
+	if cfg.udpCCDelay && s.ccRateCollapsed(now) &&
+		s.ccTroughConfirms(now) {
+		capBytes *= 2
+		if capBytes > 2<<20 {
+			capBytes = 2 << 20
+		}
+	}
+	return capBytes
+}
+
 // ccDelayFactor returns the multiplicative cwnd cut for the observed
 // RTT inflation, or 1 when queueing delay is within target. The
 // excess must also exceed the jitter shape: positive jitter
@@ -21037,6 +21444,230 @@ func ccDelayFactor(srtt, minRTT, rttvar time.Duration) float64 {
 		f = 0.95
 	}
 	return f
+}
+
+// ccBaselineBand is the excess past the baseline that
+// counts as queueing or route movement rather than
+// sample noise.
+func ccBaselineBand(minRTT time.Duration) time.Duration {
+	if t := minRTT / 10; t > ccQueueTarget {
+		return t
+	}
+	return ccQueueTarget
+}
+
+// ccTrough reports the smallest RTT sample of the
+// current and previous trough epochs.
+func (s *udpSession) ccTrough() time.Duration {
+	trough := s.ccTroughCur
+	if s.ccTroughPrev > 0 &&
+		(trough == 0 || s.ccTroughPrev < trough) {
+		trough = s.ccTroughPrev
+	}
+	return trough
+}
+
+// ccTroughConfirms reports a recent trough at the
+// baseline: the queue, if any, drains to zero inside
+// the epoch, so mean-sample excess above it is jitter
+// or host delay that no drain can remove. Cutting the
+// estimate against it, or refusing estimate rise
+// while it stands, spirals the window down to the
+// floor on a path whose propagation delay never
+// moved.
+func (s *udpSession) ccTroughConfirms(now time.Time) bool {
+	trough := s.ccTrough()
+	if trough <= 0 || s.minRTT <= 0 || s.ccTroughAt.IsZero() {
+		return false
+	}
+	fresh := 4 * s.srtt
+	if fresh < time.Second {
+		fresh = time.Second
+	}
+	return now.Sub(s.ccTroughAt) <= fresh &&
+		trough <= s.minRTT+ccBaselineBand(s.minRTT)
+}
+
+// ccQueueFactor is ccDelayFactor judged by the trough:
+// a confirming trough means no standing queue, however
+// far the mean sample sits past the baseline.
+func (s *udpSession) ccQueueFactor(now time.Time) float64 {
+	if s.ccTroughConfirms(now) {
+		return 1
+	}
+	return ccDelayFactor(s.srtt, s.minRTT, s.rttvar)
+}
+
+// ccRateCollapsed reports the estimate fallen far
+// under its recent peak, the signature of a window
+// sealed against a lengthened route (or a share
+// collapse a larger window must probe out of).
+func (s *udpSession) ccRateCollapsed(now time.Time) bool {
+	return s.ccEstPeak > 0 && s.estRate > 0 &&
+		s.estRate < 0.6*s.ccEstPeak &&
+		now.Sub(s.ccEstPeakAt) < 2*time.Minute
+}
+
+// ccObserveRTT folds one RTT sample into the trough,
+// the baseline, and the delay cut. Actor goroutine
+// only; srtt and rttvar already include the sample.
+func (s *udpSession) ccObserveRTT(now time.Time,
+	sample time.Duration) {
+	epoch := s.srtt
+	if epoch < 200*time.Millisecond {
+		epoch = 200 * time.Millisecond
+	}
+	if epoch > time.Second {
+		epoch = time.Second
+	}
+	switch {
+	case s.ccTroughAt.IsZero() ||
+		now.Sub(s.ccTroughAt) > 2*epoch:
+		s.ccTroughPrev = 0
+		s.ccTroughCur = sample
+		s.ccTroughAt = now
+	case now.Sub(s.ccTroughAt) > epoch:
+		s.ccTroughPrev = s.ccTroughCur
+		s.ccTroughCur = sample
+		s.ccTroughAt = now
+	case sample < s.ccTroughCur || s.ccTroughCur == 0:
+		s.ccTroughCur = sample
+	}
+	if s.ccQueueFactor(now) < 1 {
+		s.ccQueueStoodAt = now
+	}
+	trough := s.ccTrough()
+	if s.minRTT > 0 && trough > s.minRTT+
+		ccBaselineBand(s.minRTT) {
+		if s.ccTroughHighSince.IsZero() {
+			s.ccTroughHighSince = now
+		}
+	} else {
+		s.ccTroughHighSince = time.Time{}
+	}
+	// Trough re-baseline: a trough far past the
+	// baseline standing for seconds while the rate
+	// collapsed under its peak cannot be queue this
+	// window sustains, because the inflight cap
+	// sized by the stale baseline already throttles
+	// delivery under the estimate, and every delay
+	// cut shrinks the cap further. Deferring rise to
+	// that judged queue for minutes seals the tail
+	// at a fraction of the link. Re-baseline toward
+	// the trough less the queue delay the standing
+	// inflight can explain at the peak rate; a
+	// standing cross-traffic queue keeps the part
+	// of the excess inflight explains, and the next
+	// trough epoch re-judges the rest. A healthy
+	// rate under a standing trough is a queue, not
+	// a lengthened route, so re-baseline requires
+	// the collapse; the memory bound still ends a
+	// deferral that never collapses.
+	if s.minRTT > 0 && !s.ccTroughHighSince.IsZero() &&
+		now.Sub(s.ccTroughHighSince) >= 2*time.Second &&
+		now.Sub(s.ccRebaseAt) >= time.Second &&
+		s.ccRateCollapsed(now) {
+		excess := trough - s.minRTT
+		peak := s.ccEstPeak
+		if peak < s.estRate {
+			peak = s.estRate
+		}
+		var queueEst time.Duration
+		if peak > 0 && s.inflight > 0 {
+			queueEst = time.Duration(
+				float64(s.inflight) / peak *
+					float64(time.Second))
+		}
+		if queueEst > excess*3/4 {
+			queueEst = excess * 3 / 4
+		}
+		if to := trough - queueEst; to > s.minRTT {
+			s.minRTT = to
+			s.minRTTAt = now
+			s.ccMinRTTFrozenSince = time.Time{}
+			s.ccQueueStoodAt = time.Time{}
+			s.ccRebaseAt = now
+			s.ccTroughHighSince = now
+			statInc("udp_cc_rebaseline")
+			return
+		}
+	}
+	age := now.Sub(s.minRTTAt)
+	if nv := ccMinRTTUpdate(s.minRTT, sample, age); nv != s.minRTT {
+		rising := nv > s.minRTT && s.minRTT > 0
+		// Rise defers while a queue stands: rising
+		// then installs queue-inflated samples as
+		// the baseline within a few ACKs, queueing
+		// detection goes blind, and the queue
+		// stands for good. The deferral is bounded
+		// by the trough re-baseline above and by
+		// the memory here, so a lengthened route
+		// re-baselines in seconds once its trough
+		// stands, not after the memory.
+		standing := !s.ccQueueStoodAt.IsZero() &&
+			now.Sub(s.ccQueueStoodAt) <= ccMinRTTWindow
+		if rising && standing &&
+			(s.ccMinRTTFrozenSince.IsZero() ||
+				now.Sub(s.ccMinRTTFrozenSince) <=
+					ccMinRTTMemory) &&
+			!s.ccRateCollapsed(now) {
+			if s.ccMinRTTFrozenSince.IsZero() {
+				s.ccMinRTTFrozenSince = now
+			}
+		} else if rising &&
+			trough <= s.minRTT+ccBaselineBand(s.minRTT) {
+			// The trough confirms the baseline:
+			// this sample's excess is queue or
+			// jitter over it, and installing it
+			// would chase the sender's own queue
+			// upward without bound.
+		} else {
+			if rising && nv > trough {
+				nv = trough
+			}
+			s.minRTT = nv
+			if !rising {
+				s.minRTTAt = now
+				s.ccMinRTTFrozenSince = time.Time{}
+			}
+			// Rising toward a longer path: keep the
+			// stale timestamp so the next sample
+			// rises again.
+		}
+	}
+	// Delay cut: queueing past target shrinks cwnd
+	// and estRate and exits slow start before loss.
+	// Spaced by srtt, skipped in the srtt after a
+	// loss event, and only while inflight exceeds
+	// the estimated BDP, i.e. the queue is ours.
+	spacing := s.srtt
+	if spacing < 20*time.Millisecond {
+		spacing = 20 * time.Millisecond
+	}
+	// Delivery proof exemption: on a
+	// host-delay-dominated path (tiny minRTT) a
+	// fresh delivery sample at the estimated rate
+	// proves the srtt inflation is not drainable
+	// bottleneck queue.
+	proven := s.minRTT <= ccQueueTarget &&
+		s.lastSample >= s.estRate*0.9 && s.estRate > 0 &&
+		now.Sub(s.lastSampleAt) < 2*s.srtt+100*time.Millisecond
+	if f := s.ccQueueFactor(now); f < 1 && !proven &&
+		s.estRate > 0 &&
+		float64(s.inflight) > s.estRate*s.minRTT.Seconds() &&
+		now.Sub(s.lastDelayCut) >= spacing &&
+		now.Sub(s.lastLossAt) >= s.srtt {
+		s.lastDelayCut = now
+		s.cwnd *= f
+		if s.cwnd < ccMinInflight {
+			s.cwnd = ccMinInflight
+		}
+		if s.ssthresh > s.cwnd {
+			s.ssthresh = s.cwnd
+		}
+		s.estRate *= f
+		statInc("udp_cc_delay_cut")
+	}
 }
 
 // ccPaceBurst bounds pacing burst to ~5ms of rate, clamped. The floor
@@ -21403,13 +22034,33 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 		if iv < riseIv {
 			return
 		}
-		if ccDelayFactor(s.srtt, s.minRTT, s.rttvar) < 1 {
+		if s.ccQueueFactor(now) < 1 {
 			// Delivery past the estimate while a
 			// queue stands is the queue draining
 			// or ACKs bunching, not new capacity.
+			// A trough at the baseline proves no
+			// queue stands, however far jitter
+			// pushed the mean sample: refusing
+			// rise there, beside the delay cut,
+			// sealed the estimate at the floor.
 			sample = s.estRate
 		} else {
 			// Rise at most a probe gain per srtt.
+			// Recovery from a collapse far under
+			// the peak, with the trough confirming
+			// the baseline or a re-baseline just
+			// landed, rises at the ACK-compression
+			// bound instead: the delivery was
+			// window-sealed, and a probe gain per
+			// srtt stretches the tail for many
+			// round trips past the seal opening.
+			gain := ccPaceGain
+			if s.ccRateCollapsed(now) &&
+				(s.ccTroughConfirms(now) ||
+					now.Sub(s.ccRebaseAt) <
+						10*time.Second) {
+				gain = 2
+			}
 			window := s.srtt
 			if window < 100*time.Millisecond {
 				window = 100 * time.Millisecond
@@ -21419,7 +22070,7 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 				s.estRiseBase = s.estRate
 				s.estRiseAt = now
 			}
-			if cap := s.estRiseBase * ccPaceGain; sample > cap {
+			if cap := s.estRiseBase * gain; sample > cap {
 				sample = cap
 			}
 		}
@@ -21477,6 +22128,11 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 	}
 	s.lastSample = sample
 	s.lastSampleAt = now
+	if s.estRate > s.ccEstPeak ||
+		now.Sub(s.ccEstPeakAt) > 2*time.Minute {
+		s.ccEstPeak = s.estRate
+		s.ccEstPeakAt = now
+	}
 	if nv := ccEstRateUpdate(s.estRate, sample, now.Sub(s.estPeakAt)); nv != s.estRate {
 		// Only a new peak refreshes the peak timestamp;
 		// refreshing on decay would keep a stale estimate
@@ -21485,6 +22141,10 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 			s.estPeakAt = now
 		}
 		s.estRate = nv
+	}
+	if s.estRate > s.ccEstPeak {
+		s.ccEstPeak = s.estRate
+		s.ccEstPeakAt = now
 	}
 }
 
@@ -21498,10 +22158,19 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 func (s *udpSession) ccGrowCwnd(ackedBytes int) {
 	provenBDP := 0.0
 	if cfg.udpCCDelay && s.estRate > 0 && s.minRTT > 0 &&
-		ccDelayFactor(s.srtt, s.minRTT, s.rttvar) >= 1 {
+		s.ccQueueFactor(time.Now()) >= 1 {
 		provenBDP = s.estRate * (s.minRTT + ccQueueTarget).Seconds()
 	}
-	if s.cwnd < s.ssthresh || s.cwnd < provenBDP {
+	// A collapsed estimate with a confirming trough
+	// probes the window at slow-start pace: the
+	// proven BDP is sized by the collapsed estimate
+	// itself, so AIMD growth from it never proves a
+	// higher delivery rate and the depression seals.
+	// The inflight cap still bounds the wire.
+	probe := cfg.udpCCDelay &&
+		s.ccRateCollapsed(time.Now()) &&
+		s.ccTroughConfirms(time.Now())
+	if s.cwnd < s.ssthresh || s.cwnd < provenBDP || probe {
 		s.cwnd += float64(ackedBytes)
 	} else {
 		s.cwnd += float64(udpDataMax) * float64(ackedBytes) / s.cwnd
@@ -21662,85 +22331,7 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 					s.rto = 3 * time.Second
 				}
 				if cfg.udpCCDelay {
-					if ccDelayFactor(s.srtt, s.minRTT, s.rttvar) < 1 {
-						s.ccQueueStoodAt = now
-					}
-					age := now.Sub(s.minRTTAt)
-					if nv := ccMinRTTUpdate(s.minRTT, sample, age); nv != s.minRTT {
-						rising := nv > s.minRTT && s.minRTT > 0
-						// Rise defers while a queue
-						// stands: rising then installs
-						// queue-inflated samples as
-						// the baseline within a few
-						// ACKs, queueing detection
-						// goes blind, and the queue
-						// stands for good. The
-						// deferral is bounded, so a
-						// lengthened route
-						// re-baselines once the
-						// memory passes.
-						standing := !s.ccQueueStoodAt.IsZero() &&
-							now.Sub(s.ccQueueStoodAt) <= ccMinRTTWindow
-						if rising && standing &&
-							(s.ccMinRTTFrozenSince.IsZero() ||
-								now.Sub(s.ccMinRTTFrozenSince) <= ccMinRTTMemory) {
-							if s.ccMinRTTFrozenSince.IsZero() {
-								s.ccMinRTTFrozenSince = now
-							}
-						} else {
-							s.minRTT = nv
-							if !rising {
-								s.minRTTAt = now
-								s.ccMinRTTFrozenSince = time.Time{}
-							}
-							// Rising toward a longer path: keep the
-							// stale timestamp so the next sample rises
-							// again. Resetting it here made convergence
-							// one quarter-step per 10s window.
-						}
-					}
-					// Delay cut: queueing past target shrinks cwnd
-					// and estRate and exits slow start before loss.
-					// Spaced by srtt (once per minRTT fires every
-					// few ms on a fast path and pins cwnd at the
-					// floor), skipped in the srtt after a loss
-					// event (its samples are retransmit artifacts),
-					// and only while inflight exceeds the estimated
-					// BDP, i.e. the queue is actually ours.
-					spacing := s.srtt
-					if spacing < 20*time.Millisecond {
-						spacing = 20 * time.Millisecond
-					}
-					// Delivery proof exemption: on a
-					// host-delay-dominated path (tiny minRTT) a
-					// fresh delivery sample at the estimated rate
-					// proves the srtt inflation is not drainable
-					// bottleneck queue. Cutting estRate there
-					// spirals: lower estimate, lower pacing/cap,
-					// lower delivery, repeat. Long-baseline paths
-					// get no exemption; their inflation is queue.
-					proven := s.minRTT <= ccQueueTarget &&
-						s.lastSample >= s.estRate*0.9 && s.estRate > 0 &&
-						now.Sub(s.lastSampleAt) < 2*s.srtt+100*time.Millisecond
-					if f := ccDelayFactor(s.srtt, s.minRTT, s.rttvar); f < 1 && !proven &&
-						s.estRate > 0 &&
-						float64(s.inflight) > s.estRate*s.minRTT.Seconds() &&
-						now.Sub(s.lastDelayCut) >= spacing &&
-						now.Sub(s.lastLossAt) >= s.srtt {
-						s.lastDelayCut = now
-						s.cwnd *= f
-						if s.cwnd < ccMinInflight {
-							s.cwnd = ccMinInflight
-						}
-						if s.ssthresh > s.cwnd {
-							s.ssthresh = s.cwnd
-						}
-						s.estRate *= f
-						// No estPeakAt refresh: a cut is not a
-						// peak, and refreshing it would pin the
-						// reduced estimate against decay.
-						statInc("udp_cc_delay_cut")
-					}
+					s.ccObserveRTT(now, sample)
 				}
 			}
 		}
@@ -22384,11 +22975,24 @@ func (s *udpSession) pacerRate() float64 {
 		gain := ccPaceGain
 		if s.minRTT > 0 && s.srtt <= s.minRTT+ccQueueTarget {
 			gain = ccStartupGain
-		} else if s.minRTT > 0 && s.srtt > s.minRTT+ccQueueTarget {
+		} else if s.minRTT > 0 && s.srtt > s.minRTT+ccQueueTarget &&
+			!s.ccTroughConfirms(time.Now()) {
 			// Queue already standing: pace below the estimate
 			// so the bottleneck queue drains instead of
-			// standing ahead of interactive packets.
+			// standing ahead of interactive packets. A
+			// trough at the baseline proves the excess
+			// is jitter, and pacing at the estimate
+			// there never lets delivery prove more.
 			gain = 1.0
+		}
+		if s.ccRateCollapsed(time.Now()) &&
+			(s.ccTroughConfirms(time.Now()) ||
+				time.Since(s.ccRebaseAt) <
+					10*time.Second) {
+			// Recovery probe: the inflight cap still
+			// bounds queued bytes while pacing
+			// discovers the rate the seal hid.
+			gain = ccStartupGain
 		}
 		rate := s.estRate * gain
 		if rate < udpMaxDatagram {
@@ -22465,6 +23069,12 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 		// burst.
 		s.minRTT = 0
 		s.minRTTAt = time.Time{}
+		s.ccTroughCur = 0
+		s.ccTroughPrev = 0
+		s.ccTroughAt = time.Time{}
+		s.ccTroughHighSince = time.Time{}
+		s.ccEstPeak = 0
+		s.ccEstPeakAt = time.Time{}
 		s.estPeakAt = now.Add(-ccEstRateWindow - time.Second)
 		s.lastSample = 0
 		s.resetAckWin()
@@ -22685,19 +23295,21 @@ func (s *udpSession) dropStaleSendSegments(limit int) bool {
 }
 
 // consumeSendSegments advances segment tracking after n send
-// buffer bytes were packetized. A partially consumed frame is
+// buffer bytes were packetized, returning the reply charges
+// the packet carries. A partially consumed frame is
 // committed: its remainder can no longer be spliced out, so
 // its parked reference is released either way. Reply charges
-// commit at this first packetization touch, the wire send
-// into the reliable session; every earlier stage held them
-// unsettled, and the age check before packetization has
-// already dropped any reply past its bound.
-func (s *udpSession) consumeSendSegments(n int) {
+// travel with the packet and commit at its first successful
+// wire send, not at packetization: the packet may still drop
+// pre-wire and wait for retransmit, and committing here
+// refreshed the destination for a reply that had not gone
+// out. The age check before packetization has already
+// dropped any reply past its bound.
+func (s *udpSession) consumeSendSegments(n int) []*natCharge {
+	var charges []*natCharge
 	for n > 0 && len(s.sendSegs) > 0 {
 		seg := &s.sendSegs[0]
-		for _, charge := range seg.charges {
-			charge.commit()
-		}
+		charges = append(charges, seg.charges...)
 		seg.charges = nil
 		if seg.n > n {
 			seg.n -= n
@@ -22705,7 +23317,7 @@ func (s *udpSession) consumeSendSegments(n int) {
 			s.releaseSendSegment(*seg)
 			seg.parked = false
 			s.sendSegBytes -= n
-			return
+			return charges
 		}
 		s.releaseSendSegment(*seg)
 		n -= seg.n
@@ -22715,6 +23327,7 @@ func (s *udpSession) consumeSendSegments(n int) {
 	if len(s.sendSegs) == 0 {
 		s.sendSegBytes = 0
 	}
+	return charges
 }
 
 // earlyExpired reports whether the early-data window
@@ -22761,7 +23374,7 @@ func (s *udpSession) trySend() {
 				window = int(s.peerRwnd)
 			}
 			if cfg.udpCCDelay {
-				if cap := ccInflightCap(s.estRate, s.minRTT, s.srtt); cap < window {
+				if cap := s.ccInflightCapNow(time.Now()); cap < window {
 					window = cap
 				}
 			}
@@ -22813,7 +23426,7 @@ func (s *udpSession) trySend() {
 		}
 		data := append([]byte{}, s.sendBuf[:chunkLen]...)
 		s.sendBuf = s.sendBuf[chunkLen:]
-		s.consumeSendSegments(chunkLen)
+		charges := s.consumeSendSegments(chunkLen)
 		prefix, sendTs := s.dataPrefix()
 		ptData := append(prefix, data...)
 		seq := s.nextSeq
@@ -22830,7 +23443,7 @@ func (s *udpSession) trySend() {
 			s.finSent = true
 		}
 		wire := s.sealDatagram(keys, typ, seq, ptData)
-		pkt := &udpPkt{seq: seq, data: data, fin: fin, wire: wire, sendTs: sendTs, firstSent: now, early: early}
+		pkt := &udpPkt{seq: seq, data: data, fin: fin, wire: wire, sendTs: sendTs, firstSent: now, early: early, charges: charges}
 		s.unacked[seq] = pkt
 		s.inflight += chunkLen
 		if s.sendRaw(wire, s.peer) {
@@ -24308,7 +24921,7 @@ func (s *udpSession) queueMuxCtrlChunkFrom(mc muxCtrlChunk, fromRetry bool) bool
 	// A chunk carrying reply charges rides the data
 	// lane: datagram payload is not control, and the
 	// send-buffer segment path is where its custody
-	// settles at packetization. The writer partitions
+	// settles at the wire send. The writer partitions
 	// datagrams there already; this keeps any charged
 	// chunk out of the urgent lane's shed paths,
 	// which hold no custody for it.
@@ -26244,6 +26857,12 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.rto = time.Second
 			s.minRTT = 0
 			s.minRTTAt = time.Time{}
+			s.ccTroughCur = 0
+			s.ccTroughPrev = 0
+			s.ccTroughAt = time.Time{}
+			s.ccTroughHighSince = time.Time{}
+			s.ccEstPeak = 0
+			s.ccEstPeakAt = time.Time{}
 			if measuredRate > 0 && measuredRate < 16<<10 {
 				if s.estRate <= 0 {
 					s.estPeakAt = time.Now()
@@ -26921,6 +27540,15 @@ func (s *udpSession) run() {
 		// this settles them exactly once here.
 		for _, seg := range s.sendSegs {
 			for _, charge := range seg.charges {
+				charge.refund()
+			}
+		}
+		// Replies packetized into packets that never
+		// reached the wire refund the same way; a
+		// packet that did reach it committed its
+		// charges at that send and carries none.
+		for _, pkt := range s.unacked {
+			for _, charge := range pkt.charges {
 				charge.refund()
 			}
 		}

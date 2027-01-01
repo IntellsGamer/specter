@@ -60,8 +60,11 @@ func TestCCInflightCapAndPaceRate(t *testing.T) {
 		t.Fatalf("inflight cap = %d, want ~%d", cap, want)
 	}
 	rate := u.paceRateLocked()
-	if rate < 60000 || rate > 65000 {
-		t.Fatalf("pace rate = %v, want ~62.5k (estimate*probe gain)", rate)
+	// Probe gain scales with the baseline delay so
+	// the queue built per round trip stays near the
+	// target: at 300ms it is 1+25/300, not 1.25.
+	if rate < 52000 || rate > 56000 {
+		t.Fatalf("pace rate = %v, want ~54k (estimate*scaled probe gain)", rate)
 	}
 	if b := paceBurst(rate); b != 2*(udpMaxChunk+udpDataPrefix) {
 		t.Fatalf("slow-link burst = %v, want 2-packet floor", b)
@@ -71,7 +74,14 @@ func TestCCInflightCapAndPaceRate(t *testing.T) {
 	}
 	// Queueing: cap drops to BDP + target queue and pacing drains
 	// below the estimate, bounding queueing delay near the target.
+	// The trough sample carries the queue: srtt alone is jitter
+	// shape until a sample stands in the trough.
 	u.srtt = 1300 * time.Millisecond
+	for i := 0; i < 8; i++ {
+		u.ccSampleLocked(1300*time.Millisecond, 0,
+			now.Add(600*time.Millisecond+
+				time.Duration(i)*10*time.Millisecond))
+	}
 	qcap := u.ccInflightCapLocked()
 	qwant := int(50000*(0.3+ccQueueTarget.Seconds())) + 2*(udpMaxChunk+udpDataPrefix)
 	if qcap < qwant*9/10 || qcap > qwant*11/10 {

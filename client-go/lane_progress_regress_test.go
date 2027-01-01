@@ -14,7 +14,9 @@ import (
 func fastFloorSession(t *testing.T, now time.Time) *udpSession {
 	t.Helper()
 	u := floorRateSession(t, now)
-	u.bwEst = 9792 // pacing rate 12240 with the probe gain
+	// Pacing rate 12240: the probe gain scales with
+	// the 900ms baseline to 1+25/900.
+	u.bwEst = 12240 / (1 + 25.0/900)
 	rate := u.paceRateLocked()
 	if rate != 12240 || ccExemptBurst(rate, u.cwnd) != 2448 ||
 		ccDroppableBurst(rate) != 1280 {

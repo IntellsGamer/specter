@@ -91,8 +91,8 @@ func TestTunerGrowthCapFourfold(t *testing.T) {
 // the BDP instead of a second whole BDP.
 func TestTrunkBufWantQueueCap(t *testing.T) {
 	if got := trunkBufWantRTT(1_000_000,
-		185*time.Millisecond); got != 192<<10 {
-		t.Fatalf("want=%d, want 192KiB", got)
+		185*time.Millisecond); got != 160<<10 {
+		t.Fatalf("want=%d, want 160KiB", got)
 	}
 	if got := trunkBufWantRTT(50_000,
 		185*time.Millisecond); got != trunkBufMin {

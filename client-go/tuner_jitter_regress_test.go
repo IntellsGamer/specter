@@ -185,6 +185,19 @@ func TestTunerQueueGateRouteLengthening(t *testing.T) {
 		s := newTunerQueueSim(185*time.Millisecond,
 			200_000, 10_000_000)
 		s.run(120)
+		// Settled sizing no longer overshoots into
+		// a queue verdict on this route, so stand
+		// the verdict the test is about explicitly:
+		// a drain verdict at the level above the
+		// settled one, judged at the link rate.
+		s.tuner.level = 40960
+		s.tuner.queueUntil = s.now.Add(5 * time.Minute)
+		s.tuner.queueSince = s.now.Add(-time.Minute)
+		s.tuner.queueLevel = trunkBufLevelUp(s.tuner.level)
+		s.tuner.queueRate = 200_000
+		s.tuner.queueRecent = 307 * time.Millisecond
+		s.tuner.queueCap = true
+		s.tuner.queueDrain = true
 		if !s.now.Before(s.tuner.queueUntil) {
 			t.Fatalf("prop %v: no queue gate standing "+
 				"at lengthening, level %d baseline %v",

@@ -61,6 +61,17 @@ func TestTunerQueueGateModerateChange(t *testing.T) {
 	s := newTunerQueueSim(185*time.Millisecond,
 		200_000, 10_000_000)
 	s.run(120)
+	// Settled sizing no longer overshoots into a
+	// queue verdict on this route, so stand the
+	// verdict the test is about explicitly.
+	s.tuner.level = 40960
+	s.tuner.queueUntil = s.now.Add(5 * time.Minute)
+	s.tuner.queueSince = s.now.Add(-time.Minute)
+	s.tuner.queueLevel = trunkBufLevelUp(s.tuner.level)
+	s.tuner.queueRate = 200_000
+	s.tuner.queueRecent = 307 * time.Millisecond
+	s.tuner.queueCap = true
+	s.tuner.queueDrain = true
 	if !s.now.Before(s.tuner.queueUntil) {
 		t.Fatalf("no queue gate standing, level %d "+
 			"baseline %v", s.tuner.level, s.tuner.minRTT)
