@@ -462,6 +462,121 @@ func hexRunLen(s string) int {
 	return best
 }
 
+// strippedHexRun returns the longest run of hex
+// characters in s, allowing single separators (dot,
+// underscore, dash, space) between hex groups: a
+// secret split into dotted or spaced groups is the
+// same material as the joined spelling.
+func strippedHexRun(s string) int {
+	best, run := 0, 0
+	pendingSep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('0' <= c && c <= '9') ||
+			('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F') {
+			run++
+			pendingSep = false
+			if run > best {
+				best = run
+			}
+			continue
+		}
+		if (c == '.' || c == '_' || c == '-' ||
+			c == ' ') && run > 0 && !pendingSep {
+			pendingSep = true
+			continue
+		}
+		run = 0
+		pendingSep = false
+	}
+	return best
+}
+
+// hexSegmentTotal sums the lengths of all-hex
+// segments of s (split on non-alphanumerics) that
+// are at least four characters: material split
+// across separators or keys still totals up.
+func hexSegmentTotal(s string) int {
+	total, seg := 0, 0
+	flush := func() {
+		if seg >= 4 {
+			total += seg
+		}
+		seg = 0
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('0' <= c && c <= '9') ||
+			('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F') {
+			seg++
+			continue
+		}
+		if ('a' <= c && c <= 'z') ||
+			('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9') {
+			// A non-hex alphanumeric poisons its
+			// segment: it is a word, not a hex
+			// group.
+			seg = -1 << 30
+			continue
+		}
+		flush()
+	}
+	flush()
+	return total
+}
+
+// separatedTokenLen returns the alphanumeric length
+// of s when it is token groups joined by separators
+// (dot, underscore, dash, space, plus, slash,
+// equals), or 0 for any other shape. A long
+// separated token under a scalar key is material
+// split by punctuation, not a plausible value.
+func separatedTokenLen(s string) int {
+	alnum, seps := 0, 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case ('a' <= c && c <= 'z') ||
+			('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9'):
+			alnum++
+		case c == '.' || c == '_' || c == '-' ||
+			c == ' ' || c == '+' || c == '/' ||
+			c == '=':
+			seps++
+		default:
+			return 0
+		}
+	}
+	if seps == 0 {
+		return 0
+	}
+	return alnum
+}
+
+// secretShapedPath reports whether a path carries
+// secret-shaped material in a component, joined or
+// split by separators or across directories. Such
+// a path is refused with a redacted error instead
+// of being echoed into logs and error messages,
+// where a credential pasted as a path would stand
+// in plain text.
+func secretShapedPath(path string) bool {
+	if strippedHexRun(path) >= 48 {
+		return true
+	}
+	for _, comp := range strings.Split(path,
+		string(filepath.Separator)) {
+		if strippedHexRun(comp) >= 32 {
+			return true
+		}
+	}
+	return hexSegmentTotal(path) >= 48
+}
+
 // rawValueSecretPresent judges one non-psk raw
 // config value for secret material standing in it
 // under the wrong key. Every config key takes a
@@ -474,8 +589,11 @@ func hexRunLen(s string) int {
 // not a plausible value for its key; a short
 // invalid value (a mistyped enum word) does not. A
 // plain psk_file path is judged as a path instead:
-// only a full-length hex run in it counts here,
-// and the named file itself is judged separately.
+// a secret-shaped component in it counts here, and
+// the named file itself is judged separately. A
+// valid listen address is exempt from the split-
+// material rules: its groups are an address, and
+// the value is judged as an address elsewhere.
 func rawValueSecretPresent(key string,
 	raw json.RawMessage) bool {
 	if len(raw) == 0 || string(raw) == "null" {
@@ -507,14 +625,22 @@ func rawValueSecretPresent(key string,
 			return false
 		}
 		if key == "psk_file" {
-			return hexRunLen(t) >= 64 ||
+			return secretShapedPath(t) ||
 				(strings.TrimSpace(t) == "" &&
 					len(t) >= 16)
 		}
 		if strings.TrimSpace(t) == "" {
 			return len(t) >= 16
 		}
-		if hexRunLen(t) >= 16 {
+		if key == "listen" {
+			if _, _, ok := parseListenAddr(t); ok {
+				return false
+			}
+		}
+		if strippedHexRun(t) >= 16 {
+			return true
+		}
+		if separatedTokenLen(t) >= 32 {
 			return true
 		}
 		token := true
@@ -577,7 +703,11 @@ func rawValueSecretPresent(key string,
 // environment override. Repeated empty containers
 // and whitespace-only spellings across keys count
 // together, since either encodes in its count and
-// placement across the keys that carry it.
+// placement across the keys that carry it. Short
+// hex or token fragments under several keys count
+// together too: material split across keys is the
+// same material, and no single fragment needs to
+// reach a per-value threshold.
 func rawConfigSecretPresent(
 	raw map[string]json.RawMessage) bool {
 	if rawPSKSecretPresent(raw["psk"]) {
@@ -585,6 +715,9 @@ func rawConfigSecretPresent(
 	}
 	emptyContainers := 0
 	whitespace := 0
+	fragHex := 0
+	fragToken := 0
+	fragDigits := 0
 	for key, msg := range raw {
 		if key == "psk" {
 			continue
@@ -608,14 +741,57 @@ func rawConfigSecretPresent(
 			if len(t) == 0 {
 				emptyContainers++
 			}
+		case json.Number:
+			for i := 0; i < len(t); i++ {
+				if '0' <= t[i] && t[i] <= '9' {
+					fragDigits++
+				}
+			}
 		case string:
 			if t != "" &&
 				strings.TrimSpace(t) == "" {
 				whitespace += len(t)
 			}
+			if key == "psk_file" {
+				continue
+			}
+			if key == "listen" {
+				if _, _, ok := parseListenAddr(t); ok {
+					continue
+				}
+			}
+			fragHex += hexSegmentTotal(t)
+			if n := separatedTokenLen(t); n >= 8 {
+				fragToken += n
+			} else if len(t) >= 8 &&
+				hexSegmentTotal(t) == 0 {
+				// A plain token fragment: count
+				// it toward split material only
+				// when it is not a plausible
+				// enum spelling, which the
+				// per-value check already judged.
+				token := true
+				for i := 0; i < len(t); i++ {
+					c := t[i]
+					if !(('a' <= c && c <= 'z') ||
+						('A' <= c && c <= 'Z') ||
+						('0' <= c && c <= '9') ||
+						c == '_' || c == '-' ||
+						c == '+' || c == '/' ||
+						c == '=') {
+						token = false
+						break
+					}
+				}
+				if token {
+					fragToken += len(t)
+				}
+			}
 		}
 	}
-	return emptyContainers > 1 || whitespace >= 32
+	return emptyContainers > 1 || whitespace >= 32 ||
+		fragHex >= 32 || fragToken >= 64 ||
+		fragDigits >= 32
 }
 
 // overriddenPSKFileCandidates extracts the path
@@ -725,6 +901,9 @@ func judgeOverriddenPSKFile(fc *fileConfig,
 			p = configDir +
 				string(filepath.Separator) + p
 		}
+		if secretShapedPath(p) {
+			return errors.New("config psk_file path is secret-shaped (redacted); name a file, not the credential")
+		}
 		checked, err := checkTrustedPath(p,
 			"PSK file")
 		if err != nil {
@@ -822,6 +1001,9 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 	if fileSet && !cleanPathString(file) {
 		return nil, errors.New("SPECTER_PSK_FILE contains control characters")
 	}
+	if fileSet && secretShapedPath(file) {
+		return nil, errors.New("SPECTER_PSK_FILE path is secret-shaped (redacted); name a file, not the credential")
+	}
 	if envSet && env == "" {
 		return nil, errors.New("SPECTER_PSK is set but empty")
 	}
@@ -838,6 +1020,9 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		}
 		if !cleanPathString(dir) {
 			return nil, errors.New("CREDENTIALS_DIRECTORY contains control characters")
+		}
+		if secretShapedPath(dir) {
+			return nil, errors.New("CREDENTIALS_DIRECTORY path is secret-shaped (redacted)")
 		}
 		if file != "" || env != "" {
 			return nil, errors.New("CREDENTIALS_DIRECTORY credential and SPECTER_PSK/SPECTER_PSK_FILE are both set; set only one PSK source")
@@ -869,6 +1054,9 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			configDir != "" {
 			filePath = configDir +
 				string(filepath.Separator) + filePath
+		}
+		if filePath != "" && secretShapedPath(filePath) {
+			return nil, errors.New("config psk_file path is secret-shaped (redacted); name a file, not the credential")
 		}
 		file, env = filePath, filePSK
 		configSourcedFile = filePath != ""
@@ -3284,10 +3472,11 @@ func parseMbps(s string, lo, hi float64) (float64, bool) {
 // envNameCarriesHexSecret reports whether the suffix
 // of an unknown SPECTER_* name carries hex material
 // no setting name carries: a suffix that is itself
-// one hex string, or a long hex run anywhere inside
-// it, as in a credential pasted after a setting word
-// or split into a chunk beside one. Such a name is
-// not echoed into the warning.
+// one hex string, a long hex run anywhere inside
+// it, or hex groups split by underscores totalling
+// a credential chunk, as in a credential pasted
+// after a setting word or split beside one. Such a
+// name is not echoed into the warning.
 func envNameCarriesHexSecret(suffix string) bool {
 	run := 0
 	hexOnly := len(suffix) > 0
@@ -3302,10 +3491,15 @@ func envNameCarriesHexSecret(suffix string) bool {
 			}
 			continue
 		}
-		hexOnly = false
+		if c != '_' {
+			hexOnly = false
+		}
 		run = 0
 	}
-	return hexOnly && len(suffix) >= 8
+	if hexOnly && strippedHexRun(suffix) >= 8 {
+		return true
+	}
+	return hexSegmentTotal(suffix) >= 16
 }
 
 // unknownSpecterEnv names SPECTER_* variables no
@@ -3701,6 +3895,15 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	if path == "" {
 		path = findDefaultConfig(searchDirs)
 		autoConfig = path != ""
+	}
+	if path != "" && secretShapedPath(path) {
+		// Refused before any log or error can echo
+		// it: a credential pasted as the config path
+		// must not stand in plain text in either.
+		if autoConfig {
+			return c, errors.New("auto-discovered config path is secret-shaped (redacted)")
+		}
+		return c, errors.New("-config path is secret-shaped (redacted); name a file, not the credential")
 	}
 	if autoConfig {
 		// An auto-discovered config is never silent.
@@ -10783,7 +10986,10 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		!now.Before(dir.queueUntil) &&
 		!wireYoung && wireProof &&
 		dir.routeFromLevel == 0 && !routeShrinkRaised &&
-		dir.level > trunkBufMin &&
+		(dir.level > trunkBufMin ||
+			dir.level > trunkBufLevels[0] &&
+				suspectSample > minRTT+150*time.Millisecond &&
+				wantRaw <= float64(dir.level)*0.65) &&
 		dir.level <= trunkBufLevelUp(dir.queueLevel) &&
 		rate >= dir.queueRate*0.88 &&
 		suspectSample > minRTT+50*time.Millisecond &&
@@ -10893,14 +11099,14 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// stable sample separates it from jitter,
 	// whose excess is bunching occupancy.
 	floorVerdictAudit := queueStanding &&
-		rate >= 40_000 &&
+		rate >= 15_000 &&
 		dir.level <= trunkBufMin &&
 		(dir.floorAuditAt.IsZero() ||
-			now.Sub(dir.floorAuditAt) >= 2*time.Minute) &&
+			now.Sub(dir.floorAuditAt) >= 30*time.Second) &&
 		dir.shareFromLevel == 0 && !dir.shareChain &&
 		!dir.queueSince.IsZero() &&
-		now.Sub(dir.queueSince) >= 20*time.Second &&
-		suspectSample > minRTT+150*time.Millisecond &&
+		now.Sub(dir.queueSince) >= 10*time.Second &&
+		suspectSample > minRTT+100*time.Millisecond &&
 		dir.sampleMin > 0 &&
 		suspectSample-dir.sampleMin <= 25*time.Millisecond &&
 		suspectSample <= minRTT+2500*time.Millisecond &&
@@ -10923,13 +11129,23 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// rate, so a genuinely long route re-proves
 	// itself instead of collapsing.
 	flapAudit := dir.lifeMinRTT >= 100*time.Millisecond &&
-		rate >= 300_000 &&
+		(rate >= 300_000 ||
+			rate >= 40_000 && dir.level <= 2*trunkBufMin) &&
 		minRTT > 3*dir.lifeMinRTT &&
-		suspectSample > minRTT+50*time.Millisecond &&
+		suspectSample >= minRTT &&
 		suspectSample <= minRTT+250*time.Millisecond &&
-		(dir.auditActive ||
-			dir.routeVerdictAt.IsZero() ||
-			now.Sub(dir.routeVerdictAt) > 10*time.Second) &&
+		// A sample standing at the baseline with
+		// no excess is also a route that just
+		// lengthened to it, and draining that
+		// route staircases the level under the
+		// link rate. The soft case is bounded to
+		// high rates, where the window a sealed
+		// queue holds is large and the drain
+		// verdict separates it in one step;
+		// excess past the baseline audits at
+		// any rate.
+		(suspectSample > minRTT+50*time.Millisecond ||
+			rate >= 400_000) &&
 		fullRatio > 0.80 && fullRatio <= 1.90
 	if !routeShrinkRaised && !wireYoung && wireProof &&
 		dir.routeFromLevel == 0 && !probePending &&
@@ -10945,7 +11161,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			!now.Before(dir.auditUntil)) &&
 		(dir.routeVerdictAt.IsZero() ||
 			now.Sub(dir.routeVerdictAt) >=
-				10*time.Second) {
+				10*time.Second ||
+			flapAudit && now.Sub(dir.routeVerdictAt) >=
+				5*time.Second) {
 		if !dir.auditActive {
 			dir.auditRate = rate
 		}
@@ -10966,11 +11184,23 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			// back to the floor would undo it and
 			// cycle. Suppress probes at this rate
 			// for the audit spacing.
-			dir.probeSuppressUntil = now.Add(2 * time.Minute)
+			dir.probeSuppressUntil = now.Add(30 * time.Second)
 			dir.probeSuppressRate = rate
 			dir.probeSuppressLevel = trunkBufLevels[0]
 		}
 		routeTarget = trunkBufLevelDown(dir.level - 1)
+		if flapAudit && !floorVerdictAudit {
+			// A flap drain steps to three
+			// quarters of the level: one finer
+			// level per verdict spacing left a
+			// deep sealed queue standing past
+			// thirty seconds, and the sample
+			// response separates queue from
+			// route at the larger step as
+			// surely.
+			routeTarget = trunkBufLevelDown(
+				dir.level * 3 / 4)
+		}
 		want = routeTarget
 		routeShrinkRaised = true
 		routeRaiseRecent = suspectSample
@@ -13256,6 +13486,40 @@ func fitDataSlice(room int) int {
 	return 0
 }
 
+// frameCost is what one frame costs a gather batch
+// on this writer's carrier. On TCP each frame is a
+// record with worst-case bucket padding. On UDP the
+// mux stream is packetized into datagrams, so a
+// frame costs its stream bytes plus the amortized
+// datagram prefix and padding; charging TCP record
+// padding per frame underfilled UDP batches badly
+// for small frames, whose padding charge rivaled
+// their payload several times over.
+func (w *muxWriter) frameCost(frame []byte) int {
+	return w.frameCostN(len(frame))
+}
+
+func (w *muxWriter) frameCostN(frameLen int) int {
+	if w.trunk != nil && w.trunk.udpOut != nil {
+		return frameLen + frameLen/16 + 16
+	}
+	return frameWireLenN(frameLen)
+}
+
+// fitDataSlice is fitDataSlice at this writer's
+// carrier cost.
+func (w *muxWriter) fitDataSlice(room int) int {
+	slice := room - 29
+	for slice > 0 {
+		wl := w.frameCostN(8 + slice)
+		if wl <= room {
+			return slice
+		}
+		slice -= wl - room
+	}
+	return 0
+}
+
 func (w *muxWriter) signal() {
 	select {
 	case w.wake <- struct{}{}:
@@ -14346,7 +14610,7 @@ func (w *muxWriter) gather() []outItem {
 			largeBulkSids[sid] = true
 			queuedLargeSids[sid] = true
 		} else if headData &&
-			frameWireLen(head.frame) > interactiveCap {
+			w.frameCost(head.frame) > interactiveCap {
 			// Large for guarantee purposes, but
 			// not queued-large: one frame past
 			// the lane is exactly the refill
@@ -14435,7 +14699,7 @@ func (w *muxWriter) gather() []outItem {
 					statInc("mux_control_essential_stale_drop")
 					continue
 				}
-				wl := frameWireLen(e.frame)
+				wl := w.frameCost(e.frame)
 				if used+wl > share && len(frames) > 0 {
 					keptOrder = append(keptOrder, key)
 					continue
@@ -14470,7 +14734,7 @@ func (w *muxWriter) gather() []outItem {
 				statInc("assoc_queue_age_drop")
 				continue
 			}
-			wl := frameWireLen(cf.frame)
+			wl := w.frameCost(cf.frame)
 			// A first frame larger than the batch cap (small
 			// rate-sized UDP batch, large datagram frame) must
 			// still go out alone; breaking here wedges the
@@ -14562,7 +14826,7 @@ func (w *muxWriter) gather() []outItem {
 			var d [4]byte
 			binary.BigEndian.PutUint32(d[:], c)
 			frame := muxEncode(sid, muxWIN, 0, d[:])
-			wl := frameWireLen(frame)
+			wl := w.frameCost(frame)
 			// An aged datagram frame took its turn
 			// past the share ahead of this lane; the
 			// first WIN still rides this batch past
@@ -14768,10 +15032,10 @@ func (w *muxWriter) gather() []outItem {
 					slice = charge
 				}
 			}
-			wl := frameWireLen(head.frame)
+			wl := w.frameCost(head.frame)
 			if slice > 0 && len(head.frame) >= 8 &&
 				head.frame[4] == muxDATA {
-				wl = frameWireLenN(8 + slice)
+				wl = w.frameCostN(8 + slice)
 			}
 			if head.synack && synackBytes > 0 && synackBytes+wl > synackCap {
 				break
@@ -14795,13 +15059,13 @@ func (w *muxWriter) gather() []outItem {
 				if slice <= 0 {
 					break
 				}
-				wl = frameWireLenN(8 + slice)
+				wl = w.frameCostN(8 + slice)
 			}
 			item, ok := q.tryPopSlice(slice)
 			if !ok {
 				break
 			}
-			wl = frameWireLen(item.frame)
+			wl = w.frameCost(item.frame)
 			item.queue = q
 			item.gen = qGen
 			w.protectFrameLocked(item)
@@ -14948,7 +15212,7 @@ func (w *muxWriter) gather() []outItem {
 			w.mu.Unlock()
 			return false
 		}
-		wl := frameWireLen(item.frame)
+		wl := w.frameCost(item.frame)
 		// The queue is part of the frame's
 		// incarnation identity on every gather path;
 		// without it a shed SYNACK reads as stale at
@@ -15061,9 +15325,9 @@ func (w *muxWriter) gather() []outItem {
 			}
 			isData := len(head.frame) >= 8 &&
 				head.frame[4] == muxDATA
-			wl := frameWireLen(head.frame)
+			wl := w.frameCost(head.frame)
 			if slice < charge && isData {
-				wl = frameWireLenN(8 + slice)
+				wl = w.frameCostN(8 + slice)
 			}
 			serveSlice, ok := accept(sid,
 				deficits[sid], wl, slice, isData)
@@ -15138,7 +15402,7 @@ func (w *muxWriter) gather() []outItem {
 					// eating the batch in
 					// tiny records.
 					if isData {
-						if fit := fitDataSlice(fillCap - total); fit >= 128 &&
+						if fit := w.fitDataSlice(fillCap - total); fit >= 128 &&
 							fit < charge &&
 							deficit >= fit {
 							return fit, true
@@ -15207,16 +15471,16 @@ func (w *muxWriter) gather() []outItem {
 					}
 					isData := len(head.frame) >= 8 &&
 						head.frame[4] == muxDATA
-					wl := frameWireLen(head.frame)
+					wl := w.frameCost(head.frame)
 					if slice < charge && isData {
-						wl = frameWireLenN(8 + slice)
+						wl = w.frameCostN(8 + slice)
 					}
 					if wl <= remaining {
 						if w.deficits[sid] < slice {
 							needMint = true
 						}
 					} else if isData {
-						if fit := fitDataSlice(remaining); fit >= 128 &&
+						if fit := w.fitDataSlice(remaining); fit >= 128 &&
 							fit <= slice &&
 							w.deficits[sid] < fit {
 							needMint = true
@@ -15467,7 +15731,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 			w.mu.Unlock()
 			continue
 		}
-		wl := frameWireLen(head.frame)
+		wl := w.frameCost(head.frame)
 		if synackBytes > 0 && synackBytes+wl > synackCap {
 			w.mu.Unlock()
 			continue
@@ -15512,7 +15776,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 				statInc("mux_control_essential_stale_drop")
 				continue
 			}
-			wl := frameWireLen(e.frame)
+			wl := w.frameCost(e.frame)
 			if total+wl > ctrlCap && len(frames) > 0 {
 				keptOrder = append(keptOrder, key)
 				continue
@@ -15554,7 +15818,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 				kept = append(kept, cf)
 				continue
 			}
-			wl := frameWireLen(cf.frame)
+			wl := w.frameCost(cf.frame)
 			capFor := ctrlCap
 			if !isEssential {
 				capFor = batchCap - reserveWin
@@ -15602,7 +15866,7 @@ func (w *muxWriter) gatherCtrlMode(essentialOnly bool) []outItem {
 		var d [4]byte
 		binary.BigEndian.PutUint32(d[:], c)
 		frame := muxEncode(sid, muxWIN, 0, d[:])
-		wl := frameWireLen(frame)
+		wl := w.frameCost(frame)
 		if total+wl > batchCap && len(frames) > 0 {
 			if firstSkipped == nil {
 				v := sid
@@ -17630,29 +17894,102 @@ func (s *muxStream) watchdog() {
 // admission pressure may shrink its window to the minimum.
 const idleReclaimAfter = 10 * time.Second
 
-// admissionDemand is live reservation demand at trunk,
-// address, and global scope, plus extra prospective streams.
-// Fair-share math uses all three scopes: sequential streams
-// on one trunk, many trunks from one address, and many
-// addresses globally each divide the budget they contend for.
-func (t *muxTrunk) admissionDemand(extra int64) (trunk, ip, global int64) {
+// trunkDemand is one trunk's fair-share demand:
+// active and pending streams, plus reservations not
+// yet published as streams. Idle streams do not
+// divide the share: counting them floored an active
+// stream's window at the minimum beside a crowd of
+// quiet streams, capping it near minimum/RTT on a
+// long path while the budget stood mostly unused.
+// The reservation budgets still bound every grant,
+// so an idle stream waking later contends through
+// admission and reclaim, not through a denominator
+// that starves the active stream meanwhile. It also
+// returns the idle count, for scopes that only know
+// reservation totals.
+func (t *muxTrunk) trunkDemand() (demand, idle int64) {
 	t.mu.Lock()
-	trunk = int64(len(t.streams) + len(t.pending))
-	t.mu.Unlock()
-	if c := t.reservationCount.Load(); c > trunk {
-		trunk = c
+	streams := make([]*muxStream, 0, len(t.streams))
+	for _, s := range t.streams {
+		streams = append(streams, s)
 	}
+	pending := int64(len(t.pending))
+	t.mu.Unlock()
+	now := time.Now()
+	var active int64
+	for _, s := range streams {
+		queued := false
+		if s.inQ != nil {
+			s.inQ.mu.Lock()
+			queued = s.inQ.bytes > 0
+			s.inQ.mu.Unlock()
+		}
+		if !queued && s.outQ != nil {
+			s.outQ.mu.Lock()
+			queued = s.outQ.bytes > 0
+			s.outQ.mu.Unlock()
+		}
+		last := s.lastActivity.Load()
+		if queued || (last != 0 &&
+			now.Sub(time.Unix(0, last)) <
+				idleReclaimAfter) {
+			active++
+		} else {
+			idle++
+		}
+	}
+	demand = t.reservationCount.Load() - idle
+	if demand < active+pending {
+		demand = active + pending
+	}
+	if demand < 1 {
+		demand = 1
+	}
+	return demand, idle
+}
+
+// admissionDemand is fair-share demand at trunk,
+// address, and global scope, plus extra prospective
+// streams. Fair-share math uses all three scopes:
+// sequential streams on one trunk, many trunks from
+// one address, and many addresses globally each
+// divide the budget they contend for. The global
+// denominator is bounded: past a few hundred
+// reservations it no longer distinguishes contention
+// the reservation budget does not already enforce,
+// and an unbounded count of mostly idle streams
+// floored every active window at the minimum.
+func (t *muxTrunk) admissionDemand(extra int64) (trunk, ip, global int64) {
+	trunk, idle := t.trunkDemand()
 	admissionMu.Lock()
 	global = globalActiveReservations
+	var trunks []*muxTrunk
+	ipReservations := int64(0)
 	if e := t.ipEntry; e != nil {
-		ip = e.activeReservations
+		ipReservations = e.activeReservations
+		for tr := range e.trunks {
+			if tr != t {
+				trunks = append(trunks, tr)
+			}
+		}
 	}
 	admissionMu.Unlock()
-	if trunk < 1 {
-		trunk = 1
+	ip = trunk
+	idleTotal := idle
+	for _, tr := range trunks {
+		d, id := tr.trunkDemand()
+		ip += d
+		idleTotal += id
+	}
+	if ipReservations-idleTotal > ip {
+		ip = ipReservations - idleTotal
 	}
 	if ip < trunk {
 		ip = trunk
+	}
+	global -= idleTotal
+	if global > 256 && ip <= 256 {
+		global = 256
 	}
 	if global < ip {
 		global = ip
@@ -19728,7 +20065,7 @@ type udpSession struct {
 	statusCode   int // -1 unknown
 	earlyTarget  []byte
 	earlyAccept  bool // early DATA may be delivered (ticket + fresh nonce)
-	canDialEarly bool // early dial allowed (udp-stream, fresh + ticket/cookie)
+	canDialEarly bool // early dial allowed (udp-stream, fresh + ticket)
 	canSendEarly bool // early s2c DATA allowed (see session setup)
 	cookieValid  bool
 	nat          *natTable
@@ -19814,6 +20151,22 @@ type udpSession struct {
 	ccEstPeakAt time.Time
 	estRate     float64 // bottleneck delivery-rate estimate, bytes/s
 	estPeakAt   time.Time
+	// wireRatio is the recent wire bytes per payload
+	// byte of data datagrams. The estimate counts
+	// payload and the pacer charges wire, so small
+	// packets (a 100-byte payload in a padded
+	// datagram) need a pacing rate scaled by this
+	// ratio or delivery lands under the estimate and
+	// the estimate spirals down to the floor.
+	wireRatio float64
+	// ccStartup marks the ramp from the first seed
+	// until a queue verdict ends it. Delivery
+	// samples lag pacing by a round trip, so a
+	// probe gain near unity ramps a cold long path
+	// over minutes; startup paces and caps at twice
+	// the estimate, and the first standing queue
+	// returns both to their steady gains.
+	ccStartup bool
 	// ccEstDecayAt paces estimate decay to once per
 	// round trip: decay per delivery sample compounds
 	// at sample spacing, far inside one RTT, and a
@@ -20456,13 +20809,19 @@ func (s *udpSession) noteRecvBytes(n int, now time.Time) {
 }
 
 // recvCap is the advertised-window ceiling: base
-// plus twice the proven receive BDP. The effective
-// RTT floors at 100ms so a receive-only session
-// with no RTT sample of its own still autotunes:
-// a rate proven under the standing window implies
-// the window, not the link, may be the cap, and
-// each growth step proves the next. A stale proof
-// decays back toward the base.
+// plus twice the proven receive BDP. A receive-only
+// session has no RTT sample of its own, and a stale
+// sample describes a path the receive rate no
+// longer proves: sizing from a 100ms floor there
+// seals the window at base plus a fifth of the
+// rate, so on a long path the window itself caps
+// delivery near base/(RTT-200ms) however fast the
+// link is. With no fresh RTT the effective delay
+// floors at a second instead: the sender's own
+// congestion window still bounds its queue, the
+// advertised window only bounds receiver memory,
+// and that stays under the per-session maximum. A
+// stale proof decays back toward the base.
 func (s *udpSession) recvCap() int {
 	capBytes := udpRecvCapBase
 	if s.recvRate > 0 && !s.recvRateAt.IsZero() &&
@@ -20471,7 +20830,13 @@ func (s *udpSession) recvCap() int {
 		if s.minRTT > eff {
 			eff = s.minRTT
 		}
-		if eff < 100*time.Millisecond {
+		freshRTT := !s.lastRTTAt.IsZero() &&
+			time.Since(s.lastRTTAt) < 5*time.Second
+		if !freshRTT {
+			if eff < time.Second {
+				eff = time.Second
+			}
+		} else if eff < 100*time.Millisecond {
 			eff = 100 * time.Millisecond
 		}
 		want := udpRecvCapBase +
@@ -22063,8 +22428,11 @@ func (s *udpSession) startDial(host string, port int) {
 		return
 	}
 	s.dialing = true
+	// Snapshot the address before the goroutine: migration
+	// rewrites s.clientIP on the actor while the dial runs.
+	clientIP := s.clientIP
 	go func() {
-		conn, err := dialTarget("udp", s.clientIP, host, port)
+		conn, err := dialTarget("udp", clientIP, host, port)
 		select {
 		case s.dialResults <- dialResult{conn, err}:
 		case <-s.done:
@@ -22494,7 +22862,7 @@ const (
 	// the lowest recent baseline: past it the
 	// trough is a depression queue to drain, not a
 	// route or a share to buy.
-	ccQueueCeiling = time.Second
+	ccQueueCeiling = 750 * time.Millisecond
 	// ccMinRTTMemory bounds how long baseline rise
 	// defers to a standing queue before a lengthened
 	// route re-baselines anyway.
@@ -22806,10 +23174,57 @@ func (s *udpSession) ccInflightCapNow(now time.Time) int {
 			if eff < s.minRTT+ccQueueTarget {
 				eff = s.minRTT + ccQueueTarget
 			}
-			capF = s.estRate * eff.Seconds() * ccInflightGain
+			gain := ccInflightGain
+			if !s.lastLossAt.IsZero() &&
+				now.Sub(s.lastLossAt) < 2*s.srtt {
+				// Recent loss with no standing
+				// queue is a shallow buffer
+				// overflowing at the queue
+				// target: cap headroom past
+				// the BDP only refills the
+				// overflow. Hold the cap under
+				// the BDP until loss stops.
+				gain = 0.85
+			}
+			if spread := s.srtt - s.ccTrough(); spread >
+				25*time.Millisecond && gain > 1 {
+				// ACK clocking arrives in batches
+				// a timer or jitter spread wide:
+				// the window must cover the
+				// batching delay or the link
+				// idles between batches while
+				// the cap waits for credit.
+				gain += float64(spread) /
+					float64(200*time.Millisecond)
+				if gain > ccInflightGain+0.5 {
+					gain = ccInflightGain + 0.5
+				}
+			}
+			if s.ccStartup {
+				// Startup cap headroom matches
+				// the startup pacing gain, or
+				// the cap clocks delivery at
+				// the steady gain and the
+				// sample never proves the
+				// faster ramp.
+				gain = 2
+			}
+			capF = s.estRate * eff.Seconds() * gain
 		}
 		capF += 2 * udpDataMax
 		hard := ccInflightHardCap(s.estRate, s.srtt)
+		if s.ccStartup && s.estRate > 0 && s.srtt > 0 {
+			// The hard bound must not clip the
+			// startup cap gain back to the
+			// steady one.
+			if want := int(s.estRate *
+				s.srtt.Seconds() * 2.5); want > hard {
+				hard = want
+			}
+			if hard > 32<<20 {
+				hard = 32 << 20
+			}
+		}
 		if capF > float64(hard) {
 			capF = float64(hard)
 		}
@@ -23138,6 +23553,14 @@ func (s *udpSession) ccObserveRTT(now time.Time,
 	}
 	if s.ccQueueFactor(now) < 1 {
 		s.ccQueueStoodAt = now
+	}
+	if s.ccStartup && s.minRTT > 0 &&
+		s.ccTrough() >= s.minRTT+ccQueueTarget {
+		// A standing queue at the target ends the
+		// startup ramp: the estimate has reached
+		// the link, and steady gains hold the
+		// queue the ramp built.
+		s.ccStartup = false
 	}
 	trough := s.ccTrough()
 	if s.minRTT > 0 && trough > s.minRTT+
@@ -23757,6 +24180,21 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 			// srtt stretches the tail for many
 			// round trips past the seal opening.
 			gain := ccPaceGain
+			if s.ccTroughExcess(now) <=
+				ccQueueTarget {
+				// No queue stands: delivery past
+				// the estimate is capacity the
+				// pacer and cap sealed under,
+				// not queue draining, and a
+				// probe gain per srtt ramps a
+				// cold long path for minutes.
+				// The ACK-compression bound
+				// (doubling per srtt) still
+				// caps bunching, and the trough
+				// verdict ends the fast rise
+				// as soon as a queue stands.
+				gain = 2
+			}
 			if s.minRTT > 500*time.Millisecond &&
 				s.ccTroughExcess(now) >
 					50*time.Millisecond &&
@@ -23897,6 +24335,9 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 		s.ccEstPeak = s.estRate
 		s.ccEstPeakAt = now
 	}
+	if seeding && s.estRate > 0 {
+		s.ccStartup = true
+	}
 }
 
 // ccGrowCwnd grows the congestion window for acked bytes.
@@ -23994,7 +24435,14 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 		if pkt.sentAt.IsZero() || seq > s.maxSentSeq {
 			continue
 		}
-		acked := seq < ackNext
+		// Past an unsent hole only an urgent packet may
+		// retire on the claimed cumulative span: a data
+		// packet there cannot have been cumulatively
+		// received while the hole was never sent, and
+		// deleting it would lose data no retransmit
+		// covers. SACK bits below retire either kind.
+		acked := seq < contigAck ||
+			(pkt.urgent && seq < ackNext)
 		if !acked && seq > ackNext && seq <= ackNext+64 {
 			acked = sack&(1<<(seq-ackNext-1)) != 0
 		}
@@ -24160,6 +24608,7 @@ func (s *udpSession) onLoss(rtoLoss bool) {
 	}
 	s.lossMark = s.nextSeq
 	s.lastLossAt = time.Now()
+	s.ccStartup = false
 	s.ssthresh = s.cwnd / 2
 	if s.ssthresh < 16<<10 {
 		s.ssthresh = 16 << 10
@@ -24303,6 +24752,52 @@ func (s *udpSession) effectiveRate() float64 {
 		rate = udpMaxDatagram
 	}
 	return rate
+}
+
+// wireFactor scales a payload-rate budget to the wire
+// bytes it must pay for at the recent packet size,
+// relative to the maximum-datagram ratio the pacing
+// gains already cover. It is 1 for full datagrams and
+// rises for small packets, bounded so a run of tiny
+// packets cannot inflate budgets without limit; the
+// configured ceiling still bounds the pacer itself.
+func (s *udpSession) wireFactor() float64 {
+	if s.wireRatio <= ccWireRatio {
+		return 1
+	}
+	f := s.wireRatio / ccWireRatio
+	if f > 8 {
+		f = 8
+	}
+	return f
+}
+
+// noteWireRatio folds one data datagram's wire and
+// payload lengths into the ratio estimate. The average
+// is byte-weighted over a short horizon so a size
+// change registers within a few datagrams, while one
+// small packet in a bulk stream barely moves it.
+func (s *udpSession) noteWireRatio(wireLen, payloadLen int) {
+	if wireLen <= 0 || payloadLen <= 0 {
+		return
+	}
+	ratio := float64(wireLen) / float64(payloadLen)
+	if s.wireRatio <= 0 {
+		s.wireRatio = ratio
+		return
+	}
+	// Weight by payload share of a 16KiB horizon,
+	// floored per datagram so a stream of small
+	// packets registers its ratio within a few
+	// datagrams instead of a few hundred.
+	w := float64(payloadLen) / (16 << 10)
+	if w < 1.0/16 {
+		w = 1.0 / 16
+	}
+	if w > 0.25 {
+		w = 0.25
+	}
+	s.wireRatio += (ratio - s.wireRatio) * w
 }
 
 // retxAllow refills the shared pacing-exempt bucket and
@@ -24767,18 +25262,37 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 		}
 		if floor := ccProbeGainFloor; probe < floor &&
 			s.minRTT >= 250*time.Millisecond {
-			// Past a long baseline the floor steps
-			// down toward the overhead ratio: the
-			// full floor there buys share into a
-			// deep standing queue faster than the
-			// trough verdict can answer.
-			if s.minRTT > 900*time.Millisecond {
-				floor = 1.05
-			} else if s.minRTT > 450*time.Millisecond {
-				floor = 1.10
-			}
-			if probe < floor {
-				probe = floor
+			// The floor stays above the wire
+			// overhead ratio at every baseline:
+			// stepping it down toward the ratio
+			// on long paths left delivery barely
+			// past the estimate, so a cold
+			// estimate ramped for minutes. The
+			// excess shaping below, not the
+			// floor, is what stops the probe
+			// buying into a standing queue.
+			probe = floor
+		}
+		if s.ccTroughExcess(now) <= ccQueueTarget {
+			// No queue stands in the trough: the
+			// estimate is window- or pacer-sealed
+			// under the link (a cold seed above
+			// all), and only a full probe gain
+			// lets delivery prove past it at a
+			// rate that ramps in round trips, not
+			// minutes. The inflight cap bounds
+			// the queue this can build before the
+			// trough verdict answers, and the
+			// excess shaping below drains it.
+			probe = ccPaceGain
+			if s.ccStartup {
+				// Startup doubles the probe:
+				// delivery lags pacing by a
+				// round trip, so a gain near
+				// unity compounds at only a
+				// few percent per round trip
+				// against the lagging sample.
+				probe = 2
 			}
 		}
 		if (s.ccRateCollapsed(now) ||
@@ -24797,6 +25311,17 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 			// estimate, bounds the queue a full
 			// probe gain can build meanwhile.
 			probe = ccPaceGain
+		}
+		if !s.lastLossAt.IsZero() &&
+			now.Sub(s.lastLossAt) < 2*s.srtt &&
+			s.ccTroughExcess(now) <= 50*time.Millisecond &&
+			probe > 1 {
+			// Recent loss under a shallow buffer:
+			// probing past the estimate refills
+			// the overflow before the trough
+			// verdict can answer. Pace at the
+			// estimate until loss stops.
+			probe = 1
 		}
 		gain := probe
 		if excess := s.ccTroughExcess(now); excess >= 0 {
@@ -24905,7 +25430,7 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 		} else if s.ccQueueing(now) {
 			gain = ccPaceDrain
 		}
-		rate := s.estRate * gain
+		rate := s.estRate * gain * s.wireFactor()
 		// In deep trough excess, pacing also caps
 		// near the delivered rate: after a link-rate
 		// collapse the estimate stands at the old
@@ -24938,7 +25463,8 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 		return ceiling
 	}
 	if s.srtt > 0 {
-		rate := s.cwnd / rateSRTT(s.srtt).Seconds()
+		rate := s.cwnd / rateSRTT(s.srtt).Seconds() *
+			s.wireFactor()
 		if rate < ceiling {
 			return rate
 		}
@@ -24965,6 +25491,7 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 	if s.lastRTTAt.IsZero() || now.Sub(s.lastRTTAt) <= ccMinRTTWindow {
 		return
 	}
+	s.ccStartup = false
 	// cwnd is stale in both modes: discounting only the rate
 	// estimate left a multi-megabyte window (and AIMD pacing
 	// at cwnd/srtt) to burst into a possibly slower path.
@@ -25281,6 +25808,15 @@ func (s *udpSession) trySend() {
 			return
 		}
 		hardCap := ccInflightHardCap(s.estRate, s.srtt)
+		if s.ccStartup && s.estRate > 0 && s.srtt > 0 {
+			if want := int(s.estRate *
+				s.srtt.Seconds() * 2.5); want > hardCap {
+				hardCap = want
+			}
+			if hardCap > 32<<20 {
+				hardCap = 32 << 20
+			}
+		}
 		if len(s.unacked) >= ccPacketHardCap(s.estRate, s.srtt) ||
 			s.inflight >= hardCap {
 			return
@@ -25336,9 +25872,7 @@ func (s *udpSession) trySend() {
 				return
 			}
 			// Early s2c only on the terms session setup
-			// recorded: udp-stream fresh nonce plus
-			// ticket or cookie, udp-mux earlyAccepted
-			// only.
+			// recorded: fresh nonce plus valid ticket.
 			if !s.canSendEarly || s.earlyDgramsOut >= earlyMaxDgrams ||
 				s.earlyBytesOut+chunkLen > earlyMaxBytes ||
 				s.earlyExpired(now) {
@@ -25375,6 +25909,9 @@ func (s *udpSession) trySend() {
 			s.finSent = true
 		}
 		wire := s.sealDatagram(keys, typ, seq, ptData)
+		if chunkLen > 0 {
+			s.noteWireRatio(len(wire), chunkLen)
+		}
 		pkt := &udpPkt{seq: seq, data: data, fin: fin, wire: wire, sendTs: sendTs, firstSent: now, early: early, charges: charges}
 		s.unacked[seq] = pkt
 		s.inflight += chunkLen
@@ -25687,7 +26224,7 @@ const ccExemptShare = 2.0 / 3.0
 // collapsed estimate without a fixed control lane above
 // a slow link's rate.
 func (s *udpSession) urgentRefillRate() float64 {
-	rate := s.effectiveRate() * ccExemptShare
+	rate := s.effectiveRate() * s.wireFactor() * ccExemptShare
 	if floor := udpMaxDatagram * ccExemptShare; rate < floor {
 		rate = floor
 	}
@@ -25738,7 +26275,7 @@ const ccDroppableShare = 0.5
 // share of the effective rate, floored at the same share
 // of one maximum datagram per second.
 func (s *udpSession) droppableRate() float64 {
-	rate := s.effectiveRate() * ccDroppableShare
+	rate := s.effectiveRate() * s.wireFactor() * ccDroppableShare
 	if floor := udpMaxDatagram * ccDroppableShare; rate < floor {
 		rate = floor
 	}
@@ -29487,9 +30024,10 @@ func (s *udpSession) run() {
 			}
 		}
 	}()
-	// Early dial only for a fresh nonce with a valid ticket or cookie.
-	// A replayed hello establishes the FS session with no dial and no
-	// early send; the dial then happens on the FS STATUS request.
+	// Early dial only for a fresh nonce with a valid ticket.
+	// A replayed or cookie-only hello establishes the FS
+	// session with no dial and no early send; the dial
+	// then happens on the FS STATUS request.
 	if s.mode == modeUDPStream && len(s.earlyTarget) > 0 && s.canDialEarly {
 		if host, port, consumed, ok := parseAddr(s.earlyTarget); ok && consumed == len(s.earlyTarget) && port >= 1 && port <= 65535 {
 			s.startDial(host, port)
@@ -30045,19 +30583,24 @@ func handleUDPHelloChecked(conn udpPacketWriter, addr *net.UDPAddr, pkt []byte) 
 	}
 	earlyAccepted := ticketValid && freshNonce
 	// Early dial exists in udp-stream mode only, on a
-	// fresh nonce with a valid ticket or cookie. Early
-	// server-to-client DATA follows the same terms in
-	// udp-stream; in udp-mux only earlyAccepted (fresh
-	// nonce plus valid ticket) authorizes it, so an
-	// early SYNACK or SYNFAIL rides the byte stream
-	// under the early keys within the early bounds,
-	// while a cookie alone authorizes no pre-proof mux
-	// traffic in either direction. udp-dgram has no
-	// early data at all.
-	canDialEarly := mode == modeUDPStream && freshNonce &&
-		(ticketValid || cookieValid)
-	canSendEarly := canDialEarly ||
-		(mode == modeUDPMux && earlyAccepted)
+	// fresh nonce with a valid ticket. A cookie proves
+	// routability of the presenting address only: a
+	// captured hello replayed after its nonce expires,
+	// or to a restarted server, earns a fresh RETRY
+	// cookie from any address, so a cookie must not
+	// authorize dialing the hello target or sending
+	// early DATA before FS proof. The cookie still
+	// establishes the session and lifts the
+	// amplification cap on its single consumption; the
+	// dial then happens on the FS STATUS request.
+	// Early server-to-client DATA follows the ticket
+	// terms in udp-stream and udp-mux, so an early
+	// SYNACK or SYNFAIL rides the byte stream under
+	// the early keys within the early bounds.
+	// udp-dgram has no early data at all.
+	canDialEarly := mode == modeUDPStream && earlyAccepted
+	canSendEarly := earlyAccepted &&
+		(mode == modeUDPStream || mode == modeUDPMux)
 	// A cookie lifts the amplification cap only when
 	// this presentation is the one that consumes it
 	// exactly once: a fresh nonce, or unknown
@@ -30512,14 +31055,29 @@ func main() {
 		version, cfg.transport, cfg.muxOn, cfg.blockPrivate, len(cfg.psks))
 	go statReport()
 
+	// A listen spelling carrying secret-shaped
+	// material (a full IPv6 form can encode it) is
+	// never echoed into a fatal log line, and the
+	// resolver error, which quotes the address, is
+	// dropped with it.
+	listenForLog := cfg.listen
+	if strippedHexRun(cfg.listen) >= 32 {
+		listenForLog = "(redacted)"
+	}
 	if cfg.transport == "udp" || cfg.transport == "both" {
 		uaddr, err := net.ResolveUDPAddr("udp", cfg.listen)
 		if err != nil {
+			if listenForLog == "(redacted)" {
+				log.Fatalf("resolve listen %s: invalid address", listenForLog)
+			}
 			log.Fatalf("resolve listen: %v", err)
 		}
 		uconn, err := net.ListenUDP("udp", uaddr)
 		if err != nil {
-			log.Fatalf("udp listen %s: %v", cfg.listen, err)
+			if listenForLog == "(redacted)" {
+				log.Fatalf("udp listen %s: bind failed", listenForLog)
+			}
+			log.Fatalf("udp listen %s: %v", listenForLog, err)
 		}
 		_ = uconn.SetReadBuffer(4 << 20)
 		_ = uconn.SetWriteBuffer(4 << 20)
@@ -30531,7 +31089,10 @@ func main() {
 	}
 	ln, err := net.Listen("tcp", cfg.listen)
 	if err != nil {
-		log.Fatalf("tcp listen %s: %v", cfg.listen, err)
+		if listenForLog == "(redacted)" {
+			log.Fatalf("tcp listen %s: bind failed", listenForLog)
+		}
+		log.Fatalf("tcp listen %s: %v", listenForLog, err)
 	}
 	logf(logInfo, "tcp listening on %s", ln.Addr())
 

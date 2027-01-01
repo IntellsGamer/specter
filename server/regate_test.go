@@ -107,10 +107,14 @@ func TestControlShareLeavesDataRoom(t *testing.T) {
 		frames := w.gather()
 		dataBytes, ctrlBytes := 0, 0
 		for _, f := range frames {
+			// Carrier cost: this writer is UDP, so
+			// frames cost stream bytes plus
+			// amortized datagram overhead, not
+			// TCP record padding per frame.
 			if f.frame[4] == muxDATA {
-				dataBytes += frameWireLen(f.frame)
+				dataBytes += w.frameCost(f.frame)
 			} else {
-				ctrlBytes += frameWireLen(f.frame)
+				ctrlBytes += w.frameCost(f.frame)
 			}
 		}
 		if dataBytes == 0 {

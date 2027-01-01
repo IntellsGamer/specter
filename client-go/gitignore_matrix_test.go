@@ -51,7 +51,7 @@ func TestGitignoreMatrix(t *testing.T) {
 		tfplan envrc sst dbtmp leveldb session hist
 		service socket timer mount target path desktop
 		doc docx docm xls xlsx xlsm ppt pptx pptm odt
-		ods odp rtf csv pdf`)
+		ods odp rtf csv pdf hjson props settings`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -75,7 +75,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		"secret.txt", "private-key.txt",
 		"private_key.txt", "config.txt", "tickets.txt",
 		"id_rsa", "id_ed25519", "auth.txt", "netrc",
-		".netrc", "pgpass", ".pgpass", "npmrc", ".npmrc",
+		".netrc", "_netrc", "hgrc", ".hgrc", "direnv",
+		".direnv", ".envrc", "pgpass", ".pgpass", "npmrc", ".npmrc",
 		"dockercfg", ".dockercfg", "pypirc", ".pypirc",
 		".git-credentials", "git-credentials",
 		"privatekey", "specter_tickets",
@@ -350,7 +351,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		"foo.path.d/override",
 		"FOO.SERVICE.D/OVERRIDE",
 		"foo.service.d/override.log_test.go",
-		"etc/systemd/system/foo.service.d/x")
+		"etc/systemd/system/foo.service.d/x",
+		".hg/hgrc", ".hg/store/data")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",

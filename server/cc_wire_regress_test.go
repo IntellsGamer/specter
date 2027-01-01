@@ -191,6 +191,7 @@ func (c *wireCCSim) run(seconds, measure float64) float64 {
 		}
 		c.now = next
 		kept := c.acks[:0]
+		retx := 0
 		for _, ev := range c.acks {
 			if ev.at.After(c.now) {
 				kept = append(kept, ev)
@@ -214,7 +215,11 @@ func (c *wireCCSim) run(seconds, measure float64) float64 {
 					s.lastLossAt = c.now
 				}
 				c.tokens -= wireBytes
-				enqueue(false)
+				// Enqueue after the iteration:
+				// appending to c.acks here writes
+				// into the array kept truncates,
+				// losing the retransmission.
+				retx++
 				continue
 			}
 			s.inflight -= wirePayload
@@ -258,6 +263,9 @@ func (c *wireCCSim) run(seconds, measure float64) float64 {
 			}
 		}
 		c.acks = kept
+		for ; retx > 0; retx-- {
+			enqueue(false)
+		}
 	}
 	if measure <= 0 {
 		return 0

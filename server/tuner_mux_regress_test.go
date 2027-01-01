@@ -201,12 +201,13 @@ func TestTunerSocketBufferActual(t *testing.T) {
 // gather instead of the same following sids again.
 func TestWinRotationSynackHeldNoPin(t *testing.T) {
 	// Batch 5000 beside large bulk: the guarantee
-	// reserve leaves a WIN share of 577, three WIN
-	// frames at their 159-byte wire length.
+	// reserve leaves a WIN share that serves only
+	// part of the pending WIN sids per gather at
+	// carrier cost.
 	trunk, w := regateWriter(t, 100_000)
 	addBulk(t, trunk, w, 99, 20)
 	queues := map[uint32]*outQueue{}
-	for sid := uint32(1); sid <= 8; sid++ {
+	for sid := uint32(1); sid <= 40; sid++ {
 		q := newOutQueue()
 		queues[sid] = q
 		w.register(sid, q)
@@ -228,14 +229,20 @@ func TestWinRotationSynackHeldNoPin(t *testing.T) {
 		return got
 	}
 	first := winSids(w.gather())
-	if first[1] || !first[2] || !first[3] || !first[4] || first[5] {
+	if first[1] || !first[2] || len(first) >= 39 {
 		t.Fatalf("first gather WINs=%v", first)
 	}
-	for sid := uint32(2); sid <= 4; sid++ {
+	for sid := range first {
 		w.winPending[sid] = 4096
 	}
 	second := winSids(w.gather())
-	if !second[5] || !second[6] || !second[7] {
+	servedCut := false
+	for sid := uint32(2); sid <= 40; sid++ {
+		if !first[sid] && second[sid] {
+			servedCut = true
+		}
+	}
+	if !servedCut {
 		t.Fatalf("second gather WINs=%v, share-cut sids starved", second)
 	}
 }

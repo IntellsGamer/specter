@@ -1062,6 +1062,25 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [pP][yY][pP][iI][rR][cC][._0-9 :-]*
 .[pP][yY][pP][iI][rR][cC]
 .[pP][yY][pP][iI][rR][cC][._0-9 :-]*
+_[nN][eE][tT][rR][cC]
+_[nN][eE][tT][rR][cC][._0-9 :-]*
+[hH][gG][rR][cC]
+[hH][gG][rR][cC][._0-9 :-]*
+.[hH][gG][rR][cC]
+.[hH][gG][rR][cC][._0-9 :-]*
+.[hH][gG]/
+[dD][iI][rR][eE][nN][vV]
+[dD][iI][rR][eE][nN][vV][._0-9 :-]*
+.[dD][iI][rR][eE][nN][vV]
+.[dD][iI][rR][eE][nN][vV][._0-9 :-]*
+.[eE][nN][vV][rR][cC]
+.[eE][nN][vV][rR][cC][._0-9 :-]*
+*.[hH][jJ][sS][oO][nN]
+*.[hH][jJ][sS][oO][nN][._0-9 :-]*
+*.[pP][rR][oO][pP][sS]
+*.[pP][rR][oO][pP][sS][._0-9 :-]*
+*.[sS][eE][tT][tT][iI][nN][gG][sS]
+*.[sS][eE][tT][tT][iI][nN][gG][sS][._0-9 :-]*
 
 # Virtual-machine, key-store, database, and package
 # containers, plus credential directories and 8.3

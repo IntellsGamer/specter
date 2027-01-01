@@ -441,7 +441,7 @@ sequence-1 cookie form without the PSK, because that form is
 re-sealed under the hello key at a different sequence with a
 shorter plaintext. Only a fresh hello from a PSK holder presenting
 a valid ticket can early-dial in general; a valid cookie
-early-dials in udp-stream mode only (Section 5.3).
+never early-dials in any mode (Section 5.3).
 
 **A ticket is a plaintext bearer token.** It travels unencrypted in
 the client hello and in the server reply, so any observer of either
@@ -593,9 +593,11 @@ RETRY datagram. The server allocates no session state and
 dials no target in response to such a hello. It does record the
 hello nonce in the nonce cache (Section 5.3) as issued to the
 presenting IP address: the cookie retry is fresh only from that
-same IP, so a captured hello replayed from another IP cannot
+same IP, and a cookie never authorizes an early dial in any
+case, so a captured hello replayed from another IP cannot
 combine with a cookie issued to the replaying IP to dial
-early. The issuance record binds the IP only; the cookie itself
+early, including after nonce expiry or a server restart. The
+issuance record binds the IP only; the cookie itself
 binds the port as well (below).
 
 The RETRY datagram is plaintext (no session keys exist yet):
@@ -671,8 +673,12 @@ an invalid cookie is ignored and state is allocated on the
 ticket path instead, with the peer unvalidated (Section 5.2).
 A valid cookie proves return
 routability for the purposes of Sections 5.3 and 11; it does not
-by itself prove hello freshness, so early dialing on a cookie still
-requires a fresh nonce (Section 5.3): the nonce must either be
+by itself prove hello freshness and never authorizes an early
+dial, early server-to-client data, or early DATA delivery.
+Early dialing requires a fresh nonce and a valid ticket
+(Section 5.3); a cookie-only session dials after FS proof.
+Freshness of the cookie presentation itself still matters for
+consumption and the amplification lift: the nonce must either be
 unseen, or have been recorded only as a RETRY issuance to the same
 IP that now presents the cookie. A cookie presented from any
 other IP or port does not verify and, without a valid ticket,
@@ -701,9 +707,9 @@ consumed filter is at its add cap and the consumption
 cannot be recorded, the presentation establishes
 unvalidated, so a repeat presentation reading unknown
 again lifts no amplification cap. A cookie never
-authorizes delivery of the client's early DATA or pre-FS-proof
-udp-mux SYN dialing; its early-dial and early
-server-to-client-data effect exists in udp-stream mode only. The cookie is
+authorizes an early dial, early server-to-client data,
+delivery of the client's early DATA, or pre-FS-proof
+udp-mux SYN dialing in any mode. The cookie is
 bound to the client port as well as the IP: if a NAT rebinds the
 source port between the first hello and the retry hello, the cookie
 does not verify and the retry hello is silently rejected, with no
@@ -713,8 +719,9 @@ discards the cookie, and re-sends the same sequence-0 hello — the
 same nonce, ephemeral, and session id, not a fresh hello — which
 draws a new RETRY bound to the new port, and then presents that
 cookie in the sequence-1 form. A port-only rebind from the same IP
-therefore keeps the nonce fresh under the issuance record and can
-still early-dial on the new cookie. If the IP changed as well, the
+therefore keeps the nonce fresh under the issuance record for
+consumption and amplification purposes, but the new cookie still
+authorizes no early dial. If the IP changed as well, the
 new cookie still proves return routability and the session is
 established, but the nonce is not fresh, so there is no early dial
 and dialing waits for FS proof. No session state is held while a
@@ -888,12 +895,13 @@ the mode:
 | udp-mux | acting on SYN frames received before FS proof; there is no early data in mux modes |
 | udp-dgram | nothing; no early data exists, flag is informational only |
 
-A valid cookie (UDP only) permits early dialing and early
-server-to-client data in udp-stream mode but does not set
-`earlyAccepted` and does not authorize delivery of the client's early
-DATA; the client re-sends its early DATA under FS keys. In udp-mux
-mode a cookie does not authorize pre-FS-proof SYN dialing either;
-only `earlyAccepted`=1 or FS proof does. When neither condition set holds, the early target and
+A valid cookie (UDP only) proves return routability, establishes
+the session, and lifts the amplification cap on its single
+consumption, but does not set `earlyAccepted` and never authorizes
+an early dial, early server-to-client data, or delivery of the
+client's early DATA in any mode; the client re-sends its early
+DATA under FS keys and dialing waits for FS proof. Only
+`earlyAccepted`=1 or FS proof authorizes dialing. When neither condition set holds, the early target and
 early data are not acted on; the session is still established, and
 the client sends the target and data again under FS keys after the
 reply. On UDP, dialing then waits for the client's FS-sealed STATUS
@@ -1088,7 +1096,7 @@ presented. On UDP, neither seals early DATA on a cold hello:
 application DATA is queued unsealed — in the Go client's
 unacked backlog, in the Python client's output buffer — and
 transmitted under FS keys once the reply arrives, since a
-cookie permits dialing, not DATA delivery, and exposing the
+cookie authorizes neither dialing nor DATA delivery, and exposing the
 first bytes under the early keys would buy nothing. Only a
 presented ticket unlocks bounded early DATA in either
 client — a locally fresh, non-zero ticket latched at hello
@@ -1096,10 +1104,9 @@ time, whose server-side validity the client cannot know, so
 a presented ticket the server rejects (address changed,
 cache full) still exposes that early DATA to the
 drop-and-resend path. Presenting a RETRY cookie does not
-unlock early DATA in either client: a cookie permits the
-early dial and early server-to-client data in udp-stream
-mode only, never delivery of the client's early DATA, and
-never pre-proof SYN dialing in udp-mux. A standalone ACK is
+unlock early DATA in either client: a cookie never permits an
+early dial, early server-to-client data, delivery of the
+client's early DATA, or pre-proof SYN dialing in any mode. A standalone ACK is
 never early in either client: it is sealed under FS keys
 only, sent immediately after the reply as proof, and an
 ACK arriving under early keys is dropped and proves
@@ -1753,7 +1760,12 @@ server writer a DATA head too large for the batch room
 left slices to that room at its credit standing (slice
 floor 128 payload bytes), so a maximum frame on a
 rate-sized batch fills the batch instead of moving
-only a guarantee slice per gather. Priority-lane service
+only a guarantee slice per gather. Frame charges are
+carrier-aware at both reference ends: TCP charges worst-case
+sealed-record padding, UDP charges the length-prefixed frame
+scaled by the datagram wire ratio, matching carrier
+coalescing. The fair-share window denominator counts active
+and pending demand, not idle incumbents. Priority-lane service
 is charged to the stream's accrued credit. In the reference
 server writer, priority-lane DATA slices to the credit
 standing and to a per-stream share of twice the batch's
@@ -3179,6 +3191,30 @@ Sender rules:
     on a max(5×srtt, 250 ms) time constant. Fast
     retransmit loss does not decay the estimate at either end;
     on the server RTO loss trims it ×0.85.
+  - Startup, wire units, and backlog clocking: from the first
+    seed until a queue verdict, loss, or idle period ends
+    startup, the server paces with probe gain 2, doubles the
+    inflight-cap gain (hard cap at most 2.5× the estimated BDP
+    and 32 MiB), and lets the estimate rise at most 2× per
+    smoothed RTT while no queue stands; the client applies a
+    bounded probe boost on long-baseline paths (cap 1.4 to
+    1100 ms baseline, 2.2 above, decaying when trough excess
+    past serialization exceeds 10 ms). Probe-gain floors clear
+    the measured wire/payload ratio — small packets carry the
+    same per-datagram prefix, header, tag, and mean padding as
+    full ones, so a payload-only estimate paced in wire bytes
+    would otherwise spiral — with the server floor at 1.15 and
+    the client floor scaled by its smoothed acked-packet size.
+    A long ACK interval is not discarded as idle while inflight
+    plus backlog shows work waiting: at a collapsed pacing
+    rate the ACK spacing is the delivery clock, and discarding
+    it seals the estimate at the pacing floor. The advertised
+    receive window scales with proven BDP at both ends; when
+    the receive rate is fresh but no RTT sample exists or the
+    sample is stale past 5 s (unidirectional transfer earns
+    the receiver no RTT samples of its own), effective RTT is
+    floored (500 ms client, 1 s server) instead of assuming a
+    short path and capping the window near 1 MB/s of BDP.
   - Inflight cap (reference server): `estimatedRate * (minRTT +
     queue)` plus a floor, where `queue` is 25 ms on
     short-baseline paths and 0 when minRTT exceeds 25 ms, the
@@ -3745,10 +3781,9 @@ capped at 8184 bytes, as on the TCP carrier. The hello target is
 unused (empty); streams are established by SYN frames and dialed
 under the same caps, rate limits and address policy as TCP mux.
 Ticket rules are unchanged from udp-stream; RETRY-cookie rules
-are unchanged except for the cookie's effect, which does not
-carry over: a cookie permits early dialing and early
-server-to-client data in udp-stream only, and in udp-mux it
-authorizes no pre-proof SYN dialing — only `earlyAccepted`=1
+are unchanged: a cookie never permits early dialing, early
+server-to-client data, or pre-proof SYN dialing in any mode —
+only `earlyAccepted`=1
 (a fresh nonce with a valid ticket) or FS proof does
 (Section 5.3).
 

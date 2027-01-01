@@ -361,9 +361,11 @@ Early keys have no forward secrecy, so they are bounded hard:
 
 - Dialed/sent early only when the hello nonce is **fresh** (never seen)
   **and** the client presents a valid server-issued **ticket**. A
-  **RETRY cookie** is narrower: with a fresh nonce it allows the
-  early dial and early server-to-client data in **udp-stream only**,
-  without delivery of the client's early data. It never authorizes
+  **RETRY cookie** is narrower still: it proves return routability,
+  establishes the session, and lifts the amplification cap on its
+  single consumption, but it never authorizes an early dial, early
+  server-to-client data, or delivery of the client's early data in
+  any mode; dialing waits for forward-secret proof. It never authorizes
   pre-proof SYN dialing in udp-mux — that requires a fresh nonce
   with a valid ticket, or forward-secret proof; on those same
   ticket terms an early SYNACK or SYNFAIL rides the udp-mux byte
@@ -396,9 +398,8 @@ Early keys have no forward secrecy, so they are bounded hard:
   with the peer unvalidated, so the replay does not lift the
   amplification cap a second time (a live session's duplicate
   hello still gets the reply resend);
-  it allows the early dial only
-  with a fresh nonce, and never authorizes delivery of the
-  client's early data or pre-proof mux SYN dialing. A replay of a
+  it never authorizes an early dial, delivery of the
+  client's early data, or pre-proof mux SYN dialing. A replay of a
   hello whose nonce the server has already recorded never re-dials
   the target and early data is never re-delivered: within the
   nonce-cache window (130 s) the nonce is not fresh, after it the
@@ -470,7 +471,9 @@ Early keys have no forward secrecy, so they are bounded hard:
   records its nonce as issued to the presenting IP address (the
   cookie itself also binds the port), so a
   captured hello replayed from another IP cannot combine with
-  a cookie issued to the replaying IP to dial early; the cookie
+  a cookie issued to the replaying IP to dial early — a cookie
+  never authorizes an early dial at all, including after the
+  nonce record expires or the server restarts; the cookie
   retry is fresh only from the IP that first presented the
   hello. (If a captured hello reaches the server from the replaying
   IP before the original client's does, that first presentation
@@ -579,7 +582,10 @@ re-spent only once the promise it backed has retired.
 Data parked against a promised window stays bounded by
 that promise and the promised sum stays inside the queue
 cap, so streams bursting credit they were granted park
-instead of resetting each other).
+instead of resetting each other). The fair-share denominator
+counts active and pending demand, not idle incumbents: one bulk
+stream beside hundreds of idle ones is not divided down to the
+minimum window by streams that are not sending.
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -625,6 +631,11 @@ the server writer a DATA head too large for the batch
 room left slices to that room at its credit standing, so
 a maximum frame on a rate-sized batch fills the batch
 instead of moving only a guarantee slice per gather.
+Frame charges are carrier-aware: TCP charges worst-case
+sealed-record padding, while UDP charges the length-prefixed
+frame scaled by the datagram wire ratio, matching carrier
+coalescing — charging UDP gathers at TCP padding left batches
+half empty beside small frames.
 An established stream whose whole queue is at most one
 quantum is served ahead of bulk within a bounded half-batch share in
 both writers, charged to its accrued credit, so interactive
@@ -1536,7 +1547,24 @@ more than max(25 ms, minRTT/10) plus a capped jitter
 allowance from the RTT variance, before loss, exiting slow
 start on that signal; the client cuts its window toward
 the cap time above on its trough verdict the same way.
-Loss still halves the window. The first
+Loss still halves the window. Startup probing is bounded but
+real: from the first seed until a queue verdict, loss, or idle
+period ends it, the server paces at probe gain 2 with a doubled
+inflight-cap gain and estimate rise up to 2× per smoothed RTT
+while no queue stands, and the client applies a bounded probe
+boost on long-baseline paths, so cold long-RTT paths ramp in
+seconds rather than minutes. Probe-gain floors clear the
+measured wire/payload ratio at both ends — small packets carry
+the same per-datagram overhead as full ones, and a payload-only
+estimate paced in wire bytes would spiral down on small-packet
+traffic. A long ACK interval with work still backlogged is the
+delivery clock, not idle time, and is never discarded as such:
+at a collapsed pacing rate that spacing is the only evidence
+that can raise the estimate again. The advertised receive
+window scales with proven BDP; with a fresh receive rate but no
+RTT sample, or one stale past 5 s (unidirectional transfer
+earns the receiver no RTT samples), effective RTT is floored
+(500 ms client, 1 s server) rather than assumed short. The first
 rate seed is bounded against ACK compression (at most twice the
 window per effective RTT and at most 2 MiB/s), its numerator is
 one proven minimum window however large the completing chunk —
@@ -2780,8 +2808,14 @@ longer than 128 characters is not echoed, only plain
 variable-name characters are echoed at all — a name that
 could forge a log line is omitted, never quoted raw — a
 name carrying hex material (a hex suffix, or a long hex run
-inside it, as in a credential pasted where a name belongs)
-is omitted the same way, and values are never logged. On
+inside it, counted across underscore, dot, and space
+separators so a split credential cannot evade the check, as
+in a credential pasted where a name belongs)
+is omitted the same way, and values are never logged.
+Startup and fatal logs likewise never quote configured
+server, listen, or SOCKS addresses or config/PSK file paths
+raw, since a credential pasted into any of those fields
+would otherwise land in the log. On
 Windows, environment names are case-insensitive: a
 case variant of a known name (`specter_psk`, `Specter_Port`)
 is honored by lookup in the Go client and is recognized,
@@ -2896,7 +2930,9 @@ secret-bearing containers and credential files (`*.db`,
 `*.tfstate`, `*.tfvars`, `*.tfplan`, `*.sst`, `*.dbtmp`,
 `*.leveldb` and the LevelDB directory files `CURRENT`,
 `LOCK`, `MANIFEST-*`, and `LOG`, `*.dat`, `*.bin`, `*.dump`, `*.hcl`,
-`*.reg`, `auth.txt`, and bare or dotfile `netrc`, `pgpass`,
+`*.reg`, `*.hjson`, `*.props`, `*.settings`, `auth.txt`, and
+bare, dotfile, or underscore `netrc` (`_netrc` included),
+`hgrc` and `.hg/`, `direnv`/`.direnv`, `.envrc`, `pgpass`,
 `npmrc`, `dockercfg`, and `pypirc`, suffix copies included,
 while a longer extension such as `database.md` or
 `registry.go` stays trackable); virtual-machine, key-store,

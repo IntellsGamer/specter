@@ -58,8 +58,36 @@ func TestSecretEchoArgsEnvKeys(t *testing.T) {
 		"SPECTER_" + chunk + "=x",
 		"SPECTER_DEADBEEF=x",
 		"SPECTER_" + strings.ToUpper(secret) + "=x",
+		// Underscore-split chunks reassemble the
+		// credential across separators.
+		"SPECTER_DEAD_BEEF_CAFE=x",
+		"SPECTER_AB_CD_EF_GH=x",
+		"SPECTER_MY_PASS_123=x",
+		"SPECTER_CORRECT_HORSE_BATTERY_STAPLE=x",
 	}) {
 		t.Errorf("unknown env echoed %q", name)
+	}
+	// Dotted, spaced, and multi-key split chunks in
+	// key position are redacted like any unknown key.
+	for _, key := range []string{
+		"dead.beef.cafe", "correct horse",
+		"chunk-one", "chunk_two",
+	} {
+		if got := safeConfigKeyName(key); got != "<redacted>" {
+			t.Errorf("key %q echoed as %q", key, got)
+		}
+		body := `{"` + key + `":1,"` + key + `":2}`
+		if _, err := parseConfigFields(
+			[]byte(body)); err == nil ||
+			strings.Contains(err.Error(), key) {
+			t.Errorf("duplicate key %q echoed: %v", key, err)
+		}
+	}
+	if got := scrubSecrets(
+		"open /tmp/"+chunk+"/config.json: denied",
+		"/tmp/"+chunk+"/config.json"); strings.Contains(
+		got, chunk) {
+		t.Errorf("scrubSecrets left the path: %q", got)
 	}
 	found := false
 	for _, name := range unknownSpecterEnv(
