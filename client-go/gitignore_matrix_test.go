@@ -44,7 +44,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		cnf tfstate tfvars dat bin dump hcl reg vmdk
 		qcow2 vhd vhdx ova ovf img kdb keytab jceks
 		pkcs12 age keychain mobileprovision mdb accdb
-		ldb wal journal ear nupkg whl gem msix appx`)
+		ldb wal journal ear nupkg whl gem msix appx
+		sql rdb`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -72,7 +73,11 @@ func TestGitignoreMatrix(t *testing.T) {
 		"dockercfg", ".dockercfg", "pypirc", ".pypirc",
 		".git-credentials", "git-credentials",
 		"privatekey", "specter_tickets",
-		"specter_ticket"}
+		"specter_ticket", "service-account",
+		"service_account", "serviceaccount",
+		"kubeconfig", "kube-config", "privkey",
+		"priv-key", "shadow", "gshadow", "cookie",
+		"cookies", "ssh_key", "ssh-key", "sshkey"}
 	// The same names with a copy suffix after the
 	// log-test segment, in the opposite order: a
 	// trailing suffix does not turn the secret-bearing
@@ -225,7 +230,23 @@ func TestGitignoreMatrix(t *testing.T) {
 		"config.md.log_test.go",
 		"ticket.md", "tickets.md",
 		"ticket.md.log_test.go",
-		"tickets.md2", "CONFIG.MD", "Ticket.Md")
+		"tickets.md2", "CONFIG.MD", "Ticket.Md",
+		// Service-account, kubeconfig, privkey,
+		// shadow, cookie and ssh-key families and
+		// credential-bearing Dockerfile variants.
+		"SERVIC~1", "KUBCON~1",
+		"Dockerfile.credentials", "Dockerfile.private",
+		"Dockerfile.auth", "Dockerfile.auth.txt",
+		"Dockerfile-credentials", "Dockerfile_credentials",
+		"credentials.Dockerfile", "private.Dockerfile",
+		"auth.Dockerfile", "Dockerfile.secret",
+		"Dockerfile.env", "Dockerfile.kubeconfig",
+		"Dockerfile.cookie", "Dockerfile.shadow",
+		"Dockerfile.privkey", "Dockerfile.ssh_key",
+		"Dockerfile.service-account",
+		"gcp-service-account.json", "cookie-jar.txt",
+		"netscape-cookies.txt", "server-privkey.pem",
+		".kubeconfig")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -246,7 +267,20 @@ func TestGitignoreMatrix(t *testing.T) {
 		"auth.go", "private.go", "keys.go",
 		"pass.go", "privatekey.go",
 		"privatekey_test.go", "git-credentials.go",
-		"git-credentials_test.go"}
+		"git-credentials_test.go", "Dockerfile",
+		"Dockerfile.dev", "Dockerfile.prod",
+		"Dockerfile.local", "Dockerfile.author",
+		"service-account.go", "service_account.go",
+		"serviceaccount.go", "kubeconfig.go",
+		"kube-config.go", "kube_config.go",
+		"privkey.go", "priv-key.go", "priv_key.go",
+		"shadow.go", "gshadow.go", "cookie.go",
+		"cookies.go", "ssh_key.go", "ssh-key.go",
+		"sshkey.go", "ssh_keys.go",
+		"service-account_test.go", "kubeconfig_test.go",
+		"privkey_test.go", "shadow_test.go",
+		"cookie_test.go", "cookies_test.go",
+		"ssh_key_test.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

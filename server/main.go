@@ -306,6 +306,23 @@ func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 // after a symlink resolves against the link target in the
 // kernel, and cleaning it away first would name a different
 // directory than the one the config was read from.
+// pskListAllZero reports whether every configured
+// PSK value is the all-zero placeholder.
+func pskListAllZero(raw string) bool {
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if len(part) != 64 {
+			return false
+		}
+		for _, c := range part {
+			if c != '0' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir string, autoConfig bool) ([][]byte, error) {
 	fileRaw, fileSet := getenv("SPECTER_PSK_FILE")
 	envRaw, envSet := getenv("SPECTER_PSK")
@@ -3155,7 +3172,14 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 				return c, fmt.Errorf("config file %s changed while it was being read", path)
 			}
 		}
-		if autoConfig && fc.PSK != nil && strings.TrimSpace(*fc.PSK) != "" {
+		if autoConfig && fc.PSK != nil &&
+			strings.TrimSpace(*fc.PSK) != "" &&
+			!pskListAllZero(*fc.PSK) {
+			// An all-zero placeholder PSK is not a
+			// secret standing in the file, so it
+			// does not trigger the readability
+			// refusal; loadPSKs refuses it as an
+			// invalid value instead.
 			// Fresh mode and ACL, not the values captured
 			// at load: a chmod since then must not leave
 			// the refusal based on stale bits. Both reads
@@ -4114,6 +4138,19 @@ type nonceCacheT struct {
 	// live only for the synchronous sends, so their
 	// count is bounded by concurrent hello handling.
 	staged map[*nonceStagedIssuance]struct{}
+	// saturatedUntil is the epoch mark a refused
+	// tombstone leaves: a presentation whose
+	// recording the filters refused must not read
+	// as fresh after the cache drains, so while
+	// the mark stands a nonce with no exact record
+	// reads unknown-saturated, never fresh. The
+	// mark lasts one cache window from the last
+	// refusal, covering the validity of every
+	// nonce refused under it. It never grants
+	// freshness; its cost is early acceptance for
+	// unknown nonces during saturation, which is
+	// the fail-closed side.
+	saturatedUntil time.Time
 }
 
 // nonceStagedIssuance is one uncommitted issuance
@@ -4144,9 +4181,10 @@ type nonceStagedIssuance struct {
 // or issued) near six tenths; a verdict requiring both
 // an issued hit and its binding hit multiplies the two
 // rates instead. Presentations past the cap leave no
-// tombstone and read as unknown, the same verdict a
-// full cache gave before
-// tombstones existed.
+// tombstone and read as unknown-saturated, and the
+// refusal leaves an epoch mark on the cache so the
+// same nonce cannot read as fresh after the cache
+// drains.
 type nonceBloom struct {
 	gens  [3][]uint64
 	adds  [3]int
@@ -4233,6 +4271,22 @@ func (b *nonceBloom) hasLocked(key [32]byte, now time.Time) bool {
 		}
 	}
 	return false
+}
+
+// markSaturatedLocked records a refused tombstone
+// add. Caller holds nc.mu.
+func (nc *nonceCacheT) markSaturatedLocked(now time.Time) {
+	if until := now.Add(nonceCacheWindow); until.After(
+		nc.saturatedUntil) {
+		nc.saturatedUntil = until
+	}
+	statInc("nonce_cache_saturated")
+}
+
+// saturatedLocked reports the epoch mark standing.
+// Caller holds nc.mu.
+func (nc *nonceCacheT) saturatedLocked(now time.Time) bool {
+	return now.Before(nc.saturatedUntil)
 }
 
 // deleteLocked removes one record, keeping the issued
@@ -4328,12 +4382,30 @@ func cookieValidates(state nonceFreshness) bool {
 		state == nonceUnknownFull
 }
 
+// popFront drops the head of an order queue without
+// pinning its backing array: the head slot clears so
+// the evicted entry is not retained, and once the
+// array is mostly dead prefix the live tail copies to
+// a fresh array instead of the queue reslicing and
+// appending its way down an ever-growing one.
+func popFront[T any](s []T) []T {
+	var zero T
+	s[0] = zero
+	s = s[1:]
+	if cap(s) > 4*len(s)+64 {
+		kept := make([]T, len(s))
+		copy(kept, s)
+		return kept
+	}
+	return s
+}
+
 // pruneLocked drops expired records from the head of the
 // expiry order. Caller holds nc.mu.
 func (nc *nonceCacheT) pruneLocked(now time.Time) {
 	for len(nc.order) > 0 && !nc.order[0].exp.After(now) {
 		e := nc.order[0]
-		nc.order = nc.order[1:]
+		nc.order = popFront(nc.order)
 		if rec, ok := nc.m[e.key]; ok && !rec.exp.After(now) {
 			nc.deleteLocked(e.key)
 		}
@@ -4372,8 +4444,16 @@ func (nc *nonceCacheT) commitStagedIssuance(
 	st.done = true
 	delete(nc.staged, st)
 	now := time.Now()
-	nc.issuedBloom.addLocked(st.key, now)
-	nc.issuedIPBloom.addLocked(st.ipKey, now)
+	// A refused tombstone leaves the epoch mark:
+	// the issuance could not be recorded, so its
+	// cookie presentation must not read as fresh
+	// once space frees.
+	if !nc.issuedBloom.addLocked(st.key, now) {
+		nc.markSaturatedLocked(now)
+	}
+	if !nc.issuedIPBloom.addLocked(st.ipKey, now) {
+		nc.markSaturatedLocked(now)
+	}
 }
 
 // rollbackStagedIssuance settles one presenter whose
@@ -4474,14 +4554,25 @@ func (nc *nonceCacheT) checkAndRecordStateMode(
 		return nonceSeen, 0
 	}
 	if len(nc.m) >= nonceCacheCap {
-		nc.consumedBloom.addLocked(k, now)
 		statInc("nonce_cache_full")
+		if !nc.consumedBloom.addLocked(k, now) {
+			nc.markSaturatedLocked(now)
+			return nonceUnknownSaturated, 0
+		}
 		return nonceUnknownFull, 0
 	}
 	nc.next++
 	exp := now.Add(nonceCacheWindow)
 	nc.m[k] = nonceRecord{exp: exp, owner: nc.next}
 	nc.order = append(nc.order, nonceEntry{k, exp})
+	if nc.saturatedLocked(now) {
+		// Space freed under a standing epoch
+		// mark: this nonce may be one whose
+		// recording saturation refused, so it
+		// records exactly now and reads
+		// unknown-saturated, never fresh.
+		return nonceUnknownSaturated, nc.next
+	}
 	return nonceFresh, nc.next
 }
 
@@ -4654,7 +4745,9 @@ func (nc *nonceCacheT) checkAndRecordCookieState(nonce, identity []byte,
 		// the session establishes with no early dial
 		// and the peer unvalidated, so an unrecorded
 		// repeat lifts no amplification cap either.
-		nc.consumedBloom.addLocked(k, now)
+		if !nc.consumedBloom.addLocked(k, now) {
+			nc.markSaturatedLocked(now)
+		}
 		return nonceIssuedOtherIP
 	}
 	if len(nc.m) >= nonceCacheCap {
@@ -4665,7 +4758,10 @@ func (nc *nonceCacheT) checkAndRecordCookieState(nonce, identity []byte,
 			// so a repeat presentation would read
 			// unknown again. It establishes
 			// unvalidated rather than lifting the
-			// amplification cap on every repeat.
+			// amplification cap on every repeat,
+			// and the epoch mark keeps it from
+			// reading fresh after the cache drains.
+			nc.markSaturatedLocked(now)
 			return nonceUnknownSaturated
 		}
 		return nonceUnknownFull
@@ -4678,6 +4774,14 @@ func (nc *nonceCacheT) checkAndRecordCookieState(nonce, identity []byte,
 		// the binding tombstone cannot prove freshness,
 		// so record the consumption and stay unknown.
 		return nonceUnknownFull
+	}
+	if nc.saturatedLocked(now) {
+		// No exact record and no tombstone under a
+		// standing epoch mark: this may be a nonce
+		// whose issuance or consumption saturation
+		// refused to record, so it records exactly
+		// now and stays unknown-saturated.
+		return nonceUnknownSaturated
 	}
 	return nonceFresh
 }
@@ -5018,7 +5122,7 @@ func resolveHost(host string) ([]netip.Addr, error) {
 		if _, exists := dnsCache[key]; !exists {
 			for len(dnsCache) >= 10000 && len(dnsOrder) > 0 {
 				old := dnsOrder[0]
-				dnsOrder = dnsOrder[1:]
+				dnsOrder = popFront(dnsOrder)
 				delete(dnsCache, old)
 			}
 			dnsOrder = append(dnsOrder, key)
@@ -5506,7 +5610,7 @@ func markEphValidated(pub []byte) {
 	if len(validatedEphCache.order) > validatedEphCap {
 		delete(validatedEphCache.seen,
 			validatedEphCache.order[0])
-		validatedEphCache.order = validatedEphCache.order[1:]
+		validatedEphCache.order = popFront(validatedEphCache.order)
 	}
 }
 
@@ -6668,6 +6772,16 @@ type trunkBufDir struct {
 	// the verdict held at.
 	drainPending bool
 	drainRate    float64
+	// auditUntil spaces baseline audit drain steps,
+	// auditRate is the rate an audit chain started
+	// at, and auditActive marks a chain in progress:
+	// a baseline far above the lifetime minimum at a
+	// full window may be queue the window itself
+	// holds over a shorter route, and only draining
+	// the window separates the two.
+	auditUntil  time.Time
+	auditRate   float64
+	auditActive bool
 	// probeFromLevel and probeRate record a probe
 	// growth and the rate it was tried at. A shrink
 	// back to that level at about that rate is the
@@ -7177,6 +7291,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.driftWindows = 0
 		dir.drainPending = false
 		dir.drainRate = 0
+		dir.auditActive = false
 		dir.wireDipSince = time.Time{}
 	}
 	if dir.level == 0 {
@@ -7467,6 +7582,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.suspectWindows, dir.downWindows = 0, 0
 		dir.suspectMin, dir.driftWindows = 0, 0
 		dir.drainPending, dir.drainRate = false, 0
+		dir.auditActive = false
 		dir.drainSample, dir.drainCount = 0, 0
 		dir.routeInvalid = false
 		dir.excessWindows = 0
@@ -7502,6 +7618,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.suspectWindows, dir.downWindows = 0, 0
 		dir.suspectMin, dir.driftWindows = 0, 0
 		dir.drainPending, dir.drainRate = false, 0
+		dir.auditActive = false
 		dir.excessWindows = 0
 		dir.routeFromLevel = 0
 		dir.routeRate = 0
@@ -7757,6 +7874,11 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.minRTTAt = now
 	}
 	minRTT := dir.minRTT
+	// floorReturn is set by a queue verdict on an
+	// up-step from the floor: the level returns to
+	// the floor in the same window instead of
+	// standing at the stepped level for the gate.
+	floorReturn := false
 	// Route-probe verdict: the level stepped one
 	// finer level against an excess sample the full
 	// window could explain either way. Queue delay
@@ -8125,6 +8247,19 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					// not a probe return.
 					dir.probeFromLevel = 0
 					dir.probeRate = 0
+					if dir.auditActive {
+						// The sample stood
+						// still across an
+						// audit drain step:
+						// the baseline is
+						// the route, and
+						// the next audit
+						// waits out a long
+						// spacing.
+						dir.auditActive = false
+						dir.auditUntil = now.Add(
+							10 * time.Minute)
+					}
 					// A flat sample inside the
 					// queue allowance past the
 					// baseline does not expire
@@ -8299,10 +8434,59 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 								!productConsistent)
 						dir.queueDrain =
 							dir.level > trunkBufMin
+						dir.queueLevel = dir.level
+						if dir.routeDelta > 0 &&
+							dir.routeFromLevel ==
+								trunkBufMin &&
+							!rateMoved &&
+							avgSample > dir.minRTT+
+								50*time.Millisecond {
+							// An up-step from
+							// the floor at a
+							// held rate that
+							// could not separate
+							// queue from route
+							// returns to the
+							// floor at once and
+							// gates there, so
+							// the stepped level
+							// does not stand in
+							// queue for the
+							// gate and then
+							// drain and re-probe
+							// in a cycle. A rate
+							// that rose with the
+							// step proved the
+							// window was the cap
+							// and keeps the
+							// stepped level.
+							floorReturn = true
+							gate = 10 * time.Minute
+							dir.queueLevel =
+								trunkBufMin
+							dir.queueDrain = false
+						}
 						dir.queueUntil = now.Add(gate)
 						dir.queueRate = avgRate
-						dir.queueLevel = dir.level
 						dir.queueRecent = avgSample
+						if floorReturn {
+							// The gate keys to
+							// the floor's rate
+							// and sample, not
+							// the stepped
+							// level's: keying
+							// to the step made
+							// the return itself
+							// read as invalid
+							// evidence and
+							// re-arm the probe
+							// at once.
+							dir.queueRate = avgRate *
+								float64(trunkBufMin) /
+								float64(dir.level)
+							dir.queueRecent =
+								dir.routeRecent
+						}
 						// A drain that lost rate
 						// proved the drained level
 						// under-serves: suppression
@@ -8408,7 +8592,28 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					wantRawVerdict := rate * (dir.minRTT +
 						50*time.Millisecond).Seconds() /
 						trunkUsableRatio
-					if queueMoved &&
+					// An audit chain keeps
+					// draining while the sample
+					// falls with the window at
+					// a held rate and still
+					// stands past the lifetime
+					// minimum plus its queue
+					// allowance, whatever the
+					// stale baseline's want
+					// says: stopping at that
+					// want regrows the queue
+					// the audit is separating
+					// from the route.
+					auditChain := dir.auditActive &&
+						queueMoved &&
+						dir.routeDelta < 0 &&
+						dir.level > trunkBufMin &&
+						dir.lifeMinRTT > 0 &&
+						rate >= dir.auditRate*0.90 &&
+						sample.recentRTT >
+							dir.lifeMinRTT+
+								60*time.Millisecond
+					if auditChain || queueMoved &&
 						(!rateMoved || queueStrong) &&
 						dir.routeDelta < 0 &&
 						dir.level > trunkBufMin &&
@@ -8536,13 +8741,132 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						expireBaseline(
 							sample.recentRTT)
 					}
+					// An audit chain that
+					// drained the sample to
+					// the lifetime minimum's
+					// allowance at a held rate
+					// proved the excess was
+					// queue over that route:
+					// the baseline expires to
+					// the lifetime minimum. A
+					// chain whose rate fell
+					// with the window capped
+					// at the standing sample
+					// instead, and that sample
+					// is the route it expires
+					// to. Either way the next
+					// audit waits out a long
+					// spacing, and the gate
+					// below keys to the learned
+					// baseline without capping
+					// regrowth to its want.
+					auditDone := dir.auditActive &&
+						dir.routeDelta < 0 &&
+						dir.lifeMinRTT > 0 &&
+						(sample.recentRTT <=
+							dir.lifeMinRTT+
+								60*time.Millisecond ||
+							dir.level <= trunkBufMin ||
+							rate < dir.auditRate*0.90 &&
+								sample.recentRTT <=
+									dir.lifeMinRTT*3/2)
+					if dir.auditActive &&
+						dir.routeDelta < 0 &&
+						rate < dir.auditRate*0.90 &&
+						!auditDone {
+						// The rate fell with
+						// the window while the
+						// sample still stands
+						// far past the lifetime
+						// minimum: other
+						// traffic's queue, or a
+						// depressed cap, moves
+						// both together, and
+						// expiring the baseline
+						// to that sample would
+						// ratchet it through
+						// the queue. The audit
+						// is inconclusive and
+						// spaces far out; the
+						// queue verdict below
+						// gates the level.
+						dir.auditActive = false
+						dir.auditUntil = now.Add(
+							10 * time.Minute)
+					}
+					auditGateRecent := time.Duration(0)
+					if auditDone && !expiredDown {
+						to := dir.lifeMinRTT
+						if rate < dir.auditRate*0.90 &&
+							sample.recentRTT > to {
+							to = sample.recentRTT
+						}
+						if to < dir.minRTT {
+							expireBaseline(to)
+						} else {
+							dir.auditActive = false
+						}
+						dir.auditUntil = now.Add(
+							10 * time.Minute)
+						auditGateRecent = to +
+							50*time.Millisecond
+						expiredDown = true
+					}
 					dir.queueUntil = now.Add(gate)
 					dir.queueRate = avgRate
 					dir.queueLevel = dir.level
 					dir.queueRecent = avgSample
+					if auditGateRecent > 0 {
+						dir.queueRecent =
+							auditGateRecent
+					}
 					dir.queueDrain =
 						dir.level > trunkBufMin &&
 							!expiredDown
+					if dir.routeDelta > 0 &&
+						dir.routeFromLevel ==
+							trunkBufMin &&
+						!rateMoved &&
+						avgSample > dir.minRTT+
+							50*time.Millisecond &&
+						!expiredDown {
+						// A queue verdict on
+						// an up-step from the
+						// floor at a held rate
+						// returns to the
+						// floor in this
+						// window and gates
+						// there for ten
+						// minutes: standing
+						// at the stepped
+						// level for the gate,
+						// draining, and
+						// re-probing cycled
+						// the level and its
+						// queue indefinitely
+						// on a slow link. A
+						// rate that rose with
+						// the step proved the
+						// window was the cap
+						// and keeps the
+						// stepped level. The
+						// gate keys to the
+						// floor's rate and
+						// sample, so the
+						// return does not read
+						// as invalid evidence
+						// and re-arm at once.
+						floorReturn = true
+						dir.queueUntil = now.Add(
+							10 * time.Minute)
+						dir.queueLevel = trunkBufMin
+						dir.queueRate = avgRate *
+							float64(trunkBufMin) /
+							float64(dir.level)
+						dir.queueRecent =
+							dir.routeRecent
+						dir.queueDrain = false
+					}
 					// A baseline learned down
 					// sizes the want correctly,
 					// so the gate spaces
@@ -8714,16 +9038,35 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		queueSampleUpper = allowance
 	}
 	// windowCapped is a rate the standing window
-	// itself caps: the BDP nears the usable window
-	// and the sample stands inside the queue
-	// allowance, so no standing queue past the
-	// allowance explains the rate and a larger
-	// window is the only way the rate can rise.
+	// itself caps: the BDP is a substantial share
+	// of the usable window and the sample stands
+	// inside the queue allowance, so no standing
+	// queue past the allowance explains the rate
+	// and a larger window is the only way the rate
+	// can rise. A second, lower share tier covers
+	// the dead band a lengthening inside the
+	// allowance creates: it caps the rate at the
+	// usable window over the longer delay, so its
+	// BDP share is the baseline over the sample,
+	// and a three-quarter threshold left every
+	// lengthening past a third of the baseline
+	// where the suspect and probe thresholds, both
+	// past the allowance, could not fire either
+	// and the growth gate pinned the level
+	// forever. The lower tier requires the sample
+	// past the confirmation band by a margin, so
+	// a settled want standing in its quantization
+	// excess does not regrow past a queue verdict
+	// on the lower share alone.
 	windowCapped := dir.minRTT > 0 && usableNow > 0 &&
 		suspectSample > 0 &&
 		(suspectSample <= dir.minRTT+50*time.Millisecond ||
 			sampleMinConfirms) &&
-		rate*dir.minRTT.Seconds() >= 0.75*usableNow
+		(rate*dir.minRTT.Seconds() >= 0.75*usableNow ||
+			rate*dir.minRTT.Seconds() >= 0.55*usableNow &&
+				suspectSample > dir.minRTT+
+					trunkBaselineBand(dir.minRTT)+
+					10*time.Millisecond)
 	// The explained band stays wide so jitter does
 	// not dissolve the verdict, and it has no lower
 	// sample bound: a sample falling under the
@@ -9134,13 +9477,40 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		suspectSample > minRTT+50*time.Millisecond &&
 		fullRatio <= 1.05 &&
 		rate*suspectSample.Seconds() <= usableNow*1.05
+	// The arm threshold past a recent verdict is
+	// the confirmation band plus 25ms, capped at
+	// the old 75ms: the growth exemption covers a
+	// lengthening inside the 50ms allowance, and
+	// the probe must arm just past it, or a
+	// lengthening between the allowance and a
+	// fixed 75ms stood gated by a verdict it had
+	// already invalidated in substance.
+	ambArm := trunkBaselineBand(minRTT) +
+		25*time.Millisecond
+	if ambArm > 75*time.Millisecond {
+		ambArm = 75 * time.Millisecond
+	}
+	// standingFull is a sample the standing window
+	// clocks exactly, inside the queue allowance:
+	// rate times sample is the usable window, so
+	// the window is the cap whatever share of it
+	// the baseline BDP is, and growth is the only
+	// probe that separates a lengthened route
+	// inside the allowance from queue the window
+	// holds. It exempts the growth gate below on
+	// the same terms as a window-capped rate; a
+	// queue verdict after the step gates regrowth
+	// where the step proved queue instead.
+	standingFull := fullRatio >= 0.90 &&
+		fullRatio <= 1.10 &&
+		suspectSample <= minRTT+50*time.Millisecond
 	ambiguousExcess := minRTT > 0 &&
 		suspectSample > 0 && !deepOwnQueue &&
 		(suspectSample-minRTT > 50*time.Millisecond ||
 			queueInvalid &&
 				suspectSample-minRTT >=
 					50*time.Millisecond) &&
-		(suspectSample-minRTT > 75*time.Millisecond ||
+		(suspectSample-minRTT > ambArm ||
 			queueInvalid ||
 			dir.queueUntil.IsZero() ||
 			now.After(dir.queueUntil.Add(time.Minute))) &&
@@ -9254,7 +9624,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			sample.recentRTT > 0 {
 			routeTarget = trunkBufLevelDown(
 				dir.level * 3 / 4)
-			if sample.recentRTT >= minRTT {
+			if sample.recentRTT >= minRTT &&
+				!dir.auditActive {
 				// Stop at the raw want, not
 				// its quantization: a want
 				// quantizing back to the
@@ -9299,6 +9670,55 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// verdict chain drains further while the
 		// sample falls at a held rate, or gates
 		// again at the level it lands on.
+		routeTarget = trunkBufLevelDown(dir.level - 1)
+		want = routeTarget
+		routeShrinkRaised = true
+		routeRaiseRecent = suspectSample
+		dir.queueUntil = time.Time{}
+		dir.queueRate = 0
+		dir.queueLevel = 0
+		dir.queueRecent = 0
+		dir.queueDrain = false
+		dir.queueCap = false
+		dir.excessWindows = 0
+	}
+	// Baseline audit: a baseline far above the
+	// lifetime minimum, at a full window whose
+	// sample stands past that minimum's queue
+	// allowance, may be queue the window itself
+	// holds over a shorter route. No suspect or
+	// probe threshold separates it, because the
+	// excess over the inflated baseline can sit
+	// inside its own band while the queue over
+	// the true route stands for the life of the
+	// trunk, and a queue gate renewing at the
+	// inflated want holds it there. The audit
+	// drains one finer level, bypassing the gate,
+	// and the verdict chain above either expires
+	// the baseline toward the lifetime minimum
+	// as the sample falls with the window, or
+	// proves the baseline is the route and spaces
+	// the next audit far out. A baseline only
+	// moderately above the lifetime minimum is
+	// ordinary lengthening evidence and does not
+	// audit.
+	if !routeShrinkRaised && !wireYoung && wireProof &&
+		dir.routeFromLevel == 0 && !probePending &&
+		!dir.deepChain &&
+		dir.level > trunkBufMin && dir.lifeMinRTT > 0 &&
+		minRTT > dir.lifeMinRTT+35*time.Millisecond &&
+		minRTT*100 > dir.lifeMinRTT*135 &&
+		suspectSample > dir.lifeMinRTT+
+			60*time.Millisecond &&
+		fullRatio > 0.80 && fullRatio <= 1.90 &&
+		!now.Before(dir.auditUntil) &&
+		(dir.routeVerdictAt.IsZero() ||
+			now.Sub(dir.routeVerdictAt) >=
+				10*time.Second) {
+		if !dir.auditActive {
+			dir.auditRate = rate
+		}
+		dir.auditActive = true
 		routeTarget = trunkBufLevelDown(dir.level - 1)
 		want = routeTarget
 		routeShrinkRaised = true
@@ -9433,18 +9853,33 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// persistence the tiers ask.
 	deepOnlyProbe := deepQualified && !saturated &&
 		dir.satWindows < 3
-	if probeSaturated && !probeSuppressed &&
+	// A standing-full sample past the confirmation
+	// band inside the allowance is saturation
+	// evidence at any baseline: the sizing want
+	// quantizes back to the level exactly at the
+	// allowance boundary, and the deep tier's
+	// finer step on its long persistence stretched
+	// recovery there past any demand jump.
+	standingGrow := standingFull &&
+		(dir.level <= trunkBufMin ||
+			dir.probeFromLevel > 0 &&
+				rate > dir.probeRate*1.25) &&
+		suspectSample > minRTT+trunkBaselineBand(minRTT) &&
+		want <= dir.level
+	if (probeSaturated || standingGrow) &&
+		!probeSuppressed &&
 		!routeActive && !routeRaised &&
 		!routeShrinkRaised && !queueStandingSample &&
 		(minRTT >= 100*time.Millisecond ||
-			deepOnlyProbe) &&
+			deepOnlyProbe || standingGrow) &&
 		want < dir.level*2 &&
-		(saturated || want <= dir.level) {
+		(saturated || standingGrow || want <= dir.level) {
 		want *= 2
 		if want > dir.level*2 {
 			want = dir.level * 2
 		}
-		if !saturated && dir.satWindows < 3 {
+		if !saturated && !standingGrow &&
+			dir.satWindows < 3 {
 			// A deep-tier probe steps one finer
 			// level, not a doubling: its evidence
 			// is the weakest, and a demand-limited
@@ -9488,7 +9923,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		want = dir.level
 	}
 	if want > dir.level && !routeRaised &&
-		!windowCapped && !probeSaturated &&
+		!windowCapped && !standingFull &&
+		!probeSaturated &&
 		suspectSample > minRTT+
 			trunkBaselineBand(minRTT) &&
 		wantRaw < float64(dir.level)*1.1 {
@@ -9510,6 +9946,13 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// fire, since the quantized want already
 		// reached past the level.
 		want = dir.level
+	}
+	if floorReturn && want > trunkBufMin {
+		// The verdict return stands over jump and
+		// probe growth raised on the same window:
+		// the step just proved the floor is the
+		// level this rate earns.
+		want = trunkBufMin
 	}
 	if queueStanding && !routeRaised &&
 		want > dir.want {
@@ -9671,6 +10114,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// saturation return included, since the
 		// route step itself records one.
 	} else if want < dir.level && !routeShrinkRaised &&
+		!floorReturn &&
 		(!probePending || queueInvalid) &&
 		ambiguousExcess &&
 		(!queueExplained || queueInvalid) {
@@ -9749,7 +10193,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			rate <= dir.probeRate*1.25 {
 			lowNeeded = 2
 		}
-		if routeShrinkRaised {
+		if routeShrinkRaised || floorReturn {
 			lowNeeded = 0
 		}
 		// Shrink dwell: two low windows inside the
@@ -9761,7 +10205,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// shrinks then. A baseline that just moved
 		// by more than a factor of two sizes at
 		// once, dwell included.
-		if !routeShrinkRaised && !probePending &&
+		if !routeShrinkRaised && !floorReturn &&
+			!probePending &&
 			!dir.growAt.IsZero() &&
 			now.Sub(dir.growAt) < 10*time.Second &&
 			(dir.baselineShiftAt.IsZero() ||
@@ -10843,6 +11288,50 @@ func (q *inboundQueue) push(data []byte, fin bool) bool {
 	return true
 }
 
+// pushParked accepts data inside promised credit
+// past the decayed queue cap, bounded by maxBytes
+// of queued data and by the queued budgets. Tiny
+// chunks coalesce before the chunk cap applies, so
+// a promised burst framed small parks by bytes,
+// not by chunk count.
+func (q *inboundQueue) pushParked(data []byte, fin bool,
+	maxBytes int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.fin {
+		return false
+	}
+	if len(data) > 0 {
+		if q.bytes+len(data) > maxBytes {
+			return false
+		}
+		coalesce := false
+		if n := len(q.chunks); n > 0 &&
+			len(q.chunks[n-1]) < 8192 &&
+			len(q.chunks[n-1])+len(data) <= 8192 {
+			coalesce = true
+		}
+		if !coalesce && len(q.chunks) >= queueChunkCap {
+			return false
+		}
+		if !reserveQueued(q.owner, len(data)) {
+			return false
+		}
+		if coalesce {
+			n := len(q.chunks)
+			q.chunks[n-1] = append(q.chunks[n-1], data...)
+		} else {
+			q.chunks = append(q.chunks, data)
+		}
+		q.bytes += len(data)
+	}
+	if fin {
+		q.fin = true
+	}
+	q.signal()
+	return true
+}
+
 func (q *inboundQueue) popWait(dead <-chan struct{}) ([]byte, bool, bool) {
 	for {
 		q.mu.Lock()
@@ -11142,13 +11631,18 @@ type muxWriter struct {
 	// sid's new stream from the one that earned the credit or
 	// is owed the SYNACK hold, and a stale unregister arriving
 	// after reuse must clean up only its own entries.
-	winQueue      map[uint32]*outQueue
-	queues        map[uint32]*outQueue
-	order         []uint32
-	rr            int
-	deficits      map[uint32]int
-	synackPending map[uint32]bool
-	synackQueue   map[uint32]*outQueue
+	winQueue map[uint32]*outQueue
+	queues   map[uint32]*outQueue
+	order    []uint32
+	rr       int
+	deficits map[uint32]int
+	// prevDataCharge is the DATA payload the last
+	// gather served, the virtual-time advance the
+	// next gather's fair-share accrual is sized
+	// from.
+	prevDataCharge int
+	synackPending  map[uint32]bool
+	synackQueue    map[uint32]*outQueue
 	// synackCursor is the last sid served a SYNACK, so a
 	// SYNACK flood rotates through sids instead of always
 	// serving the lowest ones first under the lane cap.
@@ -11259,6 +11753,19 @@ const maxFrameWireLen = 21 + 8 + (drrQuantum - 8) + 510
 func frameWireLen(frame []byte) int {
 	total := 2 + 16 + 3 + len(frame)
 	return total + maxBucketPad(total, len(frame) >= muxRecordMaxData)
+}
+
+// frameCharge is what a frame costs its stream's
+// fair-share credit: DATA payload bytes, so mixed
+// frame sizes share payload equally instead of the
+// small-frame stream paying worst-case padding on
+// every frame; other frames charge their wire
+// length, which is small and bounded.
+func frameCharge(frame []byte) int {
+	if len(frame) >= 8 && frame[4] == muxDATA {
+		return len(frame) - 8
+	}
+	return frameWireLen(frame)
 }
 
 func (w *muxWriter) signal() {
@@ -11470,7 +11977,7 @@ func (w *muxWriter) noteEssentialRetryLocked(key essentialKey, frame []byte, str
 			}
 			if !evicted && len(w.essentialRetryOrder) > 0 {
 				delete(w.essentialRetry, w.essentialRetryOrder[0])
-				w.essentialRetryOrder = w.essentialRetryOrder[1:]
+				w.essentialRetryOrder = popFront(w.essentialRetryOrder)
 			}
 		}
 		w.essentialRetryOrder = append(w.essentialRetryOrder, key)
@@ -11726,7 +12233,7 @@ func (w *muxWriter) tombstoneLocked(id essentialIdentity) {
 	for len(w.deadQueues)+len(w.deadStreams)+len(w.deadPending) >
 		incarnationTombstoneCap && len(w.deadOrder) > 0 {
 		old := w.deadOrder[0]
-		w.deadOrder = w.deadOrder[1:]
+		w.deadOrder = popFront(w.deadOrder)
 		delete(w.deadQueues, old.queue)
 		delete(w.deadStreams, old.stream)
 		delete(w.deadPending, old.pending)
@@ -12324,6 +12831,7 @@ func (w *muxWriter) gather() []outItem {
 	bulkSids := map[uint32]bool{}
 	largeBulkSids := map[uint32]bool{}
 	servedSids := map[uint32]bool{}
+	backloggedSids := map[uint32]bool{}
 	w.mu.Lock()
 	synackHeld := map[uint32]bool{}
 	for sid := range w.synackPending {
@@ -12341,6 +12849,9 @@ func (w *muxWriter) gather() []outItem {
 		q.mu.Unlock()
 		headData := hasHead && len(head.frame) >= 8 && head.frame[4] == muxDATA
 		headFIN := hasHead && len(head.frame) >= 8 && head.frame[4] == muxFIN
+		if queued > 0 || headFIN {
+			backloggedSids[sid] = true
+		}
 		if queued > 4096 ||
 			(headData && frameWireLen(head.frame) > interactiveCap) {
 			bulkSids[sid] = true
@@ -12565,6 +13076,63 @@ func (w *muxWriter) gather() []outItem {
 	}
 	takeControl(ctrlShare)
 	takeWins(winShare)
+	// Fair-share accrual: every backlogged stream
+	// earns an equal share of this batch's data
+	// budget, whether or not the batch reaches it.
+	// Accruing a quantum per visit instead paid
+	// only the streams a truncated batch reached,
+	// so the streams past the truncation point
+	// fell further behind every gather and shares
+	// alternated far from fair; and a stream
+	// refilling one frame per gather borrowed the
+	// interactive lane every time because its
+	// charge never had to repay against a share.
+	// Credit caps at a quantum past one share, so
+	// an unserved stream banks at most about one
+	// frame of priority, and service below picks
+	// the highest credit first, so truncation
+	// leaves the richest streams for the next
+	// batch instead of the poorest.
+	if n := len(backloggedSids); n > 0 {
+		if budget := batchCap - total; budget > 0 {
+			// Accrual advances by the payload the
+			// last batch actually served, not the
+			// wire budget: worst-case padding
+			// makes a small-frame batch serve far
+			// less payload than its wire size, and
+			// accruing the wire budget issued
+			// credit the batch could never spend
+			// except through a large frame's
+			// overshoot, skewing shares to it.
+			// Half the wire budget floors the
+			// advance so a quiet batch does not
+			// collapse the next one's credit.
+			w.mu.Lock()
+			prev := w.prevDataCharge
+			w.mu.Unlock()
+			if prev > 0 && prev < budget {
+				budget = prev
+			}
+			if floor := (batchCap - total) / 2; budget < floor {
+				budget = floor
+			}
+			share := budget / n
+			if share > 0 {
+				creditCap := drrQuantum + share
+				w.mu.Lock()
+				for sid := range backloggedSids {
+					if w.queues[sid] == nil {
+						continue
+					}
+					w.deficits[sid] += share
+					if w.deficits[sid] > creditCap {
+						w.deficits[sid] = creditCap
+					}
+				}
+				w.mu.Unlock()
+			}
+		}
+	}
 	// New-stream and interactive priority: SYNACK and the first DATA
 	// frame behind it, plus frames from streams with only a small
 	// amount queued (interactive request/response), go before bulk
@@ -12585,6 +13153,7 @@ func (w *muxWriter) gather() []outItem {
 	// one gather, still ahead of their own DATA.
 	synackCap := batchCap / 2
 	dataServed := false // a stream DATA frame reached this batch
+	dataChargeServed := 0
 	for _, sid := range newSids {
 		// Hold w.mu across peek, pop, and protect: the
 		// registered queue guards the generation until
@@ -12598,6 +13167,21 @@ func (w *muxWriter) gather() []outItem {
 			qGen = q.gen
 		}
 		if q == nil {
+			w.mu.Unlock()
+			continue
+		}
+		// The lane borrows against fair-share
+		// credit: a stream whose credit is already
+		// negative takes the DRR path until accrual
+		// repays it, so a queue refilling one frame
+		// per gather cannot borrow the lane every
+		// gather at several times its fair share.
+		// The check is once per stream, so a SYNACK
+		// and the first DATA behind it still ride
+		// together; a SYNACK head is exempt so
+		// setup is never queued behind the debt.
+		if head, ok := q.peek(); ok && !head.synack &&
+			w.deficits[sid] < 0 {
 			w.mu.Unlock()
 			continue
 		}
@@ -12625,21 +13209,6 @@ func (w *muxWriter) gather() []outItem {
 			if interactiveBytes+wl > interactiveCap && !head.synack {
 				break
 			}
-			// A stream already more than a quantum
-			// in debt from earlier interactive
-			// service takes the DRR path until the
-			// debt repays: the lane's priority is
-			// borrowed from its fair share, and
-			// re-borrowing every gather while the
-			// queue drains between gathers made
-			// the charge meaningless under a
-			// small-queue flood. SYNACKs stay
-			// exempt so setup is never queued
-			// behind the debt.
-			if !head.synack &&
-				w.deficits[sid] < -drrQuantum {
-				break
-			}
 			item, ok := q.tryPop()
 			if !ok {
 				break
@@ -12656,7 +13225,11 @@ func (w *muxWriter) gather() []outItem {
 				dataServed = true
 				servedSids[sid] = true
 			}
-			w.deficits[sid] -= wl
+			w.deficits[sid] -= frameCharge(item.frame)
+			if !item.synack {
+				dataChargeServed +=
+					frameCharge(item.frame)
+			}
 			if w.deficits[sid] < -4*drrQuantum {
 				w.deficits[sid] = -4 * drrQuantum
 			}
@@ -12670,44 +13243,27 @@ func (w *muxWriter) gather() []outItem {
 		}
 		w.mu.Unlock()
 	}
-	// Deficit round-robin over stream queues with a persistent cursor.
-	// A frame is served only when the stream's deficit covers it;
-	// deficits accumulate over rounds so oversize frames cannot drive
-	// a deficit negative and stall the writer. Rounds continue while
-	// the batch is still empty and queues are backlogged, so gather
-	// never returns empty with data waiting.
-	// A backlogged bulk queue is guaranteed one frame per gather
-	// even when control, WIN, and interactive bytes already fill
-	// the batch: small streams refill every gather, so without
-	// the guarantee DRR never runs (total already at the cap and
-	// interactive data counts as served) and bulk gets zero
-	// indefinitely. The batch may exceed the cap by that one
-	// frame, the same overshoot the first-data guarantee allows.
-	// The guarantee is per bulk queue, not any-bulk: waited
-	// small queues classify as bulk too, and serving one of
-	// them must not discharge the guarantee owed to a large
-	// queue still waiting behind the filled batch.
-	// Among large queues the overshoot exemption is owed to
-	// the first one served this gather, or to one that already
-	// waited a whole gather: guaranteeing every large queue an
-	// overshoot frame per gather breaks DRR fairness between
-	// bulk streams themselves. A waited small-DATA or FIN queue
-	// gets the same exemption, one per gather: it already
-	// proved a full batch can refill ahead of it, and DRR
-	// within the cap never reaches it while total sits at the
-	// cap. One per gather bounds overshoot; the rest remain
-	// waited and rotate through later gathers.
+	// Deficit round-robin over stream queues with a
+	// persistent cursor, on the fair-share credit
+	// accrued above. A backlogged bulk queue is
+	// guaranteed progress even when control, WIN,
+	// and interactive bytes fill the batch: small
+	// streams refill every gather, so without the
+	// guarantee bulk gets zero indefinitely. The
+	// guarantee is per bulk queue, not any-bulk:
+	// waited small queues classify as bulk too, and
+	// serving one of them must not discharge the
+	// guarantee owed to a large queue still waiting
+	// behind the filled batch. Among large queues
+	// the overshoot exemption is owed to the first
+	// one served this gather, or to one that
+	// already waited a whole gather: guaranteeing
+	// every large queue an overshoot frame per
+	// gather breaks fairness between bulk streams
+	// themselves. A waited small-DATA or FIN queue
+	// gets the same exemption, one per gather.
 	largeServed := false
 	waitedServed := false
-	// Cache the bulk set as a list and the waited set
-	// resolved against current queues once: needBulk is
-	// consulted on every DRR iteration, and rescanning
-	// the bulk map with a lock per sid made a gather
-	// quadratic in the stream count.
-	bulkList := make([]uint32, 0, len(bulkSids))
-	for sid := range bulkSids {
-		bulkList = append(bulkList, sid)
-	}
 	w.mu.Lock()
 	waitedSnapshot := make(map[uint32]*outQueue, len(w.waited))
 	waitedNow := make(map[uint32]bool, len(w.waited))
@@ -12733,206 +13289,198 @@ func (w *muxWriter) gather() []outItem {
 		}
 		return bulkSids[sid] && !waitedServed && isWaited(sid)
 	}
-	// Memoized until a frame is served, the only event
-	// that changes servedSids, largeServed, or
-	// waitedServed during DRR.
-	needBulkValid := false
-	needBulkCached := false
-	needBulk := func() bool {
-		if needBulkValid {
-			return needBulkCached
+	// Service picks the highest-credit backlogged
+	// stream whose head frame its credit covers and
+	// the batch still fits, charging the wire
+	// length. A frame the batch truncates keeps its
+	// credit and leads the next batch; a frame
+	// whose credit has not yet accrued to its wire
+	// length waits while accrual, paid to every
+	// backlogged stream each gather, closes the
+	// gap over the next gathers. That is the
+	// multi-gather progress guarantee: no stream
+	// needs a per-visit quantum to move, and none
+	// can spend banked credit past about one frame
+	// beyond its share.
+	w.mu.Lock()
+	order := append([]uint32{}, w.order...)
+	start := w.rr
+	w.mu.Unlock()
+	if start >= len(order) {
+		start = 0
+	}
+	serveOneFloor := func(sid uint32, idx int,
+		floorDebt bool) bool {
+		w.mu.Lock()
+		q := w.queues[sid]
+		if q == nil {
+			w.mu.Unlock()
+			return false
 		}
-		needBulkCached = false
-		for _, sid := range bulkList {
-			if needBulkSid(sid) {
-				needBulkCached = true
-				break
+		qGen := q.gen
+		head, ok := q.peek()
+		if !ok {
+			w.mu.Unlock()
+			return false
+		}
+		wl := frameWireLen(head.frame)
+		// Pop and protect under w.mu: the registered
+		// queue guards the generation until the frame
+		// leaves it, and the parked reference must be
+		// noted before unregister and churn can evict
+		// the generation in between.
+		item, ok := q.tryPop()
+		if !ok {
+			w.mu.Unlock()
+			return false
+		}
+		// The queue is part of the frame's
+		// incarnation identity on every gather path;
+		// without it a shed SYNACK reads as stale at
+		// retry time and the live stream is left
+		// without its SYNACK.
+		item.queue = q
+		item.gen = qGen
+		w.protectFrameLocked(item)
+		w.deficits[sid] -= frameCharge(item.frame)
+		if w.deficits[sid] < -4*drrQuantum {
+			w.deficits[sid] = -4 * drrQuantum
+		}
+		if floorDebt && w.deficits[sid] < 0 {
+			// A guarantee frame past a batch the
+			// priority shares filled is not charged
+			// into debt: the bulk queue did not
+			// borrow its share, the shares took
+			// the batch, and debt would bar the
+			// guarantee on the next gather.
+			w.deficits[sid] = 0
+		}
+		if item.synack {
+			w.noteSynackServedLocked(sid, q)
+		}
+		w.rr = idx + 1
+		w.mu.Unlock()
+		frames = append(frames, item)
+		total += wl
+		if !item.synack {
+			dataServed = true
+			dataChargeServed += frameCharge(item.frame)
+			if waitedSnapshot[sid] == q &&
+				!largeBulkSids[sid] {
+				waitedServed = true
+			}
+			servedSids[sid] = true
+			if largeBulkSids[sid] {
+				largeServed = true
 			}
 		}
-		needBulkValid = true
-		return needBulkCached
+		return true
 	}
-	rounds := 0
-	for total < batchCap || !dataServed || needBulk() {
-		rounds++
-		if rounds > 16 && dataServed && !needBulk() {
-			break
-		}
-		if rounds > 64 {
-			break
-		}
+	serveOne := func(sid uint32, idx int) bool {
+		return serveOneFloor(sid, idx, false)
+	}
+	// pick returns the highest-credit stream whose
+	// head frame passes accept, ties broken by the
+	// rotation cursor so equal credit rotates.
+	pick := func(accept func(sid uint32, deficit, wl, charge int) bool) (uint32, int, bool) {
 		w.mu.Lock()
-		order := append([]uint32{}, w.order...)
-		start := w.rr
+		queues := make(map[uint32]*outQueue, len(w.queues))
+		for sid, q := range w.queues {
+			queues[sid] = q
+		}
+		deficits := make(map[uint32]int, len(w.deficits))
+		for sid, d := range w.deficits {
+			deficits[sid] = d
+		}
 		w.mu.Unlock()
-		if len(order) == 0 {
-			break
-		}
-		if start >= len(order) {
-			start = 0
-		}
-		progress := false
-		for i := 0; i < len(order) && (total < batchCap || !dataServed || needBulk()); i++ {
+		bestSid, bestIdx, bestDeficit := uint32(0), 0, 0
+		found := false
+		for i := 0; i < len(order); i++ {
 			idx := (start + i) % len(order)
 			sid := order[idx]
-			w.mu.Lock()
-			q := w.queues[sid]
-			var qGen uint64
-			if q != nil {
-				qGen = q.gen
-				w.deficits[sid] += drrQuantum
-				if w.deficits[sid] > 4*drrQuantum {
-					w.deficits[sid] = 4 * drrQuantum
-				}
-			}
-			w.mu.Unlock()
+			q := queues[sid]
 			if q == nil {
 				continue
 			}
-			for total < batchCap || !dataServed || needBulk() {
-				head, ok := q.peek()
-				if !ok {
-					// A drained queue forfeits
-					// saved credit, so an idle
-					// stream cannot bank a burst,
-					// but debt is not forgiven:
-					// interactive service charged
-					// against the deficit would
-					// otherwise be free every
-					// time the queue empties, and
-					// a small-queue flood would
-					// borrow the lane's half of
-					// every batch indefinitely
-					// while bulk keeps only its
-					// one guaranteed frame.
-					w.mu.Lock()
-					if w.deficits[sid] > 0 {
-						w.deficits[sid] = 0
-					}
-					w.mu.Unlock()
-					break
-				}
-				wl := frameWireLen(head.frame)
-				w.mu.Lock()
-				deficit := w.deficits[sid]
-				w.mu.Unlock()
-				// Serve while deficit is positive, letting it go
-				// negative by at most one frame: wire length
-				// (frame + record overhead + padding) always
-				// exceeds the quantum, so requiring deficit >= wl
-				// stalls DRR for the rest of any batch that
-				// already holds an interactive/control frame.
-				if deficit <= 0 {
-					break
-				}
-				// The first stream-data frame of the batch is
-				// guaranteed room even when control/interactive
-				// bytes plus its wire length exceed the batch:
-				// a 4KiB frame against a 2KiB rate-sized batch
-				// otherwise never fits behind any control byte.
-				// The guaranteed bulk frame gets the same room;
-				// non-bulk frames do not take it first.
-				if total+wl > batchCap && len(frames) > 0 && dataServed &&
-					!needBulkSid(sid) {
-					break
-				}
-				// Total overshoot is bounded however the
-				// shares and guarantees stack: past the cap
-				// only a guaranteed bulk frame may still go
-				// out, and only while the batch is within
-				// half a batch of the cap, so the ceiling is
-				// cap + half batch + one maximum frame.
-				if total > batchCap && !needBulkSid(sid) {
-					break
-				}
-				// The ceiling does not bar the one
-				// waited small queue: a bulk frame
-				// alone can overshoot past it, and
-				// barring the small frame there
-				// starved it gather after gather
-				// behind bulk that was already
-				// served. One waited frame per
-				// gather bounds the extra overshoot.
-				if total > batchCap+batchCap/2 &&
-					!(needBulkSid(sid) && !largeBulkSids[sid]) {
-					break
-				}
-				// Pop and protect under w.mu: the
-				// registered queue guards the generation
-				// until the frame leaves it, and the
-				// parked reference must be noted before
-				// unregister and churn can evict the
-				// generation in between. A queue already
-				// unregistered was killed and drained;
-				// its tail is not gathered.
-				w.mu.Lock()
-				if w.queues[sid] != q {
-					w.mu.Unlock()
-					break
-				}
-				item, ok := q.tryPop()
-				if !ok {
-					w.mu.Unlock()
-					break
-				}
-				// The queue is part of the frame's
-				// incarnation identity on every gather
-				// path; without it a shed SYNACK reads
-				// as stale at retry time and the live
-				// stream is left without its SYNACK.
-				item.queue = q
-				item.gen = qGen
-				w.protectFrameLocked(item)
-				w.mu.Unlock()
-				frames = append(frames, item)
-				total += wl
-				progress = true
-				needBulkValid = false
-				if !item.synack {
-					dataServed = true
-					if waitedSnapshot[sid] == q && !largeBulkSids[sid] {
-						waitedServed = true
-					}
-					servedSids[sid] = true
-					if largeBulkSids[sid] {
-						largeServed = true
-					}
-				}
-				w.mu.Lock()
-				w.deficits[sid] -= wl
-				if w.deficits[sid] < -4*drrQuantum {
-					w.deficits[sid] = -4 * drrQuantum
-				}
-				if item.synack {
-					w.noteSynackServedLocked(sid, q)
-				}
-				w.rr = idx + 1
-				w.mu.Unlock()
+			head, ok := q.peek()
+			if !ok {
+				continue
+			}
+			wl := frameWireLen(head.frame)
+			if !accept(sid, deficits[sid], wl,
+				frameCharge(head.frame)) {
+				continue
+			}
+			if !found || deficits[sid] > bestDeficit {
+				bestSid, bestIdx = sid, idx
+				bestDeficit = deficits[sid]
+				found = true
 			}
 		}
-		if !progress {
-			if (len(frames) == 0 || needBulk()) && rounds < 64 {
-				// Deficits are still accumulating toward the head
-				// frame size; keep rounding while any queue holds
-				// data so the writer never sleeps on a backlog.
-				backlogged := false
-				w.mu.Lock()
-				qs := make([]*outQueue, 0, len(w.queues))
-				for _, q := range w.queues {
-					qs = append(qs, q)
-				}
-				w.mu.Unlock()
-				for _, q := range qs {
-					if !q.isEmpty() {
-						backlogged = true
-						break
-					}
-				}
-				if backlogged {
-					continue
-				}
-			}
+		return bestSid, bestIdx, found
+	}
+	// priorityTotal is the batch fill the control,
+	// WIN, and lane shares reached before DRR
+	// service: the bulk guarantee below keys to
+	// it, not to a batch DRR data itself filled.
+	priorityTotal := total
+	for total < batchCap {
+		sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
+			return deficit >= charge &&
+				total+wl <= batchCap
+		})
+		if !ok || !serveOne(sid, idx) {
 			break
+		}
+	}
+	if !dataServed {
+		// Progress guarantee: a batch with no stream
+		// data yet serves the highest-credit
+		// backlogged frame even past the cap or its
+		// credit, so a frame larger than a
+		// rate-sized batch, or credit still accruing
+		// toward it, never wedges the writer. The
+		// charge stands against its share.
+		if sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
+			return true
+		}); ok {
+			serveOne(sid, idx)
+		}
+	}
+	// Bulk guarantee: one large bulk queue with
+	// nonnegative credit still moves past a batch
+	// it cannot fit, highest credit first, charged
+	// against its share so the next guarantee
+	// rotates to another queue or waits for accrual
+	// to repay it. That is the multi-gather
+	// progress guarantee for a frame larger than a
+	// rate-sized batch. Where priority shares
+	// filled the batch to within a third of the
+	// cap, the guarantee frame is not charged into
+	// debt: the shares took the batch, and debt
+	// would bar the guarantee on the next gather
+	// while the shares refill it. A queue in debt
+	// does not take the guarantee: it already
+	// borrowed its share. Overshoot stays bounded
+	// by the two guaranteed frames past the cap,
+	// the waited small frame exempt from the
+	// half-batch ceiling as before.
+	priorityFilled := priorityTotal*3 >= batchCap*2
+	if total <= batchCap+batchCap/2 {
+		if sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
+			return largeBulkSids[sid] &&
+				needBulkSid(sid) && deficit >= 0
+		}); ok {
+			serveOneFloor(sid, idx, priorityFilled)
+		}
+	}
+	if priorityFilled {
+		if sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
+			return bulkSids[sid] &&
+				!largeBulkSids[sid] &&
+				needBulkSid(sid) && deficit >= 0
+		}); ok {
+			serveOne(sid, idx)
 		}
 	}
 	// Fill remaining batch space with leftover control/WIN frames,
@@ -12959,6 +13507,14 @@ func (w *muxWriter) gather() []outItem {
 	w.mu.Lock()
 	waited := map[uint32]*outQueue{}
 	for sid, q := range w.queues {
+		if q.isEmpty() && w.deficits[sid] > 0 {
+			// A drained queue forfeits saved
+			// credit, so an idle stream cannot
+			// bank a burst; debt is not forgiven,
+			// or lane borrowing would be free
+			// every time the queue empties.
+			w.deficits[sid] = 0
+		}
 		if servedSids[sid] {
 			continue
 		}
@@ -12968,6 +13524,7 @@ func (w *muxWriter) gather() []outItem {
 		}
 	}
 	w.waited = waited
+	w.prevDataCharge = dataChargeServed
 	w.mu.Unlock()
 	return frames
 }
@@ -13674,7 +14231,24 @@ type muxStream struct {
 	// over time instead of holding the ceiling at
 	// the consumption rate. Zero means targetWin
 	// (streams built without it).
-	winCeil       int64
+	winCeil int64
+	// creditGranted is cumulative inbound credit
+	// promised to the sender, initial window plus
+	// every WIN grant sent; creditPopped is
+	// cumulative bytes the pump took from the
+	// inbound queue. Outstanding promised credit
+	// is granted minus popped minus queued, and
+	// data inside it is parked even where ceiling
+	// decay has lowered the queue cap below it:
+	// decay revokes future credit, it cannot
+	// un-promise credit already sent, and
+	// resetting an honest sender for using it
+	// breaks the stream the promise was made to.
+	// Parked bytes stay bounded by that promised
+	// amount and by the queued budgets push
+	// charges.
+	creditGranted int64
+	creditPopped  int64
 	outReserved   int64 // outbound queue space charged to budgets
 	reservation   *admissionReservation
 	grantPending  int64
@@ -14841,6 +15415,9 @@ func (s *muxStream) maybeGrant(force bool) {
 		if !s.trunk.writer.enqueueWinIfQueue(s.id, s.outQ, uint32(n)) {
 			break
 		}
+		s.mu.Lock()
+		s.creditGranted += n
+		s.mu.Unlock()
 		grant -= n
 	}
 }
@@ -14917,6 +15494,9 @@ func (s *muxStream) inboundPump() {
 			s.checkComplete()
 			return
 		}
+		s.mu.Lock()
+		s.creditPopped += int64(len(chunk))
+		s.mu.Unlock()
 		s.target.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		if _, err := s.target.Write(chunk); err != nil {
 			s.trunk.killStream(s, true)
@@ -15592,8 +16172,9 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		id: p.id, trunk: t, target: target, inQ: p.inQ,
 		outQ: newOutQueue(), cred: newCredit(clientWin),
 		dead: make(chan struct{}), targetWin: initWin,
-		winCeil:     initWin,
-		outReserved: outRes, reservation: p.reservation,
+		winCeil:       initWin,
+		creditGranted: initWin,
+		outReserved:   outRes, reservation: p.reservation,
 		lastAutotune: time.Now(), gen: p.gen,
 	}
 	// Queue caps match the reservations; bytes a pending
@@ -16019,8 +16600,29 @@ func (t *muxTrunk) handleFrame(data []byte) bool {
 			s.touch()
 			chunk := append([]byte{}, payload...)
 			if !s.inQ.push(chunk, fin) {
-				t.killStream(s, true)
-				return true
+				// Ceiling decay may have lowered
+				// the queue cap below credit
+				// already promised to the
+				// sender. Data inside that
+				// promise parks, bounded by the
+				// promised amount and the queued
+				// budgets, instead of resetting
+				// an honest sender for using
+				// credit it was granted; data
+				// past the promise still resets.
+				s.mu.Lock()
+				s.inQ.mu.Lock()
+				queued := int64(s.inQ.bytes)
+				s.inQ.mu.Unlock()
+				outstanding := s.creditGranted -
+					s.creditPopped - queued
+				s.mu.Unlock()
+				if int64(len(chunk)) > outstanding ||
+					!s.inQ.pushParked(chunk, fin,
+						int(queued+outstanding)) {
+					t.killStream(s, true)
+					return true
+				}
 			}
 			if fin {
 				s.mu.Lock()
@@ -24596,7 +25198,7 @@ func (s *udpSession) promoteSuppressedTrigger() bool {
 	}
 	rec := s.migSuppressed[0]
 	if rec.typ == udpUDPDG && s.dgramSeen[rec.seq] {
-		s.migSuppressed = s.migSuppressed[1:]
+		s.migSuppressed = popFront(s.migSuppressed)
 		return s.promoteSuppressedTrigger()
 	}
 	nonce := make([]byte, 16)
@@ -24606,7 +25208,7 @@ func (s *udpSession) promoteSuppressedTrigger() bool {
 	wire := s.sealDatagram(&s.sk.s2c, udpCHALLENGE,
 		s.nextCtrlSeq(udpCHALLENGE), nonce)
 	if len(wire) > rec.pktLen {
-		s.migSuppressed = s.migSuppressed[1:]
+		s.migSuppressed = popFront(s.migSuppressed)
 		return false
 	}
 	s.candidateAddr = rec.addr
@@ -25257,7 +25859,7 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			s.migTriggerOrder = append(s.migTriggerOrder, key)
 			if len(s.migTriggerOrder) > 128 {
 				delete(s.migTriggers, s.migTriggerOrder[0])
-				s.migTriggerOrder = s.migTriggerOrder[1:]
+				s.migTriggerOrder = popFront(s.migTriggerOrder)
 			}
 		}
 	}

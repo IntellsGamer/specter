@@ -1237,3 +1237,81 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 !.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_[tT][eE][sS][tT].[gG][oO]
 ![pP][rR][iI][vV][aA][tT][eE][kK][eE][yY].[gG][oO]
 ![pP][rR][iI][vV][aA][tT][eE][kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+
+# Service-account, kubeconfig, private-key, shadow,
+# cookie and SSH-key names, SQL and Redis dump
+# extensions, and credential-bearing Dockerfile
+# variants, in any letter case and under any suffix,
+# with suffix copies, trailing-dot/space, stream and
+# log-test spellings on the same terms as the families
+# above: a service-account or kubeconfig file, a
+# shadow or cookie file, and a database dump carry
+# the same material under these names as under the
+# separated spellings above. This block stands after
+# the log-test and example negations, so those
+# spellings stay ignored here. A plain Dockerfile and
+# ordinary variants of one (Dockerfile.dev,
+# Dockerfile.prod) stay trackable: only a variant
+# named for a credential, a private or auth file, or
+# one of the secret-bearing stems above and here
+# (Dockerfile.secret, Dockerfile.env and the like,
+# already covered by those stems) stays out. Ordinary
+# source under these stems stays trackable on the
+# same terms as the stems above.
+*[sS][eE][rR][vV][iI][cC][eE][-_][aA][cC][cC][oO][uU][nN][tT]*
+*[sS][eE][rR][vV][iI][cC][eE][aA][cC][cC][oO][uU][nN][tT]*
+*[kK][uU][bB][eE][-_][cC][oO][nN][fF][iI][gG]*
+*[kK][uU][bB][eE][cC][oO][nN][fF][iI][gG]*
+*[pP][rR][iI][vV][kK][eE][yY]*
+*[pP][rR][iI][vV][-_][kK][eE][yY]*
+*[sS][hH][aA][dD][oO][wW]*
+*[cC][oO][oO][kK][iI][eE]*
+*[sS][sS][hH][-_][kK][eE][yY]*
+*[sS][sS][hH][kK][eE][yY]*
+*.[sS][qQ][lL]
+*.[sS][qQ][lL][._0-9 :-]*
+*.[rR][dD][bB]
+*.[rR][dD][bB][._0-9 :-]*
+*[dD][oO][cC][kK][eE][rR][fF][iI][lL][eE][._-]*[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]*
+*[dD][oO][cC][kK][eE][rR][fF][iI][lL][eE][._-]*[pP][rR][iI][vV][aA][tT][eE]*
+*[dD][oO][cC][kK][eE][rR][fF][iI][lL][eE][._-][aA][uU][tT][hH]
+*[dD][oO][cC][kK][eE][rR][fF][iI][lL][eE][._-][aA][uU][tT][hH][._0-9 :-]*
+*[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]*[._-][dD][oO][cC][kK][eE][rR][fF][iI][lL][eE]*
+*[pP][rR][iI][vV][aA][tT][eE]*[._-][dD][oO][cC][kK][eE][rR][fF][iI][lL][eE]*
+*[aA][uU][tT][hH][._-][dD][oO][cC][kK][eE][rR][fF][iI][lL][eE]*
+[sS][eE][rR][vV][iI][cC]~[0-9]*
+[kK][uU][bB][eE][cC][oO][nN]~[0-9]*
+![sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[gG][oO]
+![sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT]_[tT][eE][sS][tT].[gG][oO]
+![sS][eE][rR][vV][iI][cC][eE]_[aA][cC][cC][oO][uU][nN][tT].[gG][oO]
+![sS][eE][rR][vV][iI][cC][eE]_[aA][cC][cC][oO][uU][nN][tT]_[tT][eE][sS][tT].[gG][oO]
+![sS][eE][rR][vV][iI][cC][eE][aA][cC][cC][oO][uU][nN][tT].[gG][oO]
+![sS][eE][rR][vV][iI][cC][eE][aA][cC][cC][oO][uU][nN][tT]_[tT][eE][sS][tT].[gG][oO]
+![kK][uU][bB][eE][cC][oO][nN][fF][iI][gG].[gG][oO]
+![kK][uU][bB][eE][cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![kK][uU][bB][eE]-[cC][oO][nN][fF][iI][gG].[gG][oO]
+![kK][uU][bB][eE]-[cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![kK][uU][bB][eE]_[cC][oO][nN][fF][iI][gG].[gG][oO]
+![kK][uU][bB][eE]_[cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV][kK][eE][yY].[gG][oO]
+![pP][rR][iI][vV][kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV]-[kK][eE][yY].[gG][oO]
+![pP][rR][iI][vV]-[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV]_[kK][eE][yY].[gG][oO]
+![pP][rR][iI][vV]_[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][hH][aA][dD][oO][wW].[gG][oO]
+![sS][hH][aA][dD][oO][wW]_[tT][eE][sS][tT].[gG][oO]
+![gG][sS][hH][aA][dD][oO][wW].[gG][oO]
+![gG][sS][hH][aA][dD][oO][wW]_[tT][eE][sS][tT].[gG][oO]
+![cC][oO][oO][kK][iI][eE].[gG][oO]
+![cC][oO][oO][kK][iI][eE]_[tT][eE][sS][tT].[gG][oO]
+![cC][oO][oO][kK][iI][eE][sS].[gG][oO]
+![cC][oO][oO][kK][iI][eE][sS]_[tT][eE][sS][tT].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][sS][hH]-[kK][eE][yY].[gG][oO]
+![sS][sS][hH]-[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][sS][hH][kK][eE][yY].[gG][oO]
+![sS][sS][hH][kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY][sS].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]

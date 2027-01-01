@@ -331,7 +331,14 @@ Early keys have no forward secrecy, so they are bounded hard:
   presentation leaves no tombstone and reads unknown, as a full
   cache did without tombstones, and a cookie presentation in
   that state establishes unvalidated on every repeat, so the
-  amplification cap holds. A false positive never grants
+  amplification cap holds. Saturation never launders a
+  nonce into freshness: a nonce refused as unknown because
+  the exact cache or a tombstone generation was saturated
+  does not become fresh when the cache later drains within
+  the ticket and cookie validity window — a repeat
+  presentation inside that window still reads not fresh,
+  with no early dial, no minted ticket and no cookie lift
+  earned from the drain alone. A false positive never grants
   freshness or an early dial; it can only withhold early
   acceptance, or make a cookie-only presentation read consumed
   and establish nothing, at a bounded rate (about a tenth of a
@@ -456,7 +463,12 @@ trickle rates, half at bulk rates, smooth between — and a
 decay clock halving the ceiling's excess over its target
 every ten seconds lower toward the charged window, so a
 trickle or idle sender's unused credit expires in tens of
-seconds instead of standing at its granted size).
+seconds instead of standing at its granted size; the decay
+only lowers what future grants may add — it never resets a
+stream for data sent within credit already granted, and
+data parked against a promised window stays bounded by
+that promise, so an in-credit sender is never punished for
+the ceiling moving under it).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -470,11 +482,19 @@ Control/WIN shares are bounded (server: at most half and a
 quarter of the batch respectively),
 pending WIN credit rotates across stream ids in both writers so a
 share smaller than the pending set cannot re-serve the same streams
-every gather, and stream data is scheduled by deficit round-robin,
-with an established stream whose whole queue is at most one
-quantum served ahead of bulk within a bounded half-batch share in
+every gather, and stream data is scheduled by deficit round-robin:
+deficit accrues to every backlogged stream on every gather,
+served or not, so a stream a gather's control, WIN or
+priority shares leave unserved keeps its accrued share
+into the next gather instead of restarting behind the
+streams that were served, and backlogged streams hold
+their fair shares within about a fifth over successive
+gathers. An established stream whose whole queue is at most one
+quantum is served ahead of bulk within a bounded half-batch share in
 both writers, so interactive traffic does not wait a batch per
-bulk stream on a slow link while bulk still progresses.
+bulk stream on a slow link, while the accrued deficit
+guarantees bulk progress across gathers even when one
+gather's priority share leaves it unserved.
 An aged oversize UDP-associate frame that waited beside backlogged
 bulk may take one turn past the control share per gather while the
 batch is at most half full; that turn does not consume the WIN
@@ -622,7 +642,17 @@ window, so the probes never stack on the same evidence. An
 excess inside the confirmation band at a saturated want is
 ambiguous too, since on a long baseline the band is wider
 than the queue allowance and a shortened route's standing
-queue sits inside it. While a saturation probe return is
+queue sits inside it. There is no dead band between the
+two judgments: an excess reaching roughly the confirmation
+band plus 25 ms arms route judgment on the same
+persistence as a larger excess, and the exemptions that
+let sizing growth past a standing gate overlap that
+arming instead of leaving a gap between them, so a route
+lengthened by an amount the allowance and the band would
+each excuse on their own is still separated from queue
+by a step instead of standing unlearned at either
+threshold.
+While a saturation probe return is
 pending and the want sits under the level, the return
 shrink is exempt from the excess hold and resolves the
 excursion; where the want reaches the level no shrink can
@@ -710,7 +740,19 @@ step at its expiry when the window still stands full with
 excess past the allowance, instead of regrowing into the
 queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not
-drain. Consecutive drain verdicts at an unmoved sample
+drain. A queue verdict reached at the floor level gates
+there on the same terms: a slow link whose floor window
+holds its queue cannot drain below the floor to prove the
+verdict, so the gate stands at the floor instead of
+dissolving for want of a lower level, and expiry and
+re-probing wait behind it until its deadline or invalid
+evidence. The mirror case is audited the other way: when
+the lifetime minimum stands far below the baseline, a
+shortening the standing queue may be hiding is not left
+to the verdict's expiry alone — a drain step audits it,
+so a route that shortened under its queue is learned
+rather than gated at the stale-high baseline.
+Consecutive drain verdicts at an unmoved sample
 expire the baseline to that sample on the second verdict
 instead of re-arming the gate lower, a drain verdict at a
 stable excess sample confirms on a short gate, and a
@@ -719,7 +761,13 @@ confirmation band is invalid evidence at a held rate too.
 A baseline moving by more than a factor of two sizes at
 once. A recent sample minimum confirming the baseline
 under a mean excess is positive jitter and does not block
-growth, route probes dwell after a verdict so swinging
+growth; an expiry that jitter helped earn is re-confirmed
+against the lifetime minimum before it stands as the new
+baseline, so a jitter peak the lifetime minimum still
+contradicts does not become the sizing delay, and the
+audit runs against that minimum rather than against the
+sample that proposed the expiry, and route probes dwell
+after a verdict so swinging
 cross-traffic does not resize on every swing, and a
 deep-tier chain whose rate rose attributes its standing
 excess sample to the queue it opened. Outside the band, a recent sample over
@@ -1368,7 +1416,15 @@ PSK-access refusal: an auto-discovered config containing a
 PSK must be mode 0600 (no group/world access by mode or ACL),
 and a group/world-accessible PSK file named by one is refused,
 where an explicitly named config or PSK file only draws a
-warning for that readability (below).
+warning for that readability (below). The placeholder PSK
+is not a PSK for this refusal: it is a publicly known dummy
+value, so a group/world-readable auto-discovered config
+whose only PSK value is the placeholder is not refused for
+that readability alone — the placeholder is judged as the
+invalid value below, fatal when effective and inert when
+an environment or credential PSK source overrides it, and
+the readability refusal applies once a real PSK stands in
+the file.
 
 Environment variables override config file values, key by key;
 a recognized server variable set to an empty value is fatal
@@ -1409,7 +1465,10 @@ invalid value on these terms, not an unset one: effective, it
 is fatal and no migration runs; made inert by an environment
 or credential PSK source, it is preserved verbatim if a
 migration rewrite otherwise runs, and removing that source
-makes it fatal again rather than migrated away. An
+makes it fatal again rather than migrated away; inert in
+an auto-discovered config, it also does not trigger the
+PSK-access readability refusal above, since no secret
+stands in the file to protect. An
 existing config file that is missing keys is auto-migrated
 once, after the whole configuration validates: the missing keys
 are filled with their defaults and the file is rewritten
@@ -2572,7 +2631,13 @@ the server unresolved and resolved there.)
   unacknowledged across a tombstone re-admission releases
   only its own stale hold at the ack and the entry then
   ages out normally, and each admission settles exactly
-  once so a success closes its custody chain. The client's
+  once so a success closes its custody chain. A datagram
+  admission's commit is provisional until its carrier
+  reaches the wire or is acknowledged: unholding a failed
+  carrier clears that provisional commit with the hold, so
+  the admission rolls back on the usual terms, and only a
+  wire- or acknowledgement-proven commit stands as a
+  refresh of the routing entry. The client's
   routing table matches the server cap at 64 destinations:
   a new destination at the cap is refused locally while the
   standing entries are live (only an expired entry frees a

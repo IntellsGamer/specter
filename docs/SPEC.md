@@ -915,7 +915,14 @@ are capped at the exact-cache size, bounding saturation:
 past the cap a presentation leaves no tombstone and reads
 unknown, the verdict a full cache gave without tombstones,
 rather than the filter filling toward all bits set and
-reading every later nonce as seen. A tombstone is
+reading every later nonce as seen. Saturation never
+launders a nonce into freshness: a nonce refused as
+unknown because the exact cache or a tombstone generation
+was saturated does not become fresh when the cache later
+drains within the ticket and cookie validity window — a
+repeat presentation inside that window still reads not
+fresh, with no early acceptance, no early dial, no minted
+ticket and no cookie lift earned from the drain alone. A tombstone is
 probabilistic evidence, not an exact record, and a false
 positive never grants freshness, early acceptance, or an
 early dial; it can only withhold early acceptance or, for a
@@ -1463,6 +1470,12 @@ quiet, never below queued bytes or the charged window) lower
 the ceiling toward the charged window, so a trickle or idle
 sender's unused credit expires in tens of seconds instead of
 standing at its granted size until consumption withholds it.
+Ceiling decay never resets a stream for data sent within
+credit already granted: it lowers only what future grants
+may add, and data parked against a promised window is
+bounded by that promise, so a sender that honored the
+credit it was given is never reset by the ceiling moving
+under it.
 Idle reclaim (reference:
 after 10 s quiet) shrinks the reservation immediately toward the
 minimum/queued floor, but records the fair share, not the
@@ -1601,7 +1614,16 @@ most one quantum (reference: at most half a batch while bulk
 waits, rotating through the small set, in both writers), so
 interactive traffic does not wait one oversize bulk frame per
 rate-sized batch behind every bulk stream on a slow link while
-bulk still progresses each batch. The Python client has no mux writer and
+bulk still progresses. Deficit accrues to every backlogged
+stream on every gather, served or not: a stream a gather's
+control, WIN or priority shares leave unserved keeps its
+accrued deficit into the next gather rather than restarting
+behind the streams that were served, backlogged streams
+hold their fair shares within about a fifth (reference:
+±20%) over successive gathers, and the accrued deficit
+guarantees bulk progress across gathers even when one
+gather's priority share leaves it unserved. The Python
+client has no mux writer and
 none of these batch numbers apply to it.
 TCP trunk socket buffers start at 16 KiB requested in each
 direction and adapt per direction over 200 ms windows. On
@@ -1787,7 +1809,16 @@ saturated want (reference: raw want at least 90% of the
 level) is ambiguous too, since on a long baseline the band
 is wider than the queue allowance and a shortened route's
 standing queue sits inside it; a demand-limited want there
-does not probe. While a saturation probe return is pending
+does not probe. There is no dead band between the two
+judgments: an excess reaching roughly the confirmation
+band plus 25 ms arms route judgment on the same
+persistence as a larger excess, and the exemptions that
+let sizing growth past a standing gate overlap that
+arming instead of leaving a gap between them, so a route
+lengthened by an amount the allowance and the band would
+each excuse on their own is still separated from queue
+by a step instead of standing unlearned at either
+threshold. While a saturation probe return is pending
 and the want sits under the level, the return shrink is
 exempt from the excess hold and resolves the excursion;
 where the want reaches the level no shrink can return it,
@@ -1883,7 +1914,19 @@ when the window still stands full at about the verdict rate
 with excess past the allowance, instead of regrowing into
 the queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not drain.
-Consecutive drain verdicts at an unmoved sample expire the
+A queue verdict reached at the floor level gates there on
+the same terms: a slow link whose floor window holds its
+queue cannot drain below the floor to prove the verdict,
+so the gate stands at the floor instead of dissolving for
+want of a lower level, and expiry and re-probing wait
+behind it until its deadline or invalid evidence. The
+mirror case is audited the other way: when the lifetime
+minimum stands far below the baseline, a shortening the
+standing queue may be hiding is not left to the verdict's
+expiry alone — a drain step audits it, so a route that
+shortened under its queue is learned rather than gated at
+the stale-high baseline. Consecutive drain verdicts at an
+unmoved sample expire the
 baseline to that sample on the second verdict instead of
 re-arming the gate at a lower level, and a drain verdict at
 a stable sample past the baseline confirms on a short gate
@@ -1898,7 +1941,13 @@ produced and exempt from resize dwell. The smallest recent
 sample of the last few seconds confirming the baseline
 while the mean sample stands in excess is positive jitter:
 the mean excess alone does not block growth to the sizing
-want, and route probes dwell after a verdict (reference:
+want, and an expiry that jitter helped earn is
+re-confirmed against the lifetime minimum before it stands
+as the new baseline, so a jitter peak the lifetime minimum
+still contradicts does not become the sizing delay — the
+audit runs against that minimum, not against the sample
+that proposed the expiry, and route probes dwell after a
+verdict (reference:
 20 seconds, a minute under jitter confirmation) so traffic
 swinging across the bottleneck does not resize the level
 on every swing. A deep-tier chain whose rate rose with its
@@ -3546,7 +3595,13 @@ before the chain only when every note rolls back with no
 commit among them. Each note settles exactly once, on its
 commit, acknowledgement release, or rollback, so a
 successful datagram closes its chain and the next
-admission snapshots a fresh base; a double rollback, a
+admission snapshots a fresh base. A note's commit is
+provisional until its carrier reaches the wire or is
+acknowledged: unholding a failed carrier clears that
+provisional commit with the hold, so the admission rolls
+back on the usual terms, and only a wire- or
+acknowledgement-proven commit stands as a refresh of the
+routing entry; a double rollback, a
 rollback after success, and a stale settlement against a
 re-admitted entry settle nothing again and move no other
 note's pending count. On the TCP carrier the entry holds

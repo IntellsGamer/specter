@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -214,6 +215,12 @@ func TestHelloPaddingIndependentOfPSK(t *testing.T) {
 // the file byte-identical. Null and zero forms of every
 // defaulted key normalize to the effective default.
 func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
+	// Fixtures carry a valid 64-hex PSK so each case
+	// is judged on the value it names, not the key.
+	fixPSK := func(s string) string {
+		return strings.Replace(s, `"psk":"abab"`,
+			`"psk":"`+strings.Repeat("ab", 32)+`"`, 1)
+	}
 	invalid := []string{
 		`{"server":"203.0.113.10","psk":"abab","transport":"bogus"}`,
 		`{"server":"203.0.113.10","psk":"abab","mux":"sometimes"}`,
@@ -236,6 +243,7 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 		`[1,2,3]`,
 	}
 	for _, content := range invalid {
+		content = fixPSK(content)
 		path := writeConfig(t, content)
 		migrated, err := migrateConfigFile(path, []byte(content))
 		if err == nil || migrated {
@@ -250,11 +258,11 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 		}
 	}
 
-	nulls := `{"server":"203.0.113.10","psk":"abab","port":null,` +
+	nulls := fixPSK(`{"server":"203.0.113.10","psk":"abab","port":null,` +
 		`"transport":null,"mux":null,"mux_trunks":null,"early_reply":null,` +
 		`"socks_listen":null,"socks_user":null,"socks_pass":null,` +
 		`"allow_insecure_bind":null,"server_ip":null,` +
-		`"idle_timeout_sec":null,"udp_mbps":null,"udp_cc":null}`
+		`"idle_timeout_sec":null,"udp_mbps":null,"udp_cc":null}`)
 	path := writeConfig(t, nulls)
 	migrated, err := migrateConfigFile(path, []byte(nulls))
 	if err != nil || !migrated {
@@ -278,6 +286,7 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 		`{"server":"203.0.113.10","psk":"abab","udp_mbps":0.0}`,
 		`{"server":"203.0.113.10","psk":"abab","udp_cc":""}`,
 	} {
+		content = fixPSK(content)
 		path := writeConfig(t, content)
 		if migrated, err := migrateConfigFile(path,
 			[]byte(content)); err == nil || migrated {
@@ -288,8 +297,8 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 
 	// Case normalizes and padding does not; mux "auto"
 	// stays the shared value both clients read.
-	alias := `{"server":"203.0.113.10","psk":"abab","transport":"UDP",` +
-		`"mux":"auto","udp_cc":"AIMD"}`
+	alias := fixPSK(`{"server":"203.0.113.10","psk":"abab","transport":"UDP",` +
+		`"mux":"auto","udp_cc":"AIMD"}`)
 	path = writeConfig(t, alias)
 	if _, err := migrateConfigFile(path, []byte(alias)); err != nil {
 		t.Fatal(err)
@@ -307,7 +316,8 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 // Migration does not carry group/world access onto the
 // rewritten config, which contains the PSK.
 func TestMigrateConfigTightensMode(t *testing.T) {
-	content := `{"server":"203.0.113.10","psk":"abab"}`
+	content := `{"server":"203.0.113.10","psk":"` +
+		strings.Repeat("ab", 32) + `"}`
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(content), 0666); err != nil {
 		t.Fatal(err)
