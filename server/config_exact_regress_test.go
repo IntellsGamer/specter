@@ -197,3 +197,48 @@ func TestResolvedExeDirDanglingSymlink(t *testing.T) {
 		t.Fatal("dangling exe link produced a search dir")
 	}
 }
+
+// A config path spelled with a trailing slash, and a
+// symlink whose target is spelled that way, name a
+// directory in kernel resolution and must not resolve
+// to the regular file they point at. A link to a
+// directory spelled with one still resolves through
+// it.
+func TestResolveTrailingSlashRefused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveCheckedSymlinks(path); err != nil {
+		t.Fatalf("plain config path refused: %v", err)
+	}
+	for _, p := range []string{path + "/", path + "/."} {
+		if _, err := resolveCheckedSymlinks(p); err == nil {
+			t.Fatalf("trailing-slash path %q accepted", p)
+		}
+	}
+	for _, tc := range []struct{ name, target string }{
+		{"slash-link", path + "/"},
+		{"dot-link", path + "/."},
+		{"rel-link", "config.json/"},
+	} {
+		link := filepath.Join(dir, tc.name)
+		if err := os.Symlink(tc.target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := resolveCheckedSymlinks(link); err == nil {
+			t.Fatalf("symlink %s to %q accepted",
+				tc.name, tc.target)
+		}
+	}
+	dirLink := filepath.Join(dir, "dir-link")
+	if err := os.Symlink(dir+"/", dirLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := resolveCheckedSymlinks(
+		filepath.Join(dirLink, "config.json")); err != nil {
+		t.Fatalf("directory link with trailing slash refused: %v",
+			err)
+	}
+}

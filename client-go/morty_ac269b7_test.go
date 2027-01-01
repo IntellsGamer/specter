@@ -286,9 +286,9 @@ func TestMigrateConfigInvalidValuesPreserved(t *testing.T) {
 		}
 	}
 
-	// Case and whitespace normalize; mux "auto" stays the
-	// shared value both clients read.
-	alias := `{"server":"203.0.113.10","psk":"abab","transport":" UDP ",` +
+	// Case normalizes and padding does not; mux "auto"
+	// stays the shared value both clients read.
+	alias := `{"server":"203.0.113.10","psk":"abab","transport":"UDP",` +
 		`"mux":"auto","udp_cc":"AIMD"}`
 	path = writeConfig(t, alias)
 	if _, err := migrateConfigFile(path, []byte(alias)); err != nil {

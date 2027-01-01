@@ -338,3 +338,361 @@ func TestTunerCrossTrafficChurn(t *testing.T) {
 		}
 	}
 }
+
+// A saturated path that lengthens from its settled
+// level serves the link rate in the tail across the
+// lengthening grid, and a lengthening past the queue
+// allowance is learned as the baseline within five
+// minutes instead of staircasing the level down a
+// verdict gate at a time.
+func TestTunerLengtheningGridTail(t *testing.T) {
+	for _, base := range []time.Duration{
+		50, 100, 185, 400, 700,
+	} {
+		for _, factor := range []float64{
+			1.1, 1.25, 1.5, 2,
+		} {
+			for _, link := range []float64{
+				50_000, 400_000,
+			} {
+				s := newTunerQueueSim(
+					base*time.Millisecond, link,
+					10_000_000)
+				s.run(180)
+				s.prop = time.Duration(
+					float64(base)*factor) *
+					time.Millisecond
+				learn := -1.0
+				sum := 0.0
+				for i := 0; i < 300*5; i++ {
+					rate := s.step()
+					if i >= 240*5 {
+						sum += rate
+					}
+					if learn < 0 &&
+						s.tuner.read.minRTT >=
+							s.prop*9/10 &&
+						s.tuner.read.minRTT <=
+							s.prop*11/10 {
+						learn = float64(i+1) / 5
+					}
+				}
+				if tail := sum / (60 * 5) / link; tail <
+					0.97 {
+					t.Errorf("base %v x%.2f link %.0f: "+
+						"tail %.3f level %d baseline %v",
+						base*time.Millisecond, factor,
+						link, tail, s.tuner.read.level,
+						s.tuner.read.minRTT)
+				}
+				if link == 400_000 && factor >= 1.5 &&
+					base >= 185 &&
+					(learn < 0 || learn > 300) {
+					t.Errorf("base %v x%.2f link %.0f: "+
+						"baseline %v learned at %.0fs, "+
+						"want %v within 300s",
+						base*time.Millisecond, factor,
+						link, s.tuner.read.minRTT,
+						learn, s.prop)
+				}
+			}
+		}
+	}
+	// The 700ms to 770ms lengthening does not
+	// staircase: after the first drain step the
+	// level never falls below where that step
+	// landed, and the baseline is learned.
+	s := newTunerQueueSim(700*time.Millisecond,
+		400_000, 10_000_000)
+	s.run(180)
+	s.prop = 770 * time.Millisecond
+	prev := s.tuner.read.level
+	drainLevel := 0
+	sum := 0.0
+	for i := 0; i < 300*5; i++ {
+		rate := s.step()
+		if i >= 240*5 {
+			sum += rate
+		}
+		if s.tuner.read.level < prev &&
+			drainLevel == 0 {
+			drainLevel = s.tuner.read.level
+		}
+		if drainLevel > 0 &&
+			s.tuner.read.level < drainLevel {
+			t.Fatalf("level %d fell below first "+
+				"drain level %d at %.0fs",
+				s.tuner.read.level, drainLevel,
+				float64(i+1)/5)
+		}
+		prev = s.tuner.read.level
+	}
+	if s.tuner.read.minRTT != 770*time.Millisecond {
+		t.Fatalf("baseline %v, want 770ms",
+			s.tuner.read.minRTT)
+	}
+	if tail := sum / (60 * 5) / 400_000; tail < 0.97 {
+		t.Fatalf("tail %.3f, want at least 0.97", tail)
+	}
+}
+
+// A rate depressed under the window cap escapes on
+// the deep tier even where its own queue stands in
+// excess over the baseline: the chain attributes
+// that excess to the window it opened while the
+// rate rises, instead of draining and suppressing
+// the escape back to the floor in a cycle.
+func TestTunerDeepDepressionEscape(t *testing.T) {
+	for _, prop := range []time.Duration{185, 700} {
+		for _, f := range []float64{
+			0.34, 0.4, 0.44, 0.48, 0.55, 0.65, 0.9,
+		} {
+			var tuner trunkBufTuner
+			now := time.Now()
+			tuner.observeAtSample(nil, 0, false, now,
+				trunkInfoSample{
+					minRTT:    prop * time.Millisecond,
+					recentRTT: prop * time.Millisecond})
+			var received uint64
+			link := 400_000.0
+			sum := 0.0
+			shrTail, prevShr := 0, 0
+			for i := 0; i < 600*5; i++ {
+				usable := float64(trunkWindowClamp(
+					tuner.read.level))
+				rate := f * usable /
+					(prop * time.Millisecond).Seconds()
+				if rate > link {
+					rate = link
+				}
+				sample := prop * time.Millisecond
+				if q := time.Duration(usable / link *
+					float64(time.Second)); q > sample {
+					sample = q
+				}
+				now = now.Add(200 * time.Millisecond)
+				received += uint64(rate * 0.2)
+				tuner.observeAtSample(nil,
+					int(rate*0.2), false, now,
+					trunkInfoSample{
+						minRTT: prop *
+							time.Millisecond,
+						recentRTT:  sample,
+						received:   received,
+						receivedOK: true})
+				if i >= 480*5 {
+					sum += rate
+					shrTail += tuner.read.shrinks -
+						prevShr
+				}
+				prevShr = tuner.read.shrinks
+			}
+			if tail := sum / (120 * 5) / link; tail <
+				0.90 {
+				t.Errorf("prop %v f %.2f: tail %.3f "+
+					"level %d baseline %v probes %d",
+					prop*time.Millisecond, f, tail,
+					tuner.read.level,
+					tuner.read.minRTT,
+					tuner.read.probes)
+			}
+			if shrTail > 2 {
+				t.Errorf("prop %v f %.2f: %d tail "+
+					"shrinks, want at most 2",
+					prop*time.Millisecond, f, shrTail)
+			}
+		}
+	}
+}
+
+// A baseline that drops by more than a factor of
+// two sizes at once: the queue the old path's level
+// stands in falls under 250ms within a minute,
+// uncapped by a verdict the old baseline produced.
+func TestTunerShorteningQueueDrains(t *testing.T) {
+	s := newTunerQueueSim(1000*time.Millisecond,
+		1_000_000, 10_000_000)
+	s.run(180)
+	s.prop = 200 * time.Millisecond
+	queueAt := -1.0
+	for i := 0; i < 60*5; i++ {
+		s.step()
+		usable := float64(trunkWindowClamp(
+			s.tuner.read.level))
+		if queue := usable/1_000_000*1000 - 200; queue <
+			250 && queueAt < 0 {
+			queueAt = float64(i+1) / 5
+		}
+	}
+	if queueAt < 0 {
+		t.Fatalf("queue still past 250ms after 60s: "+
+			"level %d baseline %v",
+			s.tuner.read.level, s.tuner.read.minRTT)
+	}
+	if s.tuner.read.minRTT != 200*time.Millisecond {
+		t.Fatalf("baseline %v, want 200ms",
+			s.tuner.read.minRTT)
+	}
+}
+
+// Positive sample jitter does not pin the level
+// under the link rate: the sample minimum confirms
+// the baseline while the mean sample stands in
+// excess, and the mean excess alone does not block
+// growth to the sizing want.
+func TestTunerPositiveJitterTail(t *testing.T) {
+	for _, jit := range []time.Duration{100, 200, 300} {
+		for seed := int64(1); seed <= 3; seed++ {
+			prop := 185 * time.Millisecond
+			link := 400_000.0
+			var tuner trunkBufTuner
+			now := time.Now()
+			tuner.observeAtSample(nil, 0, false, now,
+				trunkInfoSample{
+					minRTT: prop, recentRTT: prop})
+			rng := rand.New(rand.NewSource(seed))
+			srtt := prop
+			var received uint64
+			sum := 0.0
+			for i := 0; i < 600*5; i++ {
+				usable := float64(trunkWindowClamp(
+					tuner.read.level))
+				rate := link
+				if c := usable /
+					prop.Seconds(); c < rate {
+					rate = c
+				}
+				trueRTT := prop
+				if usable > link*prop.Seconds() &&
+					rate == link {
+					trueRTT = time.Duration(
+						usable / link *
+							float64(time.Second))
+				}
+				target := trueRTT + time.Duration(
+					rng.Float64()*float64(
+						jit*time.Millisecond))
+				srtt += (target - srtt) / 8
+				now = now.Add(200 * time.Millisecond)
+				received += uint64(rate * 0.2)
+				tuner.observeAtSample(nil,
+					int(rate*0.2), false, now,
+					trunkInfoSample{
+						minRTT:     prop,
+						recentRTT:  srtt,
+						received:   received,
+						receivedOK: true})
+				if i >= 480*5 {
+					sum += rate
+				}
+			}
+			if tail := sum / (120 * 5) / link; tail <
+				0.95 {
+				t.Errorf("jitter +%v seed %d: tail "+
+					"%.3f level %d baseline %v",
+					jit*time.Millisecond, seed, tail,
+					tuner.read.level,
+					tuner.read.minRTT)
+			}
+			if tuner.read.minRTT != prop {
+				t.Errorf("jitter +%v seed %d: "+
+					"baseline %v, want %v",
+					jit*time.Millisecond, seed,
+					tuner.read.minRTT, prop)
+			}
+		}
+	}
+}
+
+// Other traffic churning across the bottleneck on
+// a sub-second to seconds period does not resize
+// the level on every swing.
+func TestTunerCrossChurnResizeBound(t *testing.T) {
+	for _, period := range []float64{0.4, 1, 5} {
+		prop := 185 * time.Millisecond
+		link := 400_000.0
+		var tuner trunkBufTuner
+		now := time.Now()
+		tuner.observeAtSample(nil, 0, false, now,
+			trunkInfoSample{
+				minRTT: prop, recentRTT: prop})
+		var received uint64
+		half := int(period * 5 / 2)
+		if half < 1 {
+			half = 1
+		}
+		for i := 0; i < 300*5; i++ {
+			usable := float64(trunkWindowClamp(
+				tuner.read.level))
+			cw := 20_000.0
+			if (i/half)%2 == 1 {
+				cw = 200_000
+			}
+			sample := time.Duration((usable + cw) /
+				link * float64(time.Second))
+			if sample < prop {
+				sample = prop
+			}
+			rate := usable / sample.Seconds()
+			now = now.Add(200 * time.Millisecond)
+			received += uint64(rate * 0.2)
+			tuner.observeAtSample(nil, int(rate*0.2),
+				false, now, trunkInfoSample{
+					minRTT:     prop,
+					recentRTT:  sample,
+					received:   received,
+					receivedOK: true})
+		}
+		if resizes := tuner.read.grows +
+			tuner.read.shrinks; resizes > 12 {
+			t.Errorf("period %.1fs: %d resizes in "+
+				"300s, want at most 12",
+				period, resizes)
+		}
+		if tuner.read.minRTT != prop {
+			t.Errorf("period %.1fs: baseline %v, "+
+				"want %v", period,
+				tuner.read.minRTT, prop)
+		}
+	}
+}
+
+// A clean ultra-long path settles without a probe
+// cycle, and a burst after an idle gap ramps back
+// to demand in seconds.
+func TestTunerClean1500AndBurstRamp(t *testing.T) {
+	s := newTunerQueueSim(1500*time.Millisecond,
+		200_000, 10_000_000)
+	s.run(120)
+	probes := s.tuner.read.probes
+	if tail := tailUtil(s, 600) / 200_000; tail <
+		0.97 {
+		t.Fatalf("1500ms tail %.3f level %d",
+			tail, s.tuner.read.level)
+	}
+	if got := s.tuner.read.probes - probes; got > 6 {
+		t.Fatalf("1500ms: %d probes in 600s tail, "+
+			"want at most 6", got)
+	}
+	if s.tuner.read.minRTT != 1500*time.Millisecond {
+		t.Fatalf("1500ms baseline %v",
+			s.tuner.read.minRTT)
+	}
+	b := newTunerQueueSim(185*time.Millisecond,
+		10_000_000, 1_000_000)
+	b.run(30)
+	b.demand = 0
+	b.run(60)
+	b.demand = 1_000_000
+	recovered := -1.0
+	for i := 0; i < 25; i++ {
+		if rate := b.step(); rate >= 900_000 &&
+			recovered < 0 {
+			recovered = float64(i+1) * 0.2
+		}
+	}
+	if recovered < 0 || recovered > 5 {
+		t.Fatalf("burst recovered after %.1fs at "+
+			"level %d", recovered, b.tuner.read.level)
+	}
+}

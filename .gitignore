@@ -1203,3 +1203,37 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 ![aA][uU][tT][hH]_[tT][eE][sS][tT].[gG][oO]
 ![pP][rR][iI][vV][aA][tT][eE]_[tT][eE][sS][tT].[gG][oO]
 ![kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]
+
+# Credential-store and concatenated private-key names,
+# the underscore ticket-cache spelling, and the
+# markdown and copy spellings of the pass, config and
+# ticket names above, in any letter case and under any
+# suffix: a credential store or a private key under
+# these names carries the same material as the
+# separated spellings, and a markdown or copy form of
+# a pass, config or ticket file carries the same
+# contents as the plain-text form. This block stands
+# after the log-test and example negations, so those
+# spellings stay ignored here. Ordinary source under
+# the credential-store and private-key stems stays
+# trackable on the same terms as the stems above.
+*[gG][iI][tT][-_][cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]*
+*[gG][iI][tT][cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]*
+*[pP][rR][iI][vV][aA][tT][eE][kK][eE][yY]*
+*[sS][pP][eE][cC][tT][eE][rR]_[tT][iI][cC][kK][eE][tT]*
+[cC][oO][nN][fF][iI][gG].[mM][dD]*
+[tT][iI][cC][kK][eE][tT].[mM][dD]*
+[tT][iI][cC][kK][eE][tT][sS].[mM][dD]*
+[pP][aA][sS][sS].[mM][dD]*
+[pP][aA][sS][sS].[cC][oO][pP][yY]*
+[pP][aA][sS][sS][ ][cC][oO][pP][yY]*
+[pP][aA][sS][sS][ ]-[ ][cC][oO][pP][yY]*
+[pP][aA][sS][sS][ (][cC][oO][pP][yY][)]*
+[pP][aA][sS][sS][ ][ (][cC][oO][pP][yY][)]*
+[cC][oO][pP][yY][ ][oO][fF][ ][pP][aA][sS][sS]*
+![gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[gG][oO]
+![gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_[tT][eE][sS][tT].[gG][oO]
+!.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[gG][oO]
+!.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV][aA][tT][eE][kK][eE][yY].[gG][oO]
+![pP][rR][iI][vV][aA][tT][eE][kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]

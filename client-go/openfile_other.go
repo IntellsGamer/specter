@@ -304,6 +304,14 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 		})
 	}
 	pending := split(abs)
+	// dirRequired parallels pending: a component a
+	// symlink target spelled with a trailing slash or
+	// final dot must resolve to a directory, exactly
+	// as kernel resolution of that target requires.
+	// The split drops the slash, so without the mark
+	// a link to a regular file spelled with one would
+	// load the file the kernel refuses with ENOTDIR.
+	dirRequired := make([]bool, len(pending))
 	links := 0
 	for steps := 0; steps < 8192; steps++ {
 		if len(pending) == 0 {
@@ -316,7 +324,9 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 				"%s is not a regular file", path)
 		}
 		comp := pending[0]
+		requireDir := dirRequired[0]
 		pending = pending[1:]
+		dirRequired = dirRequired[1:]
 		last := len(pending) == 0
 		if comp == ".." {
 			if last && mode == walkParent {
@@ -347,7 +357,8 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 		err := unix.Fstatat(int(current.Fd()), comp, &st,
 			unix.AT_SYMLINK_NOFOLLOW)
 		if err != nil {
-			if errors.Is(err, syscall.ENOENT) && last {
+			if errors.Is(err, syscall.ENOENT) && last &&
+				!requireDir {
 				// A missing final component is
 				// recorded with a trusted child
 				// owner, for a file about to be
@@ -367,6 +378,12 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 				Path: path, Err: err}
 		}
 		kind := uint32(st.Mode) & unix.S_IFMT
+		if requireDir && kind != unix.S_IFDIR &&
+			kind != unix.S_IFLNK {
+			w.close()
+			return nil, &os.PathError{Op: "open",
+				Path: path, Err: syscall.ENOTDIR}
+		}
 		// The directory holding the final component
 		// is the parent, and so is the directory
 		// holding a link being followed: replacing
@@ -416,7 +433,19 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 				current, currentPathOnly =
 					root, rootPathOnly
 			}
-			pending = append(split(target), pending...)
+			expanded := split(target)
+			expandedRequired := make(
+				[]bool, len(expanded))
+			if len(expanded) > 0 &&
+				(requireDir ||
+					strings.HasSuffix(target, "/") ||
+					strings.HasSuffix(target, "/.")) {
+				expandedRequired[len(expanded)-1] =
+					true
+			}
+			pending = append(expanded, pending...)
+			dirRequired = append(expandedRequired,
+				dirRequired...)
 			continue
 		}
 		if last && (mode == walkParent || mode == walkChain) {

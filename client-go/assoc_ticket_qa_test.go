@@ -879,7 +879,10 @@ func TestTicketLoadExpiredResiduePrunePending(
 
 // A config path spelled with a trailing slash names a
 // directory in kernel resolution and must not load the
-// file it points at.
+// file it points at. The same spelling inside a
+// symlink target is refused the same way, while a
+// link to a directory spelled with one still resolves
+// through it.
 func TestWalkTrailingSlashRefused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("trailing-slash walk semantics are Unix")
@@ -900,6 +903,32 @@ func TestWalkTrailingSlashRefused(t *testing.T) {
 	}
 	if _, err := readRegularFile(path+"/.", 1<<20); err == nil {
 		t.Fatal("final-dot config path accepted")
+	}
+	for _, tc := range []struct{ name, target string }{
+		{"slash-link", path + "/"},
+		{"dot-link", path + "/."},
+		{"rel-link", "config.json/"},
+		{"chain-link", filepath.Join(dir, "slash-link")},
+		{"missing-dir", filepath.Join(dir, "gone") + "/"},
+	} {
+		link := filepath.Join(dir, tc.name)
+		if err := os.Symlink(tc.target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := readRegularFile(link, 1<<20); err == nil {
+			t.Fatalf("symlink %s to %q accepted",
+				tc.name, tc.target)
+		}
+	}
+	dirLink := filepath.Join(dir, "dir-link")
+	if err := os.Symlink(dir+"/", dirLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := readRegularFile(
+		filepath.Join(dirLink, "config.json"),
+		1<<20); err != nil {
+		t.Fatalf("directory link with trailing slash refused: %v",
+			err)
 	}
 }
 

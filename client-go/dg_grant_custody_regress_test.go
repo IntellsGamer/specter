@@ -246,8 +246,8 @@ func TestDGSettlementIdempotentGenBound(t *testing.T) {
 // forever. Admission sweeps the idle windows,
 // shrinking their charged windows to the minimum
 // immediately by the unused part while the ceiling
-// keeps granted credit usable, and records the fair
-// share as their stale decay target.
+// decays on the clock toward the fair share, and
+// records the fair share as their stale decay target.
 func TestClientGrantIdleIncumbency(t *testing.T) {
 	trunk := initialShareTrunk()
 	defer trunk.kill()
@@ -296,14 +296,16 @@ func TestClientGrantIdleIncumbency(t *testing.T) {
 		}
 	}
 	idle[0].mu.Lock()
+	// An hour idle, the ceiling clock has run the
+	// excess down to the fair share.
 	if idle[0].recvTgt != muxMinWin ||
-		idle[0].ceilLocked() != muxMaxWin ||
+		idle[0].ceilLocked() > 2*fair ||
 		idle[0].consumed != 512<<10 {
 		t.Fatalf("swept window %d ceiling %d consumed %d, "+
-			"want %d/%d/%d",
+			"want %d/at most %d/%d",
 			idle[0].recvTgt, idle[0].ceilLocked(),
 			idle[0].consumed,
-			muxMinWin, muxMaxWin, 512<<10)
+			muxMinWin, 2*fair, 512<<10)
 	}
 	idle[0].mu.Unlock()
 	// The active stream is not swept.

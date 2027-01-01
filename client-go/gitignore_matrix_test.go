@@ -69,7 +69,10 @@ func TestGitignoreMatrix(t *testing.T) {
 		"private_key.txt", "config.txt", "tickets.txt",
 		"id_rsa", "id_ed25519", "auth.txt", "netrc",
 		".netrc", "pgpass", ".pgpass", "npmrc", ".npmrc",
-		"dockercfg", ".dockercfg", "pypirc", ".pypirc"}
+		"dockercfg", ".dockercfg", "pypirc", ".pypirc",
+		".git-credentials", "git-credentials",
+		"privatekey", "specter_tickets",
+		"specter_ticket"}
 	// The same names with a copy suffix after the
 	// log-test segment, in the opposite order: a
 	// trailing suffix does not turn the secret-bearing
@@ -195,7 +198,34 @@ func TestGitignoreMatrix(t *testing.T) {
 		"auth", "auth2", "auth.bak", "auth.copy",
 		"auth.", "auth ", "auth:stream",
 		"auth.log_test.go",
-		"pass.txt", "pass.txt.bak", "pass.txt2")
+		"pass.txt", "pass.txt.bak", "pass.txt2",
+		// Credential-store and concatenated
+		// private-key spellings, the underscore
+		// ticket-cache name, and the markdown and
+		// copy forms of the pass, config and
+		// ticket names.
+		".GIT-CREDENTIALS", "Git-Credentials.txt",
+		"git_credentials", ".git_credentials",
+		"gitcredentials", ".gitcredentials",
+		"git-credential", "Copy of git-credentials",
+		"Copy of .git-credentials.txt",
+		"PRIVATEKEY", "PrivateKey.txt",
+		"privatekey.md", "privatekey.copy",
+		"privatekey copy", "Copy of privatekey",
+		"Copy of privatekey.txt",
+		"SPECTER_TICKETS", "specter_tickets.txt",
+		"specter_tickets.md", "specter_ticket copy",
+		"Copy of specter_tickets",
+		"pass.md", "pass.md.bak", "pass.md2",
+		"pass.copy", "pass copy", "pass - Copy",
+		"pass (copy)", "Copy of pass",
+		"Copy of pass.txt", "Copy of pass.md",
+		"pass.md.log_test.go", "pass copy.log_test.go",
+		"config.md", "config.md.bak",
+		"config.md.log_test.go",
+		"ticket.md", "tickets.md",
+		"ticket.md.log_test.go",
+		"tickets.md2", "CONFIG.MD", "Ticket.Md")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -214,7 +244,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		"password_test.go", "credential_test.go",
 		"credentials_test.go", "auth_test.go",
 		"auth.go", "private.go", "keys.go",
-		"pass.go"}
+		"pass.go", "privatekey.go",
+		"privatekey_test.go", "git-credentials.go",
+		"git-credentials_test.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

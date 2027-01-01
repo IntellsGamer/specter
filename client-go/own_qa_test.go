@@ -146,6 +146,34 @@ func TestParseClientArgs(t *testing.T) {
 			t.Fatalf("args %q accepted", args)
 		}
 	}
+	// The usage line's own form works: a version or
+	// help flag beside one config path, in either
+	// order, is that command. After "--" the flag
+	// spelling is a literal path, and the bare words
+	// beside a path are an extra argument, not a
+	// command.
+	for args, want := range map[string]string{
+		"--version":               "version",
+		"version":                 "version",
+		"config.json --version":   "version",
+		"--version config.json":   "version",
+		"config.json -version":    "version",
+		"config.json --help":      "help",
+		"--help config.json":      "help",
+		"help":                    "help",
+		"config.json":             "",
+		"-- --version":            "",
+		"config.json version":     "",
+		"config.json --bogus":     "",
+		"--version --help":        "",
+		"a.json b.json --version": "",
+	} {
+		if got := clientCommand(
+			strings.Fields(args)); got != want {
+			t.Errorf("clientCommand(%q) = %q, want %q",
+				args, got, want)
+		}
+	}
 }
 
 // The dummy config carries only the keys a first run

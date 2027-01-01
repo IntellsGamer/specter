@@ -451,8 +451,12 @@ shrink an idle or trickle window's charged share to its fair
 share immediately by its unused part, so maxed incumbents
 cannot pin a new bulk stream at the minimum; credit already
 granted to a sender stays usable through an acceptance
-ceiling that withholding earned credit lowers toward the
-charged window).
+ceiling that withholding earned credit — the whole grant at
+trickle rates, half at bulk rates, smooth between — and a
+decay clock halving the ceiling's excess over its target
+every ten seconds lower toward the charged window, so a
+trickle or idle sender's unused credit expires in tens of
+seconds instead of standing at its granted size).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -466,7 +470,11 @@ Control/WIN shares are bounded (server: at most half and a
 quarter of the batch respectively),
 pending WIN credit rotates across stream ids in both writers so a
 share smaller than the pending set cannot re-serve the same streams
-every gather, and stream data is scheduled by deficit round-robin.
+every gather, and stream data is scheduled by deficit round-robin,
+with an established stream whose whole queue is at most one
+quantum served ahead of bulk within a bounded half-batch share in
+both writers, so interactive traffic does not wait a batch per
+bulk stream on a slow link while bulk still progresses.
 An aged oversize UDP-associate frame that waited beside backlogged
 bulk may take one turn past the control share per gather while the
 batch is at most half full; that turn does not consume the WIN
@@ -495,9 +503,10 @@ bound gates growth only, and shrink waits for a mature anchor
 at any RTT, since windows close on a young anchor before one
 closes mature on a long path and the bound understates a
 steady rate by the anchor age over the RTT. The
-write level is sized so the effective buffer holds about the
-bandwidth-delay product plus 50 ms of queue, and the read level
-so the clamped usable window itself holds that much — sizing
+write and read levels are both sized so the usable window
+holds about the bandwidth-delay product plus 50 ms of queue
+(rate × (minimum RTT + 50 ms) over the usable-window ratio,
+five quarters where the kernel doubles the request) — sizing
 the read request by the effective buffer instead would make
 the window cap the measured rate below the rate that sized it
 and collapse the level in closed loop (rate × minimum RTT from
@@ -701,7 +710,19 @@ step at its expiry when the window still stands full with
 excess past the allowance, instead of regrowing into the
 queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not
-drain. Outside the band, a recent sample over
+drain. Consecutive drain verdicts at an unmoved sample
+expire the baseline to that sample on the second verdict
+instead of re-arming the gate lower, a drain verdict at a
+stable excess sample confirms on a short gate, and a
+sample sustained past the verdict sample by more than the
+confirmation band is invalid evidence at a held rate too.
+A baseline moving by more than a factor of two sizes at
+once. A recent sample minimum confirming the baseline
+under a mean excess is positive jitter and does not block
+growth, route probes dwell after a verdict so swinging
+cross-traffic does not resize on every swing, and a
+deep-tier chain whose rate rose attributes its standing
+excess sample to the queue it opened. Outside the band, a recent sample over
 50 ms above the baseline past its confirmation band is a
 lengthened route and expires the baseline within a few
 windows once the excess stands still — a sample still rising
@@ -1543,9 +1564,11 @@ file anchors it. A `psk_file` value made inert by an environment
 PSK source is not resolved or opened at all. The effective
 listen address is parsed as `host:port` without trimming, in
 its exact spelling: the host is empty (dual-stack wildcard)
-or a canonical IP literal — hostnames, zone suffixes, and
-IPv4-in-IPv6 forms are refused, never resolved or normalized
-— and the port is a plain decimal integer with no sign and
+or a canonical IP literal, brackets belonging only to an
+IPv6 literal — a bracketed empty or IPv4 host, hostnames,
+zone suffixes, and IPv4-in-IPv6 forms are refused, never
+resolved or normalized — and the port is a plain decimal
+integer with no sign and
 no leading zeros (service names are not accepted either).
 Padding around the value is never trimmed away: a padded
 environment value is a startup error, and a padded file value
@@ -1823,8 +1846,10 @@ named grantee there can plant entries beside the file, which
 the sticky bit does not bound, while a sticky execute-only
 parent without the group write bit, such as mode 1711, and a
 sticky execute-only ancestor pass on their mode when owned by
-someone else; the caller's own execute-only directory, mode
-1711 included, still fails closed in the Go client, since its
+someone else; the caller's own execute-only directory — owner
+bits without read, such as mode 1111, since an own mode 1711
+directory is readable by its owner and judged on its ACL
+record — still fails closed in the Go client, since its
 latent ACL grants cannot be read), and
 an ACL that cannot be read or an unsupported ACL interface
 outside a filesystem with no ACL mechanism at all fail
@@ -1969,9 +1994,13 @@ in the file; removing the environment replacement returns the
 file to the fill-in message rather than to a migrated default
 server or PSK. A complete file is left
 untouched, apart from canonicalizing enum values to their
-trimmed lowercase form in the same rewrite. The filled `mux`
-default is `"auto"` from both clients; it reads as mux in the
-Go client and single-stream in the Python client, so migration
+lowercase form in the same rewrite; a padded enum value is
+invalid in the Go client, in the file exactly as in the
+environment, the same exact-spelling rule the server
+applies, while the Python client still trims it. The filled
+`mux` default is `"auto"` from both clients; it reads as mux
+in the Go client and single-stream in the Python client, so
+migration
 by either client never changes the other's behavior, and the
 first-run dummy config carries the same `"mux": "auto"` with
 only `server`, `port`, `psk`, `transport`, and `mux` present.
@@ -2268,7 +2297,12 @@ in the same exact JSON number spelling on both sides
 (`400`, `4e2`, `400.0`; not `+400`, `0400`, or `400.`);
 `SPECTER_UDP_CC` and `SPECTER_LOG` set both sides (the
 Python client still runs legacy AIMD, and the log defaults
-differ). The unshared names do not cross over either:
+differ); a padded enum value on a shared name
+(`SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_UDP_CC`,
+`SPECTER_LOG`) is fatal to the server and to the Go client
+alike, never trimmed on either side, while the Python
+client still trims it. The unshared names do not cross
+over either:
 `SPECTER_PSK_FILE`, `SPECTER_LISTEN`, `SPECTER_BLOCK_PRIVATE`,
 `SPECTER_STATS_SEC`, and `SPECTER_UDP_GLOBAL_MBPS` do nothing
 for a client, and `SPECTER_SERVER`, `SPECTER_PORT`,
@@ -2293,50 +2327,85 @@ configuration format (`*.yaml`, `*.yml`, `*.toml`, `*.ini`,
 such as `config.yaml.copy` and `config.ini2` included, while a
 longer extension that merely starts with those letters, such as
 `main.init.go`, stays trackable); any file whose
-name contains `specter-tickets`, which covers the ticket cache
-`.specter-tickets.json`, its `.specter-tickets.lock` lock file,
-their temporaries, and every backup or copy of them under any
-suffix or prefix; any file whose name contains
+name contains `specter-tickets`, `specter-ticket`,
+`specter_tickets`, or `specter_ticket`, which covers the
+ticket cache `.specter-tickets.json`, its
+`.specter-tickets.lock` lock file, their temporaries, and
+every backup or copy of them under any suffix or prefix,
+and any `*.ticket` file; the bare `config`, `ticket`, and
+`tickets` names with their digit, hash, and copy suffixes
+(`config2`, `ticket-deadbeef`, `config copy`,
+`Copy of ticket`), while source names that merely start
+with those words (`config_test.go`, `ticket-foo.go`) stay
+trackable; any file whose name contains
 `psk`, `secret`, `token`, `password`, `passwd`, `api-key`,
 `api_key`, or `apikey` in any
 letter case, and key files (`*.key`, `*.pem`, `*.p12`,
 `*.pfx`, `*.der`, `*.p8`, `*.asc`, `*.gpg`, `*.pgp`,
 `*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, suffix copies
 included, a plain `key`
-file, `id_rsa*` and friends); the plain-text names
-`secret.txt`, `credentials` (with `.`/`-`/`_`/digit suffixes),
-`private-key.txt`, `private_key.txt`, `config.txt`, and
-`tickets.txt`, suffix copies included — deliberately not every
-`.txt` file, so notes under other names stay trackable;
+file, `id_rsa*` and friends); the plain-text and bare
+secret-bearing names `secret.txt`, `credentials` and
+`credential` (with `.`/`-`/`_`/digit suffixes), `private`,
+`keys`, `auth`, `private-key.txt`, `private_key.txt`,
+`privatekey` and `privatekey.txt`, the credential-store
+names `.git-credentials`, `git-credentials`, and their
+underscore and concatenated spellings, `config.txt`,
+`config.md`, `ticket.txt`, `tickets.txt`, `ticket.md`,
+`tickets.md`, `pass.txt`, and `pass.md`, with their copy
+forms (`pass copy`, `Copy of pass.txt`) and suffix copies
+included — deliberately not every `.txt` or `.md` file, so
+notes under other names stay trackable, and ordinary
+source under those stems (`auth.go`, `private.go`,
+`pass.go`, `privatekey.go`, `git-credentials.go`) stays
+trackable with it;
 secret-bearing containers and credential files (`*.db`,
 `*.sqlite`, `*.sqlite3`, `*.plist`, `*.ppk`, `*.cnf`,
 `*.tfstate`, `*.tfvars`, `*.dat`, `*.bin`, `*.dump`, `*.hcl`,
 `*.reg`, `auth.txt`, and bare or dotfile `netrc`, `pgpass`,
 `npmrc`, `dockercfg`, and `pypirc`, suffix copies included,
 while a longer extension such as `database.md` or
-`registry.go` stays trackable);
+`registry.go` stays trackable); virtual-machine, key-store,
+database, and package containers (`*.vmdk`, `*.qcow2`,
+`*.vhd`, `*.vhdx`, `*.ova`, `*.ovf`, `*.img`, `*.kdb`,
+`*.keytab`, `*.jceks`, `*.pkcs12`, `*.age`, `*.keychain`,
+`*.mobileprovision`, `*.mdb`, `*.accdb`, `*.ldb`, `*.wal`,
+`*.journal`, `*.ear`, `*.nupkg`, `*.whl`, `*.gem`, `*.msix`,
+`*.appx`), credential directories (`.ssh/`, `ssh/`,
+`.gnupg/`, `gnupg/`, `.aws/`, `aws/`, `.kube/`, `kube/`),
+and 8.3 aliases of the secret-bearing names (`ENV~1`,
+`CREDEN~1`, `CONFIG~1`, `TICKET~2`, and their kin);
 migration and editor temporaries and
-backups (`.config-*`, `.specter-server.json.tmp-*`,
-`*.tmp`, `*.bak*`, `*.orig`, `*.old`, `*.save`, `*.backup`, `*~`,
-`*.swp`); env files in any letter case (`.env*`, `.ENV*`, `env`,
+backups (`.config-*`, `.#*`, `#*#`, `.specter-server.json.tmp-*`,
+`*.tmp`, `*.temp`, `*.bak*`, `*.orig`, `*.old`, `*.save`,
+`*.backup`, `*.bkp`, `*.rej`, `*~`,
+`*.swp`, `*.swo`, `*.swx`, `thumbs.db`, `desktop.ini`,
+`.DS_Store`); env files in any letter case (`.env*`, `.ENV*`, `env`,
 `env.*`, `env-*`, `env_*`, a digit suffix such as `env2`,
 `*.env`, `envrc*`, and their case variants); crash dumps
-(`core`, `core.*`, `*.core`,
-`*.dmp`), which can carry key material from process memory; and
+(`core`, `core.*`, `*.core`, `vgcore.*`,
+`*.dmp`, `*.mdmp`, `*.hprof`), which can carry key material
+from process memory; and
 built binaries including release-style names with hyphen or
 underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
 `specter-client-*`, `specter-server_*`, `specter-client_*`,
 digit and `.copy` copies of either,
 and the bare platform forms `specter-linux-*`,
-`specter-darwin-*`, `specter-windows-*` and their kin
+`specter-darwin-*`, `specter-windows-*` and their kin,
+the architecture-only and further-system forms
+(`specter-amd64`, `specter-arm64`, `specter-x86_64`,
+`specter_android`, `specter-ios`, `specter-plan9`,
+`specter-solaris`, `specter_freebsd`, and their kin, with
+either separator)
 — so `specter-client_linux_amd64` and `specter-linux-amd64`
 stay out — `*.exe`,
 `*.dll`, `*.so`, `*.dylib`), the plain names a bare build
 leaves behind (`specter` at the root, `server/server`,
 `client-go/client-go`, `main`, `a.out`), test binaries and
 build artifacts (`*.test`, `*.o`, `*.a`, `*.obj`, `*.lib`,
-`*.pdb`, `*.dSYM/`, `*.out`, coverage and profile output);
+`*.pdb`, `*.dSYM/`, `*.out`, `__pycache__/`, `*.pyc`,
+coverage and profile output);
 and archives and installable packages (`*.zip`, `*.tar`,
 `*.tgz`, `*.gz`, `*.bz2`, `*.xz`, `*.zst`, `*.lz4`,
 `*.lzma`, `*.7z`, `*.rar`, `*.cab`, `*.jar`, `*.war`,
@@ -2354,7 +2423,8 @@ names stay out as well — `archive.zip` with a trailing space,
 `specter-server` with a trailing dot, and
 `capture.pcap:stream` name the same contents under Win32
 normalization and stream naming. Logs and
-traffic captures (`*.log`, `*.pcap`, and friends, suffix and
+traffic captures (`*.log`, `*.pcap`, `*.pcapng`, `*.cap`,
+`*.har`, `*.trace`, `*.etl`, suffix and
 rotation copies included, but not a Go test source such as
 `server.log_test.go` or `session.log_test.go`) stay out on the
 same terms; the log-test un-ignore is re-asserted against

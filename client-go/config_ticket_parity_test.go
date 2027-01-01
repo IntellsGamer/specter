@@ -4,23 +4,25 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 )
 
-// Enum values carrying a control character are invalid as
-// written, in the file exactly as in the environment:
-// trimming must not launder a tab or newline into an
-// accepted spelling one client reads and the other
-// refuses. Plain-space trimming still works.
+// Enum values carrying padding or a control character
+// are invalid as written, in the file exactly as in
+// the environment: trimming must not launder padding
+// into an accepted spelling the server refuses for
+// the shared enum names. Case alone still folds.
 func TestEnumControlWhitespaceRefused(t *testing.T) {
 	invalid := []string{
 		`{"transport":"\ttcp"}`,
 		`{"transport":"tcp\n"}`,
+		`{"transport":" tcp "}`,
 		`{"mux":"\roff"}`,
+		`{"mux":"off "}`,
 		`{"udp_cc":"\bdelay"}`,
 		`{"udp_cc":"aimd\f"}`,
+		`{"udp_cc":" delay"}`,
 		`{"server":"[::1]"}`,
 		`{"server":"example.com/path"}`,
 		`{"server":"example.com\\path"}`,
@@ -37,18 +39,17 @@ func TestEnumControlWhitespaceRefused(t *testing.T) {
 		}
 	}
 	for _, value := range []string{
-		"\tinfo", "warn\n", " tcp ", "AUTO",
+		"\tinfo", "warn\n", " tcp ", "info ",
+		" on", "delay\t",
 	} {
-		got, clean := normalizeEnumValue(value)
-		if strings.ContainsAny(value, "\t\n") && clean {
+		if _, clean := normalizeEnumValue(value); clean {
 			t.Fatalf("normalizeEnumValue(%q) accepted", value)
 		}
-		if !strings.ContainsAny(value, "\t\n") &&
-			(!clean || got != strings.ToLower(
-				strings.TrimSpace(value))) {
-			t.Fatalf("normalizeEnumValue(%q) = %q, %v",
-				value, got, clean)
-		}
+	}
+	if got, clean := normalizeEnumValue("AUTO"); !clean ||
+		got != "auto" {
+		t.Fatalf("normalizeEnumValue(AUTO) = %q, %v",
+			got, clean)
 	}
 	if _, _, err := parseSocksListen(
 		"[fe80::1%eth0]:1080"); err == nil {

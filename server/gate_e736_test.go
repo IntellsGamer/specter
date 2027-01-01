@@ -131,10 +131,15 @@ func TestGreedyIdleWindowReclaim(t *testing.T) {
 		t.Fatalf("grantPending=%d, want earned credit standing",
 			streams[1].grantPending)
 	}
+	// The ceiling decays on the clock from when the
+	// stream went idle: after a minute it stands near
+	// the fair share, not at the full granted window.
 	if streams[2].targetWin != minInitialWin ||
-		streams[2].ceilLocked() != muxInitWindow {
+		streams[2].ceilLocked() >= muxInitWindow ||
+		streams[2].ceilLocked() <= minInitialWin {
 		t.Fatalf("idle granted window target=%d ceiling=%d, "+
-			"want minimum charged and full ceiling usable",
+			"want minimum charged and ceiling decayed "+
+			"below the granted window",
 			streams[2].targetWin, streams[2].ceilLocked())
 	}
 	if !trunk.reserveAdmission(minInitialWin, minOutReserve) {

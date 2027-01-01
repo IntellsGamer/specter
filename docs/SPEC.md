@@ -1421,14 +1421,17 @@ toward its target immediately by its unused part, so even a
 trickle sender's charged window shrinks to its fair share
 and frees its reservation within an assessment instead of
 at the consumption rate, and idle windows decay without
-waiting for admission pressure. A trickle
-sender's earned credit is withheld in full; a bulk sender, whose
-rate a long path caps near the starting socket buffer per RTT so
-it reads as a trickle against its autotuned window, has at most
-half of its earned credit withheld, carried fractionally across
-grants so tiny frames cannot evade the half, so credit keeps
-flowing and the sender is not stalled at the capped rate while
-the reservation shrinks. Each assessment measures only bytes
+waiting for admission pressure. Withholding is a smooth
+share of earned credit by measured rate (reference: the whole
+grant at trickle rates, half at bulk rates, smooth between
+8 KiB/s and 64 KiB/s, carried fractionally across grants so
+tiny frames cannot evade it): a bulk sender, whose rate a
+long path caps near the starting socket buffer per RTT so it
+reads as a trickle against its autotuned window, keeps at
+least half its credit flowing and is not stalled at the
+capped rate while the reservation shrinks, and no fixed
+threshold makes a sender just under it decay twice as fast
+as one just over it. Each assessment measures only bytes
 received since the previous assessment, on every branch, so
 bulk bytes assessed once cannot be re-read as a fresh rate
 after the sender drops to a trickle. Decay is assessed against
@@ -1448,13 +1451,19 @@ sender activity, the target only moves down while decay runs, and
 the reservation only shrinks while it runs; renewed activity does
 not disarm it or regrow the window past the target, and regrowth
 after decay completes needs fresh sustained demand rather than
-activity accumulated while shrinking. Credit already granted
-stays usable: decay and reclaim shrink the charged window by
-its unused part, never below queued bytes, while an acceptance
-ceiling of queued bytes plus credit already granted and unused
-keeps accepting data sent against that credit, and withholding
-earned-but-ungranted credit lowers the ceiling toward the
-charged window. Idle reclaim (reference:
+activity accumulated while shrinking. Decay and reclaim
+shrink the charged window by its unused part, never below
+queued bytes, while an acceptance ceiling of queued bytes
+plus credit already granted and unused keeps accepting data
+sent against that credit; withholding earned-but-ungranted
+credit and a decay clock (reference: the ceiling's excess
+over its target halves every ten seconds, applied on grants
+and on reclaim sweeps, anchored when an idle stream went
+quiet, never below queued bytes or the charged window) lower
+the ceiling toward the charged window, so a trickle or idle
+sender's unused credit expires in tens of seconds instead of
+standing at its granted size until consumption withholds it.
+Idle reclaim (reference:
 after 10 s quiet) shrinks the reservation immediately toward the
 minimum/queued floor, but records the fair share, not the
 minimum, as the decay target that persists through renewed
@@ -1515,10 +1524,9 @@ above its fair share, or one whose sender uses only a
 small slice of it, decays toward
 the lower of half the window and the fair share immediately
 by its unused part, withholding earned-but-ungranted credit
-— in full for a trickle sender, half for a bulk sender,
-carried fractionally across grants — to lower the acceptance
-ceiling toward it, with the same rate/BDP floor and monotonic
-target as the server. The
+at the same smooth rate share and running the same ceiling
+clock as the server to lower the acceptance ceiling toward
+it, with the same rate/BDP floor and monotonic target. The
 propagation delay in that floor and in the growth cap does
 not evaporate under bulk: PINGs go out only on an idle
 trunk, so the client's PING minimum expires two minutes
@@ -1537,9 +1545,9 @@ Under admission pressure the server reclaims the unused
 part of charged windows and outbound queue space above queued
 bytes, from the requesting trunk and same-address trunks only
 (bounded, rotating, rate-limited scans; other tenants are never
-stripped for one address's failed SYN); credit already
-granted to a sender stays usable through the acceptance
-ceiling, and outbound caps regrow with activity. SYNFAIL emission is rate-bounded per trunk (reference:
+stripped for one address's failed SYN); the acceptance
+ceiling then decays toward the charged window as above, and
+outbound caps regrow with activity. SYNFAIL emission is rate-bounded per trunk (reference:
 100/s); excess failed SYNs fail by client timeout. Address migration moves reservations, queued-byte charges,
 and demand atomically under the admission lock, or not at all when the
 destination address is over budget. Growth is granted as
@@ -1588,7 +1596,12 @@ the first pending WIN frame still rides the same batch past the
 batch cap, so a sustained datagram supply cannot starve credit
 return one aged frame per gather. Stream data is scheduled by
 deficit round-robin (4 KiB quantum) with bounded priority for new
-and small-queue streams. The Python client has no mux writer and
+streams and for established streams whose whole queue is at
+most one quantum (reference: at most half a batch while bulk
+waits, rotating through the small set, in both writers), so
+interactive traffic does not wait one oversize bulk frame per
+rate-sized batch behind every bulk stream on a slow link while
+bulk still progresses each batch. The Python client has no mux writer and
 none of these batch numbers apply to it.
 TCP trunk socket buffers start at 16 KiB requested in each
 direction and adapt per direction over 200 ms windows. On
@@ -1623,13 +1636,16 @@ rate by the anchor age over the RTT, so counting those
 windows as low would shrink a proven level on arithmetic
 rather than on the path. A counter estimate
 that dips when a burst queues neither bounds the window nor
-rebases the anchor. The proven rate sizes the write level so
-the effective buffer holds about the bandwidth-delay product
-plus 50 ms of queue, rate × (minimum RTT + 50 ms) over the
-effective-to-requested factor, and the read level so the
-clamped usable window itself holds that much — the same
-product over the usable-window ratio (reference: five quarters
-where the kernel doubles the request, one where it does not).
+rebases the anchor. The proven rate sizes both the write
+level and the read level so the usable window holds about
+the bandwidth-delay product plus 50 ms of queue:
+rate × (minimum RTT + 50 ms) over the usable-window ratio
+(reference: five quarters, 1.25, where the kernel doubles
+the request and the advertised window is clamped to five
+quarters of the read level, one where it does not). A write
+level sized by the effective-to-requested factor instead
+admits a rate whose next want quantizes a level down, and
+the coupled pair oscillates or collapses toward the floor.
 Sizing the read request by the effective buffer instead makes
 the window cap the measured rate below the rate that sized it,
 so the level collapses in closed loop. Both are clamped to
@@ -1867,6 +1883,29 @@ when the window still stands full at about the verdict rate
 with excess past the allowance, instead of regrowing into
 the queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not drain.
+Consecutive drain verdicts at an unmoved sample expire the
+baseline to that sample on the second verdict instead of
+re-arming the gate at a lower level, and a drain verdict at
+a stable sample past the baseline confirms on a short gate
+(reference: one minute) so the confirmation is prompt. A
+sample sustained past the verdict sample by more than the
+confirmation band, past the sample the verdict predicts at
+the standing level, is invalid evidence at a held rate as
+well as on a rate collapse, and its probe steps down where
+the rate held. A baseline moving by more than a factor of
+two sizes at once, uncapped by a verdict the old baseline
+produced and exempt from resize dwell. The smallest recent
+sample of the last few seconds confirming the baseline
+while the mean sample stands in excess is positive jitter:
+the mean excess alone does not block growth to the sizing
+want, and route probes dwell after a verdict (reference:
+20 seconds, a minute under jitter confirmation) so traffic
+swinging across the bottleneck does not resize the level
+on every swing. A deep-tier chain whose rate rose with its
+step attributes a standing excess sample the window clocks
+at its usable size to the queue it opened, not to the
+route, and shrinking such a chain does not suppress the
+escape it was making.
 Outside the band, a recent sample over 50 ms above the
 baseline past its confirmation band is a lengthened route:
 the baseline expires to it within a few windows (reference:

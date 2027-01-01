@@ -59,8 +59,8 @@ func TestCheckDirStickyExecuteOnlyParent(t *testing.T) {
 	}
 }
 
-// A sticky directory excuses only the group write its
-// group mode bits carry. At mode 1755 the group mode
+// A sticky directory excuses only the group and other
+// write its mode bits carry. At mode 1755 the group mode
 // bits are the mask, r-x, so an owning-group rwx entry
 // is latent under that mask and a group-bits chmod
 // would unmask it: it counts. At 1777 the mask carries
@@ -130,6 +130,48 @@ func TestStickyOwningGroupLatentWrite(t *testing.T) {
 	for _, c := range cases {
 		if got := aclGrantsBytesSticky(c.buf, c.perm,
 			1000, 1000, true); got != c.want {
+			t.Errorf("%s: sticky grant = %v, want %v",
+				c.name, got, c.want)
+		}
+	}
+	// Judged against the real mode, a write entry the
+	// mode does not mirror counts for the other entry
+	// exactly as for the owning group, while the
+	// mirrored other write at the same record passes.
+	modeCases := []struct {
+		name string
+		buf  []byte
+		mode os.FileMode
+		want bool
+	}{
+		{"1775 other write not mirrored", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), os.ModeSticky | 0o775, true},
+		{"1777 other write mirrored", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), os.ModeSticky | 0o777, false},
+		{"1757 group write not mirrored by mode", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), os.ModeSticky | 0o757, true},
+		{"1757 other write mirrored", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o5, 0},
+			[3]uint32{0x10, 0o5, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), os.ModeSticky | 0o757, false},
+	}
+	for _, c := range modeCases {
+		if got := aclGrantsBytesStickyMode(c.buf, 0o2,
+			1000, 1000, c.mode, true); got != c.want {
 			t.Errorf("%s: sticky grant = %v, want %v",
 				c.name, got, c.want)
 		}

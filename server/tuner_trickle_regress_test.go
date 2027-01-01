@@ -396,8 +396,11 @@ func TestBulkDecaySmallFrameWithholdCarry(t *testing.T) {
 		s.grantPending = 1
 		// Keep the assessment from re-measuring the
 		// synthetic grant stream; the rate under test
-		// is the standing bulk rate.
+		// is the standing bulk rate. The ceiling
+		// clock is parked ahead of now so this
+		// measures withholding carry alone.
 		s.lastAutotune = time.Now()
+		s.decayCeilAt = time.Now().Add(time.Hour)
 		s.mu.Unlock()
 		s.maybeGrant(true)
 	}

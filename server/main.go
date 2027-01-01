@@ -825,23 +825,39 @@ func aclGrantsBytesFor(buf []byte, perm uint16,
 	return aclGrantsBytesSticky(buf, perm, ownerUID, euid, false)
 }
 
-// aclGrantsBytesSticky is aclGrantsBytesFor judged for
-// a sticky directory's write permission. The other
-// entry mirrors the other mode bits, and the owning
-// group entry mirrors the group mode bits only where
-// those bits carry write: the group mode bits are the
-// mask entry when one is present and the owning group
-// entry otherwise, so a group write entry under a mask
-// without write is latent, not mirrored, and a later
-// group-bits chmod rewrites the mask and makes it
-// effective. Only a mirrored write bit is excused, as
-// the sticky bit already excuses that mode write;
-// counting it would refuse a sticky directory for its
-// mode alone whenever any ACL record is present. Named
-// user and group grants still count under the sticky
-// bit.
+// aclGrantsBytesSticky is aclGrantsBytesStickyMode
+// judged for a mode whose group and other bits both
+// carry write, so a mode-equivalent record is excused
+// on the terms below. Callers holding the directory
+// itself pass its real mode instead.
 func aclGrantsBytesSticky(buf []byte, perm uint16,
 	ownerUID, euid uint32, sticky bool) bool {
+	return aclGrantsBytesStickyMode(buf, perm,
+		ownerUID, euid, 0o777, sticky)
+}
+
+// aclGrantsBytesStickyMode is aclGrantsBytesFor judged
+// for a sticky directory's write permission, with the
+// directory mode the record was read from. The other
+// entry mirrors the other mode bits only where those
+// bits carry write, and the owning group entry
+// mirrors the group mode bits only where those bits
+// carry write: the group mode bits are the mask entry
+// when one is present and the owning group entry
+// otherwise, so a group write entry under a mask
+// without write is latent, not mirrored, and a later
+// group-bits chmod rewrites the mask and makes it
+// effective. A write entry the mode does not mirror
+// is a grant beyond the mode and still counts, for
+// the other entry exactly as for the owning group.
+// Only a mirrored write bit is excused, as the sticky
+// bit already excuses that mode write; counting it
+// would refuse a sticky directory for its mode alone
+// whenever any ACL record is present. Named user and
+// group grants still count under the sticky bit.
+func aclGrantsBytesStickyMode(buf []byte, perm uint16,
+	ownerUID, euid uint32, mode os.FileMode,
+	sticky bool) bool {
 	if buf == nil {
 		// No ACL record at all, as readACLFile reports
 		// an absent ACL; a present empty record below
@@ -930,14 +946,18 @@ func aclGrantsBytesSticky(buf []byte, perm uint16,
 			}
 		case 0x04, 0x08, 0x20: // group, named group, other
 			granted := e.perm & perm
-			if sticky && e.tag == 0x20 {
-				// The other entry is the other mode
-				// bits, so its write bit is the mode
-				// write the sticky bit excuses.
+			if sticky && e.tag == 0x20 &&
+				mode.Perm()&0o002 != 0 {
+				// Mirrored other write only: an
+				// other write entry the other mode
+				// bits do not carry is a grant
+				// beyond the mode, and still
+				// counts.
 				granted &^= 0o2
 			}
 			if sticky && e.tag == 0x04 &&
-				groupModeWrite {
+				groupModeWrite &&
+				mode.Perm()&0o020 != 0 {
 				// Mirrored group write only: a group
 				// write entry the group mode bits do
 				// not carry is latent under the mask
@@ -1115,8 +1135,8 @@ func aclVerdictFileSticky(f *os.File, perm uint16,
 	if !idOK {
 		return aclUnreadable
 	}
-	if aclGrantsBytesSticky(buf, perm, id.uid,
-		uint32(os.Geteuid()), sticky) {
+	if aclGrantsBytesStickyMode(buf, perm, id.uid,
+		uint32(os.Geteuid()), fi.Mode(), sticky) {
 		// A malformed record also lands here; it is
 		// not a readable grant, and removing or
 		// repairing the ACL is the remedy either way.
@@ -1934,11 +1954,13 @@ var configKeys = []string{
 // parseListenAddr validates a listen address in its
 // exact spelling: an empty host or a canonical IP
 // literal, and a decimal port with no sign or leading
-// zeros. Hostnames and alternate address spellings are
-// rejected rather than resolved or normalized, so the
-// address the operator wrote is the address bound and
-// the address the private-destination check compares
-// against.
+// zeros. Brackets belong only to an IPv6 literal: a
+// bracketed empty or IPv4 host is an alternate
+// spelling of the same address. Hostnames and other
+// alternate address spellings are rejected rather
+// than resolved or normalized, so the address the
+// operator wrote is the address bound and the address
+// the private-destination check compares against.
 func parseListenAddr(s string) (netip.Addr, int, bool) {
 	host, portStr, err := net.SplitHostPort(s)
 	if err != nil || !exactNumberSpelling(portStr, false) {
@@ -1949,11 +1971,15 @@ func parseListenAddr(s string) (netip.Addr, int, bool) {
 		return netip.Addr{}, 0, false
 	}
 	if host == "" {
+		if strings.HasPrefix(s, "[") {
+			return netip.Addr{}, 0, false
+		}
 		return netip.Addr{}, port, true
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil || addr.Zone() != "" || addr.Is4In6() ||
-		addr.String() != host {
+		addr.String() != host ||
+		(strings.HasPrefix(s, "[") && !addr.Is6()) {
 		return netip.Addr{}, 0, false
 	}
 	return addr.Unmap(), port, true
@@ -2799,6 +2825,15 @@ func resolveCheckedSymlinks(path string) (string, error) {
 // whole path.
 func resolveCheckedSymlinksParents(path string) (string,
 	[]string, error) {
+	// A trailing slash, or a final dot component,
+	// names a directory in kernel resolution: opening
+	// a regular file through either fails, and the
+	// component split below drops both spellings.
+	if strings.HasSuffix(path, "/") ||
+		strings.HasSuffix(path, "/.") {
+		return "", nil, &os.PathError{Op: "open",
+			Path: path, Err: syscall.ENOTDIR}
+	}
 	// The absolute form is built without cleaning: a
 	// ".." after a symlink resolves against the link
 	// target in the kernel, and lexical cleaning would
@@ -2822,12 +2857,19 @@ func resolveCheckedSymlinksParents(path string) (string,
 		return parts
 	}
 	pending := split(abs)
+	// dirRequired parallels pending: a component a
+	// symlink target spelled with a trailing slash or
+	// final dot must resolve to a directory, exactly
+	// as kernel resolution of that target requires.
+	dirRequired := make([]bool, len(pending))
 	current := string(filepath.Separator)
 	links := 0
 	var linkParents []string
 	for len(pending) > 0 {
 		part := pending[0]
+		requireDir := dirRequired[0]
 		pending = pending[1:]
+		dirRequired = dirRequired[1:]
 		if part == ".." {
 			current = filepath.Dir(current)
 			continue
@@ -2838,6 +2880,11 @@ func resolveCheckedSymlinksParents(path string) (string,
 			return "", nil, err
 		}
 		if lfi.Mode()&os.ModeSymlink == 0 {
+			if requireDir && !lfi.IsDir() {
+				return "", nil, &os.PathError{
+					Op: "open", Path: path,
+					Err: syscall.ENOTDIR}
+			}
 			current = candidate
 			continue
 		}
@@ -2860,7 +2907,17 @@ func resolveCheckedSymlinksParents(path string) (string,
 		if filepath.IsAbs(target) {
 			current = string(filepath.Separator)
 		}
-		pending = append(split(target), pending...)
+		expanded := split(target)
+		expandedRequired := make([]bool, len(expanded))
+		if len(expanded) > 0 &&
+			(requireDir ||
+				strings.HasSuffix(target, "/") ||
+				strings.HasSuffix(target, "/.")) {
+			expandedRequired[len(expanded)-1] = true
+		}
+		pending = append(expanded, pending...)
+		dirRequired = append(expandedRequired,
+			dirRequired...)
 	}
 	return current, linkParents, nil
 }
@@ -6551,6 +6608,34 @@ type trunkBufDir struct {
 	queueInvalidWindows int
 	queueInvalidMin     time.Duration
 	queueInvalidMax     time.Duration
+	// drainSample and drainCount record consecutive
+	// drain verdicts whose sample stood unmoved: a
+	// second such verdict at a lower level is route
+	// evidence the first could not separate from
+	// its allowance queue, and expires the baseline
+	// to that sample instead of re-arming the gate
+	// lower again. sampleMin and sampleMinAt are
+	// the smallest recent sample of the last few
+	// seconds: a minimum confirming the baseline
+	// while the mean sample stands in excess is
+	// jitter, and the mean excess alone does not
+	// block growth. routeVerdictAt and growAt anchor
+	// resize dwell, so traffic swinging across the
+	// bottleneck cannot resize the level on every
+	// swing. baselineShiftAt is when the baseline
+	// last moved by more than a factor of two:
+	// sizing then applies at once, uncapped by a
+	// verdict the old baseline produced.
+	drainSample     time.Duration
+	drainCount      int
+	routeInvalid    bool
+	deepFromLevel   int
+	deepRate        float64
+	sampleMin       time.Duration
+	sampleMinAt     time.Time
+	routeVerdictAt  time.Time
+	growAt          time.Time
+	baselineShiftAt time.Time
 	// queueCap records a queue verdict, as opposed
 	// to a flat verdict that proved the baseline:
 	// only a queue verdict holds the want at its
@@ -7208,6 +7293,27 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	nearFull := fullRatio > 0.60 && fullRatio <= 1.90
 	loaded := dir.minRTT > 0 &&
 		rate*dir.minRTT.Seconds() > usableNow
+	if mature && sample.recentRTT > 0 {
+		if dir.sampleMin == 0 ||
+			sample.recentRTT <= dir.sampleMin ||
+			now.Sub(dir.sampleMinAt) > 8*time.Second {
+			dir.sampleMin = sample.recentRTT
+			dir.sampleMinAt = now
+		}
+	}
+	// sampleMinConfirms is a recent sample minimum
+	// confirming the baseline while the standing
+	// sample is in excess: positive jitter over a
+	// path the minimum still reaches.
+	sampleMinConfirms := dir.minRTT > 0 &&
+		dir.sampleMin > 0 &&
+		now.Sub(dir.sampleMinAt) <= 8*time.Second &&
+		dir.sampleMin <=
+			dir.minRTT+125*time.Millisecond &&
+		suspectSample-dir.sampleMin >
+			75*time.Millisecond &&
+		suspectSample >
+			dir.minRTT+trunkBaselineBand(dir.minRTT)
 	// queueGateStanding is a queue verdict still
 	// gating at its level: the excess sample is the
 	// queue that verdict judged, however far past
@@ -7311,10 +7417,15 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		}
 		recentConfirms := sample.recentRTT > 0 &&
 			sample.recentRTT <=
-				sample.minRTT+trunkBaselineBand(sample.minRTT)
+				sample.minRTT+
+					trunkBaselineBand(sample.minRTT)/2
 		if dir.minRTT == 0 ||
 			(sample.minRTT < dir.minRTT &&
 				(newLifeLow || recentConfirms)) {
+			if dir.minRTT > 0 &&
+				sample.minRTT*2 < dir.minRTT {
+				dir.baselineShiftAt = now
+			}
 			dir.minRTT, dir.minRTTAt, dir.recentMin =
 				sample.minRTT, now, 0
 			acceptedLower = true
@@ -7343,10 +7454,21 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			sample.minRTT >= dir.lifeMinRTT {
 			to = dir.lifeMinRTT
 		}
+		if dir.minRTT > 0 && (to > dir.minRTT*2 ||
+			to*2 < dir.minRTT) {
+			// A baseline moving by more than a
+			// factor of two is a different path:
+			// sizing against the new one applies
+			// at once, uncapped by the old
+			// baseline's verdict.
+			dir.baselineShiftAt = now
+		}
 		dir.minRTT, dir.minRTTAt, dir.recentMin = to, now, 0
 		dir.suspectWindows, dir.downWindows = 0, 0
 		dir.suspectMin, dir.driftWindows = 0, 0
 		dir.drainPending, dir.drainRate = false, 0
+		dir.drainSample, dir.drainCount = 0, 0
+		dir.routeInvalid = false
 		dir.excessWindows = 0
 		dir.routeFromLevel = 0
 		dir.routeRate = 0
@@ -7946,6 +8068,48 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					expected >= 20*time.Millisecond &&
 						rateMoved && sampleStable &&
 						dir.routeMax-dir.routeMin <= tightRange
+				// Consecutive drain verdicts at an
+				// unmoved sample: the first may be
+				// the allowance queue crossing, the
+				// second, at a lower level with the
+				// sample standing where it stood, is
+				// the route. Re-arming the gate at
+				// that lower level and rate without
+				// expiring staircases the level down
+				// a gate at a time under the link
+				// rate.
+				if dir.routeDelta < 0 &&
+					(avgSample > dir.minRTT+
+						50*time.Millisecond ||
+						avgSample < dir.minRTT-
+							50*time.Millisecond) {
+					unmovedTol :=
+						trunkBaselineBand(dir.minRTT) / 4
+					if unmovedTol < 10*time.Millisecond {
+						unmovedTol = 10 * time.Millisecond
+					}
+					if dir.drainSample > 0 &&
+						avgSample <= dir.drainSample+
+							unmovedTol &&
+						avgSample >= dir.drainSample-
+							unmovedTol {
+						dir.drainCount++
+					} else {
+						dir.drainCount = 1
+					}
+					dir.drainSample = avgSample
+				}
+				secondDrain := dir.drainCount >= 2
+				dir.routeVerdictAt = now
+				// A sample minimum confirming the
+				// baseline during the verdict
+				// windows is jitter or queue, not
+				// a route the mean sample expired
+				// to. A minimum from before the
+				// step is the old route's and does
+				// not block learning the new one.
+				expiryUpOK := !(sampleMinConfirms &&
+					dir.sampleMinAt.After(dir.routeAt))
 				switch {
 				case (flat || rateMoved && sampleStable ||
 					allowanceStep) &&
@@ -7986,11 +8150,20 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					// floor under renewing queue
 					// verdicts forever.
 					if sensitiveOrStable &&
-						productConsistent &&
-						to >= dir.minRTT*115/100 &&
-						to > dir.minRTT+
-							50*time.Millisecond ||
-						to < dir.minRTT*85/100 {
+						productConsistent && expiryUpOK &&
+						to >= dir.minRTT+
+							50*time.Millisecond &&
+						(to >= dir.minRTT*115/100 ||
+							allowanceStep ||
+							rateMoved && sampleStable &&
+								dir.routeMax-
+									dir.routeMin <=
+									tightRange ||
+							secondDrain) ||
+						to < dir.minRTT*85/100 ||
+						secondDrain &&
+							to < dir.minRTT-
+								50*time.Millisecond {
 						// A flat sample far
 						// under the baseline
 						// is the drained
@@ -8103,6 +8276,23 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							// cycle.
 							gate = 2 * time.Minute
 						}
+						if dir.routeDelta < 0 &&
+							rateMoved && sampleStable &&
+							avgSample > dir.minRTT+
+								50*time.Millisecond {
+							// A drain verdict at a
+							// stable sample past the
+							// baseline that expiry
+							// could not yet separate
+							// confirms on a short
+							// gate: the second drain
+							// verdict at the same
+							// sample expires it, and
+							// a five-minute gate
+							// stands the level under
+							// the link rate meanwhile.
+							gate = time.Minute
+						}
 						dir.queueCap = avgSample >
 							dir.minRTT+50*time.Millisecond &&
 							(!stepSensitive ||
@@ -8113,8 +8303,14 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						dir.queueRate = avgRate
 						dir.queueLevel = dir.level
 						dir.queueRecent = avgSample
+						// A drain that lost rate
+						// proved the drained level
+						// under-serves: suppression
+						// does not hold regrowth or
+						// the next probe there.
 						if dir.queueUntil.After(
-							dir.probeSuppressUntil) {
+							dir.probeSuppressUntil) &&
+							avgRate >= dir.routeRate*0.90 {
 							dir.probeSuppressUntil =
 								dir.queueUntil
 							dir.probeSuppressRate =
@@ -8222,7 +8418,21 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							float64(dir.level) >
 								wantRawVerdict ||
 							sample.recentRTT <
-								dir.minRTT-trunkBaselineBand(dir.minRTT)/2) {
+								dir.minRTT-trunkBaselineBand(dir.minRTT)/2 ||
+							// The sample fell with
+							// the window at a held
+							// rate and now sits
+							// under the baseline:
+							// queue still stands
+							// over a shorter route,
+							// and stopping at the
+							// stale want regrows it.
+							dir.routeInvalid &&
+								sample.recentRTT <
+									dir.minRTT &&
+								float64(dir.level) <
+									wantRawVerdict &&
+								rate >= dir.routeRate*0.88) {
 						dir.drainPending = true
 						dir.drainRate = avgRate
 						dir.routeFromLevel = 0
@@ -8280,6 +8490,21 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							75*time.Millisecond {
 						gate = 2 * time.Minute
 					}
+					if dir.routeDelta < 0 &&
+						rateMoved && sampleStable &&
+						!queueMoved &&
+						avgSample > dir.minRTT+
+							50*time.Millisecond {
+						// A drain verdict at a
+						// stable sample past the
+						// baseline confirms on a
+						// short gate: the next
+						// drain verdict at the same
+						// sample expires it, instead
+						// of standing under the link
+						// rate for the long gate.
+						gate = time.Minute
+					}
 					// A drained sample under
 					// the baseline that cannot
 					// drain further, at the
@@ -8305,8 +8530,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						dir.minRTT-sample.recentRTT >
 							100*time.Millisecond &&
 						(dir.level <= trunkBufMin ||
-							rate < dir.routeRate*0.75 ||
-							!queueMoved)
+							rate < dir.routeRate*0.90 ||
+							!queueMoved || secondDrain)
 					if expiredDown {
 						expireBaseline(
 							sample.recentRTT)
@@ -8386,7 +8611,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					}
 					if until := now.Add(
 						10 * time.Minute); until.After(
-						dir.probeSuppressUntil) {
+						dir.probeSuppressUntil) &&
+						avgRate >= dir.routeRate*0.90 {
 						dir.probeSuppressUntil =
 							until
 						dir.probeSuppressRate =
@@ -8495,7 +8721,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// window is the only way the rate can rise.
 	windowCapped := dir.minRTT > 0 && usableNow > 0 &&
 		suspectSample > 0 &&
-		suspectSample <= dir.minRTT+50*time.Millisecond &&
+		(suspectSample <= dir.minRTT+50*time.Millisecond ||
+			sampleMinConfirms) &&
 		rate*dir.minRTT.Seconds() >= 0.75*usableNow
 	// The explained band stays wide so jitter does
 	// not dissolve the verdict, and it has no lower
@@ -8551,9 +8778,30 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// lengthened route stands collapsed through
 	// the whole span.
 	scaledInvalid := rate < scaledQueueRate*0.90
+	// A sample standing past the verdict sample by
+	// more than the band is likewise evidence the
+	// verdict does not explain, at a held rate as
+	// much as a collapsed one: a route that changed
+	// behind the gate moves the sample while the
+	// link rate holds, and gating it re-armed the
+	// verdict lower a gate at a time. It persists
+	// on the severe span below, so other traffic
+	// swinging the sample past the verdict for a
+	// few seconds does not re-probe every swing.
+	sampleJumpInvalid := dir.queueRecent > 0 &&
+		!sampleMinConfirms &&
+		dir.level <= dir.queueLevel &&
+		suspectSample > dir.queueRecent+
+			trunkBaselineBand(dir.minRTT) &&
+		(dir.queueRecent <= dir.minRTT ||
+			suspectSample > dir.minRTT+time.Duration(
+				float64(dir.queueRecent-dir.minRTT)*
+					float64(dir.level)/
+					float64(dir.queueLevel))+
+				trunkBaselineBand(dir.minRTT))
 	rawQueueInvalid := queueStanding && mature &&
-		suspectSample > dir.minRTT+50*time.Millisecond &&
-		(scaledInvalid ||
+		suspectSample >= dir.minRTT+50*time.Millisecond &&
+		(scaledInvalid || sampleJumpInvalid ||
 			dir.level < dir.queueLevel &&
 				rate < dir.queueRate*0.90 &&
 				suspectSample >= dir.queueRecent-
@@ -8584,6 +8832,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	if dir.minRTT > 0 &&
 		(suspectSample > dir.minRTT+700*time.Millisecond ||
 			rate < scaledQueueRate*0.6 ||
+			sampleJumpInvalid && !scaledInvalid ||
 			rawQueueInvalid && !scaledInvalid) {
 		invalidNeeded = int(6000 *
 			time.Millisecond / dir.minRTT)
@@ -8736,7 +8985,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		deepRatio = bdp / usable
 	}
 	deepSaturated := minRTT > 0 && !saturated &&
-		deepRatio > 0.34 && want <= dir.level &&
+		deepRatio > 0.32 && want <= dir.level &&
 		wantRaw < float64(dir.level)
 	probeSuppressed := now.Before(dir.probeSuppressUntil) &&
 		rate <= dir.probeSuppressRate*2 &&
@@ -8791,8 +9040,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// the first before its return could judge it.
 	deepQualified := deepSaturated &&
 		dir.deepSatWindows >= deepRequired &&
-		(!dir.deepChain || dir.probeFromLevel == 0 ||
-			rate > dir.probeRate*1.05)
+		(!dir.deepChain || dir.deepFromLevel == 0 ||
+			rate > dir.deepRate*1.05)
 	probeSaturated := saturated || dir.satWindows >= 3 ||
 		deepQualified
 	if !now.Before(dir.probeSuppressUntil) {
@@ -8871,9 +9120,26 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// the allowance: a moderate lengthening whose
 	// excess sits inside the margin was gated by
 	// the verdict it invalidated, forever.
+	// A deep chain whose rate rose with its step
+	// attributes its excess to its own queue: the
+	// sample the standing window predicts at the
+	// measured rate, usable over rate, stands past
+	// the sample, so the excess is the window the
+	// chain opened, not route evidence, and neither
+	// the route probe nor its drain may preempt the
+	// chain while the rate keeps rising.
+	deepOwnQueue := dir.deepChain &&
+		dir.deepFromLevel > 0 &&
+		rate >= dir.deepRate*0.98 &&
+		suspectSample > minRTT+50*time.Millisecond &&
+		fullRatio <= 1.05 &&
+		rate*suspectSample.Seconds() <= usableNow*1.05
 	ambiguousExcess := minRTT > 0 &&
-		suspectSample > 0 &&
-		suspectSample-minRTT > 50*time.Millisecond &&
+		suspectSample > 0 && !deepOwnQueue &&
+		(suspectSample-minRTT > 50*time.Millisecond ||
+			queueInvalid &&
+				suspectSample-minRTT >=
+					50*time.Millisecond) &&
 		(suspectSample-minRTT > 75*time.Millisecond ||
 			queueInvalid ||
 			dir.queueUntil.IsZero() ||
@@ -8890,7 +9156,22 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// is judging.
 	queueStandingSample := minRTT > 0 &&
 		suspectSample-minRTT > 50*time.Millisecond &&
-		nearFull
+		nearFull && !deepOwnQueue
+	if deepOwnQueue && fullRatio >= 0.97 &&
+		dir.queueLevel != dir.level {
+		// The chain reached the link: the window
+		// stands full by its sample at a rate that
+		// rose with every step. Hold the level as a
+		// queue verdict would, so the sizing want
+		// under it does not shrink the escape back
+		// and restart the chain under suppression.
+		dir.queueUntil = now.Add(10 * time.Minute)
+		dir.queueRate = rate
+		dir.queueLevel = dir.level
+		dir.queueRecent = suspectSample
+		dir.queueDrain = false
+		dir.queueCap = true
+	}
 	probePending := dir.probeFromLevel > 0 &&
 		dir.level > dir.probeFromLevel &&
 		rate <= dir.probeRate*1.25
@@ -8925,6 +9206,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			}
 		} else if queueGateBlocks && !queueInvalid ||
 			probeBlock ||
+			suspectSample <= minRTT+50*time.Millisecond ||
 			!ambiguousExcess &&
 				!(suspectSample-minRTT >
 					50*time.Millisecond &&
@@ -8972,8 +9254,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			sample.recentRTT > 0 {
 			routeTarget = trunkBufLevelDown(
 				dir.level * 3 / 4)
-			if sample.recentRTT >= minRTT-
-				trunkBaselineBand(minRTT)/2 {
+			if sample.recentRTT >= minRTT {
 				// Stop at the raw want, not
 				// its quantization: a want
 				// quantizing back to the
@@ -9041,12 +9322,36 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			excessNeeded = 15
 		}
 	}
+	// Resize dwell: a route probe does not re-arm
+	// within seconds of the last verdict on the
+	// same excess, so traffic swinging across the
+	// bottleneck resizes at most once per dwell
+	// instead of on every swing. Invalid evidence
+	// behind a verdict is exempt: it is the route
+	// change the dwell must not delay.
+	routeDwell := !dir.routeVerdictAt.IsZero() &&
+		(now.Sub(dir.routeVerdictAt) < 20*time.Second &&
+			!queueInvalid ||
+			sampleMinConfirms &&
+				dir.sampleMinAt.After(
+					dir.routeVerdictAt) &&
+				now.Sub(dir.routeVerdictAt) <
+					60*time.Second)
 	if dir.excessWindows >= excessNeeded && !wireYoung &&
 		wireProof && dir.routeFromLevel == 0 &&
-		!routeShrinkRaised {
+		!routeShrinkRaised && !routeDwell {
 		dir.excessWindows = 0
+		// Invalid evidence at a held rate with the
+		// sample jumped past the verdict is queue
+		// over a shorter route: step down. A
+		// collapsed rate is a lengthened route
+		// needing the larger window: step up.
+		sampleJumpHeld := sampleJumpInvalid &&
+			dir.queueRate > 0 &&
+			rate >= dir.queueRate*0.90 &&
+			dir.level > trunkBufMin
 		if (want >= dir.level*3/4 && want < dir.level ||
-			queueInvalid) &&
+			queueInvalid && !sampleJumpHeld) &&
 			dir.level < trunkBufMax &&
 			(dir.maxLevel == 0 ||
 				dir.maxLevel > dir.level) {
@@ -9148,7 +9453,12 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			// instead of a doubled queue. A
 			// depressed rate re-earns the next
 			// step on the same evidence.
-			if up := trunkBufLevelUp(dir.level); want > up {
+			if up := trunkBufLevelUp(dir.level); want != up {
+				// The step is one finer level
+				// even where the sizing want
+				// sits far under the level and
+				// doubling it still does not
+				// reach the next level.
 				want = up
 			}
 		}
@@ -9216,6 +9526,14 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// multiples past its want into the queue
 		// the verdict measured.
 		want = dir.want
+		if !dir.queueCap && dir.queueLevel > want {
+			// Regrowth to the level a drain
+			// verdict keyed, whose rate the
+			// drained level lost, is the
+			// verdict's own sizing, not an
+			// excursion past it.
+			want = dir.queueLevel
+		}
 		if want < dir.level {
 			want = dir.level
 		}
@@ -9281,9 +9599,23 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					dir.probeFromLevel = 0
 					dir.probeRate = 0
 				}
+				if probeRaised && !routeRaised &&
+					want <= dir.want {
+					// Growth the sizing want
+					// already asked for is not a
+					// probe excursion, however
+					// the saturation rules stacked
+					// on it: no return is pending
+					// against the want.
+					probeRaised = false
+				}
 				if probeRaised {
 					dir.probeFromLevel = dir.level
 					dir.probeRate = rate
+					if deepOnlyProbe {
+						dir.deepFromLevel = dir.level
+						dir.deepRate = rate
+					}
 					dir.probes++
 					trunkBufStat(write,
 						"mux_trunk_buf_probe")
@@ -9295,6 +9627,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				dir.deepChain = probeRaised &&
 					deepOnlyProbe
 				dir.level = got
+				dir.growAt = now
 				dir.grows++
 				dir.satWindows = 0
 				dir.deepSatWindows = 0
@@ -9364,9 +9697,10 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	} else if want < dir.level && deepSaturated &&
 		!probeSuppressed && !routeShrinkRaised &&
 		!ambiguousExcess &&
-		(!probePending || rate > dir.probeRate*1.05) &&
-		(!dir.deepChain || dir.probeFromLevel == 0 ||
-			rate > dir.probeRate*1.05) {
+		(!probePending || rate > dir.probeRate*1.05 ||
+			deepOwnQueue) &&
+		(!dir.deepChain || dir.deepFromLevel == 0 ||
+			rate >= dir.deepRate*0.98) {
 		// The BDP sits past the deep mark of the
 		// usable window while the want quantizes
 		// under the level: that is the depressed
@@ -9418,6 +9752,24 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		if routeShrinkRaised {
 			lowNeeded = 0
 		}
+		// Shrink dwell: two low windows inside the
+		// dwell after a growth do not return it.
+		// Traffic swinging across the bottleneck
+		// on a sub-second period otherwise grows
+		// and shrinks the level on every swing;
+		// a durable drop outlasts the dwell and
+		// shrinks then. A baseline that just moved
+		// by more than a factor of two sizes at
+		// once, dwell included.
+		if !routeShrinkRaised && !probePending &&
+			!dir.growAt.IsZero() &&
+			now.Sub(dir.growAt) < 10*time.Second &&
+			(dir.baselineShiftAt.IsZero() ||
+				now.Sub(dir.baselineShiftAt) >
+					30*time.Second) &&
+			lowNeeded < 50 {
+			lowNeeded = 50
+		}
 		if dir.lowWindows >= lowNeeded &&
 			!now.Before(dir.applyRetryAt) {
 			// Shrink to the want, at most halving
@@ -9429,7 +9781,16 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			// otherwise settles into. A route
 			// down-step shrinks one finer level.
 			target := want
-			if half := dir.level / 2; target < half {
+			if half := dir.level / 2; target < half &&
+				(dir.baselineShiftAt.IsZero() ||
+					now.Sub(dir.baselineShiftAt) >
+						30*time.Second) {
+				// A baseline that just moved by
+				// more than a factor of two sizes
+				// to its want in one shrink: the
+				// standing queue is the old
+				// path's, and halving toward the
+				// want stands it for minutes.
 				target = half
 			}
 			if routeShrinkRaised {
@@ -9452,6 +9813,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							float64(got-fromLevel))
 					dir.routeWindows = 0
 					dir.routeAt = now
+					if queueInvalid {
+						dir.routeInvalid = true
+					}
 					dir.probeFromLevel = 0
 					dir.probeRate = 0
 					dir.probes++
@@ -9461,8 +9825,18 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				dir.level = got
 				dir.shrinks++
 				dir.satWindows = 0
-				dir.deepSatWindows = 0
-				dir.deepChain = false
+				if !(dir.deepChain &&
+					dir.deepFromLevel > 0 &&
+					rate > dir.deepRate*1.05) {
+					// A shrink of a chain whose
+					// rate rose with its step is
+					// not its negative result:
+					// the chain and its evidence
+					// stand, and the suppression
+					// below stays short.
+					dir.deepSatWindows = 0
+					dir.deepChain = false
+				}
 				dir.provenAt, dir.provenLevel =
 					now, got
 				// A shrink back to the level a
@@ -9484,7 +9858,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				suppressRate := rate
 				if dir.probeFromLevel > 0 &&
 					got <= dir.probeFromLevel &&
-					rate <= dir.probeRate*1.25 {
+					rate <= dir.probeRate*1.25 &&
+					!(dir.deepChain &&
+						rate > dir.deepRate*1.05) {
 					suppress = 5 * time.Minute
 					// Suppression keys to the
 					// rate the probe was tried
@@ -13292,8 +13668,11 @@ type muxStream struct {
 	// immediately by the unused part of the window,
 	// while winCeil keeps accepting data sent
 	// against credit granted before the shrink;
-	// withholding earned credit then lowers winCeil
-	// toward targetWin. Zero means targetWin
+	// withholding earned credit and the decay clock
+	// then lower winCeil toward targetWin, so a
+	// trickle or idle sender's unused credit expires
+	// over time instead of holding the ceiling at
+	// the consumption rate. Zero means targetWin
 	// (streams built without it).
 	winCeil       int64
 	outReserved   int64 // outbound queue space charged to budgets
@@ -13301,11 +13680,15 @@ type muxStream struct {
 	grantPending  int64
 	receivedSince int64
 	// decayTarget is the window a trickle/admission-pressure
-	// decay is shrinking toward by withholding earned credit;
-	// zero means no decay in progress. It persists across
-	// grants so every trickle consumption frees reservation,
-	// not only the first chunk of each assessment second.
+	// decay is shrinking toward by withholding earned credit
+	// and by the decay clock; zero means no decay in
+	// progress. It persists across grants so every trickle
+	// consumption frees reservation, not only the first
+	// chunk of each assessment second. decayCeilAt is when
+	// the ceiling clock last applied (or anchored) for the
+	// standing target.
 	decayTarget int64
+	decayCeilAt time.Time
 	// decayStale marks a decay target set before an
 	// idle gap: the rate that shaped it describes
 	// the period before the gap, so the first
@@ -13322,12 +13705,13 @@ type muxStream struct {
 	// only because the socket buffer caps that rate,
 	// from a trickle sender holding the same window.
 	recvRate float64
-	// decayCarry is the fractional half-byte owed by
-	// bulk decay withholding across grants, 0 or 1:
-	// halving each grant on its own withholds nothing
-	// from a one-byte grant, so a bulk sender in tiny
-	// frames re-granted every byte and decay never
-	// progressed.
+	// decayCarry is the scaled fractional remainder
+	// owed by decay withholding across grants, in
+	// thousandths of a byte: rounding each grant on
+	// its own withholds nothing from a one-byte
+	// grant at a half share, so a bulk sender in
+	// tiny frames re-granted every byte and decay
+	// never progressed.
 	decayCarry   int64
 	lastAutotune time.Time
 	lastOutGrow  time.Time
@@ -13958,6 +14342,96 @@ func (s *muxStream) shrinkWinLocked(target int64) int64 {
 	return freed
 }
 
+// ceilDecayHalving is the time for the acceptance
+// ceiling's excess over a decay target to halve on
+// the clock. Withholding earned credit alone lowers
+// the ceiling at the consumption rate, so a sender
+// trickling at a kilobyte a second held a maxed
+// ceiling for hours and an idle sender held it
+// indefinitely, and a later burst could still queue
+// the whole stale window against the trunk cap. The
+// clock bounds that incumbency to tens of seconds
+// while leaving in-flight data, which lands within a
+// round trip of the grant, far inside the first
+// halving. The ceiling never drops below queued
+// bytes or the charged window.
+const ceilDecayHalving = 10 * time.Second
+
+// decayCeilLocked applies the ceiling clock for a
+// standing decay target: the excess over the target
+// halves every ceilDecayHalving of elapsed time,
+// applied on grants and on reclaim sweeps so trickle
+// and idle streams decay alike. A stale target waits
+// for the assessment on resumed traffic before its
+// clock runs against a charged window still standing
+// above it. Caller holds s.mu.
+func (s *muxStream) decayCeilLocked(now time.Time) {
+	if s.decayTarget <= 0 || s.ceilLocked() <= s.decayTarget {
+		s.decayCeilAt = time.Time{}
+		return
+	}
+	if s.decayCeilAt.IsZero() {
+		s.decayCeilAt = now
+		return
+	}
+	elapsed := now.Sub(s.decayCeilAt)
+	if elapsed <= 0 {
+		return
+	}
+	s.inQ.mu.Lock()
+	inBytes := int64(s.inQ.bytes)
+	s.inQ.mu.Unlock()
+	floor := s.decayTarget
+	if inBytes > floor {
+		floor = inBytes
+	}
+	if !s.decayStale {
+		s.shrinkWinLocked(floor)
+	}
+	if s.targetWin > floor {
+		floor = s.targetWin
+	}
+	ceil := s.ceilLocked()
+	if ceil <= floor {
+		s.decayCeilAt = now
+		return
+	}
+	excess := float64(ceil-floor) *
+		math.Exp2(-elapsed.Seconds()/ceilDecayHalving.Seconds())
+	newCeil := floor + int64(excess+0.5)
+	if newCeil >= ceil {
+		// Less than a byte of decay stands; the
+		// stamp stands with it, so elapsed time
+		// accumulates across frequent grants
+		// instead of each truncating a byte.
+		return
+	}
+	s.winCeil = newCeil
+	s.inQ.mu.Lock()
+	s.inQ.cap = int(s.ceilLocked())
+	s.inQ.mu.Unlock()
+	s.decayCeilAt = now
+}
+
+// decayShareMilli is the share of an earned grant
+// decay withholds, in thousandths: the whole grant at
+// trickle rates, half at bulk rates, smooth between
+// 8KiB/s and 64KiB/s. A fixed threshold between full
+// and half withholding made a sender just under it
+// decay twice as fast as one just over it for no path
+// reason. A stale target withholds half: the rate is
+// unknown, not trickle-proven.
+func decayShareMilli(rate float64, stale bool) int64 {
+	if stale || rate >= 64<<10 {
+		return 500
+	}
+	if rate <= 8<<10 {
+		return 1000
+	}
+	x := (rate - (8 << 10)) / (56 << 10)
+	return 1000 - int64(500*x*x*(3-2*x))
+}
+
 func (s *muxStream) maybeGrant(force bool) {
 	select {
 	case <-s.dead:
@@ -14181,53 +14655,42 @@ func (s *muxStream) maybeGrant(force bool) {
 	// window immediately by its unused part; a stale
 	// target waits for the assessment on resumed
 	// traffic, withholding at most half meanwhile.
+	// The ceiling clock then lowers the acceptance
+	// ceiling toward the target on elapsed time, so
+	// the excess does not stand at the trickle rate
+	// withholding alone would clear it.
 	if s.decayTarget > 0 && !s.decayStale {
 		s.shrinkWinLocked(s.decayTarget)
 	}
+	s.decayCeilLocked(time.Now())
 	if s.decayTarget > 0 && s.ceilLocked() > s.decayTarget && s.grantPending > 0 {
 		withhold := s.ceilLocked() - s.decayTarget
-		// A trickle sender's whole earned grant is
-		// withheld toward the target: re-granting
-		// part of it frees the reservation at only
-		// part of the consumption rate, and admission
-		// past the headroom waits on exactly that
-		// freeing. A bulk sender is different: on a
-		// long path its rate is capped by the socket
-		// buffer near the floor level per RTT, so it
-		// reads as a trickle against an autotuned
+		// Withholding is a smooth share of the earned
+		// grant by measured rate (decayShareMilli):
+		// the whole grant at trickle rates, half at
+		// bulk rates. A bulk sender on a long path
+		// reads as a trickle against its autotuned
 		// window, and withholding every earned byte
 		// drains its credit to zero and stalls it at
 		// that capped rate, which keeps the tuner at
-		// the floor and the decay assessing forever.
-		// Withholding half the earned grant still
-		// shrinks the reservation monotonically while
-		// credit keeps flowing at half the consumption
-		// rate, so the sender never stalls and the
-		// rate can prove the buffer growth that ends
-		// the misread. The half is carried fractionally
-		// across grants: halving a one-byte grant on
-		// its own withholds zero every time, so a bulk
-		// sender in tiny frames re-granted every byte
-		// and decay never progressed, while carrying
-		// the half-byte debt withholds every second
-		// byte and the reservation shrinks at half the
-		// consumption rate at any frame size. A stale
-		// target after an idle gap withholds at most
-		// half until the first assessment on resumed
-		// traffic judges it: the rate is unknown, not
-		// trickle-proven.
+		// the floor and the decay assessing forever;
+		// the half floor shrinks the reservation
+		// monotonically while credit keeps flowing,
+		// so the sender never stalls and the rate can
+		// prove the buffer growth that ends the
+		// misread. The share is carried fractionally
+		// across grants, in thousandths, so tiny
+		// frames cannot evade it.
 		if withhold > s.grantPending {
 			withhold = s.grantPending
 		}
-		if s.recvRate >= 32<<10 || s.decayStale {
-			earned := s.grantPending + s.decayCarry
-			if cap := earned / 2; withhold > cap {
-				withhold = cap
-			}
-			s.decayCarry = earned % 2
-		} else {
-			s.decayCarry = 0
+		scaled := s.grantPending*
+			decayShareMilli(s.recvRate, s.decayStale) +
+			s.decayCarry
+		if cap := scaled / 1000; withhold > cap {
+			withhold = cap
 		}
+		s.decayCarry = scaled % 1000
 		s.inQ.mu.Lock()
 		inBytes := int64(s.inQ.bytes)
 		s.inQ.mu.Unlock()
@@ -14258,6 +14721,7 @@ func (s *muxStream) maybeGrant(force bool) {
 	if s.decayTarget > 0 && s.ceilLocked() <= s.decayTarget {
 		s.decayTarget = 0
 		s.decayCarry = 0
+		s.decayCeilAt = time.Time{}
 		s.decayStale = false
 		// Decay completion resets the autotune
 		// counters: activity accumulated while the
@@ -14552,19 +15016,20 @@ func (s *muxStream) watchdog() {
 				return
 			}
 			// Idle autotuned windows decay without waiting
-			// for admission pressure; one scan per trunk per
-			// interval, however many watchdogs fire.
-			if time.Since(last) > idleReclaimAfter {
-				now := time.Now()
-				for {
-					prev := s.trunk.lastIdleReclaim.Load()
-					if prev != 0 && now.UnixNano()-prev < int64(idleReclaimAfter) {
-						break
-					}
-					if s.trunk.lastIdleReclaim.CompareAndSwap(prev, now.UnixNano()) {
-						s.trunk.reclaimIdleWindows(now)
-						break
-					}
+			// for admission pressure, and a standing decay
+			// target's ceiling clock runs on the sweep
+			// even while its stream stays active; one scan
+			// per trunk per interval, however many
+			// watchdogs fire.
+			now := time.Now()
+			for {
+				prev := s.trunk.lastIdleReclaim.Load()
+				if prev != 0 && now.UnixNano()-prev < int64(idleReclaimAfter) {
+					break
+				}
+				if s.trunk.lastIdleReclaim.CompareAndSwap(prev, now.UnixNano()) {
+					s.trunk.reclaimIdleWindows(now)
+					break
 				}
 			}
 		}
@@ -14657,14 +15122,17 @@ func (t *muxTrunk) fairOutCap(extra int64) int64 {
 // minimums (idleOnly) or toward their fair share under
 // prospective demand (admission pressure), releasing the
 // difference to the budgets immediately by the unused
-// part of the window, never below queued bytes. Credit
-// already granted stays usable through the acceptance
-// ceiling, which withholding earned credit lowers toward
-// the charged window; earned-but-ungranted credit
-// (grantPending) stands until that withholding judges
-// it. Outbound space is an internal queue promise only,
-// so it shrinks to queued bytes and regrows under
-// activity (maybeGrowOutbound).
+// part of the window, never below queued bytes. The
+// acceptance ceiling decays on the clock toward the
+// recorded target, anchored when an idle stream went
+// quiet, so unused credit does not stand at its granted
+// size through an idle or trickle stretch;
+// earned-but-ungranted credit (grantPending) stands
+// until withholding judges it. An idleOnly pass also
+// runs the ceiling clock for an active stream with a
+// decay target standing. Outbound space is an internal
+// queue promise only, so it shrinks to queued bytes and
+// regrows under activity (maybeGrowOutbound).
 func (t *muxTrunk) reclaimWindows(now time.Time, idleOnly bool, extra int64) int64 {
 	budget := 512
 	return t.reclaimWindowsBudget(now, idleOnly, extra, &budget)
@@ -14710,17 +15178,27 @@ func (t *muxTrunk) reclaimWindowsBudget(now time.Time, idleOnly bool, extra int6
 			}
 			*budget--
 		}
-		if idleOnly &&
-			now.Sub(time.Unix(0, s.lastActivity.Load())) < idleReclaimAfter {
-			continue
-		}
 		s.mu.Lock()
 		// Activity and closed rechecked under mu: a stream
 		// that woke between the snapshot and here keeps its
 		// window, and a dying stream's token release owns
 		// its accounting.
-		if s.closed || !s.winCounted ||
-			(idleOnly && now.Sub(time.Unix(0, s.lastActivity.Load())) < idleReclaimAfter) {
+		if s.closed || !s.winCounted {
+			s.mu.Unlock()
+			continue
+		}
+		if idleOnly &&
+			now.Sub(time.Unix(0, s.lastActivity.Load())) < idleReclaimAfter {
+			// An active stream keeps its charged
+			// window; only the ceiling clock runs,
+			// and only against a target already
+			// judged, so a sender that stopped
+			// earning grants cannot hold the excess
+			// between assessments.
+			if s.decayTarget > 0 &&
+				s.ceilLocked() > s.decayTarget {
+				s.decayCeilLocked(now)
+			}
 			s.mu.Unlock()
 			continue
 		}
@@ -14758,6 +15236,19 @@ func (t *muxTrunk) reclaimWindowsBudget(now time.Time, idleOnly bool, extra int6
 			s.decayTarget = decayWin
 			s.decayStale = false
 		}
+		if idleOnly && s.decayTarget > 0 &&
+			s.decayCeilAt.IsZero() &&
+			s.lastActivity.Load() != 0 {
+			// The ceiling clock runs from when the
+			// stream went idle, not from this sweep:
+			// a first sweep an hour into the idle
+			// stretch applies the hour, so the
+			// ceiling a waking sender can burst
+			// against is already near its fair share.
+			s.decayCeilAt = time.Unix(0,
+				s.lastActivity.Load()).
+				Add(idleReclaimAfter)
+		}
 		if newWin > s.targetWin {
 			newWin = s.targetWin
 		}
@@ -14774,6 +15265,10 @@ func (t *muxTrunk) reclaimWindowsBudget(now time.Time, idleOnly bool, extra int6
 		diffWin := s.targetWin - newWin
 		diffOut := s.outReserved - newOut
 		if diffWin <= 0 && diffOut <= 0 {
+			// The charged window already stands at
+			// its floor; the ceiling clock still
+			// runs against the excess above it.
+			s.decayCeilLocked(now)
 			s.mu.Unlock()
 			continue
 		}
@@ -14794,6 +15289,7 @@ func (t *muxTrunk) reclaimWindowsBudget(now time.Time, idleOnly bool, extra int6
 			t.releaseAdmission(freedWin, freedOut)
 		}
 		if freedWin == 0 && freedOut == 0 {
+			s.decayCeilLocked(now)
 			s.mu.Unlock()
 			continue
 		}
@@ -14810,6 +15306,7 @@ func (t *muxTrunk) reclaimWindowsBudget(now time.Time, idleOnly bool, extra int6
 		s.outQ.mu.Lock()
 		s.outQ.capBytes = int(s.outReserved)
 		s.outQ.mu.Unlock()
+		s.decayCeilLocked(now)
 		s.mu.Unlock()
 		freed += freedWin + freedOut
 		statInc("mux_idle_window_reclaim")
@@ -17063,21 +17560,33 @@ func (s *udpSession) refundAmp(n int) {
 // never exceed 3x authenticated bytes received. Every send type goes
 // through here. Returns false when the cap drops the datagram.
 func (s *udpSession) sendRaw(wire []byte, addr *net.UDPAddr) bool {
+	sent, _ := s.sendRawAttempted(wire, addr)
+	return sent
+}
+
+// sendRawAttempted is sendRaw reporting whether the
+// write was attempted: an amplification reservation
+// that fails here, after an earlier ampOK check passed,
+// is a pre-wire drop a racing sender caused by charging
+// the allowance in between, not a write error, and
+// callers refunding pre-wire charges must not keep the
+// charge for it.
+func (s *udpSession) sendRawAttempted(wire []byte, addr *net.UDPAddr) (bool, bool) {
 	if len(wire) == 0 {
-		return false
+		return false, false
 	}
 	if addr == nil {
 		addr = s.peer
 	}
 	if !s.reserveAmp(len(wire), s.validated) {
 		statInc("udp_amplification_drop")
-		return false
+		return false, false
 	}
 	if _, err := s.conn.WriteToUDP(wire, addr); err != nil {
 		s.refundAmp(len(wire))
-		return false
+		return false, true
 	}
-	return true
+	return true, true
 }
 
 // ampOK reports whether a datagram of this length passes the
@@ -17118,10 +17627,10 @@ func (s *udpSession) sendControlAttempted(wire []byte, addr *net.UDPAddr) (bool,
 		statInc("udp_control_bucket_drop")
 		return false, false
 	}
-	if !s.sendRaw(wire, addr) {
+	if sent, attempted := s.sendRawAttempted(wire, addr); !sent {
 		udpGlobalBucket.refund(len(wire))
 		udpControlBucket.refund(len(wire))
-		return false, true
+		return false, attempted
 	}
 	return true, true
 }
@@ -18494,7 +19003,16 @@ func (s *udpSession) sendACKMode(migration bool) {
 		// state: a latched ackWaiting from a replay
 		// held the exempt lanes' reserves for a
 		// datagram nobody was owed, until proof or
-		// the proof deadline.
+		// the proof deadline. A latch standing from
+		// an ACK deferred inside the early window
+		// clears here once that window expires: the
+		// tick retry reaches this return, sends
+		// nothing, and without the clear the latch
+		// and its deadline held the reserves until
+		// proof or the proof deadline.
+		s.ackWaiting = false
+		s.ackWaitStatusServed = false
+		s.ackDeadline = time.Time{}
 		return
 	}
 	ackNext, sack, rwnd := s.ackFields()
