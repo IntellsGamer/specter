@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -292,7 +293,7 @@ func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 	}
 	if !fi.Mode().IsRegular() {
 		f.Close()
-		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+		return nil, nil, fmt.Errorf("%s is not a regular file", redactedPath)
 	}
 	return f, fi, nil
 }
@@ -577,6 +578,88 @@ func secretShapedPath(path string) bool {
 	return hexSegmentTotal(path) >= 48
 }
 
+// redactedPath stands in for a filesystem path in
+// errors and log lines. Paths are redacted by
+// default, not past a secret-shape threshold: a
+// credential split into short chunks across
+// components, or a short chunk standing alone, is
+// still material, and echoing one spelling per
+// error reassembles it in the log. The error still
+// names what was refused and why; the operator
+// knows the path they configured.
+const redactedPath = "(redacted path)"
+
+// scrubPathText removes path spellings from a
+// message: each known spelling verbatim, then any
+// remaining long hex or token run, which is how a
+// resolved target, an ancestor, or a dotted or
+// underscored spelling of the same material
+// appears inside a wrapped operating-system error.
+func scrubPathText(s string, spellings ...string) string {
+	for _, spelling := range spellings {
+		if spelling != "" {
+			s = strings.ReplaceAll(s, spelling,
+				redactedPath)
+		}
+	}
+	var b strings.Builder
+	runStart := -1
+	flush := func(end int) {
+		if runStart < 0 {
+			return
+		}
+		run := s[runStart:end]
+		if len(run) >= 8 && hexSegmentTotal(run) >= 8 ||
+			len(run) >= 24 {
+			b.WriteString("(redacted)")
+		} else {
+			b.WriteString(run)
+		}
+		runStart = -1
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('a' <= c && c <= 'z') ||
+			('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9') ||
+			c == '.' || c == '_' || c == '-' ||
+			c == '+' || c == '/' || c == '=' {
+			if runStart < 0 {
+				runStart = i
+			}
+			continue
+		}
+		flush(i)
+		b.WriteByte(c)
+	}
+	flush(len(s))
+	return b.String()
+}
+
+// scrubbedError carries a scrubbed message while
+// keeping the wrapped error reachable for
+// errors.Is and errors.As.
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
+
+// scrubPathError returns err with path spellings
+// scrubbed from its message.
+func scrubPathError(err error,
+	spellings ...string) error {
+	if err == nil {
+		return nil
+	}
+	return &scrubbedError{
+		msg: scrubPathText(err.Error(), spellings...),
+		err: err,
+	}
+}
+
 // rawValueSecretPresent judges one non-psk raw
 // config value for secret material standing in it
 // under the wrong key. Every config key takes a
@@ -789,9 +872,9 @@ func rawConfigSecretPresent(
 			}
 		}
 	}
-	return emptyContainers > 1 || whitespace >= 32 ||
-		fragHex >= 32 || fragToken >= 64 ||
-		fragDigits >= 32
+	return emptyContainers > 1 || whitespace >= 16 ||
+		fragHex >= 16 || fragToken >= 32 ||
+		fragDigits >= 16
 }
 
 // overriddenPSKFileCandidates extracts the path
@@ -918,7 +1001,7 @@ func judgeOverriddenPSKFile(fc *fileConfig,
 				continue
 			}
 			return fmt.Errorf("PSK file %s: %w",
-				p, err)
+				redactedPath, scrubPathError(err, p))
 		}
 		warned := false
 		verdict := func(fi os.FileInfo) error {
@@ -928,7 +1011,7 @@ func judgeOverriddenPSKFile(fc *fileConfig,
 				checked.uid != fid.uid {
 				return fmt.Errorf(
 					"PSK file %s changed while it was being opened",
-					p)
+					redactedPath)
 			}
 			if fi.Mode().Perm()&0o022 != 0 ||
 				aclGrantsFile(f, 0o2) {
@@ -966,7 +1049,7 @@ func judgeOverriddenPSKFile(fc *fileConfig,
 			fi2, err = f.Stat()
 			if err != nil {
 				err = fmt.Errorf(
-					"PSK file %s: %w", p, err)
+					"PSK file %s: %w", redactedPath, scrubPathError(err, p))
 			} else {
 				err = verdict(fi2)
 			}
@@ -1029,7 +1112,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		}
 		p := dir + string(filepath.Separator) + "specter-psk"
 		if _, err := os.Stat(p); err != nil {
-			return nil, fmt.Errorf("CREDENTIALS_DIRECTORY is set but %s is missing: %w", p, err)
+			return nil, fmt.Errorf("CREDENTIALS_DIRECTORY is set but %s is missing: %w", redactedPath, scrubPathError(err, p, dir))
 		}
 		file = p
 	}
@@ -1094,7 +1177,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		}
 		f, fi, err := openRegularFile(file)
 		if err != nil {
-			return nil, fmt.Errorf("read PSK file: %w", err)
+			return nil, fmt.Errorf("read PSK file: %w", scrubPathError(err, file))
 		}
 		// The open must name the inode the trust checks
 		// judged: a path or link swapped after them
@@ -1104,7 +1187,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 			checked.dev != fid.dev || checked.ino != fid.ino ||
 			checked.uid != fid.uid {
 			f.Close()
-			return nil, fmt.Errorf("PSK file %s changed while it was being opened", file)
+			return nil, fmt.Errorf("PSK file %s changed while it was being opened", redactedPath)
 		}
 		// Anyone who can write the PSK file can replace the
 		// credential; that is refused, not warned about.
@@ -1135,13 +1218,13 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		recheck := func() error {
 			fi2, err := f.Stat()
 			if err != nil {
-				return fmt.Errorf("read PSK file: %w", err)
+				return fmt.Errorf("read PSK file: %w", scrubPathError(err, file))
 			}
 			if fid, ok := identityOf(fi2); !ok ||
 				checked.dev != fid.dev ||
 				checked.ino != fid.ino ||
 				checked.uid != fid.uid {
-				return fmt.Errorf("PSK file %s changed while it was being read", file)
+				return fmt.Errorf("PSK file %s changed while it was being read", redactedPath)
 			}
 			if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
 				return errors.New(accessProblem("PSK file",
@@ -1162,7 +1245,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		b, err := io.ReadAll(io.LimitReader(f, 16385))
 		if err != nil {
 			f.Close()
-			return nil, fmt.Errorf("read PSK file: %w", err)
+			return nil, fmt.Errorf("read PSK file: %w", scrubPathError(err, file))
 		}
 		err = recheck()
 		f.Close()
@@ -1865,6 +1948,7 @@ func aclGrantsFile(f *os.File, perm uint16) bool {
 // makes an unverifiable filesystem verifiable.
 func accessProblem(what, path string, mode os.FileMode,
 	modeMask os.FileMode, perm uint16, f *os.File) string {
+	path = redactedPath
 	verb := "accessible"
 	if perm == 0o2 {
 		verb = "writable"
@@ -2161,24 +2245,22 @@ func openDirForCheck(dir string) (*os.File, os.FileInfo,
 // it. An NFSv4 ACL is judged first, since its
 // delete-child grant is not bounded by the sticky bit or
 // described by the POSIX record. A directory that cannot
-// be opened is judged
-// by its mode bits: execute-only for group and others
-// (0711) refuses the open but grants no write, so entries
-// cannot be replaced, while write-and-execute (0733)
-// refuses the open and does grant replacement. Mode bits
-// also bound POSIX ACL grants: a named-user or group write
-// grant is effective only through the mask, which is the
-// group write bit, and the other entry is the other write
-// bit, so no group/other write bit means no effective
-// ACL write grant either. The one execute-only form that
-// bound does not clear is a sticky immediate parent with
-// the group write bit set (mode 1733 and kin): its ACL
-// cannot be read through the search-only handle, the
-// group write bit is the mask a named write grant would
-// be effective through, and a named grantee there can
-// plant entries beside the file, so that parent fails
-// closed as unreadable instead of passing on its mode.
-// A sticky execute-only ancestor is judged by its mode
+// be opened is judged by its mode bits as an ancestor:
+// execute-only for group and others refuses the open but
+// grants no write, so entries cannot be replaced, while
+// write-and-execute refuses the open and does grant
+// replacement. Mode bits also bound a POSIX ACL grant's
+// current effect: a named-user or group write grant is
+// effective only through the mask, which is the group
+// write bit, and the other entry is the other write bit.
+// That bound does not clear an execute-only immediate
+// parent, sticky or not: its ACL cannot be read through
+// the search-only handle, so a named write grant latent
+// under the mask cannot be told from no grant, and a
+// group-bits chmod unmasks it beside the file. Such a
+// parent fails closed as unreadable instead of passing
+// on its mode. A sticky execute-only ancestor is judged
+// by its mode
 // and filesystem class alone, since a grant there cannot
 // replace the trusted child entry the sticky bit
 // protects. That bound does not hold where
@@ -2258,18 +2340,21 @@ func checkDirVerdict(dir string,
 		// ACL grant's current effect, and an
 		// unverifiable filesystem already failed
 		// closed above, an overlayfs ancestor
-		// excepted. A sticky immediate parent
-		// with the group write bit set is the
-		// exception: that bit is the mask, so an
-		// unreadable named write grant there would
-		// be effective and could plant entries
-		// beside the file, and the sticky bit does
-		// not bound planting. It fails closed as
-		// unreadable; the remedy is a readable
-		// parent or no group write bit.
-		if parent &&
-			fi.Mode()&os.ModeSticky != 0 &&
-			fi.Mode().Perm()&0o020 != 0 {
+		// excepted. An immediate parent is the
+		// exception: its ACL cannot be read through
+		// the search-only handle, so a named write
+		// grant standing latent under the mask
+		// cannot be told from no grant at all, and
+		// a group-bits chmod unmasks it beside the
+		// file. It fails closed as unreadable,
+		// sticky or not; the remedy is a readable
+		// parent. An ancestor is judged on its mode
+		// and filesystem class alone, since a grant
+		// there cannot replace the trusted child
+		// entry the sticky bit protects, and a
+		// non-sticky ancestor with group or other
+		// write already failed on its mode above.
+		if parent {
 			return fi, aclUnreadable
 		}
 		return fi, aclNoGrant
@@ -2419,7 +2504,7 @@ func rewriteConfigFileParent(path string, data []byte, mode os.FileMode, id file
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 	if base == "." || base == string(filepath.Separator) {
-		return fmt.Errorf("config file %s: no file name", path)
+		return fmt.Errorf("config file %s: no file name", redactedPath)
 	}
 	// A readable parent gets a real descriptor, which
 	// also syncs after the rename; a write-and-execute
@@ -3008,14 +3093,14 @@ func (lc *loadedConfig) migrate() {
 		return
 	}
 	if lc.hardlinked {
-		log.Printf("warn: config file %s has multiple hard links; not rewriting it, and the other links keep its current contents", lc.path)
+		log.Printf("warn: config file %s has multiple hard links; not rewriting it, and the other links keep its current contents", redactedPath)
 		return
 	}
 	if lc.noMigrate {
 		return
 	}
 	if !lc.unchanged() {
-		log.Printf("warn: config file %s changed since it was read; not rewriting it with defaults", lc.path)
+		log.Printf("warn: config file %s changed since it was read; not rewriting it with defaults", redactedPath)
 		return
 	}
 	mode := lc.mode
@@ -3024,17 +3109,17 @@ func (lc *loadedConfig) migrate() {
 	}
 	data, err := lc.migratedBytes()
 	if err != nil {
-		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
+		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", redactedPath, scrubPathError(err, lc.path))
 		return
 	}
 	if len(data) > configMaxBytes {
 		// Writing the expansion would produce a file
 		// the next start refuses as too large.
-		log.Printf("warn: config file %s would expand past %d bytes with defaults filled in; not rewriting it", lc.path, configMaxBytes)
+		log.Printf("warn: config file %s would expand past %d bytes with defaults filled in; not rewriting it", redactedPath, configMaxBytes)
 		return
 	}
 	if err := rewriteConfigFileParent(lc.path, data, mode, lc.id, lc.acl, lc.unchanged, lc.parentID); err != nil {
-		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", lc.path, err)
+		log.Printf("warn: could not rewrite config file %s with defaults filled in: %v", redactedPath, scrubPathError(err, lc.path))
 	}
 }
 
@@ -3057,13 +3142,13 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	}
 	f, fi, err := openRegularFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("config file %s: %w", path, err)
+		return nil, fmt.Errorf("config file %s: %w", redactedPath, scrubPathError(err, path))
 	}
 	if fid, ok := identityOf(fi); !ok ||
 		checked.dev != fid.dev || checked.ino != fid.ino ||
 		checked.uid != fid.uid {
 		f.Close()
-		return nil, fmt.Errorf("config file %s changed while it was being opened", path)
+		return nil, fmt.Errorf("config file %s changed while it was being opened", redactedPath)
 	}
 	// Anyone who can write the config can set
 	// block_private=false or swap the PSK, so a config
@@ -3116,7 +3201,7 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	b, err := io.ReadAll(io.LimitReader(f, configMaxBytes+1))
 	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("config file %s: %w", path, err)
+		return nil, fmt.Errorf("config file %s: %w", redactedPath, scrubPathError(err, path))
 	}
 	// Recheck mode and ACL on the opened file after the
 	// read, and capture the ACL as it stands then: a
@@ -3126,7 +3211,7 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	// the content was read.
 	if fi2, serr := f.Stat(); serr != nil {
 		f.Close()
-		return nil, fmt.Errorf("config file %s: %w", path, serr)
+		return nil, fmt.Errorf("config file %s: %w", redactedPath, scrubPathError(serr, path))
 	} else if fi2.Mode().Perm()&0o022 != 0 || aclGrantsFile(f, 0o2) {
 		problem := accessProblem("config file", path,
 			fi2.Mode().Perm(), 0o022, 0o2, f)
@@ -3142,7 +3227,7 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	}
 	f.Close()
 	if len(b) > configMaxBytes {
-		return nil, fmt.Errorf("config file %s is too large", path)
+		return nil, fmt.Errorf("config file %s is too large", redactedPath)
 	}
 	// Invalid UTF-8 inside a string value decodes
 	// lossily to U+FFFD, so the value read would not
@@ -3155,7 +3240,7 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	// are stricter and refuse a file that is not
 	// valid UTF-8 as a whole.
 	if err := checkConfigObjectShape(b); err != nil {
-		return nil, fmt.Errorf("config file %s: %w", path, err)
+		return nil, fmt.Errorf("config file %s: %w", redactedPath, scrubPathError(err, path))
 	}
 	// Decode per key so one undecodable value does not fail
 	// startup when the environment overrides that key. Unknown
@@ -3164,10 +3249,10 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	var raw map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(b))
 	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("config file %s: %w", path, err)
+		return nil, fmt.Errorf("config file %s: %w", redactedPath, scrubPathError(err, path))
 	}
 	if raw == nil {
-		return nil, fmt.Errorf("config file %s: must be a JSON object", path)
+		return nil, fmt.Errorf("config file %s: must be a JSON object", redactedPath)
 	}
 	var fc fileConfig
 	errs := map[string]error{}
@@ -3181,7 +3266,7 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	for key, msg := range raw {
 		dst, ok := fields[key]
 		if !ok {
-			return nil, fmt.Errorf("config file %s: unknown key %q", path, safeKeyName(key))
+			return nil, fmt.Errorf("config file %s: unknown key %q", redactedPath, safeKeyName(key))
 		}
 		if string(msg) == "null" {
 			continue
@@ -3197,9 +3282,9 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 			aclGrantsBytesFor(acl, 0o4, id.uid,
 				uint32(os.Geteuid()))) {
 		if fi.Mode().Perm()&0o077 != 0 {
-			log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it", path, fi.Mode().Perm())
+			log.Printf("warn: config file %s contains a PSK and is group/world accessible (mode %o); chmod 600 it", redactedPath, fi.Mode().Perm())
 		} else {
-			log.Printf("warn: config file %s contains a PSK and is accessible through an ACL grant (mode %o); remove the ACL grant", path, fi.Mode().Perm())
+			log.Printf("warn: config file %s contains a PSK and is accessible through an ACL grant (mode %o); remove the ACL grant", redactedPath, fi.Mode().Perm())
 		}
 	}
 	// Classify present values before defaults are filled in:
@@ -3470,36 +3555,62 @@ func parseMbps(s string, lo, hi float64) (float64, bool) {
 // override config file values.
 
 // envNameCarriesHexSecret reports whether the suffix
-// of an unknown SPECTER_* name carries hex material
-// no setting name carries: a suffix that is itself
-// one hex string, a long hex run anywhere inside
-// it, or hex groups split by underscores totalling
-// a credential chunk, as in a credential pasted
-// after a setting word or split beside one. Such a
-// name is not echoed into the warning.
+// of an unknown SPECTER_* name carries material no
+// setting name carries: a long digit run, a long or
+// many-segmented spelling, or hex material as in a
+// credential pasted after a setting word or split
+// into underscore-separated chunks beside one, where
+// the separators would otherwise break the hex run
+// into pieces short enough to echo one warning at a
+// time. Such a name is not echoed into the warning;
+// a plain misspelling of a setting word still is.
 func envNameCarriesHexSecret(suffix string) bool {
-	run := 0
-	hexOnly := len(suffix) > 0
+	if len(suffix) > 24 {
+		return true
+	}
+	segments := 0
+	inSegment := false
+	digits := 0
 	for i := 0; i < len(suffix); i++ {
-		c := suffix[i]
+		if suffix[i] == '_' {
+			inSegment = false
+			digits = 0
+			continue
+		}
+		if !inSegment {
+			segments++
+			inSegment = true
+		}
+		if '0' <= suffix[i] && suffix[i] <= '9' {
+			digits++
+			if digits >= 3 {
+				return true
+			}
+		} else {
+			digits = 0
+		}
+	}
+	if segments > 3 {
+		return true
+	}
+	stripped := strings.ReplaceAll(suffix, "_", "")
+	run := 0
+	hexOnly := len(stripped) > 0
+	for i := 0; i < len(stripped); i++ {
+		c := stripped[i]
 		if ('0' <= c && c <= '9') ||
 			('a' <= c && c <= 'f') ||
 			('A' <= c && c <= 'F') {
 			run++
-			if run >= 12 {
+			if run >= 8 {
 				return true
 			}
 			continue
 		}
-		if c != '_' {
-			hexOnly = false
-		}
+		hexOnly = false
 		run = 0
 	}
-	if hexOnly && strippedHexRun(suffix) >= 8 {
-		return true
-	}
-	return hexSegmentTotal(suffix) >= 16
+	return hexOnly && len(stripped) >= 6
 }
 
 // unknownSpecterEnv names SPECTER_* variables no
@@ -3507,11 +3618,22 @@ func envNameCarriesHexSecret(suffix string) bool {
 // instead of silently falling back to defaults. Names
 // only: values may be credentials. Client variables are
 // known because both may share one environment. A name
-// carrying hex material is a credential pasted where
-// a name belongs and is not echoed.
+// carrying characters no setting name carries is not
+// echoed, so a crafted environment cannot inject log
+// lines through it. A name carrying hex material is a
+// credential pasted where a name belongs and is not
+// echoed either. Environment names are
+// case-insensitive on Windows, where a case variant of
+// a known name is honored by lookup, so it is known
+// there and must not be warned about as ignored.
 func unknownSpecterEnv(environ []string) []string {
-	known := map[string]bool{}
-	for _, name := range []string{
+	return unknownSpecterEnvFor(environ,
+		runtime.GOOS == "windows")
+}
+
+func unknownSpecterEnvFor(environ []string,
+	foldCase bool) []string {
+	knownNames := []string{
 		"SPECTER_PSK", "SPECTER_PSK_FILE", "SPECTER_LISTEN",
 		"SPECTER_TRANSPORT", "SPECTER_MUX",
 		"SPECTER_BLOCK_PRIVATE", "SPECTER_LOG",
@@ -3520,15 +3642,34 @@ func unknownSpecterEnv(environ []string) []string {
 		"SPECTER_SERVER", "SPECTER_PORT",
 		"SPECTER_SOCKS_LISTEN", "SPECTER_SOCKS_USER",
 		"SPECTER_SOCKS_PASS", "SPECTER_STRICT_CONFIG",
-	} {
+	}
+	known := map[string]bool{}
+	for _, name := range knownNames {
 		known[name] = true
+	}
+	isKnown := func(name string) bool {
+		if known[name] {
+			return true
+		}
+		if foldCase {
+			for _, k := range knownNames {
+				if strings.EqualFold(name, k) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	var unknown []string
 	seen := map[string]bool{}
 	for _, kv := range environ {
 		name, _, _ := strings.Cut(kv, "=")
-		if !strings.HasPrefix(name, "SPECTER_") || known[name] ||
-			seen[name] {
+		prefix := strings.HasPrefix(name, "SPECTER_")
+		if foldCase && len(name) >= len("SPECTER_") {
+			prefix = strings.EqualFold(
+				name[:len("SPECTER_")], "SPECTER_")
+		}
+		if !prefix || isKnown(name) || seen[name] {
 			continue
 		}
 		// The name is written to the log verbatim, so only
@@ -3674,10 +3815,10 @@ func resolveCheckedSymlinksParents(path string) (string,
 		}
 		lid, ok := identityOf(lfi)
 		if !ok {
-			return "", nil, fmt.Errorf("passes through symlink %s whose identity is unavailable", candidate)
+			return "", nil, fmt.Errorf("passes through symlink %s whose identity is unavailable", redactedPath)
 		}
 		if int(lid.uid) != 0 && int(lid.uid) != euid {
-			return "", nil, fmt.Errorf("passes through symlink %s owned by uid %d, not root or uid %d", candidate, lid.uid, euid)
+			return "", nil, fmt.Errorf("passes through symlink %s owned by uid %d, not root or uid %d", redactedPath, lid.uid, euid)
 		}
 		links++
 		if links > 40 {
@@ -3757,7 +3898,7 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 	resolved, linkParents, err :=
 		resolveCheckedSymlinksParents(path)
 	if err != nil {
-		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, redactedPath, scrubPathError(err, path, resolved))
 	}
 	euid := os.Geteuid()
 	// Ancestors are judged before the file is opened
@@ -3784,7 +3925,7 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 	for _, start := range starts {
 		prefixes, err := ancestorPrefixes(start)
 		if err != nil {
-			return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+			return fileIdentity{}, fmt.Errorf("%s %s: %w", what, redactedPath, scrubPathError(err, path, resolved))
 		}
 		for i, dir := range prefixes {
 			parent := i == len(prefixes)-1
@@ -3807,25 +3948,25 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 			dfi, verdict := checkDirVerdict(dir,
 				check.parent)
 			if dfi == nil {
-				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s that cannot be checked", what, path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s that cannot be checked", what, redactedPath, redactedPath)
 			}
 			did, ok := identityOf(dfi)
 			if !ok {
-				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s whose identity is unavailable", what, path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s whose identity is unavailable", what, redactedPath, redactedPath)
 			}
 			if int(did.uid) != 0 && int(did.uid) != euid {
-				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s owned by uid %d, not root or uid %d", what, path, dir, did.uid, euid)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s owned by uid %d, not root or uid %d", what, redactedPath, redactedPath, did.uid, euid)
 			}
 			switch verdict {
 			case aclNoGrant:
 			case aclUnverifiableFS:
-				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s on a filesystem whose ACLs cannot be verified; move the file and its parent directory to a filesystem with POSIX ACLs or mode-only semantics, under ancestors on such a filesystem or on overlayfs", what, path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s on a filesystem whose ACLs cannot be verified; move the file and its parent directory to a filesystem with POSIX ACLs or mode-only semantics, under ancestors on such a filesystem or on overlayfs", what, redactedPath, redactedPath)
 			case aclNFS4Present:
-				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s carrying an NFSv4 ACL that cannot be verified; remove the NFSv4 ACL or move the file", what, path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s carrying an NFSv4 ACL that cannot be verified; remove the NFSv4 ACL or move the file", what, redactedPath, redactedPath)
 			case aclUnreadable:
-				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s whose ACL cannot be read; repair or remove the ACL, or move the file", what, path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s whose ACL cannot be read; repair or remove the ACL, or move the file", what, redactedPath, redactedPath)
 			default:
-				return fileIdentity{}, fmt.Errorf("%s %s sits under group/world-writable directory %s", what, path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under group/world-writable directory %s", what, redactedPath, redactedPath)
 			}
 		}
 	}
@@ -3840,23 +3981,23 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 	pfd, err := unix.Open(resolved,
 		unix.O_PATH|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, redactedPath, scrubPathError(err, path, resolved))
 	}
 	pf := os.NewFile(uintptr(pfd), resolved)
 	pfi, err := pf.Stat()
 	pf.Close()
 	if err != nil {
-		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, redactedPath, scrubPathError(err, path, resolved))
 	}
 	if !pfi.Mode().IsRegular() {
-		return fileIdentity{}, fmt.Errorf("%s %s: %s is not a regular file", what, path, resolved)
+		return fileIdentity{}, fmt.Errorf("%s %s: %s is not a regular file", what, redactedPath, redactedPath)
 	}
 	pid, idOK := identityOf(pfi)
 	if !idOK {
-		return fileIdentity{}, fmt.Errorf("%s %s identity unavailable", what, path)
+		return fileIdentity{}, fmt.Errorf("%s %s identity unavailable", what, redactedPath)
 	}
 	if int(pid.uid) != 0 && int(pid.uid) != euid {
-		return fileIdentity{}, fmt.Errorf("%s %s is owned by uid %d, not root or uid %d", what, path, pid.uid, euid)
+		return fileIdentity{}, fmt.Errorf("%s %s is owned by uid %d, not root or uid %d", what, redactedPath, pid.uid, euid)
 	}
 	if pfi.Mode().Perm()&0o022 != 0 {
 		// The mode branch of accessProblem needs no
@@ -3867,13 +4008,13 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 	}
 	rf, fi, err := openRegularFile(resolved)
 	if err != nil {
-		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, path, err)
+		return fileIdentity{}, fmt.Errorf("%s %s: %w", what, redactedPath, scrubPathError(err, path, resolved))
 	}
 	defer rf.Close()
 	id, idOK := identityOf(fi)
 	if !idOK || id.dev != pid.dev || id.ino != pid.ino ||
 		id.uid != pid.uid {
-		return fileIdentity{}, fmt.Errorf("%s %s changed while it was being opened", what, path)
+		return fileIdentity{}, fmt.Errorf("%s %s changed while it was being opened", what, redactedPath)
 	}
 	if aclGrantsFile(rf, 0o2) {
 		return fileIdentity{}, errors.New(accessProblem(
@@ -3907,7 +4048,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	}
 	if autoConfig {
 		// An auto-discovered config is never silent.
-		log.Printf("warn: using auto-discovered config file %s (pass -config to choose explicitly)", path)
+		log.Printf("warn: using auto-discovered config file %s (pass -config to choose explicitly)", redactedPath)
 	}
 	if path != "" {
 		// Anyone who can write the config could set
@@ -3945,7 +4086,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			}
 			if id.dev != lc.id.dev || id.ino != lc.id.ino ||
 				id.uid != lc.id.uid {
-				return c, fmt.Errorf("config file %s changed while it was being read", path)
+				return c, fmt.Errorf("config file %s changed while it was being read", redactedPath)
 			}
 		}
 		if autoConfig && lc.pskSecretPresent {
@@ -3965,7 +4106,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			// actually read.
 			pf, fi, err := openRegularFile(path)
 			if err != nil {
-				return c, fmt.Errorf("config file %s changed while it was being read", path)
+				return c, fmt.Errorf("config file %s changed while it was being read", redactedPath)
 			}
 			id, ok := identityOf(fi)
 			mode := fi.Mode().Perm()
@@ -3978,7 +4119,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			pf.Close()
 			if !ok || id.dev != lc.id.dev ||
 				id.ino != lc.id.ino || id.uid != lc.id.uid {
-				return c, fmt.Errorf("config file %s changed while it was being read", path)
+				return c, fmt.Errorf("config file %s changed while it was being read", redactedPath)
 			}
 			if problem != "" {
 				return c, fmt.Errorf("%s (contains a PSK and was auto-discovered)", problem)
@@ -4035,13 +4176,13 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 				overridden = ok && strings.TrimSpace(v) != ""
 			}
 			if overridden {
-				log.Printf("warn: config file %s: key %q has an invalid value overridden by the environment; the file value is preserved unchanged", path, key)
+				log.Printf("warn: config file %s: key %q has an invalid value overridden by the environment; the file value is preserved unchanged", redactedPath, safeKeyName(key))
 				continue
 			}
 			if derr, bad := loaded.errs[key]; bad {
-				return c, fmt.Errorf("config file %s: key %q: %w", path, key, derr)
+				return c, fmt.Errorf("config file %s: key %q: %w", redactedPath, safeKeyName(key), scrubPathError(derr, path))
 			}
-			return c, fmt.Errorf("config file %s: key %q has an invalid value", path, key)
+			return c, fmt.Errorf("config file %s: key %q has an invalid value", redactedPath, safeKeyName(key))
 		}
 		// An environment PSK source overriding a file PSK is
 		// logged even when the file value is well-formed, so
@@ -4050,7 +4191,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			(loaded.pskSecretPresent ||
 				(fc.PSKFile != nil && strings.TrimSpace(*fc.PSKFile) != "")) &&
 			!loaded.invalid["psk"] && !loaded.invalid["psk_file"] {
-			log.Printf("warn: config file %s: psk/psk_file overridden by the environment PSK source", path)
+			log.Printf("warn: config file %s: psk/psk_file overridden by the environment PSK source", redactedPath)
 		}
 	}
 	psks, err := loadPSKs(getenv, fc, configDir, autoConfig)
@@ -7196,7 +7337,8 @@ const (
 // hundreds of milliseconds steps down through them
 // under a queue verdict, never by sizing alone.
 var trunkBufLevels = []int{
-	6 << 10, 8 << 10, 10 << 10, 12 << 10, 14 << 10,
+	2 << 10, 3 << 10, 4 << 10, 6 << 10, 8 << 10,
+	10 << 10, 12 << 10, 14 << 10,
 	16 << 10, 20 << 10, 24 << 10, 32 << 10, 40 << 10,
 	48 << 10, 64 << 10, 80 << 10, 96 << 10, 128 << 10,
 	160 << 10, 192 << 10, 256 << 10, 320 << 10,
@@ -7253,7 +7395,10 @@ func trunkBufWantDiv(rate float64, minRTT time.Duration,
 		// learned yet, and the window caps the
 		// tail under the link rate. Sizing never
 		// goes under the floor; only the
-		// proven-slow drain steps there.
+		// proven-slow drain steps there, and the
+		// queue verdict then holds the want at
+		// the drained level while it explains
+		// the window.
 		want = int(rate * (minRTT + 50*time.Millisecond).Seconds() /
 			div)
 	}
@@ -7369,7 +7514,7 @@ func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
 // trunkBufLevelDown quantizes a request size down to a
 // tuner level, the floor when it is below every level.
 func trunkBufLevelDown(size int) int {
-	level := 6 << 10
+	level := 2 << 10
 	for _, l := range trunkBufLevels {
 		if size >= l {
 			level = l
@@ -7679,6 +7824,16 @@ type trunkBufDir struct {
 	auditUntil  time.Time
 	auditRate   float64
 	auditActive bool
+	// flapBlockUntil is set when an audit drain
+	// verdict proves the standing sample is the
+	// route itself. A flap drain may bypass the
+	// audit spacing a completed drain set, since
+	// a route can lengthen and shorten again
+	// inside it, but a proved route is not
+	// re-drained on the short clock unless the
+	// standing shape is one a proved route does
+	// not take.
+	flapBlockUntil time.Time
 	// floorAuditAt spaces floor verdict audit steps
 	// on their own clock: a deep audit's spacing
 	// must not block the floor step that finishes a
@@ -8460,7 +8615,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			(sample.minRTT < dir.minRTT &&
 				(newLifeLow || recentConfirms)) {
 			if dir.minRTT > 0 &&
-				sample.minRTT*2 < dir.minRTT {
+				sample.minRTT*5 < dir.minRTT*4 {
 				dir.baselineShiftAt = now
 				dir.baselineShiftDown = true
 			}
@@ -8492,8 +8647,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			sample.minRTT >= dir.lifeMinRTT {
 			to = dir.lifeMinRTT
 		}
-		if dir.minRTT > 0 && (to > dir.minRTT*2 ||
-			to*2 < dir.minRTT) {
+		if dir.minRTT > 0 && (to*4 > dir.minRTT*5 ||
+			to*5 < dir.minRTT*4) {
 			// A baseline moving by more than a
 			// factor of two is a different path:
 			// sizing against the new one applies
@@ -8520,13 +8675,19 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// window; the learned baseline is new
 		// evidence its gate does not explain. A
 		// verdict that learns the baseline sets a
-		// fresh gate after expiring.
-		dir.queueUntil = time.Time{}
-		dir.queueRate = 0
-		dir.queueLevel = 0
-		dir.queueRecent = 0
-		dir.queueDrain = false
-		dir.queueCap = false
+		// fresh gate after expiring. Under the
+		// floor the gate stands across expiry: the
+		// sizing want floors above the drained
+		// level, and clearing the gate regrew the
+		// floor window and its queue at once.
+		if dir.level >= trunkBufMin {
+			dir.queueUntil = time.Time{}
+			dir.queueRate = 0
+			dir.queueLevel = 0
+			dir.queueRecent = 0
+			dir.queueDrain = false
+			dir.queueCap = false
+		}
 		dir.expiries++
 		trunkBufStat(write, "mux_trunk_buf_baseline_expiry")
 		// Probe suppression stands across expiry:
@@ -8550,12 +8711,28 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.routeDelta = 0
 		dir.routeWindows = 0
 		dir.routeAt = time.Time{}
-		dir.queueUntil = time.Time{}
-		dir.queueRate = 0
-		dir.queueLevel = 0
-		dir.queueRecent = 0
-		dir.queueDrain = false
-		dir.queueCap = false
+		if dir.level >= trunkBufMin {
+			dir.queueUntil = time.Time{}
+			dir.queueRate = 0
+			dir.queueLevel = 0
+			dir.queueRecent = 0
+			dir.queueDrain = false
+			dir.queueCap = false
+		} else if dir.queueLevel == 0 {
+			// The baseline learned down at a
+			// drained level under the floor:
+			// gate the want there, or sizing
+			// regrows the floor window and
+			// its queue on a slow path.
+			dir.queueUntil = now.Add(5 * time.Minute)
+			dir.queueRate = dir.rate
+			dir.queueLevel = dir.level
+			dir.queueRecent = dir.minRTT +
+				50*time.Millisecond
+			dir.queueDrain = false
+			dir.queueCap = true
+			dir.queueSince = now
+		}
 		routeSuspect = false
 	} else if routeSuspect && !dir.warmup && mature &&
 		!queueGateStanding &&
@@ -8864,8 +9041,24 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			if needed > 5 {
 				needed = 5
 			}
+			if dir.auditActive && dir.routeDelta < 0 &&
+				needed > 3 {
+				// An audit drain step moves the
+				// sample by a quarter of the
+				// standing queue time when the
+				// excess is queue, far past
+				// jitter range: three mature
+				// windows separate it, and
+				// waiting six stretched a
+				// deep drain chain over tens
+				// of seconds on a long
+				// baseline while the queue
+				// stood.
+				needed = 3
+			}
 			if dir.routeRecent > dir.minRTT+
-				50*time.Millisecond && needed < 6 {
+				50*time.Millisecond && needed < 6 &&
+				!dir.auditActive {
 				// An excess verdict that could
 				// expire the baseline up waits
 				// longer: jitter around a
@@ -9253,6 +9446,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						dir.auditActive = false
 						dir.auditUntil = now.Add(
 							10 * time.Minute)
+						dir.flapBlockUntil =
+							now.Add(30 * time.Second)
 					}
 					// A flat sample inside the
 					// queue allowance past the
@@ -9338,6 +9533,24 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							to + 50*time.Millisecond
 						dir.queueDrain = false
 						dir.queueCap = false
+						if dir.level < trunkBufMin &&
+							dir.level <
+								dir.queueLevel {
+							// The drain landed
+							// under the sizing
+							// want, whose floor
+							// overshoots a slow
+							// path's BDP: gate
+							// at the drained
+							// level and cap the
+							// want there, or
+							// regrowth to the
+							// floor stands its
+							// queue again.
+							dir.queueLevel =
+								dir.level
+							dir.queueCap = true
+						}
 						if dir.queueUntil.After(
 							dir.probeSuppressUntil) {
 							dir.probeSuppressUntil =
@@ -9648,11 +9861,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						// the standing queue
 						// returns with it.
 						!(dir.level <= trunkBufMin &&
-							dir.lifeMinRTT >=
-								100*time.Millisecond &&
 							sample.recentRTT <=
 								dir.lifeMinRTT+
-									150*time.Millisecond)
+									110*time.Millisecond)
 					if auditChain || queueMoved &&
 						(!rateMoved || queueStrong) &&
 						dir.routeDelta < 0 &&
@@ -9662,11 +9873,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							shorteningHold) &&
 						!(dir.auditActive &&
 							dir.level <= trunkBufMin &&
-							dir.lifeMinRTT >=
-								100*time.Millisecond &&
 							sample.recentRTT <=
 								dir.lifeMinRTT+
-									150*time.Millisecond) &&
+									110*time.Millisecond) &&
 						rate >= dir.routeRate*0.75 &&
 						(sample.recentRTT >
 							dir.minRTT+50*time.Millisecond &&
@@ -9819,8 +10028,25 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							rate < dir.routeRate*0.90 ||
 							!queueMoved || secondDrain)
 					if expiredDown {
-						expireBaseline(
-							sample.recentRTT)
+						to := sample.recentRTT
+						if dir.auditActive &&
+							dir.lifeMinRTT > 0 &&
+							sample.recentRTT <=
+								dir.lifeMinRTT+
+									110*time.Millisecond {
+							// The audit drain
+							// reached the
+							// lifetime route's
+							// queue allowance:
+							// the sample is
+							// queue over that
+							// route, and the
+							// baseline expires
+							// to the route, not
+							// to the queue.
+							to = dir.lifeMinRTT
+						}
+						expireBaseline(to)
 					}
 					// An audit chain that
 					// drained the sample to
@@ -9848,11 +10074,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 							dir.lifeMinRTT+
 								60*time.Millisecond ||
 							dir.level <= trunkBufMin &&
-								dir.lifeMinRTT >=
-									100*time.Millisecond &&
 								sample.recentRTT <=
 									dir.lifeMinRTT+
-										150*time.Millisecond ||
+										110*time.Millisecond ||
 							dir.level <= trunkBufLevels[0] ||
 							rate < dir.auditRate*0.90 &&
 								sample.recentRTT <=
@@ -9885,7 +10109,22 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					if auditDone && !expiredDown {
 						to := dir.lifeMinRTT
 						if rate < dir.auditRate*0.90 &&
-							sample.recentRTT > to {
+							sample.recentRTT > to+
+								110*time.Millisecond {
+							// A rate that fell
+							// with the window
+							// capped at a sample
+							// still far past the
+							// lifetime minimum:
+							// that sample is the
+							// route. Inside the
+							// queue allowance the
+							// sample is queue over
+							// the lifetime route,
+							// and expiring to it
+							// sized the want by
+							// the queue and
+							// regrew it.
 							to = sample.recentRTT
 						}
 						if to < dir.minRTT {
@@ -9895,6 +10134,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						}
 						dir.auditUntil = now.Add(
 							10 * time.Minute)
+						dir.flapBlockUntil =
+							now.Add(30 * time.Second)
 						auditGateRecent = to +
 							50*time.Millisecond
 						expiredDown = true
@@ -10013,7 +10254,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					// capping regrowth to the
 					// drained level under the
 					// link rate.
-					dir.queueCap = !expiredDown
+					dir.queueCap = !expiredDown ||
+						dir.level < trunkBufMin
 					if !expiredDown &&
 						avgSample <= dir.minRTT+
 							50*time.Millisecond &&
@@ -10347,7 +10589,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// past it, and capping there pinned the path
 	// under its link rate for the gate's span.
 	queueCapWant := queueExplained && dir.queueCap &&
-		!windowCapped &&
+		(!windowCapped ||
+			dir.level < trunkBufMin &&
+				rate >= scaledQueueRate*0.90) &&
 		dir.level <= dir.queueLevel
 	if queueCapWant && want > dir.queueLevel {
 		// The cap holds at or under the verdict
@@ -11098,66 +11342,83 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// the floor is allowance the rate needs. A
 	// stable sample separates it from jitter,
 	// whose excess is bunching occupancy.
-	floorVerdictAudit := queueStanding &&
+	recentDownShift := dir.baselineShiftDown &&
+		!dir.baselineShiftAt.IsZero() &&
+		now.Sub(dir.baselineShiftAt) < 90*time.Second
+	floorVerdictAudit := (queueStanding || recentDownShift) &&
 		rate >= 15_000 &&
 		dir.level <= trunkBufMin &&
 		(dir.floorAuditAt.IsZero() ||
-			now.Sub(dir.floorAuditAt) >= 30*time.Second) &&
+			now.Sub(dir.floorAuditAt) >= 30*time.Second ||
+			recentDownShift &&
+				now.Sub(dir.floorAuditAt) >=
+					10*time.Second) &&
 		dir.shareFromLevel == 0 && !dir.shareChain &&
-		!dir.queueSince.IsZero() &&
-		now.Sub(dir.queueSince) >= 10*time.Second &&
+		(recentDownShift ||
+			!dir.queueSince.IsZero() &&
+				now.Sub(dir.queueSince) >= 10*time.Second) &&
 		suspectSample > minRTT+100*time.Millisecond &&
 		dir.sampleMin > 0 &&
 		suspectSample-dir.sampleMin <= 25*time.Millisecond &&
 		suspectSample <= minRTT+2500*time.Millisecond &&
-		wantRaw <= float64(dir.level)*0.65 &&
+		wantRaw <= float64(dir.level)*0.85 &&
 		fullRatio > 0.80 && fullRatio <= 1.35
 	verdictAudit = verdictAudit || deepVerdictAudit ||
 		floorVerdictAudit
-	// A baseline more than three times the lifetime
-	// minimum with the sample standing past it at
-	// a full window is a route that shortened
-	// back under its own queue: the sample cannot
-	// fall under the baseline while the window
-	// stands, so no suspect or reseed separates
-	// it, and audit spacing set by an earlier
-	// flat verdict on the long route must not
-	// hold the queue for minutes. The drain step
-	// bypasses the spacing; the verdict chain
-	// still expires the baseline only as the
-	// sample falls with the window at a held
-	// rate, so a genuinely long route re-proves
-	// itself instead of collapsing.
-	flapAudit := dir.lifeMinRTT >= 100*time.Millisecond &&
-		(rate >= 300_000 ||
-			rate >= 40_000 && dir.level <= 2*trunkBufMin) &&
-		minRTT > 3*dir.lifeMinRTT &&
-		suspectSample >= minRTT &&
-		suspectSample <= minRTT+250*time.Millisecond &&
-		// A sample standing at the baseline with
-		// no excess is also a route that just
-		// lengthened to it, and draining that
-		// route staircases the level under the
-		// link rate. The soft case is bounded to
-		// high rates, where the window a sealed
-		// queue holds is large and the drain
-		// verdict separates it in one step;
-		// excess past the baseline audits at
-		// any rate.
-		(suspectSample > minRTT+50*time.Millisecond ||
-			rate >= 400_000) &&
+	// A route that shortened back under its own
+	// queue: the baseline stands far above the
+	// lifetime minimum, diverged past seven
+	// quarters of it,
+	// with the sample standing past the lifetime
+	// minimum's queue allowance at a level well
+	// past the want that minimum sizes at the
+	// measured rate, at any link rate. The sample
+	// cannot fall under the baseline while the
+	// window stands, so no suspect or reseed
+	// separates it. The drain step and verdict
+	// chain separate queue from route: a sample
+	// falling with the window at a held rate
+	// chains the drain and expires the baseline
+	// down, a sample standing still spaces the
+	// next audit far out, so a genuinely long
+	// route re-proves itself instead of
+	// collapsing. The standing-queue test is
+	// rate-scaled through the lifetime want, so a
+	// slow link's floor window and a fast link's
+	// deep window judge by the queue time they
+	// stand, not by absolute rate or level. A
+	// shallower divergence is served by the
+	// ordinary verdict and floor audits: draining
+	// it on the short clock taxed every genuine
+	// lengthening of the same depth.
+	lifeWantRaw := rate * (dir.lifeMinRTT +
+		50*time.Millisecond).Seconds() /
+		trunkUsableRatio
+	standingQueue := dir.lifeMinRTT > 0 &&
+		suspectSample > dir.lifeMinRTT+
+			60*time.Millisecond &&
+		float64(dir.level) > lifeWantRaw*1.15 &&
 		fullRatio > 0.80 && fullRatio <= 1.90
+	diverged := minRTT*4 > 7*dir.lifeMinRTT
+	flapAudit := standingQueue && diverged &&
+		(minRTT > 2*dir.lifeMinRTT ||
+			suspectSample <= minRTT+150*time.Millisecond)
 	if !routeShrinkRaised && !wireYoung && wireProof &&
-		dir.routeFromLevel == 0 && !probePending &&
+		dir.routeFromLevel == 0 &&
+		(!probePending || flapAudit) &&
 		!dir.deepChain &&
 		dir.level > trunkBufLevels[0] && dir.lifeMinRTT > 0 &&
-		(verdictAudit ||
+		(verdictAudit || flapAudit ||
 			minRTT > dir.lifeMinRTT+35*time.Millisecond &&
 				minRTT*100 > dir.lifeMinRTT*135 &&
 				suspectSample > dir.lifeMinRTT+
 					60*time.Millisecond &&
 				fullRatio > 0.80 && fullRatio <= 1.90) &&
-		(floorVerdictAudit || flapAudit ||
+		(floorVerdictAudit ||
+			flapAudit && (!now.Before(dir.flapBlockUntil) ||
+				suspectSample+25*time.Millisecond <
+					minRTT ||
+				float64(dir.level) > wantRaw*1.5) ||
 			!now.Before(dir.auditUntil)) &&
 		(dir.routeVerdictAt.IsZero() ||
 			now.Sub(dir.routeVerdictAt) >=
@@ -11190,16 +11451,46 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		}
 		routeTarget = trunkBufLevelDown(dir.level - 1)
 		if flapAudit && !floorVerdictAudit {
-			// A flap drain steps to three
-			// quarters of the level: one finer
-			// level per verdict spacing left a
-			// deep sealed queue standing past
-			// thirty seconds, and the sample
-			// response separates queue from
-			// route at the larger step as
-			// surely.
+			// A flap drain steps three quarters
+			// toward the lifetime want, and no
+			// further than that want: one finer
+			// level per verdict left a deep
+			// sealed queue standing past thirty
+			// seconds, while stepping straight
+			// to the want undershoots a route
+			// that only partly shortened, and a
+			// half step taxes a proved long
+			// route twice as hard each time the
+			// shapes are indistinguishable. The
+			// sample response separates queue
+			// from route at this step as surely,
+			// and the chain steps again while
+			// it falls at a held rate.
 			routeTarget = trunkBufLevelDown(
 				dir.level * 3 / 4)
+			if minRTT <= 2*dir.lifeMinRTT {
+				// A shallow divergence is
+				// also a genuine lengthening
+				// of the same depth: step
+				// finer, and let the chain
+				// step again while the sample
+				// falls, so the proved route
+				// is taxed less per audit.
+				if fine := trunkBufLevelDown(
+					dir.level * 15 / 16); fine >
+					routeTarget {
+					routeTarget = fine
+				}
+			}
+			if lifeTarget := trunkBufLevelDown(
+				int(lifeWantRaw)); lifeTarget >
+				routeTarget {
+				routeTarget = lifeTarget
+			}
+			if routeTarget >= dir.level {
+				routeTarget = trunkBufLevelDown(
+					dir.level - 1)
+			}
 		}
 		want = routeTarget
 		routeShrinkRaised = true
@@ -11600,7 +11891,16 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		if suspectSample > minRTT+75*time.Millisecond {
 			want = dir.level
 		} else if up := trunkBufLevelUp(dir.level); want > up {
-			want = up
+			// Steps dwell: the sample lags the
+			// level by a round trip, so stepping
+			// every window climbs back to the
+			// floor before the queue each step
+			// stands can answer.
+			if now.Sub(dir.growAt) < 2*time.Second {
+				want = dir.level
+			} else {
+				want = up
+			}
 		}
 	}
 	if want > dir.level && !wireProof {
@@ -16352,7 +16652,11 @@ type muxStream struct {
 	dead         chan struct{}
 	once         sync.Once
 	lastActivity atomic.Int64
-	gen          uint64 // incarnation generation, from the pending
+	// demandRate is the last assessed received rate,
+	// bytes per second, published for fair-share
+	// demand weighting outside the stream lock.
+	demandRate atomic.Int64
+	gen        uint64 // incarnation generation, from the pending
 
 	mu         sync.Mutex
 	sendFIN    bool
@@ -16453,6 +16757,14 @@ type muxStream struct {
 
 func (s *muxStream) touch() {
 	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+// setRecvRate records an assessed received rate and
+// publishes it for demand weighting. Caller holds
+// s.mu.
+func (s *muxStream) setRecvRate(rate float64) {
+	s.recvRate = rate
+	s.demandRate.Store(int64(rate))
 }
 
 // muxPending is a SYN whose dial has not resolved. Its state transitions
@@ -16928,7 +17240,7 @@ func (t *muxTrunk) killStream(s *muxStream, sendRST bool) {
 		}
 		s.grantPending = 0
 		s.decayTarget = 0
-		s.recvRate = 0
+		s.setRecvRate(0)
 		win := s.chargedWin
 		if win == 0 {
 			win = s.targetWin
@@ -17310,7 +17622,7 @@ func (s *muxStream) maybeGrant(force bool) {
 		// instead of halving grants toward it long
 		// after bulk resumed.
 		s.receivedSince = 0
-		s.recvRate = 0
+		s.setRecvRate(0)
 		s.lastAutotune = time.Now()
 		if s.decayTarget > 0 {
 			s.decayStale = true
@@ -17341,7 +17653,7 @@ func (s *muxStream) maybeGrant(force bool) {
 		// RTT, is misread as a trickle against its
 		// autotuned window.
 		assessed := s.receivedSince
-		s.recvRate = float64(assessed) / elapsed.Seconds()
+		s.setRecvRate(float64(assessed) / elapsed.Seconds())
 		// Decay, once started, persists until the window
 		// reaches its target regardless of activity: a sender
 		// using a quarter of an oversized window per second
@@ -17566,7 +17878,7 @@ func (s *muxStream) maybeGrant(force bool) {
 	// withholding grants would undo the monotonic shrink.
 	if elapsed := time.Since(s.lastAutotune); elapsed >= 100*time.Millisecond &&
 		s.receivedSince > 0 {
-		s.recvRate = float64(s.receivedSince) / elapsed.Seconds()
+		s.setRecvRate(float64(s.receivedSince) / elapsed.Seconds())
 	}
 	// Growth does not require a perfectly empty queue:
 	// on a long path the sender refills the queue as
@@ -17907,7 +18219,67 @@ const idleReclaimAfter = 10 * time.Second
 // that starves the active stream meanwhile. It also
 // returns the idle count, for scopes that only know
 // reservation totals.
-func (t *muxTrunk) trunkDemand() (demand, idle int64) {
+// streamDemandWeight is one stream's fair-share
+// weight: a bulk stream counts about one, a stream
+// holding a byte or moving a trickle counts near
+// zero, and a stream quiet for most of the idle
+// span fades toward zero before it counts idle.
+// Counting every recently touched stream whole
+// floored a lone bulk stream's window at the
+// minimum beside a crowd of one-byte or trickle
+// streams while the budget stood mostly unused.
+// The reservation budgets still bound every grant,
+// so a stream waking later contends through
+// admission and reclaim, not through a denominator
+// that starves the bulk stream meanwhile.
+func streamDemandWeight(s *muxStream,
+	now time.Time) (weight float64, idle bool) {
+	var queued int64
+	if s.inQ != nil {
+		s.inQ.mu.Lock()
+		queued += int64(s.inQ.bytes)
+		s.inQ.mu.Unlock()
+	}
+	if s.outQ != nil {
+		s.outQ.mu.Lock()
+		queued += int64(s.outQ.bytes)
+		s.outQ.mu.Unlock()
+	}
+	age := idleReclaimAfter
+	if last := s.lastActivity.Load(); last != 0 {
+		age = now.Sub(time.Unix(0, last))
+	}
+	if queued == 0 && age >= idleReclaimAfter {
+		return 0, true
+	}
+	weight = float64(queued) /
+		(float64(queued) + 32<<10)
+	if rate := float64(s.demandRate.Load()); rate > 0 {
+		if w := rate / (rate + 64<<10); w > weight {
+			weight = w
+		}
+	}
+	if weight < 1.0/64 {
+		weight = 1.0 / 64
+	}
+	if age > time.Second && queued == 0 {
+		// Recency fade for a stream with nothing
+		// queued: full weight inside a second,
+		// near zero at the idle span, squared so
+		// a crowd last touched most of the span
+		// ago does not sum to a bulk stream.
+		frac := float64(idleReclaimAfter-age) /
+			float64(idleReclaimAfter-time.Second)
+		if frac < 0 {
+			frac = 0
+		}
+		weight *= frac * frac
+	}
+	return weight, false
+}
+
+func (t *muxTrunk) trunkDemand() (demand float64,
+	idle int64) {
 	t.mu.Lock()
 	streams := make([]*muxStream, 0, len(t.streams))
 	for _, s := range t.streams {
@@ -17916,34 +18288,21 @@ func (t *muxTrunk) trunkDemand() (demand, idle int64) {
 	pending := int64(len(t.pending))
 	t.mu.Unlock()
 	now := time.Now()
-	var active int64
 	for _, s := range streams {
-		queued := false
-		if s.inQ != nil {
-			s.inQ.mu.Lock()
-			queued = s.inQ.bytes > 0
-			s.inQ.mu.Unlock()
-		}
-		if !queued && s.outQ != nil {
-			s.outQ.mu.Lock()
-			queued = s.outQ.bytes > 0
-			s.outQ.mu.Unlock()
-		}
-		last := s.lastActivity.Load()
-		if queued || (last != 0 &&
-			now.Sub(time.Unix(0, last)) <
-				idleReclaimAfter) {
-			active++
-		} else {
+		w, isIdle := streamDemandWeight(s, now)
+		if isIdle {
 			idle++
 		}
+		demand += w
 	}
-	demand = t.reservationCount.Load() - idle
-	if demand < active+pending {
-		demand = active + pending
-	}
-	if demand < 1 {
-		demand = 1
+	demand += float64(pending)
+	// Reservations with no stream or pending object
+	// behind them count whole: nothing is known
+	// about their demand, and discounting them
+	// would promise the budget twice.
+	if extra := t.reservationCount.Load() -
+		int64(len(streams)) - pending; extra > 0 {
+		demand += float64(extra)
 	}
 	return demand, idle
 }
@@ -17959,42 +18318,54 @@ func (t *muxTrunk) trunkDemand() (demand, idle int64) {
 // the reservation budget does not already enforce,
 // and an unbounded count of mostly idle streams
 // floored every active window at the minimum.
-func (t *muxTrunk) admissionDemand(extra int64) (trunk, ip, global int64) {
-	trunk, idle := t.trunkDemand()
+func (t *muxTrunk) admissionDemand(extra int64) (trunk, ip, global float64) {
 	admissionMu.Lock()
-	global = globalActiveReservations
-	var trunks []*muxTrunk
-	ipReservations := int64(0)
-	if e := t.ipEntry; e != nil {
-		ipReservations = e.activeReservations
-		for tr := range e.trunks {
-			if tr != t {
-				trunks = append(trunks, tr)
-			}
+	trunks := make([]*muxTrunk, 0,
+		len(admissionTrunks)+1)
+	seenSelf := false
+	for tr := range admissionTrunks {
+		trunks = append(trunks, tr)
+		if tr == t {
+			seenSelf = true
 		}
 	}
 	admissionMu.Unlock()
-	ip = trunk
-	idleTotal := idle
-	for _, tr := range trunks {
-		d, id := tr.trunkDemand()
-		ip += d
-		idleTotal += id
+	if !seenSelf {
+		trunks = append(trunks, t)
 	}
-	if ipReservations-idleTotal > ip {
-		ip = ipReservations - idleTotal
+	// Every scope subtracts its idle streams, the
+	// global scope included: idle streams on other
+	// addresses divide nothing, and counting them
+	// floored a lone active stream's window beside
+	// a cross-address idle crowd. Demand is the
+	// weighted sum over each scope's trunks;
+	// reservations no stream object carries count
+	// whole inside their trunk's demand.
+	for _, tr := range trunks {
+		d, _ := tr.trunkDemand()
+		global += d
+		if tr == t {
+			trunk = d
+		}
+		if t.ipEntry != nil && tr.ipEntry == t.ipEntry ||
+			tr == t {
+			ip += d
+		}
+	}
+	if trunk < 1 {
+		trunk = 1
 	}
 	if ip < trunk {
 		ip = trunk
 	}
-	global -= idleTotal
 	if global > 256 && ip <= 256 {
 		global = 256
 	}
 	if global < ip {
 		global = ip
 	}
-	return trunk + extra, ip + extra, global + extra
+	return trunk + float64(extra), ip + float64(extra),
+		global + float64(extra)
 }
 
 // fairWindowCap is the largest inbound window one stream may
@@ -18005,14 +18376,14 @@ func (t *muxTrunk) admissionDemand(extra int64) (trunk, ip, global int64) {
 // its promised credit can never block every later minimum.
 func (t *muxTrunk) fairWindowCap(extra int64) int64 {
 	trunk, ip, global := t.admissionDemand(extra)
-	hWin, _ := admissionHeadroom(trunk)
+	hWin, _ := admissionHeadroom(int64(math.Ceil(trunk)))
 	usableTrunk := int64(autotuneWinBudget) - hWin
 	hWin, _ = admissionHeadroom(-1)
 	capWin := int64(muxMaxWindow)
 	for _, c := range []int64{
-		usableTrunk / trunk,
-		(int64(ipWinBudget) - hWin) / ip,
-		(int64(globalWinBudget) - hWin) / global,
+		int64(float64(usableTrunk) / trunk),
+		int64(float64(int64(ipWinBudget)-hWin) / ip),
+		int64(float64(int64(globalWinBudget)-hWin) / global),
 	} {
 		if c < capWin {
 			capWin = c
@@ -18026,14 +18397,14 @@ func (t *muxTrunk) fairWindowCap(extra int64) int64 {
 
 func (t *muxTrunk) fairOutCap(extra int64) int64 {
 	trunk, ip, global := t.admissionDemand(extra)
-	_, hOut := admissionHeadroom(trunk)
+	_, hOut := admissionHeadroom(int64(math.Ceil(trunk)))
 	usableTrunk := int64(trunkOutBudget) - hOut
 	_, hOut = admissionHeadroom(-1)
 	capOut := int64(muxQueueCap)
 	for _, c := range []int64{
-		usableTrunk / trunk,
-		(int64(ipOutBudget) - hOut) / ip,
-		(int64(globalOutBudget) - hOut) / global,
+		int64(float64(usableTrunk) / trunk),
+		int64(float64(int64(ipOutBudget)-hOut) / ip),
+		int64(float64(int64(globalOutBudget)-hOut) / global),
 	} {
 		if c < capOut {
 			capOut = c
@@ -18357,11 +18728,14 @@ func (t *muxTrunk) fairShareWindows() (win, out int64) {
 	trunk, ip, global := t.admissionDemand(0)
 	// Shares divide the growth-usable budget: future-minimum
 	// headroom is not part of any initial window.
-	hWinTrunk, hOutTrunk := admissionHeadroom(trunk)
+	hWinTrunk, hOutTrunk := admissionHeadroom(
+		int64(math.Ceil(trunk)))
 	hWin, hOut := admissionHeadroom(-1)
 	win = int64(muxInitWindow)
 	for _, c := range []struct {
-		budget, demand, floor int64
+		budget int64
+		demand float64
+		floor  float64
 	}{
 		{autotuneWinBudget - hWinTrunk, trunk, 16},
 		{ipWinBudget - hWin, ip, 16},
@@ -18371,7 +18745,7 @@ func (t *muxTrunk) fairShareWindows() (win, out int64) {
 		if div < c.floor {
 			div = c.floor
 		}
-		if share := c.budget / div; share < win {
+		if share := int64(float64(c.budget) / div); share < win {
 			win = share
 		}
 	}
@@ -18380,7 +18754,9 @@ func (t *muxTrunk) fairShareWindows() (win, out int64) {
 	}
 	out = int64(muxQueueCap)
 	for _, c := range []struct {
-		budget, demand, floor int64
+		budget int64
+		demand float64
+		floor  float64
 	}{
 		{trunkOutBudget - hOutTrunk, trunk, 8},
 		{ipOutBudget - hOut, ip, 32},
@@ -18390,7 +18766,7 @@ func (t *muxTrunk) fairShareWindows() (win, out int64) {
 		if div < c.floor {
 			div = c.floor
 		}
-		if share := c.budget / div; share < out {
+		if share := int64(float64(c.budget) / div); share < out {
 			out = share
 		}
 	}
@@ -20339,6 +20715,14 @@ type udpSession struct {
 	// ahead of it, so the deferred ACK is sent from the
 	// refill it is waiting for and the lanes alternate.
 	ackWaiting bool
+	// ackWaitingSince is when the current deferred
+	// ACK episode began. An ACK deferred past half
+	// the srtt clocks the peer's send window at
+	// the deferral rate instead of the link rate,
+	// so the episode age bounds the deferral: past
+	// the bound the ACK sends on bounded bucket
+	// debt, as a migration ACK does.
+	ackWaitingSince time.Time
 	// statusWaiting marks a STATUS or RST datagram deferred
 	// at the aggregate gate, with the same reserve
 	// protection as a waiting ACK: without it, smaller
@@ -20775,10 +21159,13 @@ func (s *udpSession) sealDatagram(keys *dirKeys, typ byte, seq uint64, ptData []
 // slow or unproven path; proven receive rate grows
 // it toward twice the receive BDP, under a
 // per-session memory bound the delivery and reorder
-// queues share.
+// queues share. The bound covers a fast multi-second
+// path's BDP: at 16MiB the advertised window itself
+// capped delivery near two thirds of a 10MB/s link
+// at a 2.5s delay, however fast the sender ramped.
 const (
 	udpRecvCapBase = 512 << 10
-	udpRecvCapMax  = 16 << 20
+	udpRecvCapMax  = 64 << 20
 	udpPendingMax  = 8192
 )
 
@@ -22119,6 +22506,21 @@ func (s *udpSession) sendACK() {
 	s.sendACKMode(false)
 }
 
+// ackDeferBound is the longest a standalone ACK may
+// wait at the exempt gate: half the srtt, so the
+// deferral never becomes the peer's ACK clock, with
+// a floor for short paths and a cap for long ones.
+func (s *udpSession) ackDeferBound() time.Duration {
+	bound := s.srtt / 2
+	if bound < 10*time.Millisecond {
+		bound = 10 * time.Millisecond
+	}
+	if bound > 250*time.Millisecond {
+		bound = 250 * time.Millisecond
+	}
+	return bound
+}
+
 // sendMigrationACK sends the ACK that confirms a path
 // migration without waiting for the exempt gate, but
 // charges it against the existing balance. Seeding the
@@ -22172,6 +22574,7 @@ func (s *udpSession) sendACKMode(migration bool) {
 		// and its deadline held the reserves until
 		// proof or the proof deadline.
 		s.ackWaiting = false
+		s.ackWaitingSince = time.Time{}
 		s.ackWaitStatusServed = false
 		s.ackDeadline = time.Time{}
 		return
@@ -22210,6 +22613,27 @@ func (s *udpSession) sendACKMode(migration bool) {
 		} else {
 			deficit = s.ackGate() - s.urgentTokens
 		}
+	} else if s.ackWaiting &&
+		!s.ackWaitingSince.IsZero() &&
+		time.Since(s.ackWaitingSince) >= s.ackDeferBound() {
+		// The ACK has waited out its deferral
+		// bound: send it on bounded bucket debt,
+		// as a migration ACK does. The ACK is
+		// owed for data already received, at one
+		// small datagram per two data datagrams,
+		// so the debt rate is a small fraction of
+		// the receive rate that earned it, while
+		// deferring further clocks the peer's
+		// upload at the exempt refill rate of a
+		// send estimate an upload-only session
+		// may never build.
+		s.urgentRefill(time.Now())
+		if s.urgentTokens >= -float64(len(wire)) {
+			s.urgentTokens -= float64(len(wire))
+			charged = true
+		} else {
+			deficit = s.ackGate() - s.urgentTokens
+		}
 	} else if ok, d := s.chargeExemptGate(len(wire)); ok {
 		charged = true
 	} else {
@@ -22222,6 +22646,7 @@ func (s *udpSession) sendACKMode(migration bool) {
 			// against an earlier ACK wait does not
 			// age-protect this one.
 			s.ackWaitStatusServed = false
+			s.ackWaitingSince = time.Now()
 		}
 		s.ackWaiting = true
 		// An unspent served turn stands across this
@@ -22240,12 +22665,13 @@ func (s *udpSession) sendACKMode(migration bool) {
 		if wait < 10*time.Millisecond {
 			wait = 10 * time.Millisecond
 		}
-		if wait > 250*time.Millisecond {
-			// Recheck soon: the refill rate can rise
-			// with the estimate, and a multi-second
-			// deadline computed at the floor rate
-			// would hold the ACK long past its need.
-			wait = 250 * time.Millisecond
+		if bound := s.ackDeferBound(); wait > bound {
+			// Recheck at the deferral bound: the
+			// refill rate can rise with the
+			// estimate, and past the bound the
+			// ACK sends on bounded debt instead
+			// of holding the peer's ACK clock.
+			wait = bound
 		}
 		s.ackDeadline = time.Now().Add(wait)
 		statInc("udp_ack_exempt_deferred")
@@ -22258,6 +22684,7 @@ func (s *udpSession) sendACKMode(migration bool) {
 		// rate on a collapsed estimate.
 		s.pacerTakeUrgent(len(wire))
 		s.ackWaiting = false
+		s.ackWaitingSince = time.Time{}
 		s.markAckServed(len(wire))
 		s.ackWaitStatusServed = false
 		s.ackCount = 0
@@ -22278,6 +22705,7 @@ func (s *udpSession) sendACKMode(migration bool) {
 		s.ackServedTurn = false
 		if !s.ackWaiting {
 			s.ackWaitStatusServed = false
+			s.ackWaitingSince = time.Now()
 		}
 		s.ackWaiting = true
 		if s.ackDeadline.IsZero() {
@@ -22831,6 +23259,19 @@ func (s *udpSession) drainParked() {
 
 const (
 	ccPaceGain = 1.25
+	// ccStartupGain is the ramp gain while no queue
+	// stands after the first seed: pacing, the
+	// inflight cap, and the estimate rise all use
+	// it, because any one of them at a lower gain
+	// clocks delivery there and the sample never
+	// proves the faster ramp. Doubling per round
+	// trip needs about ten round trips from a
+	// minimum-window seed to a fast long path,
+	// past thirty seconds at a multi-second delay;
+	// tripling needs about six, and the trough
+	// verdict ends startup as soon as a queue
+	// stands at the target.
+	ccStartupGain = 3.0
 	// ccWireRatio is the wire cost of a maximum-size
 	// datagram per payload byte. The delivery
 	// estimate counts payload bytes and the pacer
@@ -23150,18 +23591,19 @@ func (s *udpSession) ccInflightCapNow(now time.Time) int {
 		var capF float64
 		if s.ccQueueing(now) {
 			capF = s.estRate * s.ccCapTime(now).Seconds()
-			if s.minRTT > 500*time.Millisecond &&
-				s.ccTroughExcess(now) >
-					50*time.Millisecond &&
+			if s.ccTroughExcess(now) >
+				50*time.Millisecond &&
 				s.ccTroughExcess(now) <=
 					250*time.Millisecond &&
+				s.ccSuspectStable(now) &&
 				s.lastSample > 0 &&
 				s.estRate <= s.lastSample*21/20 {
-				// Absorbed long baseline with a
-				// stable moderate excess: a cap
-				// of exactly the estimated BDP
-				// delivers at the estimate
-				// after ACK-clock dilution, the
+				// A proven-stable trough with
+				// the estimate sealed at
+				// delivery: a cap of exactly
+				// the estimated window delivers
+				// at the estimate after
+				// ACK-clock dilution, the
 				// sample confirms it, and the
 				// share seals. Probe headroom
 				// lets delivery prove past the
@@ -23193,11 +23635,16 @@ func (s *udpSession) ccInflightCapNow(now time.Time) int {
 				// the window must cover the
 				// batching delay or the link
 				// idles between batches while
-				// the cap waits for credit.
+				// the cap waits for credit. The
+				// measured spread understates the
+				// batch period, since packets
+				// sent just before a timer release
+				// sample near the trough, so the
+				// headroom scales steeply with it.
 				gain += float64(spread) /
-					float64(200*time.Millisecond)
-				if gain > ccInflightGain+0.5 {
-					gain = ccInflightGain + 0.5
+					float64(50*time.Millisecond)
+				if gain > ccInflightGain+1.5 {
+					gain = ccInflightGain + 1.5
 				}
 			}
 			if s.ccStartup {
@@ -23207,7 +23654,7 @@ func (s *udpSession) ccInflightCapNow(now time.Time) int {
 				// the steady gain and the
 				// sample never proves the
 				// faster ramp.
-				gain = 2
+				gain = ccStartupGain
 			}
 			capF = s.estRate * eff.Seconds() * gain
 		}
@@ -23217,8 +23664,8 @@ func (s *udpSession) ccInflightCapNow(now time.Time) int {
 			// The hard bound must not clip the
 			// startup cap gain back to the
 			// steady one.
-			if want := int(s.estRate *
-				s.srtt.Seconds() * 2.5); want > hard {
+			if want := int(s.estRate * s.srtt.Seconds() *
+				(ccStartupGain + 0.5)); want > hard {
 				hard = want
 			}
 			if hard > 32<<20 {
@@ -23378,9 +23825,16 @@ func (s *udpSession) ccRouteSuspect(now time.Time,
 		return false
 	}
 	excess := trough - s.minRTT
-	threshold := s.minRTT / 8
-	if threshold < 30*time.Millisecond {
-		threshold = 30 * time.Millisecond
+	// The arm threshold sits under the residual
+	// excess an absorption step leaves, about half
+	// the excess it absorbed: a threshold at an
+	// eighth of the absorbed baseline flickered
+	// with that residual, the suspect never stood
+	// stable, and share probing never armed where
+	// absorption had sealed the share.
+	threshold := s.minRTT / 12
+	if threshold < 25*time.Millisecond {
+		threshold = 25 * time.Millisecond
 	}
 	if excess <= threshold || !s.ccQueueing(now) {
 		s.ccSuspectSince = time.Time{}
@@ -24072,6 +24526,20 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 		effectiveStart = s.ackWinKarnBound
 	}
 	iv := now.Sub(effectiveStart)
+	if seeding && provenSeed &&
+		s.ackWinBytes >= ccMinInflight && iv < win {
+		// A window-limited ACK batch proves a
+		// minimum window of delivery inside one
+		// batch spacing, then no ACK arrives for
+		// a round trip: waiting out the sample
+		// window seeds from the batch gap at a
+		// multi-second delay and starts the ramp
+		// a round trip late at a collapsed rate.
+		// Seed now over the sample window; the
+		// seed cap bounds the rate by the window
+		// clocked over the RTT either way.
+		iv = win
+	}
 	if iv < win || s.ackWinBytes == 0 ||
 		(seeding && !(provenSeed && s.ackWinBytes >= ccMinInflight)) {
 		return
@@ -24180,7 +24648,9 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 			// srtt stretches the tail for many
 			// round trips past the seal opening.
 			gain := ccPaceGain
-			if s.ccTroughExcess(now) <=
+			if s.ccStartup {
+				gain = ccStartupGain
+			} else if s.ccTroughExcess(now) <=
 				ccQueueTarget {
 				// No queue stands: delivery past
 				// the estimate is capacity the
@@ -24250,6 +24720,9 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 	// first window cannot pace at the ceiling.
 	if s.estRate > 0 && sample > 2*s.estRate {
 		sample = 2 * s.estRate
+		if s.ccStartup {
+			sample = ccStartupGain * s.estRate
+		}
 	}
 	if seeding {
 		if seedCap := s.ccSeedCap(rtt); sample > seedCap {
@@ -24356,7 +24829,21 @@ func (s *udpSession) ccGrowCwndAt(now time.Time,
 	provenBDP := 0.0
 	if cfg.udpCCDelay && s.estRate > 0 && s.minRTT > 0 &&
 		s.ccQueueFactor(now) >= 1 {
-		provenBDP = s.estRate * (s.minRTT + ccQueueTarget).Seconds()
+		// The trough confirms no standing queue,
+		// so srtt past the baseline is ACK or host
+		// delay the window still clocks: a proven
+		// window sized to the baseline alone
+		// delivers provenBDP/srtt under a batched
+		// ACK timer, the sample confirms that
+		// rate, and the estimate seals under the
+		// link. Clock srtt, as the inflight cap
+		// already does in this state.
+		eff := s.minRTT + ccQueueTarget
+		if s.srtt > eff {
+			eff = s.srtt
+		}
+		provenBDP = s.estRate * eff.Seconds() *
+			ccInflightGain
 	}
 	// A collapsed estimate with a confirming trough
 	// probes the window at slow-start pace: the
@@ -24383,7 +24870,16 @@ func (s *udpSession) ccGrowCwndAt(now time.Time,
 				s.srtt < time.Second &&
 				s.ccTroughConfirms(now))
 	if s.cwnd < s.ssthresh || s.cwnd < provenBDP || probe {
-		s.cwnd += float64(ackedBytes)
+		grow := float64(ackedBytes)
+		if s.ccStartup {
+			// Startup window growth matches the
+			// ramp gain: slow-start doubling per
+			// round trip is the binding clock on
+			// a multi-second path even when
+			// pacing and the cap admit tripling.
+			grow *= ccStartupGain - 1
+		}
+		s.cwnd += grow
 	} else {
 		s.cwnd += float64(udpDataMax) * float64(ackedBytes) / s.cwnd
 	}
@@ -24423,8 +24919,8 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 		}
 		contigAck++
 	}
-	if rwnd > 32<<20 {
-		rwnd = 32 << 20
+	if rwnd > udpRecvCapMax {
+		rwnd = udpRecvCapMax
 	}
 	now := time.Now()
 	ackedBytes := 0
@@ -24758,16 +25254,21 @@ func (s *udpSession) effectiveRate() float64 {
 // bytes it must pay for at the recent packet size,
 // relative to the maximum-datagram ratio the pacing
 // gains already cover. It is 1 for full datagrams and
-// rises for small packets, bounded so a run of tiny
-// packets cannot inflate budgets without limit; the
+// rises for small packets to the measured ratio: a
+// cap under the measured ratio paces delivery under
+// the estimate at tiny packet sizes, and the
+// estimate then follows delivery down. The bound is
+// the largest ratio a datagram can carry, one
+// payload byte in a padded packet, and the
 // configured ceiling still bounds the pacer itself.
 func (s *udpSession) wireFactor() float64 {
 	if s.wireRatio <= ccWireRatio {
 		return 1
 	}
 	f := s.wireRatio / ccWireRatio
-	if f > 8 {
-		f = 8
+	if max := float64(paddedWireLen(25)) /
+		ccWireRatio; f > max {
+		f = max
 	}
 	return f
 }
@@ -25286,13 +25787,13 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 			// excess shaping below drains it.
 			probe = ccPaceGain
 			if s.ccStartup {
-				// Startup doubles the probe:
-				// delivery lags pacing by a
-				// round trip, so a gain near
-				// unity compounds at only a
-				// few percent per round trip
+				// Startup paces at the ramp
+				// gain: delivery lags pacing
+				// by a round trip, so a gain
+				// near unity compounds at only
+				// a few percent per round trip
 				// against the lagging sample.
-				probe = 2
+				probe = ccStartupGain
 			}
 		}
 		if (s.ccRateCollapsed(now) ||
@@ -25360,18 +25861,30 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 			// and flooring its gain compounds
 			// the overstatement into queue.
 			if excess > 50*time.Millisecond &&
-				s.minRTT > 500*time.Millisecond &&
-				excess <= 250*time.Millisecond &&
+				(s.ccSuspectStable(now) ||
+					excess > 100*time.Millisecond) &&
 				s.lastSample > 0 &&
-				s.estRate <= s.lastSample*21/20 {
-				// Absorbed long baseline at a
-				// moderate excess with the
+				s.estRate <= s.lastSample*21/20 &&
+				s.ccTrough() <= s.ccBaseFloor+
+					2*ccQueueCeiling+250*time.Millisecond {
+				// A trough proven stable under
+				// drain pacing is queue other
+				// traffic holds or a lengthened
+				// route, at any baseline and
+				// excess depth, with the
 				// estimate sealed at proven
 				// delivery: full probe gain is
 				// the share buy-back clock.
-				// Drain pacing here delivers
-				// exactly the estimate and
-				// seals the share.
+				// Drain or standing pacing here
+				// delivers exactly the estimate
+				// and seals the share where the
+				// absorption steps left it. The
+				// probe stops at the queue
+				// budget over the lowest recent
+				// baseline, past which pacing
+				// holds the share it bought
+				// instead of growing the queue
+				// further.
 				gain = ccPaceGain
 			} else if excess > 50*time.Millisecond &&
 				!s.ccSuspectStable(now) {
@@ -25399,24 +25912,7 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 			}
 			if excess > 250*time.Millisecond &&
 				s.ccSuspectStable(now) {
-				if s.ccTrough() <= s.ccBaseFloor+
-					2*ccQueueCeiling+250*time.Millisecond {
-					// Stable deep trough: full
-					// probe gain buys share at a
-					// rate the window can
-					// answer; a five-percent
-					// probe grows the window
-					// slower than sample noise
-					// resets the estimate under
-					// it. The probe stops at the
-					// queue ceiling over the
-					// lowest recent baseline,
-					// past which pacing holds
-					// the share it bought instead
-					// of growing the queue
-					// further.
-					gain = ccPaceGain
-				} else if gain < ccStandingGainMin {
+				if gain < ccStandingGainMin {
 					// Holding share past the
 					// ceiling still paces above
 					// wire overhead: at a drain
@@ -25809,8 +26305,8 @@ func (s *udpSession) trySend() {
 		}
 		hardCap := ccInflightHardCap(s.estRate, s.srtt)
 		if s.ccStartup && s.estRate > 0 && s.srtt > 0 {
-			if want := int(s.estRate *
-				s.srtt.Seconds() * 2.5); want > hardCap {
+			if want := int(s.estRate * s.srtt.Seconds() *
+				(ccStartupGain + 0.5)); want > hardCap {
 				hardCap = want
 			}
 			if hardCap > 32<<20 {
@@ -26227,6 +26723,26 @@ func (s *udpSession) urgentRefillRate() float64 {
 	rate := s.effectiveRate() * s.wireFactor() * ccExemptShare
 	if floor := udpMaxDatagram * ccExemptShare; rate < floor {
 		rate = floor
+	}
+	// An upload-only session builds no send
+	// estimate, so a refill scaled to the send
+	// direction alone floors near one datagram a
+	// second while the ACKs the upload earns cost
+	// one small datagram per two data datagrams:
+	// the ACK lane starves and the peer's upload
+	// clocks at the refill rate. Floor the refill
+	// at twice the ACK cost of the proven receive
+	// rate, a small fraction of traffic already
+	// received, so credit return keeps pace with
+	// the direction that earns it.
+	if s.recvRate > 0 && !s.recvRateAt.IsZero() &&
+		time.Since(s.recvRateAt) < 5*time.Second {
+		ackNeed := s.recvRate *
+			float64(paddedWireLen(24)) /
+			(2 * udpDataMax) * 2
+		if ackNeed > rate {
+			rate = ackNeed
+		}
 	}
 	return rate
 }
@@ -29982,6 +30498,27 @@ func (s *udpSession) tick() {
 	s.trySend()
 }
 
+// muxFeedCap is how much send buffer may stand
+// before the actor stops pulling writer batches: a
+// tenth of a second of the estimated rate, so the
+// queued bytes ahead of an interactive frame are a
+// bounded delay slice at any rate, capped where a
+// fast link keeps a deep feed. The slice scales
+// with the rate through the whole range: a step
+// from no feed to a tenth of the rate at one
+// threshold starved the writer just under it and
+// queued a burst just past it, at the same path.
+func muxFeedCap(estRate float64) int {
+	if !cfg.udpCCDelay || estRate <= 0 {
+		return 256 << 10
+	}
+	feedCap := int(estRate * 0.1)
+	if feedCap > 256<<10 {
+		feedCap = 256 << 10
+	}
+	return feedCap
+}
+
 func (s *udpSession) run() {
 	if s.runDone != nil {
 		defer close(s.runDone)
@@ -30062,21 +30599,7 @@ func (s *udpSession) run() {
 			// pull the next writer batch when the send buffer is
 			// near drained, bounded by a slice of the estimated
 			// rate so fast links still keep the pipe full.
-			feedCap := 256 << 10
-			if cfg.udpCCDelay && s.estRate > 0 {
-				// Pull the next batch only once the send buffer
-				// has drained on slow links: every queued byte
-				// is delay ahead of an interactive frame, and
-				// the writer batch plus inflight already cover
-				// the pipe. Fast links keep a deep feed.
-				feedCap = int(s.estRate * 0.1)
-				if s.estRate < 200<<10 {
-					feedCap = 0
-				}
-				if feedCap > 256<<10 {
-					feedCap = 256 << 10
-				}
-			}
+			feedCap := muxFeedCap(s.estRate)
 			if len(s.sendBuf) <= feedCap {
 				muxCh = s.muxOut
 			}
@@ -31055,15 +31578,13 @@ func main() {
 		version, cfg.transport, cfg.muxOn, cfg.blockPrivate, len(cfg.psks))
 	go statReport()
 
-	// A listen spelling carrying secret-shaped
-	// material (a full IPv6 form can encode it) is
-	// never echoed into a fatal log line, and the
-	// resolver error, which quotes the address, is
-	// dropped with it.
-	listenForLog := cfg.listen
-	if strippedHexRun(cfg.listen) >= 32 {
-		listenForLog = "(redacted)"
-	}
+	// A listen spelling is never echoed into a
+	// fatal log line, and the resolver error, which
+	// quotes the address, is dropped with it: an
+	// address form can encode material in its
+	// groups, dotted or otherwise, at any chunk
+	// size a threshold would have to guess at.
+	listenForLog := "(redacted)"
 	if cfg.transport == "udp" || cfg.transport == "both" {
 		uaddr, err := net.ResolveUDPAddr("udp", cfg.listen)
 		if err != nil {

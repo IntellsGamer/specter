@@ -52,20 +52,10 @@ type gateAck struct {
 
 func gateWire(payload int) float64 {
 	total := float64(udpHdrLen+2+udpDataPrefix+payload) + 16
-	step := 256.0
-	if total < 1024 {
-		step = 64
-	} else if total < 4096 {
-		step = 128
+	if total >= udpMaxTotal {
+		return total
 	}
-	wire := total + step/2
-	if wire > total+maxPad {
-		wire = total + maxPad
-	}
-	if wire > udpMaxTotal {
-		wire = udpMaxTotal
-	}
-	return wire
+	return expectedWireLen(total, maxPad, udpMaxTotal)
 }
 
 func newGateSim(prop time.Duration, link float64,

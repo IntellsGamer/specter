@@ -457,10 +457,74 @@ func safeConfigKeyName(key string) string {
 // itself be a credential pasted into the wrong field,
 // and a config path may be one pasted where a path
 // belongs, so neither is ever quoted at startup.
+// Exact-string replacement alone is not enough for a
+// path: an error may quote a derived path (the ticket
+// cache beside the config), the parent directory, a
+// single component carrying a credential chunk, or
+// the same path with the other separator. Each
+// secret therefore also scrubs its separator-flipped
+// form, every parent prefix, and every component
+// long enough to carry a chunk, longest first so a
+// prefix is not left half-scrubbed.
 func scrubSecrets(s string, secrets ...string) string {
 	for _, secret := range secrets {
-		if secret != "" {
-			s = strings.ReplaceAll(s, secret, "<redacted>")
+		if secret == "" {
+			continue
+		}
+		variants := []string{secret,
+			strings.ReplaceAll(secret, "/", `\`),
+			strings.ReplaceAll(secret, `\`, "/")}
+		// Parent prefixes and components, split on
+		// either separator.
+		parts := strings.FieldsFunc(secret,
+			func(r rune) bool { return r == '/' || r == '\\' })
+		for i := 1; i < len(parts); i++ {
+			variants = append(variants,
+				strings.Join(parts[:i], "/"),
+				strings.Join(parts[:i], `\`))
+			if strings.HasPrefix(secret, "/") ||
+				strings.HasPrefix(secret, `\`) {
+				variants = append(variants,
+					"/"+strings.Join(parts[:i], "/"),
+					`\`+strings.Join(parts[:i], `\`))
+			}
+		}
+		for _, part := range parts {
+			// Short components are ordinary names
+			// (tmp, etc, a drive letter); scrubbing
+			// them would mangle unrelated text.
+			// A component of eight or more can
+			// carry a credential chunk.
+			if len(part) >= 8 {
+				variants = append(variants, part)
+			}
+		}
+		if len(parts) > 1 {
+			// A derived sibling path shares the
+			// parent and the filename stem with a
+			// different extension; scrub that
+			// prefix so the stem does not stand.
+			base := parts[len(parts)-1]
+			if dot := strings.LastIndex(base, "."); dot > 0 {
+				stem := base[:dot]
+				parent := parts[:len(parts)-1]
+				variants = append(variants,
+					strings.Join(parent, "/")+"/"+stem,
+					strings.Join(parent, `\`)+`\`+stem)
+				if strings.HasPrefix(secret, "/") ||
+					strings.HasPrefix(secret, `\`) {
+					variants = append(variants,
+						"/"+strings.Join(parent, "/")+"/"+stem,
+						`\`+strings.Join(parent, `\`)+`\`+stem)
+				}
+			}
+		}
+		slices.SortFunc(variants,
+			func(a, b string) int { return len(b) - len(a) })
+		for _, v := range variants {
+			if v != "" {
+				s = strings.ReplaceAll(s, v, "<redacted>")
+			}
 		}
 	}
 	return s
@@ -2592,8 +2656,11 @@ func persistTickets() {
 				ticketPersistWarned = true
 				ticketMu.Unlock()
 				if warn {
-					logf(logWarn, "ticket cache %s could not be written; tickets stay in memory and persistence retries until the cache is written",
-						ticketFile())
+					// The cache path derives from
+					// the config path and is never
+					// quoted: a component of it may
+					// carry a credential chunk.
+					logf(logWarn, "ticket cache could not be written; tickets stay in memory and persistence retries until the cache is written")
 				}
 				ticketFileMu.Unlock()
 				scheduleTicketRetry()
@@ -2613,8 +2680,7 @@ func persistTickets() {
 				time.Since(started) >= ticketPersistBudget
 			ticketMu.Unlock()
 			if recovered {
-				logf(logInfo, "ticket cache %s written",
-					ticketFile())
+				logf(logInfo, "ticket cache written")
 			}
 			if overBudget {
 				// Saves kept arriving past the
@@ -3687,6 +3753,75 @@ func padLen(total int, rng *uint64) int {
 	return pad
 }
 
+// expectedPadLen is the mean padding padLen draws for
+// a pre-padding total, before any caller cap. The
+// draw takes two values: rounding total plus a
+// uniform jitter below the bucket step up to a step
+// multiple pads to the next multiple for most
+// jitters and one step past it for the rest, and
+// the mean of that distribution is step-1 at every
+// total, not step/2. Pricing the mean at step/2
+// undercharges every small packet by about half a
+// step, which is most of its wire cost.
+func expectedPadLen(total float64) float64 {
+	step := 256.0
+	if total < 1024 {
+		step = 64
+	} else if total < 4096 {
+		step = 128
+	}
+	// Two-point distribution: pad a with count ca of
+	// step jitters, pad a+step with the rest. The
+	// caller cap is applied by expectedWireLen,
+	// which needs the points, not just the mean.
+	a, ca := padPoints(total, step)
+	return (a*ca + (a+step)*(step-ca)) / step
+}
+
+// padPoints returns the lower padding value padLen
+// can draw for total and how many of the step
+// jitter values draw it; the remaining jitters draw
+// one step more.
+func padPoints(total, step float64) (float64, float64) {
+	r := math.Mod(total, step)
+	if r == 0 {
+		return 0, 1
+	}
+	// Jitter at most step-r rounds to the next
+	// multiple; the r-1 larger jitters round one
+	// multiple past it. A fractional total (a
+	// smoothed packet size) interpolates the
+	// counts the same way.
+	return step - r, step - r + 1
+}
+
+// expectedWireLen is the mean sealed length for a
+// pre-padding total under a padding cap and a wire
+// ceiling: the two-point padding distribution with
+// each point capped, so a total near the ceiling,
+// where the upper point truncates, prices below
+// total plus the uncapped mean.
+func expectedWireLen(total, padCap, wireCap float64) float64 {
+	step := 256.0
+	if total < 1024 {
+		step = 64
+	} else if total < 4096 {
+		step = 128
+	}
+	a, ca := padPoints(total, step)
+	wire := func(pad float64) float64 {
+		if pad > padCap {
+			pad = padCap
+		}
+		w := total + pad
+		if wireCap > 0 && w > wireCap {
+			w = wireCap
+		}
+		return w
+	}
+	return (wire(a)*ca + wire(a+step)*(step-ca)) / step
+}
+
 // sealRecord seals one TCP record. Full records (data at the mode cap)
 // carry no padding; smaller records get bucket padding capped at maxPad.
 func sealRecord(dst []byte, aead cipher.AEAD, iv []byte, seq uint64, mode, typ byte, data []byte, rng *uint64) []byte {
@@ -3719,12 +3854,15 @@ func sealedRecordLen(mode byte, dataLen int) int {
 // frameWireCharge is the batch-budget charge for one
 // mux frame on its carrier. A TCP trunk seals each
 // frame as its own record, so the worst-case padding
-// estimate stands. A UDP trunk length-prefixes frames
-// into the reliable session stream and coalesces them
-// into datagrams, so a frame costs its length plus
-// the prefix, scaled by the datagram wire ratio;
-// charging worst-case record padding per frame there
-// left a third to a half of every batch empty.
+// estimate stands: the same charge prices DRR
+// deficit, where a mean charge lets small frames
+// overspend their share. A UDP trunk length-prefixes
+// frames into the reliable session stream and
+// coalesces them into datagrams, so a frame costs
+// its length plus the prefix, scaled by the datagram
+// wire ratio; charging worst-case record padding per
+// frame there left a third to a half of every batch
+// empty.
 func frameWireCharge(udp bool, frameLen int) int {
 	if !udp {
 		return sealedRecordLen(modeMux, frameLen)
@@ -5147,8 +5285,22 @@ func (t *muxTrunk) reclaimIdleWindows(now time.Time) int64 {
 		if written := s.lastWrite.Load(); written > last {
 			last = written
 		}
-		if last == 0 ||
-			now.Sub(time.Unix(0, last)) < muxIdleWindowAfter {
+		// Active means recent activity or standing
+		// demand: queued bytes either way, or credit
+		// earned and not yet granted. A zero
+		// timestamp with none of those is no
+		// evidence of activity at all; counting it
+		// active forever shrank the fair share
+		// beside streams that never moved, and
+		// exempted their windows from decay.
+		s.mu.Lock()
+		demand := s.inBytes > 0 || s.outBytes > 0 ||
+			s.consumed > 0
+		s.mu.Unlock()
+		if demand ||
+			(last != 0 &&
+				now.Sub(time.Unix(0, last)) <
+					muxIdleWindowAfter) {
 			active++
 		}
 	}
@@ -5162,8 +5314,12 @@ func (t *muxTrunk) reclaimIdleWindows(now time.Time) int64 {
 		if written := s.lastWrite.Load(); written > last {
 			last = written
 		}
-		idle := last != 0 &&
-			now.Sub(time.Unix(0, last)) >= muxIdleWindowAfter
+		demand := s.inBytes > 0 || s.outBytes > 0 ||
+			s.consumed > 0
+		idle := !demand &&
+			(last == 0 ||
+				now.Sub(time.Unix(0, last)) >=
+					muxIdleWindowAfter)
 		if s.dead || s.recvFIN {
 			s.mu.Unlock()
 			continue
@@ -5223,8 +5379,19 @@ func (t *muxTrunk) reclaimIdleWindows(now time.Time) int64 {
 			// against is already near its fair
 			// share.
 			if s.decayCeilAt.IsZero() {
-				s.decayCeilAt = time.Unix(0, last).
-					Add(muxIdleWindowAfter)
+				if last == 0 {
+					// No activity stamp: the
+					// idle stretch is at least
+					// the idle window, so the
+					// clock starts that far
+					// back instead of at the
+					// epoch.
+					s.decayCeilAt = now.Add(
+						-muxIdleWindowAfter)
+				} else {
+					s.decayCeilAt = time.Unix(0, last).
+						Add(muxIdleWindowAfter)
+				}
 			}
 			s.decayCeilLocked(now)
 		}
@@ -8198,6 +8365,17 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			sample.minRTT >= b.lifeMinRTT {
 			to = b.lifeMinRTT
 		}
+		if to > b.minRTT && b.minRTT > 0 &&
+			b.shareFromLevel > 0 &&
+			b.shareFromLevel <= trunkBufMin &&
+			b.lifeMinRTT > 0 &&
+			to > b.lifeMinRTT+50*time.Millisecond {
+			// A floor share step stands behind
+			// this sample: expiring the baseline
+			// up through the cross queue it
+			// bought share in ratchets it.
+			return
+		}
 		if b.minRTT > 0 && (to > b.minRTT*2 ||
 			to*2 < b.minRTT) {
 			// A baseline moving by more than a
@@ -10810,6 +10988,10 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	if shareExcess > 250*time.Millisecond {
 		shareFullCap = 1.25
 	}
+	// A level under the floor was drained there by
+	// a queue verdict; stepping back up from it is
+	// regrowth, not a floor share step.
+	floorShare := b.level == trunkBufMin
 	shareQualified := mature && queueStanding && b.queueCap &&
 		now.After(b.swingUntil) &&
 		shareExcess > 75*time.Millisecond &&
@@ -11224,12 +11406,29 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	lifeWantRaw := rate *
 		(b.lifeMinRTT + 50*time.Millisecond).Seconds() /
 		trunkUsableRatio(factor)
-	flapAudit := rate >= 50_000 &&
-		fullRatio > 0.80 && fullRatio <= 1.15 &&
-		(b.lifeAuditAt.IsZero() ||
-			now.Sub(b.lifeAuditAt) > 8*time.Second) &&
-		(b.routeVerdictAt.IsZero() ||
-			now.Sub(b.routeVerdictAt) > 10*time.Second) &&
+	// The audit gate is divergence plus standing
+	// queue, rate-scaled: the baseline stands far
+	// past the lifetime minimum, the sample stands
+	// far past it too (queue the baseline cannot
+	// explain if the route returned short), and
+	// the level stands well past what the lifetime
+	// minimum sizes at the proven rate. No absolute
+	// rate floor: a slow link flaps the same shape
+	// at smaller windows, and its clock scales by
+	// the sample instead. The drain step's answer
+	// separates the shapes: a shortened route's
+	// sample falls at a held rate and the chain
+	// drains on, a long route's rate falls and
+	// regrowth restores the level.
+	flapClock := 2 * suspectSample
+	if flapClock < 500*time.Millisecond {
+		flapClock = 500 * time.Millisecond
+	}
+	if flapClock > 4*time.Second {
+		flapClock = 4 * time.Second
+	}
+	flapAudit := b.lifeMinRTT > 0 && rate > 0 &&
+		fullRatio > 0.70 && fullRatio <= 1.35 &&
 		(baselineStale &&
 			float64(b.level) > wantRaw*1.08 &&
 			suspectSample > b.minRTT+50*time.Millisecond &&
@@ -11242,6 +11441,29 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				suspectSample > b.lifeMinRTT+100*time.Millisecond &&
 				(suspectSample < b.minRTT-25*time.Millisecond ||
 					b.basePeak > b.minRTT+50*time.Millisecond) ||
+			// A baseline that already fell back
+			// near the lifetime minimum while the
+			// level regrew to the floor stands in
+			// the same shape with no stale
+			// baseline left to key on: sizing
+			// never goes under the floor, the
+			// stable-excess audit needs a level
+			// past it, and probe suppression
+			// judged on the long route blocks the
+			// excess evidence that would earn a
+			// queue verdict there, so the floor
+			// window's queue stands for the
+			// suppression span. The fallen peak
+			// is the flap history, and a raw want
+			// far under the floor separates the
+			// standing queue from a serving
+			// level; the drain step's verdict
+			// regrows it if the rate falls.
+			b.level <= trunkBufMin &&
+				b.basePeak > b.minRTT+50*time.Millisecond &&
+				suspectSample > b.lifeMinRTT+100*time.Millisecond &&
+				suspectSample > b.minRTT+50*time.Millisecond &&
+				float64(b.level) > wantRaw*3/2 ||
 			baselineStale && b.lifeAuditDrain &&
 				!b.baselineUpAt.IsZero() &&
 				now.Sub(b.baselineUpAt) > 30*time.Second &&
@@ -11249,7 +11471,39 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				suspectSample <= b.minRTT+50*time.Millisecond &&
 				float64(b.level) > lifeWantRaw*3/2 &&
 				(b.minRTT <= 450*time.Millisecond ||
-					float64(b.level) < wantRaw*0.9))
+					float64(b.level) < wantRaw*0.9) ||
+			// Held-rate drain chain: a step that
+			// held its rate at a level still past
+			// the sizing want is queue proof and
+			// the chain drains on the flap clock.
+			// At or under the want the rate held
+			// because the window still covers
+			// the BDP the baseline sizes;
+			// draining further cuts into it, and
+			// a sample falling under the baseline
+			// there is the shortened-route
+			// evidence the other arms judge.
+			b.lifeAuditDrain &&
+				b.auditFromLevel > b.level &&
+				b.auditRate > 0 &&
+				rate >= b.auditRate*0.97 &&
+				float64(b.level) > wantRaw &&
+				suspectSample > b.lifeMinRTT+120*time.Millisecond &&
+				float64(b.level) > lifeWantRaw*5/4) &&
+		(b.lifeAuditAt.IsZero() ||
+			now.Sub(b.lifeAuditAt) > flapClock) &&
+		(b.routeVerdictAt.IsZero() ||
+			now.Sub(b.routeVerdictAt) > 10*time.Second ||
+			// A drain step that held its rate is
+			// queue proof: the chain continues on
+			// the flap clock instead of waiting
+			// out a verdict dwell judged on the
+			// old sample. A long route's step
+			// drops the rate and the dwell holds.
+			b.lifeAuditDrain &&
+				b.auditFromLevel > b.level &&
+				b.auditRate > 0 &&
+				rate >= b.auditRate*0.97)
 	if (baselineStale || flapAudit) &&
 		(flapAudit || b.lifeAuditAt.IsZero() ||
 			now.Sub(b.lifeAuditAt) > auditInterval) &&
@@ -11263,7 +11517,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		(b.level > trunkBufMin || flapAudit && b.level > 6<<10) &&
 		suspectSample > 0 &&
 		!b.deepChain &&
-		rate >= 50_000 {
+		rate > 0 {
 		b.lifeAuditAt = now
 		b.lifeAuditDrain = true
 		if flapAudit {
@@ -11271,6 +11525,14 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			b.auditRate = rate
 		}
 		routeTarget = trunkBufLevelDown(b.level - 1)
+		if flapAudit && b.level <= trunkBufMin {
+			// At the floor one finer step lands
+			// on a level the verdict regrows
+			// before the chain can drain again;
+			// step to three quarters so the
+			// queue actually clears.
+			routeTarget = trunkBufLevelDown(b.level * 3 / 4)
+		}
 		want = routeTarget
 		routeShrinkRaised = true
 		routeRaiseRecent = suspectSample
@@ -11295,8 +11557,14 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// separates them: the queue sample falls with
 	// the window and regrowth restores the level,
 	// the lengthened sample stands and the verdict
-	// expires the baseline to it.
-	if heldStanding && !routeShrinkRaised &&
+	// expires the baseline to it. A proven share
+	// verdict standing inside its sample bound has
+	// already separated them: the excess is queue
+	// other traffic holds, and draining the level
+	// the share step bought surrenders the share
+	// and expires the baseline through that queue.
+	if heldStanding && !shareStanding &&
+		!routeShrinkRaised &&
 		b.routeFromLevel == 0 && b.warm &&
 		!wireYoung && wireProof && mature &&
 		b.level > trunkBufMin &&
@@ -11751,6 +12019,33 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// separated from a demand-limited rate, whose
 	// step buys nothing and suppresses the next.
 	shareRaised := false
+	if !shareQualified && floorShare && mature &&
+		shareExcess > 40*time.Millisecond &&
+		shareExcess <= 100*time.Millisecond &&
+		wantRaw > float64(b.level)*0.90 &&
+		wantRaw < float64(b.level)*1.3 &&
+		rate*b.minRTT.Seconds() > float64(b.level)*0.93 &&
+		fullRatio > 0.80 && fullRatio <= 1.15 &&
+		(b.shareAt.IsZero() ||
+			now.Sub(b.shareAt) >= 60*time.Second) &&
+		now.After(b.shareSuppressUntil) &&
+		b.shareFromLevel == 0 {
+		// Floor share without a queue verdict: a
+		// full window at the floor standing in
+		// stable moderate excess, sized at its
+		// want, is share other traffic holds; the
+		// excess is too shallow for a queue
+		// verdict to arm, so the share probe is
+		// the only separation. A clean slow link
+		// at the floor reads part-full and its
+		// want sits far under the level, so it
+		// does not take the step. One step only:
+		// climbing further from the floor without
+		// a queue verdict ratchets the baseline
+		// through the cross queue.
+		shareQualified = true
+		b.shareSuppressUntil = now.Add(10 * time.Minute)
+	}
 	if shareQualified && !routeActive && !routeRaised &&
 		!routeShrinkRaised {
 		if up := trunkBufLevelUp(b.level); up > b.level {
@@ -11775,6 +12070,20 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	}
 	if routeActive && want > b.level {
 		want = b.level
+	}
+	if want > b.level &&
+		b.lifeMinRTT > 0 &&
+		b.minRTT <= b.lifeMinRTT+50*time.Millisecond &&
+		b.auditFromLevel > b.level &&
+		!b.lifeAuditAt.IsZero() &&
+		now.Sub(b.lifeAuditAt) < 60*time.Second &&
+		float64(want) > lifeWantRaw*5/4 {
+		// Regrowing past the lifetime want in a
+		// jump restands the queue the drain
+		// removed, at a larger level than it
+		// started from. One finer level at a
+		// time re-proves the rate instead.
+		want = trunkBufLevelUp(b.level)
 	}
 	if b.lifeAuditDrain && want > b.level &&
 		suspectSample > 0 &&
@@ -15744,6 +16053,39 @@ type udpSession struct {
 	// stale baseline sealed off, bounded by a
 	// queue-bytes ceiling in the suspect judge.
 	ccSealedProbe bool
+	// Probe verdict state: when the sealed probe
+	// armed, the cap window and trough it armed at.
+	// Growing the window separates a lengthened
+	// route, whose trough stands while the window
+	// grows, from a queue other traffic holds,
+	// whose trough rises by the window growth
+	// priced at the proven peak. Absorption past
+	// the lifetime minimum plus a band needs that
+	// route verdict; without it the baseline stays
+	// near the lifetime minimum and a fair window
+	// floor holds the share instead.
+	ccProbeSince      time.Time
+	ccProbeWin0       float64
+	ccProbeFlight0    float64
+	ccProbeGrew       float64
+	ccProbeJudgeAt    time.Time
+	ccProbeTrough0    time.Duration
+	ccProbeBlockUntil time.Time
+	ccRouteVerdict    bool
+	// Fair window hold after a queue verdict: the
+	// window floor that holds a usable share
+	// beside cross traffic without absorbing its
+	// queue into the baseline, and when it ends.
+	ccFairWin      float64
+	ccFairWinUntil time.Time
+	// ACK clock gap: the smoothed spacing of
+	// acked chunks. Batched or deferred ACKs clock
+	// the window in bursts, so the inflight cap
+	// and pacing burst must cover the gap or
+	// delivery serializes behind it.
+	ccAckGap       time.Duration
+	ccAckChunkAt   time.Time
+	ccAckGapSeenAt time.Time
 	// ccLifeMinRTT is the smallest baseline the
 	// session has held, and ccBasePeak the largest:
 	// a baseline standing far above the lifetime
@@ -15854,20 +16196,19 @@ type udpSession struct {
 	onDead     func()
 	deadOnce   sync.Once
 	earlyUntil time.Time
-	// earlyAccepted and cookiePresented record how the
-	// handshake authorized early server-to-client data:
-	// an early-accepted reply, or a RETRY cookie the
-	// client presented. A cookie authorizes early DATA
-	// in udp-stream mode only; udp-mux requires an
-	// early-accepted reply. On a cold handshake neither
-	// holds and early-key datagrams are dropped, with
-	// FS retransmission recovering the bytes.
-	earlyAccepted   bool
-	cookiePresented bool
-	flipped         bool
-	lastRecv        time.Time
-	lastSend        time.Time
-	wake            chan struct{}
+	// earlyAccepted records whether the handshake
+	// reply authorized early server-to-client data.
+	// A RETRY cookie the client presented proves
+	// address ownership for the hello; it does not
+	// authorize early DATA in any mode. Without an
+	// early-accepted reply, early-key datagrams are
+	// dropped, with FS retransmission recovering
+	// the bytes.
+	earlyAccepted bool
+	flipped       bool
+	lastRecv      time.Time
+	lastSend      time.Time
+	wake          chan struct{}
 
 	lastDupAck   time.Time
 	lastChall    time.Time
@@ -16196,9 +16537,7 @@ func (u *udpSession) open(dg []byte) (typ byte, seq uint64, data []byte, early b
 	// reorder cap burn the budget before dedup judges it.
 	// handleDatagram charges the budget at its acceptance
 	// point, under the session lock.
-	if typ == udpData &&
-		(u.earlyAccepted ||
-			(u.cookiePresented && u.mode == modeUDPStream)) &&
+	if typ == udpData && u.earlyAccepted &&
 		time.Now().Before(u.earlyUntil) {
 		if data, err = u.ks.openEarlyS2C(try); err == nil {
 			streamBytes := len(data) - udpDataPrefix
@@ -16495,16 +16834,68 @@ func (u *udpSession) ccQueueingAtLocked(now time.Time) bool {
 }
 
 // ccAbsorbCapLocked is the total baseline rise one
-// absorption chain may take: enough for a large
-// genuine lengthening in one step, bounded so a
-// standing queue cannot ratchet the baseline
-// without limit across repeated steps.
+// absorption chain may take without a route
+// verdict: the baseline may stand at most a band
+// above the lifetime minimum, so a standing queue
+// cannot ratchet it upward a step at a time, each
+// step resetting the excess the next step absorbs.
+// A larger rise needs the sealed probe's verdict
+// that the trough stands while the window grows;
+// the verdict re-bases directly and does not spend
+// this budget. The budget scales with delivered
+// share through the probe: a share other traffic
+// holds earns a fair window floor, not baseline.
 func (u *udpSession) ccAbsorbCapLocked() time.Duration {
-	cap := 2 * u.ccAbsorbBase
-	if cap < 500*time.Millisecond {
-		cap = 500 * time.Millisecond
+	if u.ccRouteVerdict {
+		cap := 2 * u.ccAbsorbBase
+		if cap < 500*time.Millisecond {
+			cap = 500 * time.Millisecond
+		}
+		return cap
+	}
+	life := u.ccLifeMinRTT
+	if life <= 0 || life > u.ccAbsorbBase {
+		life = u.ccAbsorbBase
+	}
+	cap := life + 100*time.Millisecond - u.ccAbsorbBase
+	if cap < 0 {
+		cap = 0
 	}
 	return cap
+}
+
+// ccProbeWinLocked is the sealed probe's window
+// target: the cap window it armed at, grown by
+// half per round trip up to the proven peak's BDP
+// at the trough it armed on. The growth is what
+// the verdict judges: a lengthened route serves
+// the larger window at the same trough, a queue
+// prices it into a rising trough.
+func (u *udpSession) ccProbeWinLocked(now time.Time) float64 {
+	if !u.ccSealedProbe || u.ccProbeWin0 <= 0 {
+		return 0
+	}
+	peak := u.ccAbsorbPeak
+	if peak <= 0 {
+		peak = u.ccBwPeak
+	}
+	win := u.ccProbeWin0
+	if u.srtt > 0 && !u.ccProbeSince.IsZero() {
+		steps := now.Sub(u.ccProbeSince).Seconds() /
+			u.srtt.Seconds()
+		if steps > 6 {
+			steps = 6
+		}
+		if steps > 0 {
+			win *= math.Pow(1.5, steps)
+		}
+	}
+	if peak > 0 && u.ccProbeTrough0 > 0 {
+		if cap := peak * u.ccProbeTrough0.Seconds(); win > cap {
+			win = cap
+		}
+	}
+	return win
 }
 
 // ccProbeCeilingLocked reports whether sealed share
@@ -16585,6 +16976,9 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 		u.ccSealedProbe = false
 		return
 	}
+	if u.ccLifeMinRTT == 0 || minRTT < u.ccLifeMinRTT {
+		u.ccLifeMinRTT = minRTT
+	}
 	excess := trough - minRTT
 	peakRef := u.ccBwPeak
 	if u.ccAbsorbPeak > peakRef {
@@ -16644,6 +17038,26 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 		// absorbing the standing queue at once.
 		u.ccSuspectFast = true
 	}
+	if collapsed && peakRef > 0 &&
+		u.ccDelivered > 0 &&
+		u.ccDelivered < peakRef*17/20 &&
+		excess > 75*time.Millisecond &&
+		u.srtt-trough <= 35*time.Millisecond {
+		// Delivery well under the peak at a stable
+		// deep excess with low spread is sealed by
+		// the stale baseline or held by other
+		// traffic; either way the probe verdict,
+		// not a slow absorption clock, separates
+		// them, and waiting tens of seconds lets
+		// the estimate spiral to the sealed share.
+		u.ccSuspectFast = true
+	}
+	if u.ccFairWin > 0 && collapsed &&
+		excess > ccQueueTarget {
+		// The queue verdict's fair window renews
+		// while the excess and collapse stand.
+		u.ccFairWinUntil = now.Add(30 * time.Second)
+	}
 	if collapsed && minRTT <= 300*time.Millisecond &&
 		excess <= 100*time.Millisecond &&
 		u.ccBwEstLocked() <= peakRef*21/20 &&
@@ -16672,29 +17086,189 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 		u.ccAbsorbPeak = peakRef
 		u.ccAbsorbSteps = 0
 	}
-	// A probe already growing the window keeps
-	// going while the rate stays collapsed and
-	// the queue ceiling holds, even as its own
-	// growth lifts the trough: re-arming on that
-	// rise would flicker the probe off for a span
-	// at a time. A trough falling fast is a queue
-	// draining or a route shortening, and ends it.
+	// A probe already growing the window is judged
+	// by the trough's answer to that growth. The
+	// window target grows by half a round trip at
+	// a time; after a few round trips the trough
+	// rise priced against the growth at the proven
+	// peak separates the shapes: a lengthened
+	// route's trough stands (rise near zero), a
+	// queue's trough rises by about the growth
+	// over the peak rate. The route verdict
+	// re-bases past the absorption budget and
+	// restores window and estimate to the proven
+	// peak's BDP; the queue verdict ends the
+	// probe, rolls the baseline back inside the
+	// budget, and holds a fair window floor
+	// instead of absorbing. A deadline bounds the
+	// probe either way, so a sealed rate cannot
+	// sit behind it for tens of seconds.
 	if u.ccSealedProbe {
-		if collapsed && u.ccProbeCeilingLocked(trough) &&
-			trough >= u.ccSuspectTrough-
-				max(25*time.Millisecond, excess/4) {
-			// The suspect trough stays at the
-			// probe's start: tracking a rising
-			// trough here would let a building
-			// depression queue ride the probe
-			// past the ceiling check that ends it.
-			u.ccSuspectBase = minRTT
+		win := u.ccProbeWinLocked(now)
+		if win > u.cwnd {
+			u.cwnd = win
+			if u.cwnd > 64<<20 {
+				u.cwnd = 64 << 20
+			}
+		}
+		if u.ssthresh < u.cwnd {
+			u.ssthresh = u.cwnd
+		}
+		if trough < u.ccProbeTrough0-
+			max(25*time.Millisecond, excess/4) ||
+			(!collapsed && peakRef > 0 &&
+				u.ccDelivered >= peakRef*93/100) {
+			// The queue drained or the rate
+			// recovered under the probe: no
+			// verdict is needed.
+			u.ccSealedProbe = false
+			u.ccSuspectSince = time.Time{}
+			u.ccSuspectFast = false
 			return
 		}
-		u.ccSealedProbe = false
-		u.ccSuspectSince = now
-		u.ccSuspectTrough = trough
-		u.ccSuspectBase = minRTT
+		judgeSpan := 4 * u.srtt
+		if judgeSpan < 2*time.Second {
+			judgeSpan = 2 * time.Second
+		}
+		if judgeSpan > 8*time.Second {
+			judgeSpan = 8 * time.Second
+		}
+		deadline := 10 * u.srtt
+		if deadline < 5*time.Second {
+			deadline = 5 * time.Second
+		}
+		if deadline > 20*time.Second {
+			deadline = 20 * time.Second
+		}
+		elapsed := now.Sub(u.ccProbeSince)
+		// Judge on actual inflight growth, not the
+		// window target: pacing and the ACK clock
+		// lag the target, and pricing growth that
+		// has not flown yet understates the queue
+		// rise it should have caused.
+		grew := float64(u.inflightByt) - u.ccProbeFlight0
+		if peakRef > 0 && grew > u.ccProbeWin0/4 &&
+			elapsed >= judgeSpan/2 &&
+			u.ccProbeJudgeAt.IsZero() {
+			// The trough answers flight growth a
+			// round trip later: packets just sent
+			// have not queued yet, and the trough
+			// still samples the smaller window.
+			// Record the growth and judge the
+			// trough after it has flown.
+			lag := 2 * u.srtt
+			if lag < time.Second {
+				lag = time.Second
+			}
+			if lag > 4*time.Second {
+				lag = 4 * time.Second
+			}
+			u.ccProbeGrew = grew
+			u.ccProbeJudgeAt = now.Add(lag)
+		}
+		if peakRef > 0 && u.ccProbeGrew > 0 &&
+			!u.ccProbeJudgeAt.IsZero() &&
+			!now.Before(u.ccProbeJudgeAt) {
+			grew = u.ccProbeGrew
+			rise := trough - u.ccProbeTrough0
+			priced := time.Duration(grew / peakRef *
+				float64(time.Second))
+			ratio := 0.0
+			if priced > 0 {
+				ratio = float64(rise) / float64(priced)
+			}
+			if ratio <= 0.35 {
+				target := trough -
+					15*time.Millisecond
+				if target < minRTT {
+					target = minRTT
+				}
+				u.minRTTPrev, u.minRTT, u.minRTTAt =
+					target, target, now
+				u.ccMinRTTFrozenSince = time.Time{}
+				u.ccQueueStoodAt = time.Time{}
+				u.ccSuspectSince = time.Time{}
+				u.ccSuspectFast = false
+				u.ccSealedProbe = false
+				u.ccRouteVerdict = false
+				u.ccRebaseAt = now
+				u.ccAbsorbBase = target
+				u.ccAbsorbPeak = peakRef
+				u.ccAbsorbSteps = 0
+				u.ccFairWin = 0
+				u.ccFairWinUntil = time.Time{}
+				u.lastDelayAt = time.Time{}
+				if u.bwEst < peakRef*17/20 {
+					u.bwEst = peakRef * 17 / 20
+				}
+				u.ccRecoverPeak = peakRef
+				u.ccRecoverUntil =
+					now.Add(30 * time.Second)
+				if bdp := peakRef *
+					target.Seconds(); u.cwnd < bdp {
+					u.cwnd = bdp
+					if u.cwnd > 64<<20 {
+						u.cwnd = 64 << 20
+					}
+				}
+				if u.ssthresh < u.cwnd {
+					u.ssthresh = u.cwnd
+				}
+				return
+			}
+			if ratio >= 0.6 || elapsed >= deadline {
+				u.ccSealedProbe = false
+				u.ccSuspectSince = time.Time{}
+				u.ccSuspectFast = false
+				u.ccProbeBlockUntil =
+					now.Add(30 * time.Second)
+				life := u.ccLifeMinRTT
+				if life <= 0 {
+					life = u.ccAbsorbBase
+				}
+				if life > 0 &&
+					minRTT > life+100*time.Millisecond {
+					rolled := life +
+						100*time.Millisecond
+					u.minRTTPrev, u.minRTT,
+						u.minRTTAt =
+						rolled, rolled, now
+					u.ccAbsorbBase = rolled
+					u.ccAbsorbPeak = peakRef
+					u.ccAbsorbSteps = 0
+				}
+				if life > 0 {
+					u.ccFairWin = peakRef *
+						(life + ccQueueTarget).
+							Seconds() * 3 / 4
+					u.ccFairWinUntil =
+						now.Add(60 * time.Second)
+				}
+				if u.ccDelivered > 0 &&
+					u.bwEst > u.ccDelivered*23/20 {
+					u.bwEst = u.ccDelivered
+				}
+				if u.ccFairWin > 0 &&
+					u.cwnd > u.ccFairWin*5/4 {
+					u.cwnd = u.ccFairWin * 5 / 4
+					u.ssthresh = u.cwnd
+				}
+				return
+			}
+		}
+		if elapsed >= deadline {
+			// The window could not grow enough
+			// to judge (a cwnd or rwnd bound
+			// outside the probe): end the probe
+			// and let the suspect re-arm on its
+			// span instead of holding it open.
+			u.ccSealedProbe = false
+			u.ccSuspectSince = now
+			u.ccSuspectTrough = trough
+			u.ccSuspectBase = minRTT
+			u.ccProbeBlockUntil =
+				now.Add(10 * time.Second)
+		}
 		return
 	}
 	if u.ccSuspectSince.IsZero() ||
@@ -16813,7 +17387,57 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 		u.ccDelivered*4 < u.ccAbsorbPeak &&
 		excess > 350*time.Millisecond &&
 		excess <= 500*time.Millisecond
+	// Arm the sealed probe when absorption cannot
+	// restore the rate: the trough stands past the
+	// absorption budget, or a share gate blocks
+	// the re-base. The probe grows the window and
+	// its verdict, not the excess shape, decides
+	// between re-basing and a fair window hold.
+	// Arming restores the estimate toward the
+	// proven peak and the window to the cap the
+	// stale baseline admits, so AIMD regrowth from
+	// a cut ssthresh does not seal the probe.
+	budgetCapped := trough-15*time.Millisecond >
+		u.ccAbsorbBase+u.ccAbsorbCapLocked()+
+			10*time.Millisecond
+	armProbe := func() {
+		u.ccSealedProbe = true
+		u.ccProbeSince = now
+		u.ccProbeTrough0 = trough
+		win0 := u.ccBwEstLocked() *
+			(minRTT + ccQueueTarget).Seconds()
+		if win0 <= 0 && peakRef > 0 {
+			win0 = peakRef *
+				(minRTT + ccQueueTarget).Seconds() / 2
+		}
+		u.ccProbeWin0 = win0
+		u.ccProbeFlight0 = float64(u.inflightByt)
+		u.ccProbeGrew = 0
+		u.ccProbeJudgeAt = time.Time{}
+		u.ccSuspectTrough = trough
+		u.ccSuspectBase = minRTT
+		if peakRef > 0 && u.bwEst < peakRef*3/4 {
+			u.bwEst = peakRef * 3 / 4
+		}
+		if win0 > u.cwnd {
+			u.cwnd = win0
+			if u.cwnd > 64<<20 {
+				u.cwnd = 64 << 20
+			}
+		}
+		if u.ssthresh < u.cwnd {
+			u.ssthresh = u.cwnd
+		}
+	}
+	if collapsed && peakRef > 0 &&
+		u.srtt-trough <= 35*time.Millisecond &&
+		!now.Before(u.ccProbeBlockUntil) &&
+		(budgetCapped || shareHeld || deepShare) {
+		armProbe()
+		return
+	}
 	if target > minRTT+10*time.Millisecond && intervalOK &&
+		!budgetCapped &&
 		(!inflated ||
 			(excess > 75*time.Millisecond &&
 				excess <= 150*time.Millisecond)) &&
@@ -16885,17 +17509,13 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 		return
 	}
 	// Re-basing cannot restore the rate now: the
-	// chain cap is spent or the interval has not
-	// elapsed. Probe the window back instead,
-	// while the queue ceiling holds.
-	if u.ccSuspectFast &&
-		(!inflated || excess > time.Second) &&
-		(u.ccDelivered*6 >= u.ccAbsorbPeak || deepShare) &&
-		!shareHeld &&
-		u.ccProbeCeilingLocked(trough) {
-		u.ccSealedProbe = true
-		u.ccSuspectTrough = trough
-		u.ccSuspectBase = minRTT
+	// budget is spent, the interval has not
+	// elapsed, or a gate blocks it. Probe the
+	// window instead and let its verdict decide.
+	if collapsed && peakRef > 0 &&
+		u.srtt-trough <= 35*time.Millisecond &&
+		!now.Before(u.ccProbeBlockUntil) {
+		armProbe()
 	}
 }
 
@@ -17490,6 +18110,27 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 	// Delivery-rate estimate over intervals of at least 5ms so ACK
 	// compression on fast links does not produce wild spikes.
 	if ackedBytes > 0 {
+		// Track the ACK clock gap: batched or
+		// deferred ACKs arrive in bursts spaced by
+		// the grid, and the cap and pacing burst
+		// size from it. A gap only counts beside a
+		// chunk large enough to be a batch, so a
+		// sparse trickle does not install its
+		// spacing as a grid.
+		if !u.ccAckChunkAt.IsZero() &&
+			ackedBytes >= 8192 {
+			gap := now.Sub(u.ccAckChunkAt)
+			if gap > 2*time.Millisecond &&
+				gap < 2*time.Second {
+				if gap > u.ccAckGap {
+					u.ccAckGap += (gap - u.ccAckGap) / 2
+				} else {
+					u.ccAckGap += (gap - u.ccAckGap) / 8
+				}
+				u.ccAckGapSeenAt = now
+			}
+		}
+		u.ccAckChunkAt = now
 		// Only proven delivery may seed the first estimate,
 		// at startup and while an aged bound stands alike:
 		// at least a minimum window of counted bytes acked
@@ -17907,20 +18548,17 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				// estimate until the real bottleneck is found.
 				u.bwEst = inst
 				u.bwEstAt = now
-			case u.ccSealedProbe &&
-				u.ccProbeCeilingLocked(
-					u.ccRecentMinLocked(now)):
-				// A collapsed rate with the share
-				// probe armed and still under its
-				// queue ceiling: delivery is sealed
-				// by the stale baseline, not by
-				// capacity, and decaying the estimate
-				// toward it spirals the cap and pacing
-				// down before the probe can grow the
-				// window back. Hold the estimate until
-				// the suspect resolves it. A link-rate
-				// collapse stands past the ceiling and
-				// still decays below.
+			case u.ccSealedProbe:
+				// A collapsed rate with the probe
+				// armed: delivery is sealed by the
+				// stale baseline or held by other
+				// traffic, not proven capacity, and
+				// decaying the estimate toward it
+				// spirals pacing down before the
+				// probe verdict resolves it. The
+				// probe deadline bounds the hold;
+				// a queue verdict resets the
+				// estimate to delivery.
 			case inst < u.bwEst/2 &&
 				u.ccTroughExcessLocked(now) >
 					100*time.Millisecond:
@@ -18257,8 +18895,8 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 	if cut < u.cwnd/2 {
 		cut = u.cwnd / 2
 	}
-	if cut < ccMinWindow {
-		cut = ccMinWindow
+	if cut < float64(u.ccMinWindowLocked()) {
+		cut = float64(u.ccMinWindowLocked())
 	}
 	if cut < u.cwnd {
 		u.cwnd = cut
@@ -18312,33 +18950,49 @@ func clampCapBytes(f float64) int {
 // queue it is meant to drain.
 func (u *udpSession) ccCapFloorLocked(now time.Time,
 	minRTT time.Duration, bw float64) float64 {
-	if u.ccSealedProbe && u.srtt > 0 {
-		// Sealed share probe: the cap floors at
-		// the ACK clock scaled by the probe gain,
-		// so the window can grow past the share
-		// the stale baseline admitted. A floor at
-		// or under the ACK clock would freeze the
-		// window at the collapsed share, since
-		// both the estimate and the cap are
-		// proportional to it. The suspect judge
-		// bounds the queue this can stand. A
-		// share collapsed under a quarter of the
-		// proven peak floors higher still: the
-		// estimate there has already decayed
-		// toward the sealed share, and the plain
-		// probe gain on it admits a window whose
-		// share stays in single digits.
-		gain := u.ccProbeGainLocked(now)
-		if u.ccAbsorbPeak > 0 && u.ccDelivered > 0 &&
-			u.ccDelivered*4 < u.ccAbsorbPeak {
-			gain *= 1.6
+	if u.ccSealedProbe {
+		// Sealed probe: the cap floors at the
+		// probe's growing window target, priced
+		// from the proven peak rather than the
+		// collapsed estimate, so the window can
+		// grow past the share the stale baseline
+		// admitted and the verdict can judge the
+		// trough's answer. The probe deadline
+		// bounds the queue this can stand.
+		if win := u.ccProbeWinLocked(now); win > 0 {
+			return win
 		}
-		return bw * u.srtt.Seconds() * gain
+	}
+	if u.ccFairWin > 0 && now.Before(u.ccFairWinUntil) {
+		// Queue verdict hold: the fair window
+		// floor keeps the share the probe proved
+		// without absorbing the cross queue.
+		return u.ccFairWin
 	}
 	if minRTT > ccQueueTarget {
 		return 0
 	}
 	return bw * u.srtt.Seconds() * 0.9
+}
+
+// ccMinWindowLocked is the minimum send window at
+// the smoothed packet size: a few packets, not a
+// fixed bulk window. A fixed minimum window of
+// acked bytes stands many times the BDP of a
+// small-packet flow on a slow link and queues
+// behind itself however well pacing behaves.
+func (u *udpSession) ccMinWindowLocked() int {
+	if u.ccAckPktBytes <= 0 {
+		return ccMinWindow
+	}
+	win := int(8 * u.ccAckPktBytes)
+	if win < 512 {
+		win = 512
+	}
+	if win > ccMinWindow {
+		win = ccMinWindow
+	}
+	return win
 }
 
 // noteAckPktBytesLocked folds the acked bytes per
@@ -18383,18 +19037,17 @@ func (u *udpSession) ccWireRatioLocked() float64 {
 		payload = 1
 	}
 	total := float64(udpHdrLen+2+udpDataPrefix) + payload + 16
-	step := 256.0
-	if total < 1024 {
-		step = 64
-	} else if total < 4096 {
-		step = 128
-	}
-	wire := total + step/2
-	if wire > total+maxPad {
-		wire = total + maxPad
-	}
-	if wire > udpMaxTotal {
-		wire = udpMaxTotal
+	wire := total
+	if total < udpMaxTotal {
+		// Exact mean of the seal's padding draw,
+		// capped at maxPad and at one datagram.
+		// The mean draw is a full bucket step
+		// less one, so an estimate at half a
+		// step underprices small packets enough
+		// that the probe floor seals delivery
+		// under the estimate and it decays to
+		// the pacing floor.
+		wire = expectedWireLen(total, maxPad, udpMaxTotal)
 	}
 	ratio := wire / acked
 	if ratio < 1 {
@@ -18510,10 +19163,23 @@ func (u *udpSession) ccCapTimeLocked(now time.Time,
 	capTime := minRTT + ccQueueTarget
 	if excess := u.ccTroughExcessLocked(now); excess > ccQueueTarget &&
 		u.srtt > 0 {
-		spread := u.srtt - u.ccTroughLocked(now)
+		// Half the spread, capped: the full
+		// spread prices the window at the swing
+		// peak of an oscillating queue, and the
+		// queue grows into the allowance.
+		spread := (u.srtt - u.ccTroughLocked(now)) / 2
+		if spread > 50*time.Millisecond {
+			spread = 50 * time.Millisecond
+		}
 		if spread > 0 {
 			capTime += spread
 		}
+	}
+	// Batched ACKs clock the window in bursts: the
+	// cap admits the ACK gap's worth of window so
+	// delivery does not serialize behind the grid.
+	if gap := u.ccAckGapLocked(now); gap > 0 {
+		capTime += gap * 3 / 4
 	}
 	return capTime
 }
@@ -18540,11 +19206,20 @@ func (u *udpSession) ccInflightCapAtLocked(now time.Time) int {
 				cap = drain
 			}
 		}
-		return clampCapBytes(cap) + 2*(udpMaxChunk+udpDataPrefix)
+		add := 2 * (udpMaxChunk + udpDataPrefix)
+		if u.ccAckPktBytes > 0 {
+			add = int(2 * u.ccAckPktBytes)
+		}
+		return clampCapBytes(cap) + add
 	}
 	eff := u.srtt
 	if eff < minRTT {
 		eff = minRTT
+	}
+	if gap := u.ccAckGapLocked(now); gap > 0 {
+		// The ACK grid stretches the clock the
+		// window turns on; the cap admits it.
+		eff += gap * 3 / 4
 	}
 	// While the probe boost stands, the cap admits
 	// the window the boosted pacing clocks: a cap
@@ -18599,6 +19274,14 @@ func (u *udpSession) paceRateAtLocked(now time.Time) float64 {
 		// an inflated estimate builds the queue the
 		// trough then judges.
 		probe := u.ccProbeGainLocked(now)
+		// Gain is wire bytes per acked byte, so the
+		// drain gain scales with the wire ratio: an
+		// absolute drain under the ratio paces small
+		// packets at a fraction of the estimate,
+		// and the queue cycle at a long baseline
+		// spends most of each round trip there.
+		ratio := u.ccWireRatioLocked()
+		drain := ccPaceDrain * ratio
 		if u.ccRecoverPeak > 0 &&
 			bw < u.ccRecoverPeak*17/20 &&
 			now.Before(u.ccRecoverUntil) &&
@@ -18613,7 +19296,7 @@ func (u *udpSession) paceRateAtLocked(now time.Time) float64 {
 			// window, sized from the collapsed
 			// estimate, bounds the queue a full
 			// probe gain can build meanwhile.
-			probe = ccPaceProbe
+			probe = ccPaceProbe * ratio
 		}
 		gain := probe
 		if u.ccSealedProbe {
@@ -18639,7 +19322,7 @@ func (u *udpSession) paceRateAtLocked(now time.Time) float64 {
 			if frac > 1 {
 				frac = 1
 			}
-			gain -= (probe - ccPaceDrain) * frac
+			gain -= (probe - drain) * frac
 			if spread := u.srtt -
 				u.ccTroughLocked(now); spread > 0 &&
 				excess > ccQueueTarget {
@@ -18659,20 +19342,20 @@ func (u *udpSession) paceRateAtLocked(now time.Time) float64 {
 				if frac > 1 {
 					frac = 1
 				}
-				gain -= 0.25 * frac
+				gain -= 0.25 * ratio * frac
 			}
-			if gain < 0.85 {
-				gain = 0.85
+			if gain < 0.85*ratio {
+				gain = 0.85 * ratio
 			}
 		} else if u.ccQueueingAtLocked(now) {
-			gain = ccPaceDrain
+			gain = drain
 		}
 		if !u.ccDrainUntil.IsZero() &&
-			now.Before(u.ccDrainUntil) && gain > ccPaceDrain {
+			now.Before(u.ccDrainUntil) && gain > drain {
 			// Drain probe span: pace under the
 			// estimate so a queue this sender
 			// holds falls with the window.
-			gain = ccPaceDrain
+			gain = drain
 		}
 		if r := bw * gain; r < rate {
 			rate = r
@@ -18768,6 +19451,41 @@ func paceBurst(rate float64) float64 {
 	}
 	if floor := float64(2 * (udpMaxChunk + udpDataPrefix)); burst < floor {
 		burst = floor
+	}
+	return burst
+}
+
+// ccAckGapLocked is the fresh ACK clock gap, capped:
+// a stale gap describes a grid the path may no
+// longer impose.
+func (u *udpSession) ccAckGapLocked(now time.Time) time.Duration {
+	if u.ccAckGap <= 0 || u.ccAckGapSeenAt.IsZero() ||
+		now.Sub(u.ccAckGapSeenAt) > 5*time.Second {
+		return 0
+	}
+	if u.ccAckGap > 500*time.Millisecond {
+		return 500 * time.Millisecond
+	}
+	return u.ccAckGap
+}
+
+// paceBurstLocked is the pacing burst for this
+// session: the plain burst, widened to cover the
+// ACK clock gap. Batched ACKs open the window in
+// one burst; a token bucket capped at ten
+// milliseconds of rate then serializes the refill
+// over another round trip and delivery halves
+// behind the grid, however large the window is.
+func (u *udpSession) paceBurstLocked(now time.Time,
+	rate float64) float64 {
+	burst := paceBurst(rate)
+	if gap := u.ccAckGapLocked(now); gap > 10*time.Millisecond {
+		if wide := rate * gap.Seconds() / 2; wide > burst {
+			burst = wide
+		}
+		if burst > 256<<10 {
+			burst = 256 << 10
+		}
 	}
 	return burst
 }
@@ -19040,7 +19758,7 @@ func (u *udpSession) processAckLocked(ackNext uint64, sack uint64, rwnd uint32, 
 		}
 	}
 	ackedBytes := 0
-	ackedDataBytes, ackedDataPkts := 0, 0
+	ackedPkts := 0
 	ackedRetransmitted := false
 	var echoPkt *udpPkt
 	for seq, p := range u.unacked {
@@ -19063,10 +19781,15 @@ func (u *udpSession) processAckLocked(ackNext uint64, sack uint64, rwnd uint32, 
 		}
 		if acked {
 			ackedBytes += len(p.data) + udpDataPrefix
-			if !p.urgent && !p.fin {
-				ackedDataBytes += len(p.data) + udpDataPrefix
-				ackedDataPkts++
-			}
+			// Every acked packet counts in the
+			// packet-size average, urgent control
+			// and FIN included: they seal at the
+			// same per-packet wire cost, and a
+			// stream of small WIN packets beside
+			// bulk data otherwise leaves a bulk
+			// ratio standing over traffic whose
+			// real ratio is far higher.
+			ackedPkts++
 			u.unackByt -= len(p.data)
 			u.inflightByt -= len(p.data) + udpDataPrefix
 			if u.inflightByt < 0 {
@@ -19134,9 +19857,9 @@ func (u *udpSession) processAckLocked(ackNext uint64, sack uint64, rwnd uint32, 
 	// cwnd itself is not clamped to the inflight cap: the cap is
 	// enforced as a send window, and clamping cwnd to it would
 	// freeze probing at the capped rate.
-	if ackedDataPkts > 0 {
+	if ackedPkts > 0 {
 		u.noteAckPktBytesLocked(
-			float64(ackedDataBytes) / float64(ackedDataPkts))
+			float64(ackedBytes) / float64(ackedPkts))
 	}
 	if ackedBytes > 0 || rttSample > 0 {
 		u.ccSampleLocked(rttSample, ackedBytes, time.Now())
@@ -19277,9 +20000,10 @@ func (u *udpSession) dataWindowLocked(now time.Time) (int, bool) {
 	if cap := u.ccInflightCapAtLocked(now); cap > 0 && cap < window {
 		window = cap
 	}
-	if window > 0 && window < ccMinWindow &&
-		int(u.rwndRemote) >= ccMinWindow {
-		window = ccMinWindow
+	if minWin := u.ccMinWindowLocked(); window > 0 &&
+		window < minWin &&
+		int(u.rwndRemote) >= minWin {
+		window = minWin
 	}
 	persist := window == 0 && u.inflightByt == 0 &&
 		now.Sub(u.lastPersist) > u.rtoLocked()
@@ -19447,11 +20171,46 @@ func (u *udpSession) ackDeferCapLocked(exemptNeed, dataNeed float64,
 }
 
 // ackShareIntervalLocked is one ACK datagram per half the
-// exempt refill rate, floored at 5ms.
+// exempt refill rate, floored at 5ms. The interval is
+// also capped by the round trip and by the proven
+// receive rate: the exempt refill derives from the
+// upload estimate, and at its pacing floor the share
+// interval stretches to hundreds of milliseconds,
+// clocking the peer's download window at a fraction
+// of the path however fast data is arriving. An ACK
+// at least every quarter round trip, and often
+// enough to clock one ACK per two received packets
+// at the proven receive rate, keeps credit return
+// proportional to the flow it serves; the charge
+// still lands in both buckets, so a competing lane's
+// gate refill bound in ackDeferPartsLocked is what
+// protects it, not ACK starvation.
 func (u *udpSession) ackShareIntervalLocked() time.Duration {
 	budget := ccBudgetRate(u.paceRateLocked())
 	share := time.Duration(float64(ackDatagramBytes) /
 		(budget / 2) * float64(time.Second))
+	if u.srtt > 0 {
+		cap := u.srtt / 4
+		if cap < 10*time.Millisecond {
+			cap = 10 * time.Millisecond
+		}
+		if cap > 250*time.Millisecond {
+			cap = 250 * time.Millisecond
+		}
+		if share > cap {
+			share = cap
+		}
+	}
+	if u.recvRate > 0 && !u.recvRateAt.IsZero() &&
+		time.Since(u.recvRateAt) < 5*time.Second {
+		// One ACK per two maximum packets at the
+		// proven receive rate.
+		need := time.Duration(float64(2*udpMaxChunk) /
+			u.recvRate * float64(time.Second))
+		if share > need {
+			share = need
+		}
+	}
 	if share < 5*time.Millisecond {
 		share = 5 * time.Millisecond
 	}
@@ -20378,7 +21137,7 @@ func (u *udpSession) sendLoop() {
 		u.ageCCLocked(now)
 		// Pacer refill at the estimated bottleneck rate.
 		rate := u.paceRateLocked()
-		burst := paceBurst(rate)
+		burst := u.paceBurstLocked(now, rate)
 		u.tokens += rate * now.Sub(u.lastPace).Seconds()
 		if u.tokens > burst {
 			u.tokens = burst
@@ -22067,19 +22826,14 @@ handshake:
 			lastHelloWrite = time.Now()
 			nextHelloWrite = lastHelloWrite.Add(250 * time.Millisecond)
 			if cookie != nil {
-				u.cookiePresented = true
 				cookieTries++
 				if cookieTries > 8 {
 					// The cookie hello is getting no reply (bogus
 					// cookie, or the server dropped it): fall back
 					// to the seq-0 hello and allow a fresh RETRY
-					// to be accepted. The discarded cookie
-					// no longer authorizes early DATA: the
-					// presentation that stands is the
-					// cookie-free hello.
+					// to be accepted.
 					cookie = nil
 					cookieTries = 0
-					u.cookiePresented = false
 					dg, err := buildHelloDatagram(h, sid,
 						mode, target, nil)
 					if err != nil {

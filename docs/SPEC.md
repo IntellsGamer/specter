@@ -873,12 +873,17 @@ for other records.
 ### 5.3 Early acceptance
 
 Early data is data sent under early or hello keys before FS keys are
-proven. The server acts on an early target (dials it) and sends early
-server-to-client data only when both conditions hold:
+proven. The server acts on an early target (dials it), accepts early
+client data, and sends early server-to-client data only when both
+conditions hold:
 
 1. the hello nonce is fresh: it has not been seen before; and
-2. the client presents a valid ticket, or (UDP only) a valid RETRY
-   cookie.
+2. the client presents a valid ticket.
+
+A RETRY cookie never substitutes for the ticket here: on its single
+consumption it only establishes the session and lifts the
+amplification cap (Section 3.5). It never authorizes an early dial,
+early acceptance of client data, or early server-to-client data.
 
 `earlyAccepted` in the server reply has one global definition, in
 every mode and on both transports: it is 1 exactly when the hello
@@ -1765,7 +1770,14 @@ carrier-aware at both reference ends: TCP charges worst-case
 sealed-record padding, UDP charges the length-prefixed frame
 scaled by the datagram wire ratio, matching carrier
 coalescing. The fair-share window denominator counts active
-and pending demand, not idle incumbents. Priority-lane service
+and pending demand, not idle incumbents. Grant assessment
+judges demand as it stands when the grant is assessed:
+streams actively sending or pending admission count toward
+the fair share a window is decayed or grown toward, while
+idle incumbents neither dilute an active stream's share nor
+earn growth, and a stream that resumes is judged on its
+sustained resumed rate rather than on demand recorded
+before its idle gap. Priority-lane service
 is charged to the stream's accrued credit. In the reference
 server writer, priority-lane DATA slices to the credit
 standing and to a per-stream share of twice the batch's
@@ -2210,7 +2222,19 @@ minimum stands far below the baseline, a shortening the
 standing queue may be hiding is not left to the verdict's
 expiry alone — a drain step audits it, so a route that
 shortened under its queue is learned rather than gated at
-the stale-high baseline. Two further audits separate shapes
+the stale-high baseline. That divergence shape — baseline
+far above the lifetime minimum, sample standing at or past
+the baseline at a full window, sizing want under the level —
+drains in bounded steps on a short clock while it stands,
+bypassing spacing an earlier verdict on the long route set,
+because the sample cannot fall under the baseline while the
+window stands and no standing evidence separates the sealed
+queue from the long route. The drain is a probe, not a
+verdict: a genuinely long route's sample stands as the level
+steps down and regrowth restores it, a shortened route's
+sample falls with the window at a held rate and the drain
+continues, and a level whose want reaches it is not drained
+on divergence alone. Two further audits separate shapes
 no standing evidence can. On the client, a level the hold
 rules judge standing, its want reaching it, in stable
 excess past the 35 ms allowance
@@ -2620,7 +2644,7 @@ ACK that advances cumulative state or acknowledges new bytes
 carries a fresh window reading and may shrink `rwnd`, including
 to 0. `rwnd` is clamped to the receiver buffer cap
 of the endpoint applying it: at most 16 MiB in the
-reference client and at most 32 MiB in the reference
+reference client and at most 64 MiB in the reference
 server. The initial
 `ackNext` is 1 (the hello consumed sequence 0). When FIN at sequence
 `f` is delivered, `ackNext` advances to `f + 1`; a buffered FIN
@@ -3124,14 +3148,29 @@ Sender rules:
     excess other traffic holds buys the new baseline a step at
     a time; the window regrows to the new BDP and the peak
     resets to the standing estimate, a peak more than twice it
-    kept 30 s as a recovery reference. Server: a trough past
+    kept 30 s as a recovery reference. Repeated steps form one
+    absorption chain with a bounded total rise from the
+    baseline where the chain began, so a standing cross-traffic
+    queue cannot ratchet the baseline without limit step by
+    step; the chain clears only when the trough falls below
+    that starting baseline, not when a step is absorbed or the
+    rate recovers partway. Server: a trough past
     the baseline band (below) for at least 2 s, at most once a
     second, with the estimate under 0.6 of its recent peak
     (peak memory two minutes) re-baselines toward the trough
     less the queue the standing inflight explains at the peak
     rate, that queue estimate capped at three quarters of the
-    excess; a healthy rate under a standing trough never
-    re-baselines, baseline rise is capped at the trough, and
+    excess. A trough that keeps standing stable past the drain
+    escalates on a slower clock instead of waiting only on the
+    five-minute memory: with no collapse it still re-baselines
+    a bounded step at a time, the absorbed queue share capped
+    and the total absorbed delay over the lowest recent
+    baseline bounded on both the re-baseline and the ordinary
+    baseline-rise paths, so cross traffic cannot be absorbed
+    into the baseline without limit either. A trough still
+    rising (a queue building) or falling (a queue draining)
+    re-arms the suspect instead of re-baselining through it,
+    baseline rise is capped at the trough, and
     the five-minute memory remains the outer bound. Each
     server re-baseline counts `udp_cc_rebaseline` in the stats
     summary.
@@ -3205,6 +3244,20 @@ Sender rules:
     full ones, so a payload-only estimate paced in wire bytes
     would otherwise spiral — with the server floor at 1.15 and
     the client floor scaled by its smoothed acked-packet size.
+    The client's ratio is computed for that smoothed size
+    itself, not assumed from full datagrams: the fixed header,
+    prefix, and tag plus the mean bucket padding a datagram of
+    that size draws, over the acked bytes, bounded by the
+    padding and datagram caps and never under one, so a
+    small-packet stream's floor rises with its true wire cost
+    instead of sealing delivery under the estimate. The server
+    applies the matching correction the other way: a bounded
+    wire factor, one for full datagrams and rising as the
+    recent byte-weighted wire/payload ratio grows on small
+    packets, scales its payload-rate budgets (pacing and the
+    pacing-exempt lanes) to the wire bytes they must pay for,
+    bounded so a run of tiny packets cannot inflate budgets
+    without limit and never past the configured ceiling.
     A long ACK interval is not discarded as idle while inflight
     plus backlog shows work waiting: at a collapsed pacing
     rate the ACK spacing is the delivery clock, and discarding
@@ -3498,12 +3551,16 @@ Sender rules:
     and share-interval math use the 192-byte worst-case sealed
     length. The deferral bound is the true refill time for the
     actual deficit at the bucket refill rates and at least one
-    ACK datagram per half the exempt refill rate (about 471 ms
-    at the floor rate, 5.625 ms at a 102400 B/s pacing rate),
+    ACK datagram per half the exempt refill rate — that share
+    interval is floored (reference: 5 ms) so a high pacing
+    rate does not shrink it toward zero — about 471 ms
+    at the floor rate, 5.625 ms at a 102400 B/s pacing rate,
     capped at five such share intervals from when the ACK
-    first became due (about 2.35 s at the floor rate). The
-    ready time is recomputed on every attempt and anchored at
-    the first-due time plus the cap, so a bound computed for a
+    first became due (about 2.35 s at the floor rate). The cap
+    deadline is frozen at the first deferral, so a rate
+    estimate collapsing mid-deferral cannot slide it outward.
+    The ready time inside that cap is recomputed on every
+    attempt, so a bound computed for a
     deficit that has since shrunk expires instead of holding
     the ACK, and repeated attempts cannot push the cap
     forward; past the bound the ACK sends anyway, so credit
@@ -3563,7 +3620,7 @@ Receiver rules:
 - Out-of-order datagrams are buffered up to a per-implementation cap;
   excess is dropped and reported via SACK, never answered with RST.
   Reference caps: server 8192 datagrams / a receive window
-  scaling with proven receive BDP from 512 KiB to 16 MiB,
+  scaling with proven receive BDP from 512 KiB to 64 MiB,
   Go client 16384 datagrams / a receive window scaling
   with proven receive BDP from 2 MiB to 16 MiB, Python
   client 4096 datagrams / 2 MiB.
@@ -3583,8 +3640,8 @@ Receiver rules:
   retransmits it); a duplicate is never re-dispatched.
 - Delayed ACK: every second data datagram or after 10 ms (reference
   Python client: 25 ms); immediate ACK on gap, duplicate, or FIN.
-- The delivery queue is capped at 16 MiB in the reference
-  server and Go client; overflow resets the session.
+- The delivery queue is capped at 64 MiB in the reference
+  server and 16 MiB in the Go client; overflow resets the session.
   Received data is never silently dropped mid-stream.
 - DATA after a received FIN is never delivered. FIN is retransmitted
   until acknowledged and half-closes its direction.
@@ -4311,9 +4368,14 @@ global, 128 control frames queued per trunk of which droppable
 frames may fill at most 64, 4096 retained stream generations per
 trunk, RST and SYNFAIL emission at most 100/s per trunk, empty
 DATA flood over 1000/s closes the trunk; UDP unacknowledged
-2 MiB / 1024 datagrams, delivery queue 16 MiB, out-of-order
-(reorder) cap 8192 datagrams / a receive window scaling
-with proven receive BDP from 512 KiB to 16 MiB,
+data capped at the larger of 2 MiB and 1.5× the estimated
+bandwidth-delay product, at most 32 MiB, with the datagram
+count scaled likewise between 1024 and 65536 (Section 9.4),
+delivery queue 64 MiB, out-of-order
+(reorder) cap 8192 datagrams / an advertised receive window
+(`rwnd`) scaling with proven receive BDP from 512 KiB to
+64 MiB at the reference server (the Go client's window
+scales from 2 MiB to 16 MiB),
 unacknowledged MUXCTRL
 128 datagrams / 64 KiB, UDPDG duplicate-suppression window 1024
 counter units, aggregate server control datagrams 4 MiB/s with a
@@ -4389,6 +4451,16 @@ carrier.
   a client's successive sessions, across address changes, for as
   long as the chain continues. Traffic volume and timing are
   not hidden either.
+- Reference-implementation log redaction is at parity across
+  the server and the Go client: a secret-shaped config or PSK
+  path — credential material standing where a path belongs,
+  joined or split by separators or across path components —
+  is refused or reported only as redacted, never echoed, and
+  an unrecognized `SPECTER_*` environment name carrying hex
+  material, joined or separator-split, is omitted from the
+  unknown-variable warning on the same terms at both ends,
+  with values never logged. Configured addresses and paths
+  are likewise never quoted raw in startup or fatal logs.
 - Reference-implementation file handling: the server judges trust
   before opening its config or PSK file for reading — ancestors,
   symlink components, owner, and mode first, an untrusted path

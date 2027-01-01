@@ -585,7 +585,14 @@ cap, so streams bursting credit they were granted park
 instead of resetting each other). The fair-share denominator
 counts active and pending demand, not idle incumbents: one bulk
 stream beside hundreds of idle ones is not divided down to the
-minimum window by streams that are not sending.
+minimum window by streams that are not sending. Grant
+assessment judges demand as it stands when the grant is
+assessed: actively sending or pending streams count toward
+the fair share a window is decayed or grown toward, idle
+incumbents neither dilute an active stream's share nor
+earn growth, and a resumed stream is judged on its
+sustained resumed rate, not on demand recorded before its
+idle gap.
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -1008,7 +1015,19 @@ the lifetime minimum stands far below the baseline, a
 shortening the standing queue may be hiding is not left
 to the verdict's expiry alone — a drain step audits it,
 so a route that shortened under its queue is learned
-rather than gated at the stale-high baseline. Two further
+rather than gated at the stale-high baseline. That
+divergence shape — baseline far above the lifetime
+minimum, sample standing at or past the baseline at a
+full window, sizing want under the level — drains in
+bounded steps on a short clock while it stands, bypassing
+spacing an earlier verdict on the long route set, because
+the sample cannot fall under the baseline while the
+window stands. The drain is a probe, not a verdict: a
+genuinely long route's sample stands as the level steps
+down and regrowth restores it, a shortened route's sample
+falls with the window at a held rate and the drain
+continues, and a level whose want reaches it is not
+drained on divergence alone. Two further
 audits separate shapes no standing evidence can: on the
 client, a level at its sizing want in stable excess past
 the 35 ms allowance and its band, full-window product
@@ -1446,11 +1465,16 @@ use the 192-byte worst case. An ACK whose charge would spend
 a bucket below a waiting lane's own gate (essential
 retransmissions included) or below a debt floor is deferred
 and coalesced, bounded by the true refill time for the actual
-deficit, by one ACK per half the exempt refill rate (about
-471 ms at the floor rate), and by five such share intervals
+deficit, by one ACK per half the exempt refill rate — that
+share interval is floored (5 ms) so a high pacing rate does
+not shrink it toward zero; about 471 ms at the floor rate —
+and by five such share intervals
 from when the ACK first became due (about 2.35 s at the floor
-rate), with the ready time recomputed on every attempt so a
-stale bound expires instead of holding the ACK. An ACK stream
+rate). The cap deadline is frozen at the first deferral, so
+a rate estimate collapsing mid-deferral cannot slide it
+outward; the ready time inside that cap is recomputed on
+every attempt so a stale bound expires instead of holding
+the ACK, and repeated attempts cannot push the cap forward. An ACK stream
 therefore cannot escape the aggregate budget, pin a waiting
 WIN packet, or be silenced by a collapsed rate estimate,
 while a charge that leaves every waiting gate affordable, and
@@ -1501,7 +1525,12 @@ peak (the peak expiring after 60 s) it re-baselines to the
 trough after a stable span of 4×srtt clamped to 1–4 s, at
 most every 10 s; with no collapse it re-baselines on a
 30 s stable span at most every 60 s, buying the new
-baseline a step at a time. The client's estimate rise is
+baseline a step at a time. Repeated steps form one
+absorption chain with a bounded total rise from the
+baseline where the chain began, cleared only when the
+trough falls below that starting baseline, so a standing
+cross-traffic queue cannot ratchet the baseline without
+limit step by step. The client's estimate rise is
 not blocked by queueing — delivery proving past the
 estimate under a standing trough is capacity not yet
 learned — bounded by the probe gain over a window floored
@@ -1528,9 +1557,18 @@ is capped at the trough. A trough past that band for at
 least 2 s with the estimate under 0.6 of its recent peak
 re-baselines toward the trough less the queue the standing
 inflight explains at the peak rate, capped at three
-quarters of the excess; a healthy rate under a standing
-trough never re-baselines, and the five-minute memory is
-the outer bound. A collapsed estimate under a confirming
+quarters of the excess. A trough that keeps standing
+stable past the drain escalates on a slower clock instead
+of waiting only on the five-minute memory: with no
+collapse it still re-baselines a bounded step at a time,
+the absorbed queue share capped and the total absorbed
+delay over the lowest recent baseline bounded on both the
+re-baseline and the ordinary baseline-rise paths, so cross
+traffic cannot be absorbed into the baseline without
+limit; a trough still rising or falling re-arms the
+suspect instead of re-baselining through a building or
+draining queue, and the five-minute memory is the outer
+bound. A collapsed estimate under a confirming
 trough probes: the inflight cap doubles, cwnd grows at
 slow-start pace, the estimate may rise 2× per window
 instead of a probe gain, and pacing takes the startup
@@ -1557,7 +1595,19 @@ seconds rather than minutes. Probe-gain floors clear the
 measured wire/payload ratio at both ends — small packets carry
 the same per-datagram overhead as full ones, and a payload-only
 estimate paced in wire bytes would spiral down on small-packet
-traffic. A long ACK interval with work still backlogged is the
+traffic. The client's ratio is computed for its smoothed
+acked-packet size itself, not assumed from full datagrams:
+the fixed header, prefix, and tag plus the mean bucket
+padding a datagram of that size draws, over the acked
+bytes, bounded by the padding and datagram caps and never
+under one. The server applies the matching correction the
+other way: a bounded wire factor, one for full datagrams
+and rising as the recent byte-weighted wire/payload ratio
+grows on small packets, scales its payload-rate budgets
+(pacing and the pacing-exempt lanes) to the wire bytes
+they must pay for, bounded so a run of tiny packets cannot
+inflate budgets without limit and never past the
+configured ceiling. A long ACK interval with work still backlogged is the
 delivery clock, not idle time, and is never discarded as such:
 at a collapsed pacing rate that spacing is the only evidence
 that can raise the estimate again. The advertised receive
@@ -1823,20 +1873,32 @@ that readability alone, and draws no readable-PSK warning
 either; a list mixing a placeholder with a real key is not
 placeholder-only and keeps both. Readability is judged on
 every raw config value as written, not only the decoded
-`psk` string: a non-placeholder secret wrapped in an array
-or object, split across several plain object keys,
-whitespace-encoded, carried in nested or repeated
-container structure, spelled as a non-string scalar, or
-standing under a wrong key (a long hex or token value, or
-a non-empty container, under `listen`, `transport`, or any
-other scalar key) counts as a PSK standing in the file for
-the refusal and the warning even under an environment
-override. The exemption is narrow: an empty or null value,
-an exact placeholder (a short placeholder list included),
-an empty container, a short array of exact placeholders,
-and a single-entry object wrapping a placeholder are
-exempt on the same terms; anything more structured is
-judged as material. The placeholder is judged as the
+`psk` string: under `psk` itself, any non-placeholder
+secret wrapped in an array or object, split across several
+plain object keys, whitespace-encoded, carried in nested
+or repeated container structure, or spelled as a
+non-string scalar counts as a PSK standing in the file.
+Under a wrong key, a long hex or token value or a
+non-empty container under `listen`, `transport`, or any
+other scalar key counts the same way, and short fragments
+under several keys are summed and judged in aggregate,
+fail-closed once the aggregate is secret-sized — hex,
+token, digit, and whitespace fragments and repeated empty
+containers each total across keys, so splitting material
+across keys does not evade the check merely by keeping
+each fragment under its per-value threshold. That is a
+bound, not a proof that every encoding is caught:
+fragments whose aggregate stays under the bound are not
+by themselves judged material, so the refusal and the
+warning are a guard against a readable secret standing in
+the file, not a guarantee that no split encoding can hide
+in one. Either way the verdict applies even under an
+environment override. The exemption is narrow: an empty
+or null value, an exact placeholder (a short placeholder
+list included), an empty container, a short array of
+exact placeholders, and a single-entry object wrapping a
+placeholder are exempt on the same terms; anything more
+structured under `psk` is judged as material. The placeholder is judged as the
 invalid value below, fatal when effective and inert when
 an environment or credential PSK source overrides it, and
 the readability refusal applies once a real PSK stands in
@@ -2079,10 +2141,18 @@ capped: at most 32 names, names over 128 characters not
 echoed, only plain variable-name characters echoed — a name
 that could forge a log line is omitted, never quoted raw —
 a name carrying hex material (a hex suffix, or a long hex
-run inside it, as in a credential pasted where a name
-belongs) is omitted the same way, and values never logged,
+run inside it, joined or separator-split, as in a
+credential pasted where a name belongs) is omitted the
+same way, and values never logged,
 so a crafted environment cannot inject log lines or a
-misplaced credential through the warning. The Python
+misplaced credential through the warning. The same
+redaction terms apply at the Go client, and a
+secret-shaped config or PSK path — credential material
+standing where a path belongs, joined or split by
+separators or across path components — is refused or
+reported only as redacted at both ends, never echoed;
+configured addresses and paths are likewise never quoted
+raw in startup or fatal logs. The Python
 client warns about every plain-named unrecognized variable,
 with no count or length cap, on the same name-only terms.
 Because the recognized names include the client variables, one
@@ -2811,11 +2881,15 @@ name carrying hex material (a hex suffix, or a long hex run
 inside it, counted across underscore, dot, and space
 separators so a split credential cannot evade the check, as
 in a credential pasted where a name belongs)
-is omitted the same way, and values are never logged.
+is omitted the same way at both ends, and values are
+never logged.
 Startup and fatal logs likewise never quote configured
 server, listen, or SOCKS addresses or config/PSK file paths
 raw, since a credential pasted into any of those fields
-would otherwise land in the log. On
+would otherwise land in the log; a secret-shaped config
+or PSK path, joined or split by separators or across path
+components, is refused or reported only as redacted on
+the same terms at the server and in the Go client. On
 Windows, environment names are case-insensitive: a
 case variant of a known name (`specter_psk`, `Specter_Port`)
 is honored by lookup in the Go client and is recognized,
@@ -2960,8 +3034,18 @@ built binaries including release-style names with hyphen or
 underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
 `specter-client-*`, `specter-server_*`, `specter-client_*`,
-digit and `.copy` copies of either, the underscore
-separator forms `specter_server-*` and `specter_client-*`,
+the bare underscore forms `specter_server` and
+`specter_client` with their `-`/`_` separator suffixes
+(`specter_server-*`, `specter_client-*`,
+`specter_server_*`, `specter_client_*`),
+digit and `.copy` copies of any of them, and their
+trailing-dot, trailing-space, alternate-data-stream, and
+log-test spellings (`specter_server.`, `specter_client`
+with a trailing space, `specter_server:stream`,
+`specter_client.log_test.go`), while source under those
+stems (`specter_server.go`, `specter_server_test.go`,
+`specter_client.go`, `specter_client_test.go`) stays
+trackable,
 versioned release names such as
 `specter-v4.1.0-linux-amd64` and `specter_4.1.0_linux_amd64`,
 and the bare platform forms `specter-linux-*`,
@@ -3022,8 +3106,9 @@ same terms; the log-test un-ignore is re-asserted against
 every family above, combined suffix copies included, so
 `.env.log_test.go`, `config.json.log_test.go`,
 `archive.zip.log_test.go`, `archive.zip2.log_test.go`,
-`capture.pcap2.log_test.go`, `key:stream.log_test.go`, and
-`specter-server.log_test.go`
+`capture.pcap2.log_test.go`, `key:stream.log_test.go`,
+`specter-server.log_test.go`, and
+`specter_server.log_test.go`
 stay ignored as copies under a source-looking suffix. The
 checked-in examples (`client/config.example.json` and
 `server/env.example`) are explicitly un-ignored by path —

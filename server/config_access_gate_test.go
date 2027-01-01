@@ -482,7 +482,7 @@ func TestDocsMatchConfigConstants(t *testing.T) {
 	clientClamp := clampMiB(read("../client-go/main.go"),
 		`udpReadQCap\s+=\s+(\d+)\s*<<\s*20`)
 	serverClamp := clampMiB(read("main.go"),
-		`if rwnd > (\d+)<<20`)
+		`udpRecvCapMax\s+=\s+(\d+)\s*<<\s*20`)
 	i := strings.Index(spec, "`rwnd` is clamped")
 	if i < 0 {
 		t.Fatal("SPEC rwnd clamp sentence missing")

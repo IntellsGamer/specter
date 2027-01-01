@@ -30,6 +30,12 @@
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]-*
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR]_*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR]
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT]
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR]-*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT]-*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR]_*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT]_*
 [sS][pP][eE][cC][tT][eE][rR]-[lL][iI][nN][uU][xX]*
 [sS][pP][eE][cC][tT][eE][rR]-[dD][aA][rR][wW][iI][nN]*
 [sS][pP][eE][cC][tT][eE][rR]-[wW][iI][nN][dD][oO][wW][sS]*
@@ -465,6 +471,16 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[ .]*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]:*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].:*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR][ ]*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR].
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR].[ .]*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR]:*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR].:*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT][ ]*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT].
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT].[ .]*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT]:*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT].:*
 /[sS][pP][eE][cC][tT][eE][rR][ ]*
 /[sS][pP][eE][cC][tT][eE][rR].
 /[sS][pP][eE][cC][tT][eE][rR].[ .]*
@@ -536,6 +552,12 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]-*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT]_*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR]-*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR]_*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT]-*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT]_*
 [sS][pP][eE][cC][tT][eE][rR]-[lL][iI][nN][uU][xX]*
 [sS][pP][eE][cC][tT][eE][rR]-[dD][aA][rR][wW][iI][nN]*
 [sS][pP][eE][cC][tT][eE][rR]-[wW][iI][nN][dD][oO][wW][sS]*
@@ -803,6 +825,8 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # stay out on the same terms.
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 [cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 [kK][eE][yY][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
 [Ee][Nn][Vv][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
@@ -817,6 +841,10 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT][0-9]*
 [sS][pP][eE][cC][tT][eE][rR]-[sS][eE][rR][vV][eE][rR].[cC][oO][pP][yY]*
 [sS][pP][eE][cC][tT][eE][rR]-[cC][lL][iI][eE][nN][tT].[cC][oO][pP][yY]*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR][0-9]*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT][0-9]*
+[sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR].[cC][oO][pP][yY]*
+[sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT].[cC][oO][pP][yY]*
 [cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS][0-9]*
 [kK][eE][yY][0-9]*
 [Ee][Nn][Vv][-_]*
@@ -1717,3 +1745,13 @@ _[nN][eE][tT][rR][cC][._0-9 :-]*
 !master-key_[tT][eE][sS][tT].[gG][oO]
 !master_key.[gG][oO]
 !master_key_[tT][eE][sS][tT].[gG][oO]
+# Source under the underscore binary stems: the bare and
+# separator-suffix binary patterns above also reach the
+# plain source and test-source spellings, which stay
+# trackable. The log-test copy form
+# (specter_server.log_test.go) matches none of these and
+# stays ignored.
+![sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR].[gG][oO]
+![sS][pP][eE][cC][tT][eE][rR]_[sS][eE][rR][vV][eE][rR]_[tT][eE][sS][tT].[gG][oO]
+![sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT].[gG][oO]
+![sS][pP][eE][cC][tT][eE][rR]_[cC][lL][iI][eE][nN][tT]_[tT][eE][sS][tT].[gG][oO]
