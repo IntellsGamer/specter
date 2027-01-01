@@ -49,7 +49,13 @@ func TestGitignoreMatrix(t *testing.T) {
 	for _, ext := range exts {
 		for _, suffix := range suffixes {
 			mustIgnore = append(mustIgnore,
-				"file."+ext+suffix)
+				"file."+ext+suffix,
+				// The same suffix copy under a
+				// following log-test segment: the
+				// combined spelling is still the
+				// secret-bearing contents, not test
+				// source.
+				"file."+ext+suffix+".log_test.go")
 		}
 	}
 	exact := []string{"specter-server", "specter-client",
@@ -59,21 +65,19 @@ func TestGitignoreMatrix(t *testing.T) {
 		"private_key.txt", "config.txt", "tickets.txt",
 		"id_rsa", "id_ed25519"}
 	for _, base := range exact {
-		for _, suffix := range []string{"", ".", "..",
-			"...", "....", " ", "  ", ". ", " .",
-			":stream", " :stream", ".:stream",
-			"..:stream", ".log_test.go"} {
-			mustIgnore = append(mustIgnore, base+suffix)
+		for _, suffix := range suffixes {
+			mustIgnore = append(mustIgnore, base+suffix,
+				base+suffix+".log_test.go")
 		}
+		mustIgnore = append(mustIgnore, base+"....")
 	}
 	anchored := []string{"specter", "main",
 		"server/server", "server/main",
 		"client-go/client-go", "client-go/main"}
 	for _, base := range anchored {
-		for _, suffix := range []string{"", ".", "..",
-			"...", " ", "  ", ". ", " .", ":stream",
-			" :stream", ".:stream", ".log_test.go"} {
-			mustIgnore = append(mustIgnore, base+suffix)
+		for _, suffix := range suffixes {
+			mustIgnore = append(mustIgnore, base+suffix,
+				base+suffix+".log_test.go")
 		}
 	}
 	mustIgnore = append(mustIgnore,
@@ -102,7 +106,16 @@ func TestGitignoreMatrix(t *testing.T) {
 		".#foo.log_test.go", "#foo#.log_test.go",
 		"#foo#", "foo.dSYM/bar", "foo.dSYM.log_test.go",
 		"__pycache__/x.pyc", "file.Z.log_test.go",
-		"file.z.log_test.go", "capture.pcap:stream")
+		"file.z.log_test.go", "capture.pcap:stream",
+		"archive.zip2.log_test.go",
+		"config.yaml2.log_test.go",
+		"capture.pcap2.log_test.go",
+		"file.key2.log_test.go",
+		"credentials .log_test.go",
+		"key:stream.log_test.go",
+		"specter..log_test.go",
+		"env-backup", "env2", "credentials2", "key2",
+		"specter-server2")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -110,7 +123,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		"main.go", "server/main.go", "client-go/main.go",
 		"specter-server.service", "docs/SPEC.md",
 		"main.init.go", "app.conflict.md", "notes.txt",
-		"client/client.py"}
+		"client/client.py", "main_test.go",
+		"server/main_test.go", "client-go/main_test.go",
+		"main-foo.go", "specter-foo.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer
@@ -118,8 +133,12 @@ func TestGitignoreMatrix(t *testing.T) {
 			in.WriteString(name)
 			in.WriteByte(0)
 		}
+		// --no-index judges the patterns alone: a
+		// tracked example or source file must stay
+		// trackable by pattern, not only by already
+		// being in the index.
 		cmd := exec.Command("git", "-C", root,
-			"check-ignore", "-z", "--stdin")
+			"check-ignore", "--no-index", "-z", "--stdin")
 		cmd.Stdin = &in
 		out, err := cmd.Output()
 		if err != nil {

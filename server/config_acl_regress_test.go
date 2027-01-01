@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,5 +56,82 @@ func TestCheckDirStickyExecuteOnlyParent(t *testing.T) {
 	if _, verdict := checkDirVerdict(dir, true); verdict != aclNoGrant {
 		t.Fatalf("readable sticky parent verdict = %v, want no grant",
 			verdict)
+	}
+}
+
+// A sticky directory excuses only the group write its
+// group mode bits carry. At mode 1755 the group mode
+// bits are the mask, r-x, so an owning-group rwx entry
+// is latent under that mask and a group-bits chmod
+// would unmask it: it counts. At 1777 the mask carries
+// write and the entry merely mirrors the mode, so it
+// passes, as a named write grant under the same mode
+// does not.
+func TestStickyOwningGroupLatentWrite(t *testing.T) {
+	record := func(entries ...[3]uint32) []byte {
+		buf := make([]byte, 4)
+		binary.LittleEndian.PutUint32(buf, 2)
+		for _, e := range entries {
+			var raw [8]byte
+			binary.LittleEndian.PutUint16(raw[0:],
+				uint16(e[0]))
+			binary.LittleEndian.PutUint16(raw[2:],
+				uint16(e[1]))
+			binary.LittleEndian.PutUint32(raw[4:], e[2])
+			buf = append(buf, raw[:]...)
+		}
+		return buf
+	}
+	cases := []struct {
+		name string
+		buf  []byte
+		perm uint16
+		want bool
+	}{
+		{"1755 latent group write", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o5, 0},
+			[3]uint32{0x20, 0o5, 0},
+		), 0o2, true},
+		{"1777 mirrored group and other write", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), 0o2, false},
+		{"1775 mirrored group write", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o5, 0},
+		), 0o2, false},
+		{"1777 named user write", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x02, 0o2, 1002},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), 0o2, true},
+		{"1777 named group write", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x08, 0o2, 1002},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), 0o2, true},
+		{"1777 group read not excused", record(
+			[3]uint32{0x01, 0o7, 0},
+			[3]uint32{0x04, 0o7, 0},
+			[3]uint32{0x10, 0o7, 0},
+			[3]uint32{0x20, 0o7, 0},
+		), 0o4, true},
+	}
+	for _, c := range cases {
+		if got := aclGrantsBytesSticky(c.buf, c.perm,
+			1000, 1000, true); got != c.want {
+			t.Errorf("%s: sticky grant = %v, want %v",
+				c.name, got, c.want)
+		}
 	}
 }

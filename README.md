@@ -488,18 +488,26 @@ buffer-limited direction may jump, and a long path may probe
 at most one doubling past the standing level, only with
 saturation evidence: a measured BDP past 92% of the usable
 window is the strong mark, past 75% on three consecutive
-mature windows the weak mark, and past 60% (with the want
-under the level, or at the floor) on ten mature windows the
-deep mark for a rate depressed further under the window cap,
-whose probe steps one finer level instead of doubling. Jump
+mature windows the weak mark, and past 48% the deep mark for
+a rate depressed further under the window cap, judged by the
+raw unquantized want so a want quantizing back to the level
+it just reached does not pin there. Deep persistence scales
+with the depression — ten mature windows past 60% with the
+want under the level or at the floor, thirty in the
+quantization trap at a level a deep probe reached or
+between 55% and 60%, forty down to 48%, and far longer at a
+settled level no deep probe reached — and its probe steps
+one finer level instead of doubling, including just under
+the 100 ms probe floor where only the deep tier may probe.
+Jump
 and probe combined grow the level at most fourfold per
 window. A shrink suppresses re-probing for 30 seconds, or
 five minutes when it returns a probe the next windows did
 not prove; suppression is keyed to the level shrunk from as
 well as about the shrink rate, so demand oscillating past
 the rate bypass does not re-probe on every swing, while
-BDP-want growth is never suppressed. Only its deadline, an
-idle gap, or a baseline expiry clears it. An idle
+BDP-want growth is never suppressed. Only its deadline or an
+idle gap clears it; baseline expiry does not. An idle
 gap neither dilutes the next burst nor counts as a low window
 and discards low windows counted before it; a short gap keeps
 the level, while a long one decays it by halving per 30 seconds
@@ -507,7 +515,9 @@ of idle, buffer, window clamp, and writer batch together, so
 the first resumed burst does not queue behind a level proven
 before the gap. Shrink otherwise requires four consecutive
 proven low windows (two for a probe the next windows do not
-prove) and moves one level at a time. Resizes are
+prove) and shrinks to the want, at most halving per shrink.
+A level proven by its raw want clears a pending probe
+return, so a later shrink is ordinary. Resizes are
 verified by reading the effective buffer back, so a kernel
 clamp on growth is recorded as a ceiling instead of being
 believed as the requested level; the ceiling expires and is
@@ -528,25 +538,44 @@ that can dip when a burst queues; macOS honors the request,
 reports only current and smoothed RTT, and its acknowledged
 count is likewise an estimate; a platform reporting no wire
 byte counters at all cannot prove growth, so its level stays
-at the floor rather than counting kernel fill as capacity.
+at the floor rather than counting kernel fill as capacity. A
+dipping estimate keeps its wire anchor while the dip is
+younger than the baseline RTT and rebases it once the dip
+outlasts that RTT, so a standing queue cannot freeze the
+level on an anchor the estimate no longer reaches.
 A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed on a mature
-unloaded window — never on a warmup window, and never to a
-stale minimum from an earlier transient — so a route change
-to a longer path does not pin sizing
-to the old delay, while queueing delay the buffer itself holds
-under load does not ratchet the baseline up. A recent sample
-more than twice the baseline and over 100 ms above it on
-unloaded windows is a lengthened route and expires the
-baseline within a few windows, with low windows held while
-the excess stands, instead of collapsing the level against
-the stale baseline; sustained recent samples far below the
-baseline expire it downward to the recent sample, learning
-a route shortened above the lifetime minimum. Server tuner
-counters in the stats summary are per direction
+window outside the ambiguous band below — never on a warmup
+window, and never to a stale minimum from an earlier
+transient — so a route change to a longer path does not pin
+sizing to the old delay, while queueing delay the buffer
+itself holds does not ratchet the baseline up. That band is
+a window standing full by the recent sample (rate times the
+sample near the usable window): a slow link whose floor
+window exceeds its BDP stands in queue the window itself
+holds, and its sample is indistinguishable in one window
+from a lengthened route capped by the same window, so
+expiry and shrink both wait there for a route probe. The
+probe steps the level one finer level — up where the want
+still reaches half the level, down where it does not — and
+reads the response over about one route RTT: queue delay
+moves with the window, route delay stands still while the
+rate moves or demand is met. A route verdict expires the
+baseline and recovery is BDP-want growth; a queue verdict
+gates expiry and re-probing at about that rate and level
+for five minutes. Outside the band, a recent sample over
+50 ms above the baseline past its confirmation band is a
+lengthened route and expires the baseline within a few
+windows, with low windows held while the excess stands,
+instead of collapsing the level against the stale baseline;
+sustained recent samples far below the baseline expire it
+downward to the recent sample, learning a route shortened
+above the lifetime minimum. Server tuner
+counters in the stats summary are per direction, with the
+direction last
 (`mux_trunk_buf_grow_read`, `mux_trunk_buf_probe_write`,
-`mux_trunk_buf_level_read_<bytes>`, and likewise shrink,
+`mux_trunk_buf_level_<bytes>_read`, and likewise shrink,
 apply_fail, baseline_expiry, reseed_blocked, wire_dip,
 wire_missing, and probe_weak_sat); a probe counts only when
 its resize lands, and a kernel-clamped growth records a
@@ -561,7 +590,11 @@ cannot keep a trunk or stream alive; NAT survival; the server
 only ever replies PONG, and malformed
 PING/PONG handling follows the SPEC Section 7.1 table — ignored by
 the server where the table says so, not a blanket trunk violation)
-and tracks RTT from the reply. UDP sessions without a mux layer
+and tracks RTT from the reply. Grant sizing does not lose
+its BDP cap when that PING minimum expires two minutes into
+bulk: it takes the tuner baseline maintained under bulk
+first, then a fresh PING minimum, then the retained minimum
+decayed with age. UDP sessions without a mux layer
 keep alive with an ACK datagram on the same idle interval instead.
 
 ### UDP
@@ -584,7 +617,13 @@ window below the highest seen). Sessions can roam to a new client address only a
 challenge/response proves the FS keys from that address; replayed packets
 cannot move a session. A candidate address is challenged at
 most once per second per session and at most 3 times, each
-re-challenge re-sending the same nonce under a fresh counter;
+re-challenge re-sending the same nonce under a fresh counter
+(the server re-sends on its own tick too, so a challenge the
+rate buckets drop or the path loses does not consume a
+trigger the client will not re-present, such as an RST or
+ASSOCIATE datagram stashed for proof — stashed datagrams
+ahead of a stashed RST are forwarded, and their destination
+setup and queued writes settle, before the close applies);
 the candidate expires 10 s after the first challenge, and
 re-challenges do not extend that expiry. A different address
 cannot replace a live candidate, and after expiry a new
@@ -1343,13 +1382,15 @@ preserved verbatim with a warning when an environment
 override makes it inert for that start. An unrecognized
 `SPECTER_*` variable is warned about by name and ignored, as
 in both clients; recognized client variables are not warned
-about. The warning is capped identically in all three
-components: at most 32 names, names over 128 characters not
+about. In the server and the Go client the warning is
+capped: at most 32 names, names over 128 characters not
 echoed, only plain variable-name characters echoed — a name
 that could forge a log line is omitted, never quoted raw —
 and values never logged, so a crafted environment
-cannot inject log lines through the warning. Because the
-recognized names include the client variables, one
+cannot inject log lines through the warning. The Python
+client warns about every plain-named unrecognized variable,
+with no count or length cap, on the same name-only terms.
+Because the recognized names include the client variables, one
 environment shared by the server and a client applies the
 shared names to both (see the client configuration section
 for the collisions that follow); give each component its own
@@ -2004,12 +2045,14 @@ An unrecognized `SPECTER_*` variable is warned about by name
 and ignored by the server and both clients, so a typo
 cannot silently leave the intended setting at its default.
 Names of the other component's variables are recognized and
-not warned about. The warning is capped identically in all
-three components: at most 32 names are warned about, a name
+not warned about. In the server and the Go client the
+warning is capped: at most 32 names are warned about, a name
 longer than 128 characters is not echoed, only plain
 variable-name characters are echoed at all — a name that
 could forge a log line is omitted, never quoted raw — and
-values are never logged. That recognition
+values are never logged. The Python client warns about
+every plain-named unrecognized variable, with no count or
+length cap, on the same name-only terms. That recognition
 is what lets one environment serve both components, but the
 shared names then apply to both, and several do not mean the
 same thing on each side: `SPECTER_TRANSPORT=both` is fatal
@@ -2058,7 +2101,7 @@ letter case, and key files (`*.key`, `*.pem`, `*.p12`,
 `*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, suffix copies
 included, a plain `key`
 file, `id_rsa*` and friends); the plain-text names
-`secret.txt`, `credentials` (with `.`/`-`/`_` suffixes),
+`secret.txt`, `credentials` (with `.`/`-`/`_`/digit suffixes),
 `private-key.txt`, `private_key.txt`, `config.txt`, and
 `tickets.txt`, suffix copies included — deliberately not every
 `.txt` file, so notes under other names stay trackable;
@@ -2066,13 +2109,15 @@ migration and editor temporaries and
 backups (`.config-*`, `.specter-server.json.tmp-*`,
 `*.tmp`, `*.bak*`, `*.orig`, `*.old`, `*.save`, `*.backup`, `*~`,
 `*.swp`); env files in any letter case (`.env*`, `.ENV*`, `env`,
-`env.*`, `*.env`, `envrc*`, and their case variants); crash dumps
+`env.*`, `env-*`, `env_*`, a digit suffix such as `env2`,
+`*.env`, `envrc*`, and their case variants); crash dumps
 (`core`, `core.*`, `*.core`,
 `*.dmp`), which can carry key material from process memory; and
 built binaries including release-style names with hyphen or
 underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
 `specter-client-*`, `specter-server_*`, `specter-client_*`,
+digit and `.copy` copies of either,
 and the bare platform forms `specter-linux-*`,
 `specter-darwin-*`, `specter-windows-*` and their kin
 — so `specter-client_linux_amd64` and `specter-linux-amd64`
@@ -2103,9 +2148,11 @@ traffic captures (`*.log`, `*.pcap`, and friends, suffix and
 rotation copies included, but not a Go test source such as
 `server.log_test.go` or `session.log_test.go`) stay out on the
 same terms; the log-test un-ignore is re-asserted against
-every family above, so `.env.log_test.go`,
-`config.json.log_test.go`, `archive.zip.log_test.go`,
-`capture.pcap.log_test.go`, and `specter-server.log_test.go`
+every family above, combined suffix copies included, so
+`.env.log_test.go`, `config.json.log_test.go`,
+`archive.zip.log_test.go`, `archive.zip2.log_test.go`,
+`capture.pcap2.log_test.go`, `key:stream.log_test.go`, and
+`specter-server.log_test.go`
 stay ignored as copies under a source-looking suffix. The
 checked-in examples (`client/config.example.json` and
 `server/env.example`) are explicitly un-ignored by path —
@@ -2234,7 +2281,12 @@ the server unresolved and resolved there.)
   aliases of one destination share one NAT entry and one global
   target charge, and a destination expires 120 s after its last
   wire traffic in either direction — a dropped or merely queued
-  datagram does not refresh it. The client's routing table
+  datagram does not refresh it, a destination that never
+  carried wire traffic expires shortly after creation, and on
+  the udp-mux carrier the client's routing entry is held
+  against expiry while the packet carrying its datagram is
+  unacknowledged, so a backlog delay cannot free the
+  destination for another association ahead of the server. The client's routing table
   matches the server cap at 64 destinations: a new destination
   at the cap is refused locally while the standing entries are
   live (only an expired entry frees a slot), since evicting a

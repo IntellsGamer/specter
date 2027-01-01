@@ -1461,7 +1461,17 @@ the lower of half the window and the fair share by
 withholding earned-but-ungranted credit — in full for a
 trickle sender, half for a bulk sender, carried fractionally
 across grants — with the same rate/BDP floor, monotonic
-target, and promised-credit floor as the server. Without
+target, and promised-credit floor as the server. The
+propagation delay in that floor and in the growth cap does
+not evaporate under bulk: PINGs go out only on an idle
+trunk, so the client's PING minimum expires two minutes
+into a transfer, and the cap takes the tuner baseline
+maintained under bulk first, a fresh PING minimum where no
+tuner baseline exists, and past that the retained PING
+minimum decayed with age (reference: its effective value
+growing a tenth per minute unconfirmed, to at most
+fourfold), so the cap loosens as the route evidence ages
+instead of vanishing at a cliff. Without
 it, four streams at a fixed quarter share promised exactly
 the whole trunk queue cap and the next in-credit DATA frame
 past a full queue reset its stream.
@@ -1574,11 +1584,18 @@ self-capped by rate-only sizing at either end. Jump and probe
 growth past the BDP want requires saturation evidence, the
 measured BDP nearing the usable window (reference marks: past
 92% of the usable window is strong saturation; past 75% on
-three consecutive mature windows is weak saturation; past 60%,
-with the want under the standing level or at the floor, on ten
-mature windows is the deep tier for a rate depressed further
-under the window cap, and its probe steps one finer level
-rather than doubling): when the measured rate
+three consecutive mature windows is weak saturation; past 48%
+is the deep tier for a rate depressed further under the
+window cap, judged by the raw unquantized want so a want
+quantizing back to the level it just reached does not pin
+there, with persistence scaled by the depression (reference:
+ten mature windows past 60% with the want under the level or
+at the floor, thirty in the quantization trap at a level a
+deep probe reached or between 55% and 60%, forty down to
+48%, and far longer at a settled level no deep probe
+reached), and its probe steps one finer level rather than
+doubling, including just under the 100 ms probe floor where
+only the deep tier may probe): when the measured rate
 also clocks the current level more than four times per second
 the level may jump fourfold (the path is buffer-limited, not
 link-limited), and on a path of at least about 100 ms minimum RTT
@@ -1593,8 +1610,8 @@ windows did not prove), keyed to the level shrunk from as well
 as about the shrink rate, so demand oscillating past the rate
 bypass does not re-probe on every swing and a constant
 demand-limited rate does not cycle the level; only the
-deadline, an idle gap, or a baseline expiry clears it, and
-BDP-want growth is not suppressed. An idle gap resets that
+deadline or an idle gap clears it — baseline expiry does
+not — and BDP-want growth is not suppressed. An idle gap resets that
 direction's measurement rather than diluting it and discards
 low windows counted before it; a short gap keeps the level,
 while a long one decays it by halving per 30 seconds of idle,
@@ -1602,7 +1619,9 @@ buffer, window clamp, and writer batch together, so the first
 resumed burst does not queue behind a level proven before the
 gap. Shrink otherwise requires four consecutive proven low
 windows after traffic resumes (reference: two for a probe the
-next windows do not prove) and moves one level at a time. A resize is
+next windows do not prove) and shrinks to the want, at most
+halving per shrink. A level proven by its raw want clears a
+pending probe return, so a later shrink is ordinary. A resize is
 verified by reading the effective buffer back
 (SO_SNDBUF/SO_RCVBUF): a kernel clamp on growth is recorded as
 a ceiling and the tuner believes the honored level, not the
@@ -1631,26 +1650,48 @@ acknowledged count is estimated; macOS honors the request and
 TCP_CONNECTION_INFO reports current and smoothed RTT with an
 estimated acknowledged count; a platform reporting no wire
 byte counters at all cannot prove growth, so its level stays
-at the floor rather than counting kernel fill as capacity.
+at the floor rather than counting kernel fill as capacity. A
+dipping estimate keeps its wire anchor while the dip is
+younger than the baseline RTT and rebases it once the dip
+outlasts that RTT, so a standing queue cannot freeze the
+level on an anchor the estimate no longer reaches.
 A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed, on a mature
-unloaded window — never on a warmup window, and never to a
-stale minimum from an earlier transient: a loaded recent
-sample carries queueing delay the
-buffer itself holds, and expiring on it would ratchet the
-baseline up to the queued RTT. A recent sample more than
-twice the baseline and over 100 ms above it on unloaded
-windows is a lengthened route: the baseline expires to it
-within a few windows (reference: three), low windows do not
-count while the excess stands, and the level does not
-collapse against the stale baseline. Sustained recent
+window outside the ambiguous band below — never on a warmup
+window, and never to a stale minimum from an earlier
+transient: a window-full recent sample carries queueing
+delay the buffer itself holds, and expiring on it would
+ratchet the baseline up to the queued RTT, the larger
+baseline sizing a larger queue in turn. That band is a
+window standing full by the recent sample (rate times the
+sample near the usable window, reference: past 92% and at
+most 104% of it): a slow link whose floor window exceeds
+its BDP stands in queue the window itself holds, and its
+sample is indistinguishable in one window from a lengthened
+route capped by the same window, so expiry and shrink both
+wait there for a route probe. The probe steps the level one
+finer level — up where the want still reaches half the
+level, down where it does not or the ceiling leaves no room
+up — and reads the response over about one route RTT:
+queue delay moves with the window by about the usable
+change over the rate, route delay stands still while the
+rate moves or demand is met. A route verdict expires the
+baseline and recovery is BDP-want growth; a queue verdict
+gates expiry and re-probing at about that rate and level
+for a cooldown (reference: five minutes). Outside the band,
+a recent sample over 50 ms above the baseline past its
+confirmation band is a lengthened route: the baseline
+expires to it within a few windows (reference: three), low
+windows do not count while the excess stands, and the level
+does not collapse against the stale baseline. Sustained recent
 samples far below the baseline expire it downward to the
 recent sample on the same count, learning a route shortened
 above the lifetime minimum, which the reseed rule alone
-refuses. Reference server tuner counters are per direction
+refuses. Reference server tuner counters are per direction,
+with the direction last
 (`mux_trunk_buf_grow_read`, `mux_trunk_buf_probe_write`,
-`mux_trunk_buf_level_read_<bytes>`, and likewise shrink,
+`mux_trunk_buf_level_<bytes>_read`, and likewise shrink,
 apply_fail, baseline_expiry, reseed_blocked, wire_dip,
 wire_missing, and probe_weak_sat); a probe counts only when
 its resize lands, and a kernel-clamped growth records a
@@ -1736,7 +1777,7 @@ on exact values, only on the bounds):
 | Trunk idle close | 180 s at the server, and the client default (`idle_timeout_sec` may set the client's own close shorter or longer, but never extends the server's 180 s); client anchored at last meaningful inbound frame | this section |
 | UDP session idle close (server) | 120 s without accepted authenticated activity (replays and malformed datagrams do not refresh it); keepalive ACKs refresh the session, not streams | Section 9.8 |
 | Stream idle timeout | 180 s, activity on that stream in either direction; trunk keepalive does not refresh it | this section |
-| ASSOCIATE destination expiry | 120 s with no wire traffic in either direction at the server; 125 s for the client's mux routing entry | Section 12 |
+| ASSOCIATE destination expiry | 120 s with no wire traffic in either direction at the server (shortly after creation if it never carried any); 125 s for the client's mux routing entry, held while its carrier packet is unacknowledged | Section 12 |
 | Migration candidate lifetime | 10 s from the first challenge (re-challenges do not extend it), ≤3 challenges per candidate, ≤1/s per session | Section 9.7 |
 | STATUS re-request (client) | every 500 ms until STATUS | Section 9.5 |
 | STATUS resend rate limit (server) | once per 50 ms | Sections 9.5, 9.8 |
@@ -2856,7 +2897,13 @@ second challenge, but the same candidate re-presenting its
 trigger while its window stands is the re-challenge above —
 a lost CHALLENGE is recovered by the client's ordinary
 retransmission of that datagram, with the same nonce, under
-the same spacing and count bounds. Trigger records bind the
+the same spacing and count bounds. The server also re-sends
+the standing challenge on its own tick under the same
+spacing and count, sized against the datagram that earned
+it: candidate state commits before the send, so a challenge
+the global or control bucket drops, or the path loses,
+otherwise consumes its trigger with no retry, and a consumed
+RST or ASSOCIATE trigger is never re-presented. Trigger records bind the
 exact candidate address that presented the trigger: a
 re-challenge is that address re-presenting its own trigger,
 never a later candidate replaying an earlier candidate's
@@ -2889,7 +2936,11 @@ after migration forwards nothing twice, and a trigger from an
 address that is not the candidate stashes nothing. Order is
 kept against a stashed RST: only datagrams that preceded the
 close are forwarded when the path is proven, and one stashed
-after it forwards nothing. The seen set itself is pruned to
+after it forwards nothing. Forwarding precedes the close in
+effect as well as order: destination setup and queued writes
+for the forwarded datagrams settle (bounded) before the NAT
+table closes under the RST, instead of the close draining
+and refunding datagrams it was ordered after. The seen set itself is pruned to
 the duplicate-suppression window on the stash path as on the
 peer path, so suppressed triggers cannot grow it without
 bound. Bulk
@@ -3242,6 +3293,14 @@ its admission rolled back, since the server would otherwise
 refresh its destination long after admission and hold it past
 the routing entry for another association to claim, and a
 queued-then-dropped datagram leaves no refresh standing.
+On the udp-mux carrier, emission is acceptance into the
+reliable session's backlog, whose wire send pacing, window,
+or loss recovery can delay past that margin: the carrier
+packets therefore hold the routing entry against expiry
+while unacknowledged, and the acknowledgement refreshes it,
+so the entry cannot expire and free the destination for
+another association while the server destination behind a
+late send is still live.
 The routing table holds at most 64 destinations, matching the
 server NAT cap: a new destination at the cap is refused
 locally while the standing entries are live, and only an
@@ -3278,6 +3337,13 @@ entry to route them by. A datagram or reply that waits in a
 queue past five seconds drops instead of going out stale, on
 the same margin as the client, and expiry does not reap a
 destination under a queued write still inside that bound.
+The destination write itself completes by that bound from
+queue acceptance, so its refresh cannot land past the
+margin either. A destination that never carries wire
+traffic in either direction — its queued datagrams all
+dropped or failed — expires shortly after creation instead
+of holding its slot for the full idle window on the
+creation stamp; a later datagram recreates it.
 Replies
 carry the source as an IP-literal address in the same
 encoding, unmapped; a domain destination's replies are addressed
