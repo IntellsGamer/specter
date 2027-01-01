@@ -263,19 +263,17 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	v.mu.Unlock()
 	v.kill(errors.New("test done"))
 
-	// Deferral caps follow the true refill rate: half
-	// the exempt refill per ACK at the pacing floor,
-	// longer only while a waiting gate's actual deficit
-	// refills, and the 5ms floor at a faster rate.
+	// Deferral caps follow the refill rate but stay
+	// bounded at the pacing floor: an uncapped share
+	// interval there stretches toward seconds and the
+	// delayed ACK stalls the peer window it clocks.
 	w := floorRateSession(t, now)
-	if cap := w.ackDeferCapLocked(0, 0, false, false); cap < 450*time.Millisecond ||
-		cap > 490*time.Millisecond {
-		t.Fatalf("ACK deferral cap at floor = %v, want near 471ms", cap)
+	if cap := w.ackDeferCapLocked(0, 0, false, false); cap > 50*time.Millisecond {
+		t.Fatalf("ACK deferral cap at floor = %v, want at most 50ms", cap)
 	}
 	w.exemptTokens = reserve
-	if cap := w.ackDeferCapLocked(burst, 0, true, false); cap < 1400*time.Millisecond ||
-		cap > 1600*time.Millisecond {
-		t.Fatalf("ACK deferral cap for full-bucket deficit = %v, want near 1.5s", cap)
+	if cap := w.ackDeferCapLocked(burst, 0, true, false); cap > 250*time.Millisecond {
+		t.Fatalf("ACK deferral cap for full-bucket deficit = %v, want at most 250ms", cap)
 	}
 	w.bwEst = 81920 // pacing rate 102400 with the probe gain
 	w.tokens, w.exemptTokens = 1<<20, 1<<20

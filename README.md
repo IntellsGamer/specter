@@ -433,13 +433,17 @@ data, FIN/RST half-close, dial status, and UDP-associate datagrams.
 Mux frames ride one per record: `sid u32 | type u8 | flags u8 | dlen u16 |
 data`, with SYN/SYNACK/SYNFAIL/DATA/FIN/RST/WIN/PING/PONG/UDPDG types.
 Flow control is credit-based from byte zero (at most 4 MiB initial
-window per stream per direction — the server may admit a smaller
-one under aggregate pressure, advertised in SYNACK, and the client
-advertises a smaller one in a SYN trailer when its trunk's
-promised windows leave less than the full window for a new stream,
-with no trailer meaning the full window and the server clamping
+window per stream per direction — the server sizes its initial
+window to twice the trunk's proven bandwidth-delay product, capped
+at 4 MiB and divided by actual demand, or from a 1 MiB base divided
+by fair shares on an unproven trunk, advertised in SYNACK; the
+client always advertises its exact initial window in a SYN trailer
+(a SYN with no trailer means the legacy 1 MiB window), and the
+server clamping
 the advertised value to the 64 KiB minimum and 4 MiB maximum —
-exact-byte grants, and autotuning: up to 16 MiB client-side,
+exact-byte grants batched at 64 KiB consumed client-side and at a
+window-scaled quantum server-side, and autotuning toward twice the
+measured bandwidth-delay product, up to 16 MiB client-side,
 fair-share budget-limited on both sides, server-side across trunk,
 client address, and global demand and client-side against the
 trunk queue budget with a minimum window reserved for every free
@@ -1149,20 +1153,29 @@ path directly, following draft-ietf-ccwg-bbr: bottleneck bandwidth is
 the maximum delivery rate (wire bytes, padding included) over a
 10-round window, propagation delay is the minimum RTT over 10 s, and
 the sender paces at a gain times the bandwidth estimate while capping
-inflight near twice the bandwidth-delay product. STARTUP probes at
+inflight at twice the bandwidth-delay product plus an
+ACK-aggregation allowance. STARTUP probes at
 gain 2.89 until bandwidth growth stalls for three rounds, DRAIN paces
 at 1/2.89 until inflight falls to one BDP, PROBE_BW cycles pacing
 gains [1.25, 0.75, 1, 1, 1, 1, 1, 1] one round each, and PROBE_RTT
-caps inflight at four datagrams for 200 ms when the minimum-RTT
-sample is 10 s old. Delivery samples use per-packet snapshots, so
-ACK aggregation does not inflate the estimate, an extra-acked
-allowance compensates aggregation in the window, and app-limited
-samples never raise the bandwidth filter. Loss does not cut the
+caps inflight at four datagrams when the minimum-RTT sample is over
+10 s old — on the client only where more than four datagrams are
+inflight, for 200 ms; on the server until a packet sent into the
+capped window re-measures the path, with a post-idle probe ending
+on the first fresh sample. Delivery samples use per-packet
+snapshots, so ACK aggregation does not inflate the estimate, and
+app-limited samples never enter the bandwidth filter or seed it;
+the first non-app-limited ACK batch seeds the estimate directly.
+A sample under a quarter of the estimate with RTT over twice the
+propagation baseline expires the filter at once, so a collapsed
+path is followed instead of paced into. Loss does not cut the
 window in BBR mode; retransmission still recovers the bytes.
 Standalone ACKs are never starved by the pacing budget: the exempt
 bucket refill is floored by the ACK rate the receive stream needs, so
-an upload-only flow keeps its ACK clock. Post-idle state ages to a
-small probe in either CC mode, and retransmit/urgent budgets scale
+an upload-only flow keeps its ACK clock in either direction.
+Post-idle, BBR retains the bandwidth estimate and re-measures the
+propagation baseline under the four-datagram cap, while AIMD ages
+to a discounted probe; retransmit/urgent budgets scale
 with the pacing rate so fixed floors never flood a slow link. This
 is all per session: N udp-mux trunks run N independent controllers,
 so on a very slow link use few trunks (`mux_trunks: 1` or `2`).

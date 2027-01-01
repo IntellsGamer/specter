@@ -1366,10 +1366,18 @@ to one trunk for its lifetime; streams never migrate between trunks.
 ### 7.3 Flow control
 
 Flow control is credit-based from byte zero. The initial window is
-at most 4 MiB in each direction, sized to the trunk's proven
-bandwidth-delay product where one is measured: the server's is
-carried in SYNACK and the client's is carried in the SYN trailer
-when it is below 4 MiB. A SYN with no trailer means a 4 MiB client
+at most 4 MiB in each direction. The reference server sizes its
+initial window to twice the trunk's proven bandwidth-delay product
+(measured rate times propagation delay), capped at 4 MiB and divided
+by actual demand at trunk, address, and global scope; on a trunk
+with no proven rate and delay it starts from a 1 MiB base instead,
+divided by fair shares with divisor floors (below), so an unproven
+trunk does not promise a large window on a guess. The reference
+client's initial window is at most 4 MiB, bounded by its fair share
+and promised-window budget (below), not by a measured
+bandwidth-delay product. The server's initial window is
+carried in SYNACK and the client's is always carried in the SYN
+trailer. A SYN with no trailer means the legacy 1 MiB client
 window; the server clamps an advertised value to the range from
 the 64 KiB minimum to 4 MiB and seeds its sending credit with the
 result, so a client can promise less than the fixed window but
@@ -1390,10 +1398,13 @@ minus the bytes already sent before it, plus any WIN credit
 granted since.
 
 The receiver grants credit with WIN frames for the exact number of
-bytes consumed, batched (reference: client at 16 KiB consumed, 8 KiB
-when the queue empties, or after 2 ms; server at 64 KiB consumed or
-after 5 ms; batching granularity is implementation-defined and must
-not delay grants past queue-empty). Consumption is counted when bytes leave the receiver's inbound
+bytes consumed, batched (reference: client at 64 KiB consumed, at
+once when a read empties the queue, or after 2 ms; server at a
+quantum of one thirty-second of the window clamped to
+[16 KiB, 128 KiB] consumed, or after a delay of one fiftieth of the
+propagation delay clamped to [1 ms, 5 ms]; batching granularity is
+implementation-defined and must not delay grants past queue-empty).
+Consumption is counted when bytes leave the receiver's inbound
 queue toward the target (server side) or are delivered to the
 application (client side), not when they arrive. The inbound queue
 cap is the current window plus 16 KiB of slack, so a sender that
@@ -1401,21 +1412,37 @@ obeys credit is never reset for inbound queue overflow; the
 queued-bytes caps (below) can still reset a stream under
 aggregate pressure from many streams. The target window autotunes
 upward from the initial window toward twice the measured
-bandwidth-delay product (measured rate times RTT), at most
-doubling per growth step, when the receiver has drained at least
-half the current target window since the last growth and (server
-side) global queued bytes are below half the global cap. WIN
-credit returns on consumption with a quantum scaled to the
-window, so credit return does not add a batching RTT cycle on
-long paths. The reference client ceiling is
-16 MiB; the reference server additionally reserves growth against
+bandwidth-delay product (measured rate times propagation delay)
+when the receiver has drained at least half the current target
+window since the last growth (server side: half a window received
+with the inbound queue drained to at most a quarter of the window);
+server-side growth is additionally reserved against the
+outstanding-window budgets below before it is granted. A growth
+step is not limited to doubling where a measured
+bandwidth-delay product proves more: the reference client targets
+twice the measured product, capped at four times it and at the fair
+share; the reference server targets up to a quarter past twice the
+measured product, bounded to four times the current window per
+growth proof and to the fair-share cap, and grows nothing when
+twice the measured product is already below the current window.
+Without a propagation baseline the doubling step stands on the
+drain proof alone (server side, proof-only growth stops at the
+4 MiB initial ceiling; past it, growth needs a measured rate).
+WIN credit returns on consumption with the batching quantum above,
+so credit return does not add a batching RTT cycle on long paths.
+The reference client ceiling is 16 MiB; the reference server
+additionally reserves growth against
 outstanding-window budgets (16 MiB inbound / 2 MiB outbound per trunk,
 16 MiB / 8 MiB per per-address key (Section 13), 48 MiB / 16 MiB global), so a server
 window can stop well below 16 MiB when many streams share a trunk, an
-address, or the server. Initial windows are the minimum of the 4 MiB
-initial window and fair shares of those budgets across trunk, address,
-and global demand (divisor floors 16 / 16 / 48 inbound, 8 / 32 / 64
-outbound), and autotune growth is capped at the current fair share, so
+address, or the server. On an unproven trunk the server's initial
+window is the minimum of the 1 MiB base and fair shares of those
+budgets across trunk, address, and global demand (divisor floors
+16 / 16 / 48 inbound, 8 / 32 / 64 outbound); a proven
+bandwidth-delay target above that is divided by actual demand at
+each scope instead of the divisor floors, and either form divides
+only the growth-usable budget, future-minimum headroom excluded.
+Autotune growth is capped at the current fair share, so
 a stream that starts first cannot take the whole budget while others
 are pending. Initial top-ups, autotune growth, and outbound regrowth
 may not consume a future-minimum headroom (reference: 32 minimum
@@ -2252,7 +2279,16 @@ cannot pin the sender at that small window, while a window
 update that acknowledges nothing new can still unblock it. An
 ACK that advances cumulative state or acknowledges new bytes
 carries a fresh window reading and may shrink `rwnd`, including
-to 0. `rwnd` is clamped to at most 2 MiB. The initial
+to 0. `rwnd` is clamped to at most 4 MiB at both reference
+endpoints. The advertised value is the receiver's free delivery
+buffer, and the reference endpoints size that buffer differently:
+the reference server advertises at most 2 MiB (its delivery
+occupancy subtracted), the reference client at most
+4 MiB (its pending and read occupancy subtracted), so the
+server-to-client direction can use a larger receive window than
+the client-to-server direction on the same session. Before the
+first acknowledgement field arrives, each reference sender assumes
+a peer `rwnd` of 256 KiB. The initial
 `ackNext` is 1 (the hello consumed sequence 0). When FIN at sequence
 `f` is delivered, `ackNext` advances to `f + 1`; a buffered FIN
 behind a hole is reported in the sack mask like buffered data.
@@ -2739,134 +2775,124 @@ Sender rules:
     total delivered wire bytes and time at first send, and an ACK
     sample divides bytes delivered since the snapshot by the longer
     of the ACK interval and the send interval, so ACK aggregation
-    cannot inflate the estimate. Rates and windows are wire bytes,
+    cannot inflate the estimate; a sample is also capped at the
+    configured pacing ceiling. Rates and windows are wire bytes,
     padding included, so small packets are priced at their true
-    cost. App-limited samples (little inflight or backlog behind
-    them) never raise the bandwidth filter. The first ACK batch
-    seeds the estimate; STARTUP gain finds the bottleneck from
-    there. Loss does not cut the window or the estimate in BBR
-    mode.
+    cost (the reference server accounts inflight in payload bytes
+    and scales wire targets by the payload fraction of a
+    maximum-size datagram, 1200/1280, where the two meet).
+    App-limited samples never enter the bandwidth filter and never
+    seed it: delivery then measures demand, not capacity. The
+    reference endpoints judge app-limited differently — the client
+    by inflight plus backlog under half the congestion window, the
+    server by inflight plus send-buffer backlog under half its
+    four-datagram minimum window with less than four datagrams
+    acknowledged, plus a sample whose interval spans an idle gap
+    before its packet was sent — and a round with no usable sample
+    does not rotate the server's filter or gain cycle. The first
+    non-app-limited ACK batch seeds the estimate directly from its
+    delivery sample; there is no separate bounded seed rate.
+    STARTUP gain finds the bottleneck from there. Loss does not cut
+    the window or the estimate in BBR mode. One exception to the
+    10-round filter: a non-app-limited sample under a quarter of
+    the estimate together with RTT over twice the propagation
+    baseline expires the filter at once, so the estimate follows
+    measured delivery instead of pacing into a standing queue for
+    ten queue-inflated rounds. The minimum-RTT filter expires
+    10 s after its sample: on the reference client an expired
+    baseline reports as absent and the next sample replaces it,
+    while caps fall back to the last measured value (then smoothed
+    RTT) so they do not collapse during the refresh; on the
+    reference server a stale baseline also rises gradually toward
+    fresh samples outside PROBE_RTT (halfway once older than 10 s,
+    replaced outright past 30 s), keeping its stale timestamp so
+    expiry still enters PROBE_RTT.
   - State machine: STARTUP paces at gain 2.89 with cwnd gain 2
-    until bandwidth growth stays under 25% for three rounds;
-    DRAIN paces at 1/2.89 until inflight falls to one BDP;
-    PROBE_BW cycles pacing gains [1.25, 0.75, 1, 1, 1, 1, 1, 1],
-    one round each; PROBE_RTT, entered when the minimum-RTT sample
-    is 10 s old, caps inflight at four datagrams for 200 ms.
-  - Inflight cap: twice the bandwidth-delay product plus a bounded
-    extra-acked allowance for ACK aggregation, never below four
-    datagrams; PROBE_RTT caps at four datagrams. Before any
-    estimate exists the initial window bounds the first flight.
+    until bandwidth growth stays under 25% for three rounds with a
+    usable delivery sample; DRAIN paces at 1/2.89 until inflight
+    falls to one BDP; PROBE_BW cycles pacing gains
+    [1.25, 0.75, 1, 1, 1, 1, 1, 1], one round each (the reference
+    client also requires at least one propagation delay in the
+    phase, advancing without a round boundary after two); PROBE_RTT
+    paces at gain 1 and caps inflight at four datagrams. PROBE_RTT
+    is entered when the minimum-RTT sample is over 10 s old, but
+    the reference endpoints enter and leave it differently. The
+    client enters only on a non-app-limited ACK batch with more
+    than four datagrams inflight — at or below that, the sample
+    already measures a queue-free path and only refreshes the
+    filter — and leaves after 200 ms once an ACK has clocked
+    through and inflight has drained to the cap, or after a
+    further second if loss keeps inflight above it. The server
+    enters on an RTT sample that finds the baseline expired,
+    replaces the expired baseline only from a packet sent into the
+    capped window, and leaves once such a sample has arrived and
+    200 ms have passed, or after one second with no usable sample
+    (refreshing the baseline timestamp so the next probe is a full
+    window away); a post-idle probe on the server leaves on the
+    first fresh sample instead of holding the cap for 200 ms.
+  - Inflight cap: twice the bandwidth-delay product plus an
+    extra-acked allowance for ACK aggregation (an exponentially
+    weighted average of acknowledgement surplus, bounded by one
+    BDP), never below four datagrams; PROBE_RTT caps at four
+    datagrams. The congestion window is set from this target on
+    each ACK batch rather than grown or halved. Absolute ceilings
+    differ by endpoint: the reference server caps the wire target
+    at 4 MiB, the payload-scaled inflight cap at 2 MiB, and cwnd
+    at 2 MiB; the reference client clamps the cap and cwnd at
+    64 MiB. Before any estimate exists, the reference server caps
+    inflight at 32 KiB and grows cwnd by slow start, while the
+    reference client applies no BBR inflight cap and its 16 KiB
+    initial window bounds the first flight.
   - Pacing: pacing gain times the bandwidth estimate, ceiling-
     capped, with a one-datagram-per-second floor so a collapsed
     estimate can still clock ACKs without a fixed-rate floor
-    flooding a slow link. Burst is about 5 ms of rate (server) or
-    10 ms (client), clamped to [2 datagrams, 256 KiB]. Standalone
-    ACKs are never starved by pacing: the exempt-bucket refill is
-    floored by the ACK rate the receive stream needs, so an
-    upload-only flow keeps its ACK clock. The first
-    rate-estimate seed is bounded
-    against ACK compression at both reference endpoints (at most
-    twice the current window per effective RTT floored at 10 ms,
-    and at most 2 MiB/s), then grows
-    by the usual per-interval bound. Its numerator is one proven
-    minimum window however large the completing chunk: on the
-    reference client `min(rateBytes, 4896)` over the accumulation
-    interval, on the reference server `min(counted, 4800)` over
-    its interval, so a coalesced chunk cannot scale the seed with
-    its size. Slow but steady delivery still
-    seeds: both reference endpoints accumulate proven acknowledged
-    bytes across ACK gaps (each gap at most the 10 s idle window)
-    whatever the chunk size, and seed from those bytes over the
-    bounded accumulation interval, capped like any seed. On the
-    reference client, a seed completing below half the aged rate
-    bound (`inst < agedBw/2`) does not seed at all, however much
-    is still held (inflight plus backlog) behind it: retention
-    follows the measured rate against the bound alone, with no
-    held-bytes cliff. The aged bound and the counted interval
-    are retained, pacing stays at the aged bound, and the idle
-    discount keeps deepening, until a completion at a rate near
-    the discounted bound seeds from the retained span. The AIMD
-    aged-bound lift retains the bound the same way: an
-    accumulation arriving below half the aged bound does not
-    double it, and its accumulation restarts so the next proven
-    window is measured from its own span. After an idle
-    gap both reference endpoints age congestion state in either CC
-    mode: the reference client discounts the aged rate bound by
-    halving per 10 s of idle past the first 10 s (at most 10
-    halvings), measured from the original idle start so repeated
+    flooding a slow link. Before any estimate exists the reference
+    client paces at cwnd over the propagation baseline, or over an
+    assumed 100 ms where no baseline stands; the reference server
+    paces at cwnd over smoothed RTT where a sample stands, and at
+    the configured ceiling before any RTT sample. Burst is about
+    5 ms of rate (server) or 10 ms (client), clamped to
+    [2 datagrams, 256 KiB]. Standalone ACKs are never starved by
+    pacing: the exempt-bucket refill is floored by the ACK rate the
+    receive stream needs (one worst-case ACK datagram per two
+    maximum-size packets received, with half again of headroom), so
+    an upload-only flow keeps its ACK clock in either direction.
+    After an idle
+    gap over 10 s with no RTT sample, both reference endpoints age
+    congestion state, differently by mode. In BBR mode the
+    bandwidth estimate is retained at both ends and pacing resumes
+    from it; what expires is the propagation baseline. The client
+    clears smoothed RTT, bounds cwnd by the retained model's
+    inflight cap, clamps token balances to their burst sizes so
+    resume cannot dump an accumulated burst, and arms PROBE_RTT
+    for the first non-app-limited ACK batch. The server clamps
+    cwnd and ssthresh to 64 KiB, floors smoothed RTT at 100 ms,
+    expires the baseline, and enters a post-idle PROBE_RTT at once
+    where an estimate stands, capping inflight at four datagrams
+    until a packet sent into the capped window re-measures the
+    path. In AIMD mode the reference client discounts the pre-idle
+    rate by halving per 10 s of idle past the first 10 s (at most
+    10 halvings), measured from the original idle start so repeated
     idle windows keep discounting rather than freezing; cwnd and
     ssthresh reset to a probe window of 100 ms of the aged rate
     clamped to [4896 bytes, 64 KiB], pacing stays bounded by the
     aged rate, and the bound doubles per 4896 acknowledged bytes
     proven, at most once per RTT, until it reaches the implied
-    cwnd/RTT rate (RTT floored at 10 ms) or the ceiling. Lift
-    spacing is measured from the last proven lift, never from
-    an idle-discount step, so proven windows spaced one idle
-    window apart lift every time. Proven
-    delivery, for seeding (at startup and after idle alike),
-    lifting, and resetting the discount
-    base alike, is at least 4896 bytes acknowledged with valid
-    RTT samples (Karn-ambiguous or SACK-only chunks never count)
-    completed by a non-app-limited sample — app-limited meaning
-    an acknowledged chunk under 4896 bytes with inflight plus
-    backlog under 2448 bytes. Tiny chunks from a backlogged
-    sender accumulate toward the minimum instead of resetting
-    the estimate, and partial, Karn, or app-limited trickle
-    chunks never reset the discount base, clear the aged
-    bound, or refresh the idle clock, so the discount keeps
-    deepening while only trickle arrives. On the reference
-    client the accumulation counts app-limited and backlogged
-    valid-RTT bytes alike toward the same 4896, so a mixed
-    pattern proves delivery as one stream instead of splitting
-    into a refresh that never proves, subject to the aged-bound
-    retention rule above;
-    pure app trickle still cannot seed or lift, and an
-    app-limited completing chunk of any size seeds, lifts,
-    and clears nothing: only a non-app-limited completion
-    of the counted minimum proves delivery. The seed
-    interval slides over
-    the most recent 4896 counted bytes, so bulk after trickle
-    seeds from its own span, near-proven accumulation is
-    retained across gaps rather than discarded at a size
-    cliff, and the interval-starting anchor chunk contributes
-    at most the counted bytes toward the proven minimum, so
-    it cannot dilute or inflate the seed beyond counted
-    delivery. Karn-ambiguous spans are excluded from the
-    interval entirely: they count no bytes and do not stretch
-    it, and the effective anchor after a Karn pause is
-    bounded at the shifted original anchor — retained
-    through the crossing chunk that completes the minimum,
-    clearing only when the interval resets after a sample —
-    so excluding the span cannot compress the counted
-    bytes into the post-pause spacing or inflate the seed
-    beyond the elapsed accumulation span. The reference
-    server accumulates
-    proven delivery the same way with its own minimum window:
-    at least 4800 counted bytes acked with valid RTT samples,
-    completed by a non-app-limited sample (app-limited meaning
-    a chunk under 4800 bytes with inflight plus send-buffer
-    backlog under 2400 bytes), the interval sliding over the
-    most recent 4800 counted bytes and the interval-starting
-    chunk uncounted; an app-limited chunk after a gap over
-    max(4×srtt, 500 ms), and a completing chunk after such a
-    gap whose interval was anchored or filled by unbacklogged
-    delivery or is dominated by the gap (the gap longer than
-    the span accumulated before it), restart the interval
-    instead of seeding at the collapsed demand or idle rate —
-    backlog behind the completing chunk does not rescue such
-    an interval, while proven accumulation whose span the gap
-    does not dominate, such as spacing between backlogged
-    minimum windows, is retained and seeds across the gap;
-    its Karn anchor
-    is bounded at the shifted original anchor until 4800
-    proven post-pause bytes are counted, and app-limited
-    bytes neither clear that bound nor seed. Once seeded, SACK
-    and Karn delivery still update the server estimate, with
-    app-limited and stall-spanning samples discarded rather
-    than decaying it. The server
-    discounts to a probe rate with the propagation baseline cleared
-    so startup gain cannot multiply it. srtt/rttvar/minRTT re-seed
-    from fresh samples at both ends.
+    cwnd/RTT rate (RTT floored at 10 ms) or the ceiling. Proven
+    delivery for that lift is at least 4896 bytes acknowledged
+    with valid RTT samples (Karn-ambiguous chunks never count)
+    completed by a non-app-limited chunk — app-limited meaning a
+    chunk under 4896 bytes with inflight plus backlog under
+    2448 bytes; app-limited bytes accumulate toward the minimum
+    but an app-limited completing chunk lifts nothing, and an
+    accumulation arriving below half the aged bound does not
+    double it: the bound is retained and the accumulation
+    restarts. Lift spacing is measured from the last proven lift,
+    never from an idle-discount step. The reference server in AIMD
+    mode clamps cwnd and ssthresh to 64 KiB, floors smoothed RTT
+    at 100 ms, and discounts its rate estimate to at most
+    512 KiB/s. Smoothed RTT re-seeds from the first fresh sample
+    after aging at both ends.
     The shared pacing-exempt token bucket (retransmissions,
     urgent control, standalone ACKs, server STATUS/RST)
     refills on the reference server at two thirds of the
@@ -3013,10 +3039,11 @@ Sender rules:
     cannot silence ACKs. A charge that leaves every waiting
     gate affordable is not contention and sends at once.
   - Queue control is by the model, not by delay cuts: pacing at
-    the estimated bottleneck rate with inflight near one BDP
-    leaves no standing queue in steady state, the 0.75 PROBE_BW
-    phase drains what the 1.25 phase queued, and DRAIN empties
-    the STARTUP queue. No RTT-inflation cut applies in BBR mode.
+    the estimated bottleneck rate is the primary queue bound, with
+    the inflight cap at twice the BDP plus the aggregation
+    allowance as backstop; the 0.75 PROBE_BW phase drains what the
+    1.25 phase queued, and DRAIN empties the STARTUP queue. No
+    RTT-inflation cut applies in BBR mode.
   - Aggregation: all of this is per session. A pool of N udp-mux
     trunks runs N independent controllers, so aggregate inflight,
     pacing, and standing queue scale with trunk count; the

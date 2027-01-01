@@ -168,8 +168,11 @@ func (s *udpSession) bbrCwndTargetWire() float64 {
 	if target < 4*bbrMSS {
 		target = 4 * bbrMSS
 	}
-	if target > 4<<20 {
-		target = 4 << 20
+	// The wire target caps at the wire equivalent of the
+	// payload inflight ceiling, so cwnd, the inflight cap,
+	// and the sender hard cap describe one window.
+	if maxWire := float64(2<<20) * udpMaxDatagram / udpDataMax; target > maxWire {
+		target = maxWire
 	}
 	return target
 }
@@ -232,7 +235,15 @@ func (s *udpSession) bbrEnterProbeRTT(now time.Time, idle bool) {
 	}
 	s.bbr.mode = bbrProbeRTT
 	s.bbr.probeStart = now
-	s.bbr.probeUntil = now.Add(bbrProbeRTTDuration)
+	// The probe holds for at least one propagation round:
+	// on a long path a fixed 200ms can end before any
+	// packet sent into the capped window is acknowledged,
+	// and the exit then rests on a pre-probe sample.
+	dur := bbrProbeRTTDuration
+	if s.minRTT > dur {
+		dur = s.minRTT
+	}
+	s.bbr.probeUntil = now.Add(dur)
 	s.bbr.idleProbe = idle
 	s.bbr.probeSample = false
 }
@@ -288,18 +299,31 @@ func (s *udpSession) bbrOnRTTSample(now time.Time, sample time.Duration, echoPkt
 			(s.bbr.idleProbe || !now.Before(s.bbr.probeUntil))
 		if !done && now.Sub(s.bbr.probeStart) > time.Second {
 			// No usable sample arrived (Karn suppression,
-			// a stalled ACK clock): holding the cap past
-			// this point stalls the session to protect a
-			// baseline nobody can measure. Exit and let
-			// the next expiry probe again; the timestamp
-			// refresh keeps that a full window away.
+			// loss in the capped flight, a stalled ACK
+			// clock): holding the cap past this point
+			// stalls the session to protect a baseline
+			// nobody can measure. Exit without claiming
+			// a fresh baseline: the expiry clock is set
+			// half a window back, so the path is probed
+			// again in half a window instead of either
+			// immediately re-entering the cap or waiting
+			// a full window on an unmeasured baseline.
 			done = true
-			s.minRTTAt = now
+			s.minRTTAt = now.Add(-bbrMinRTTWindow / 2)
 		}
 		if done {
+			idle := s.bbr.idleProbe
 			s.bbr.mode = s.bbr.priorMode
 			if s.bbr.fullBWReached && s.bbr.mode == bbrStartup {
 				s.bbr.mode = bbrProbeBW
+			}
+			if idle && s.bbr.mode == bbrProbeBW {
+				// Resume through the drain phase: the
+				// retained estimate describes the path
+				// before the gap, and one round paced
+				// below it lets fresh samples replace
+				// it before a probe-up round spends it.
+				s.bbr.cycleIdx = 1
 			}
 			s.bbr.idleProbe = false
 			s.bbr.probeSample = false
@@ -386,7 +410,30 @@ func (s *udpSession) bbrOnAck(now time.Time, ackedPkts []*udpPkt, ackedWire int)
 	// was sent is diluted the same way and likewise excluded;
 	// the next ACK samples the resumed delivery cleanly.
 	behind := s.inflight + len(s.sendBuf)
+	if s.mux != nil {
+		// Demand queued in the writer is demand behind
+		// this delivery even when the actor feed gate
+		// holds it out of the send buffer: judging
+		// app-limited from the send buffer alone marks
+		// a bulk download app-limited whenever the
+		// rate-sized writer batch is small, its samples
+		// never enter the filter, and the estimate that
+		// sizes the batch can never rise.
+		behind += s.mux.writer.queuedDataBytes()
+	}
 	appLimited := behind < ccMinInflight/2 && ackedWire < 4*bbrMSS
+	// Delivery clocked by the PROBE_RTT cap measures the
+	// cap, not the path. Samples from packets sent into
+	// the capped window (and any sample landing while the
+	// cap stands) stay out of the bandwidth filter and do
+	// not rotate it: at a short RTT the probe spans many
+	// rounds, and rotating each one overwrites the whole
+	// filter with probe-rate samples.
+	probeSample := b.mode == bbrProbeRTT ||
+		(samplePkt != nil && samplePkt.bbrProbe)
+	if probeSample {
+		appLimited = true
+	}
 	if samplePkt != nil && !samplePkt.bbrDeliveredAt.IsZero() &&
 		!samplePkt.bbrFirstSent.IsZero() {
 		gap := samplePkt.bbrFirstSent.Sub(samplePkt.bbrDeliveredAt)
@@ -441,8 +488,15 @@ func (s *udpSession) bbrOnAck(now time.Time, ackedPkts []*udpPkt, ackedWire int)
 		// filter so the estimate follows measured delivery;
 		// ordinary jitter and cross traffic do not combine
 		// a fourfold rate drop with a doubled RTT.
+		// One small ACK batch cannot prove collapse: its
+		// sample spans one packet over a round trip
+		// whatever the path rate, and expiring the filter
+		// on it dumps the estimate to that artifact. The
+		// batch must carry at least a minimum window of
+		// delivered bytes behind a standing backlog.
 		if b.bw > 0 && sample < b.bw/4 && s.minRTT > 0 &&
-			s.srtt > 2*s.minRTT {
+			s.srtt > 2*s.minRTT && ackedWire >= 4*bbrMSS &&
+			behind >= ccMinInflight {
 			b.bwFilter = [bbrBWFilterRounds]float64{}
 			b.roundMax = 0
 			b.bw = sample
@@ -494,13 +548,28 @@ func (s *udpSession) bbrOnAck(now time.Time, ackedPkts []*udpPkt, ackedWire int)
 	}
 	s.estRate = b.bw
 	if target := s.bbrCwndTargetWire(); target > 0 {
-		s.cwnd = wireToPayload(target)
-		if s.cwnd < ccMinInflight {
-			s.cwnd = ccMinInflight
+		cwnd := wireToPayload(target)
+		if cwnd < ccMinInflight {
+			cwnd = ccMinInflight
 		}
-		if s.cwnd > 4<<20 {
-			s.cwnd = 4 << 20
+		if cwnd > 2<<20 {
+			cwnd = 2 << 20
 		}
+		// An app-limited or probe-capped ACK carries no
+		// evidence the window should shrink: dumping
+		// cwnd to the model target on such an ACK (the
+		// probe target is 4 MSS) leaves the next bulk
+		// flight window-capped below the delivery the
+		// estimate already proved, and its samples read
+		// app-limited in turn. The inflight cap still
+		// bounds the wire while the probe stands.
+		if appLimited && b.mode != bbrProbeRTT && s.cwnd > cwnd {
+			cwnd = s.cwnd
+			if cwnd > 2<<20 {
+				cwnd = 2 << 20
+			}
+		}
+		s.cwnd = cwnd
 	}
 	s.publishRateHint()
 }
@@ -540,21 +609,44 @@ func (s *udpSession) bbrRoundEnd(now time.Time) {
 // for received data must not wait on a download estimate that
 // upload traffic never raises.
 func (s *udpSession) noteRecvWire(n int, now time.Time) {
-	if s.recvLast.IsZero() {
-		s.recvLast = now
-		return
-	}
-	dt := now.Sub(s.recvLast)
 	s.recvLast = now
-	if dt <= 0 {
+	if s.recvWinStart.IsZero() {
+		s.recvWinStart = now
+	}
+	s.recvWinBytes += n
+	elapsed := now.Sub(s.recvWinStart)
+	// The rate is measured over an aggregation window,
+	// not per datagram: arrivals are bursty (a flight
+	// lands together, then a round-trip gap), and a
+	// per-datagram EWMA weights the gap sample by the
+	// whole gap while the burst samples carry almost no
+	// weight, collapsing the estimate toward one packet
+	// per gap however fast the burst delivered. Bytes
+	// over elapsed window time measures the burst and
+	// the gap together.
+	if elapsed < 10*time.Millisecond && s.recvWinBytes < 32<<10 {
 		return
 	}
-	inst := float64(n) / math.Max(dt.Seconds(), 0.001)
+	if elapsed <= 0 {
+		elapsed = time.Millisecond
+	}
+	inst := float64(s.recvWinBytes) / elapsed.Seconds()
 	if ceiling := cfg.udpMbps * 1e6 / 8; ceiling > 0 && inst > ceiling {
 		inst = ceiling
 	}
-	alpha := 1 - math.Exp(-dt.Seconds()/0.25)
+	alpha := 1 - math.Exp(-elapsed.Seconds()/0.25)
+	if s.recvRate <= 0 {
+		alpha = 1
+	}
 	s.recvRate += (inst - s.recvRate) * alpha
+	s.recvWinBytes = 0
+	s.recvWinStart = now
+	if s.mux != nil {
+		// Publish for grant sizing: the inbound window
+		// a stream is granted should follow the proven
+		// inbound rate, not the outbound estimate.
+		s.mux.recvHint.Store(int64(s.recvRate))
+	}
 }
 
 // ackRefillFloor is the exempt refill rate that keeps the ACK
@@ -569,7 +661,12 @@ func (s *udpSession) ackRefillFloor(now time.Time) float64 {
 	}
 	age := now.Sub(s.recvLast).Seconds()
 	rate := s.recvRate
-	if age > 0 {
+	// While an ACK is owed, silence is the stall the
+	// floor exists to break, not evidence the upload
+	// ended: decaying the floor during the wait lowers
+	// the refill that would release the ACK, and the
+	// sender stays ACK-clocked at the decayed rate.
+	if age > 0 && !s.ackWaiting && s.ackCount == 0 {
 		rate *= math.Exp(-age)
 	}
 	return rate / (2 * udpDataMax) * 192 * 1.5

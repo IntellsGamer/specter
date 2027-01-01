@@ -4784,10 +4784,14 @@ func encodeAddr(ip netip.Addr, port int) []byte {
 // and an optional u32 trailer carrying the client's
 // initial receive window. No trailer means the fixed
 // initial window. The advertised value is clamped to
-// the minimum and initial windows, so a peer can ask
-// for less credit than the fixed window but never
-// more, and never below the minimum every stream is
-// admitted with. Any other trailing length is
+// the minimum window and the largest initial window a
+// proven trunk grants in the other direction, so a peer
+// can ask for less credit than the fixed window or up
+// to the proven-path initial window, and never below
+// the minimum every stream is admitted with. Clamping
+// to the unproven initial window instead discarded a
+// large advertised grant before it reached the stream's
+// sending credit. Any other trailing length is
 // malformed.
 func parseSYNData(data []byte) (string, int, int64, bool) {
 	host, port, consumed, ok := parseAddr(data)
@@ -4802,8 +4806,8 @@ func parseSYNData(data []byte) (string, int, int64, bool) {
 		if win < minInitialWin {
 			win = minInitialWin
 		}
-		if win > muxInitWindow {
-			win = muxInitWindow
+		if win > muxInitWindowMax {
+			win = muxInitWindowMax
 		}
 		return host, port, win, true
 	}
@@ -12358,6 +12362,26 @@ func (w *muxWriter) batchCap() int {
 	return writerBatchCapTCP
 }
 
+// queuedDataBytes totals stream bytes waiting in the
+// writer's per-stream queues. It is demand behind the
+// session actor's send buffer, which the feed gate may
+// hold back while the writer queue stands full.
+func (w *muxWriter) queuedDataBytes() int {
+	w.mu.Lock()
+	qs := make([]*outQueue, 0, len(w.queues))
+	for _, q := range w.queues {
+		qs = append(qs, q)
+	}
+	w.mu.Unlock()
+	total := 0
+	for _, q := range qs {
+		q.mu.Lock()
+		total += q.bytes
+		q.mu.Unlock()
+	}
+	return total
+}
+
 // gather collects one writer batch: bounded control share, bounded WIN
 // share, then deficit-round-robin stream data. The batch never exceeds
 // writerBatchCap including worst-case record padding. Leftover control
@@ -12692,19 +12716,17 @@ func (w *muxWriter) gather() []outItem {
 			if interactiveBytes+wl > interactiveCap && !head.synack {
 				break
 			}
-			// A stream already more than a quantum
-			// in debt from earlier interactive
-			// service takes the DRR path until the
-			// debt repays: the lane's priority is
-			// borrowed from its fair share, and
-			// re-borrowing every gather while the
-			// queue drains between gathers made
-			// the charge meaningless under a
-			// small-queue flood. SYNACKs stay
-			// exempt so setup is never queued
-			// behind the debt.
-			if !head.synack &&
-				w.deficits[sid] < -drrQuantum {
+			// A stream in debt from earlier
+			// interactive service takes the DRR path
+			// until the debt repays: the lane's
+			// priority is borrowed from its fair
+			// share, and re-borrowing every gather
+			// while the queue drains between gathers
+			// made the charge meaningless under a
+			// small-queue flood. SYNACKs stay exempt
+			// so setup is never queued behind the
+			// debt.
+			if !head.synack && w.deficits[sid] < 0 {
 				break
 			}
 			item, ok := q.tryPop()
@@ -12847,12 +12869,26 @@ func (w *muxWriter) gather() []outItem {
 			var qGen uint64
 			if q != nil {
 				qGen = q.gen
-				w.deficits[sid] += drrQuantum
-				if w.deficits[sid] > 4*drrQuantum {
-					w.deficits[sid] = 4 * drrQuantum
-				}
 			}
 			w.mu.Unlock()
+			if q != nil {
+				// Quantum accrues only to a queue
+				// with a head frame waiting: accruing
+				// to drained queues repaid interactive
+				// debt for free in the same gather,
+				// so a small-queue stream could borrow
+				// the lane again next gather without
+				// bulk ever receiving the share the
+				// debt was charged against.
+				if _, ok := q.peek(); ok {
+					w.mu.Lock()
+					w.deficits[sid] += drrQuantum
+					if w.deficits[sid] > 4*drrQuantum {
+						w.deficits[sid] = 4 * drrQuantum
+					}
+					w.mu.Unlock()
+				}
+			}
 			if q == nil {
 				continue
 			}
@@ -13741,10 +13777,17 @@ type muxStream struct {
 	// over time instead of holding the ceiling at
 	// the consumption rate. Zero means targetWin
 	// (streams built without it).
-	winCeil       int64
-	outReserved   int64 // outbound queue space charged to budgets
-	reservation   *admissionReservation
-	grantPending  int64
+	winCeil      int64
+	outReserved  int64 // outbound queue space charged to budgets
+	reservation  *admissionReservation
+	grantPending int64
+	// peerCredit is credit already granted to the sender
+	// and not yet consumed by inbound DATA: the SYNACK
+	// window plus every WIN grant, less bytes received.
+	// The acceptance ceiling must never fall below
+	// queued bytes plus peerCredit plus grantPending, or
+	// data sent inside granted credit is refused.
+	peerCredit    int64
 	receivedSince int64
 	// decayTarget is the window a trickle/admission-pressure
 	// decay is shrinking toward by withholding earned credit
@@ -13860,7 +13903,12 @@ type muxTrunk struct {
 	// baseline in nanoseconds, published with the rate
 	// hint so grant sizing on a UDP trunk, which has no
 	// socket tuner samples, can still size by BDP.
-	rttHint  atomic.Int64
+	rttHint atomic.Int64
+	// recvHint is the session's proven inbound wire
+	// rate, published so inbound grant sizing follows
+	// the direction being granted instead of assuming
+	// the outbound estimate is symmetric.
+	recvHint atomic.Int64
 	bufTuner trunkBufTuner
 	queued   atomic.Int64 // this trunk's share of globalQueued
 	// grantedWin is this trunk's inbound admission reservation:
@@ -14416,17 +14464,15 @@ func (s *muxStream) shrinkWinLocked(target int64) int64 {
 
 // ceilDecayHalving is the time for the acceptance
 // ceiling's excess over a decay target to halve on
-// the clock. Withholding earned credit alone lowers
-// the ceiling at the consumption rate, so a sender
-// trickling at a kilobyte a second held a maxed
-// ceiling for hours and an idle sender held it
-// indefinitely, and a later burst could still queue
-// the whole stale window against the trunk cap. The
-// clock bounds that incumbency to tens of seconds
-// while leaving in-flight data, which lands within a
-// round trip of the grant, far inside the first
-// halving. The ceiling never drops below queued
-// bytes or the charged window.
+// the clock. The clock only reclaims ceiling slack
+// above what has been promised: queued bytes, credit
+// already granted to the sender, and earned credit
+// waiting to grant are a floor it never crosses, since
+// lowering the ceiling below granted credit refuses
+// data the sender sent inside its window. Reservation
+// incumbency is bounded separately by shrinking the
+// charged window and withholding earned credit, which
+// lower the promised total as the sender consumes it.
 const ceilDecayHalving = 10 * time.Second
 
 // decayCeilLocked applies the ceiling clock for a
@@ -14462,6 +14508,12 @@ func (s *muxStream) decayCeilLocked(now time.Time) {
 	}
 	if s.targetWin > floor {
 		floor = s.targetWin
+	}
+	// Promised-credit floor: everything the sender may
+	// still legitimately deliver or is about to be
+	// granted must remain acceptable.
+	if promised := inBytes + s.peerCredit + s.grantPending; promised > floor {
+		floor = promised
 	}
 	ceil := s.ceilLocked()
 	if ceil <= floor {
@@ -14972,6 +15024,9 @@ func (s *muxStream) maybeGrant(force bool) {
 		if !s.trunk.writer.enqueueWinIfQueue(s.id, s.outQ, uint32(n)) {
 			break
 		}
+		s.mu.Lock()
+		s.peerCredit += n
+		s.mu.Unlock()
 		grant -= n
 	}
 }
@@ -15553,13 +15608,17 @@ func bdpGrantTarget(rate float64, rtt time.Duration,
 // grantRateRTT is the trunk's proven rate and
 // propagation baseline for grant sizing: the socket
 // tuner's fresh inbound rate on a TCP trunk, the
-// session bandwidth estimate on a UDP trunk where no
-// tuner samples exist, and the fresher baseline of the
-// two carriers.
+// session's proven inbound rate on a UDP trunk where no
+// tuner samples exist (the outbound estimate only as a
+// fallback before any inbound delivery, since the two
+// directions need not share a rate), and the fresher
+// baseline of the two carriers.
 func (t *muxTrunk) grantRateRTT() (float64, time.Duration) {
 	rate, rtt := t.bufTuner.grantEvidence(time.Now())
 	if rate <= 0 {
-		if hint := t.rateHint.Load(); hint > 0 {
+		if hint := t.recvHint.Load(); hint > 0 {
+			rate = float64(hint)
+		} else if hint := t.rateHint.Load(); hint > 0 {
 			rate = float64(hint)
 		}
 	}
@@ -15842,6 +15901,14 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		winCeil:     initWin,
 		outReserved: outRes, reservation: p.reservation,
 		lastAutotune: time.Now(), gen: p.gen,
+	}
+	// The SYNACK window is credit already promised;
+	// bytes queued while pending consumed part of it.
+	p.inQ.mu.Lock()
+	s.peerCredit = initWin - int64(p.inQ.bytes)
+	p.inQ.mu.Unlock()
+	if s.peerCredit < 0 {
+		s.peerCredit = 0
 	}
 	// Queue caps match the reservations; bytes a pending
 	// stream already queued were bounded by its minimum
@@ -16269,6 +16336,12 @@ func (t *muxTrunk) handleFrame(data []byte) bool {
 				t.killStream(s, true)
 				return true
 			}
+			s.mu.Lock()
+			s.peerCredit -= int64(len(payload))
+			if s.peerCredit < 0 {
+				s.peerCredit = 0
+			}
+			s.mu.Unlock()
 			if fin {
 				s.mu.Lock()
 				s.recvFIN = true
@@ -17167,8 +17240,12 @@ type udpPkt struct {
 	bbrDelivered   int64
 	bbrDeliveredAt time.Time
 	bbrFirstSent   time.Time
-	retries        int
-	early          bool
+	// bbrProbe marks a packet first sent while the
+	// PROBE_RTT cap stood; its delivery sample measures
+	// the cap and stays out of the bandwidth filter.
+	bbrProbe bool
+	retries  int
+	early    bool
 	// urgent marks a udpMuxCtrl packet: exempt from pacing and
 	// the inflight window (bounded debt), dispatched out of band
 	// by the receiver.
@@ -17368,8 +17445,12 @@ type udpSession struct {
 	// datagrams; it floors the exempt refill so the ACK stream
 	// for an upload-only flow clocks without a download
 	// estimate. recvLast is the last accepted datagram time.
-	recvRate      float64
-	recvLast      time.Time
+	recvRate float64
+	recvLast time.Time
+	// recvWinBytes and recvWinStart aggregate accepted
+	// inbound wire bytes over the current rate window.
+	recvWinBytes  int
+	recvWinStart  time.Time
 	lastLossAt    time.Time
 	dupAcks       int
 	lastAckNext   uint64
@@ -17926,8 +18007,13 @@ func (s *udpSession) ackFields() (ackNext, sack uint64, rwnd uint32) {
 		}
 	}
 	used := s.pendingBytes + int(s.deliverBytes.Load())
-	if used < 512<<10 {
-		rwnd = uint32((512 << 10) - used)
+	// The advertised window spans the receiver buffer
+	// the delivery cap already bounds; a smaller fixed
+	// advertisement capped inflight below the BDP of a
+	// fast long path however much stream credit the
+	// peer held.
+	if used < udpDeliverCap {
+		rwnd = uint32(udpDeliverCap - used)
 	}
 	return ackNext, sack, rwnd
 }
@@ -17953,6 +18039,7 @@ func (s *udpSession) markSent(pkt *udpPkt, now time.Time) {
 		pkt.bbrFirstSent = now
 		pkt.bbrDelivered = s.bbr.delivered
 		pkt.bbrDeliveredAt = s.bbr.deliveredAt
+		pkt.bbrProbe = cfg.udpCCDelay && s.bbr.mode == bbrProbeRTT
 	}
 	if pkt.seq > s.maxSentSeq {
 		s.maxSentSeq = pkt.seq
@@ -19983,8 +20070,11 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 		}
 		contigAck++
 	}
-	if rwnd > 2<<20 {
-		rwnd = 2 << 20
+	// Clamp to the largest receiver buffer the peer
+	// advertises; the inflight caps bound what is
+	// actually sent against it.
+	if rwnd > 4<<20 {
+		rwnd = 4 << 20
 	}
 	now := time.Now()
 	ackedBytes := 0

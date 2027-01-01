@@ -126,11 +126,17 @@ const (
 	udpHdrLen       = 25
 	udpDataPrefix   = 24
 	udpMaxChunk     = 1200
-	udpReadQCap     = 2 << 20
-	earlyMaxBytes   = 16 << 10
-	earlyMaxDgrams  = 64
-	dialTimeout     = 10 * time.Second
-	statusTimeout   = 12 * time.Second
+	// udpReadQCap is the advertised receive window of
+	// the reliable-UDP carrier. It matches the mux
+	// initial window: a smaller carrier window caps
+	// peer inflight below the credit mux streams
+	// grant, so the carrier, not the stream window,
+	// clocks a fast long-path download.
+	udpReadQCap    = 4 << 20
+	earlyMaxBytes  = 16 << 10
+	earlyMaxDgrams = 64
+	dialTimeout    = 10 * time.Second
+	statusTimeout  = 12 * time.Second
 )
 
 // maxPayloadForMode is the record data cap for a TCP mode.
@@ -4237,15 +4243,24 @@ type muxStream struct {
 	recvRate      float64
 	consumed      int64 // bytes delivered since last WIN grant
 	grantTmr      *time.Timer
-	totalRead     int64
-	totalWritten  int64
-	openRes       chan byte
-	openDone      bool
-	synSent       bool
-	deficit       int
-	sentFrames    int // DATA/FIN frames written; 0 = new stream
-	lastRead      atomic.Int64
-	lastWrite     atomic.Int64
+	// grantSent is cumulative credit granted to the
+	// sender (initial window plus every WIN grant) and
+	// recvTotal cumulative DATA accepted. Their
+	// difference is credit the sender still holds:
+	// data sent against it is in-credit however far
+	// the acceptance ceiling has since decayed, and
+	// must not be reset for ceiling divergence.
+	grantSent    int64
+	recvTotal    int64
+	totalRead    int64
+	totalWritten int64
+	openRes      chan byte
+	openDone     bool
+	synSent      bool
+	deficit      int
+	sentFrames   int // DATA/FIN frames written; 0 = new stream
+	lastRead     atomic.Int64
+	lastWrite    atomic.Int64
 	// Bulk-rate sampling for pool selection, updated by bulkStreams.
 	bulkPrevTotal   int64
 	bulkPrevWritten int64
@@ -4469,20 +4484,16 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 		s.decayCarry = 0
 		s.decayCeilAt = time.Time{}
 		s.decayStale = false
+		s.grantSent += grant
 		return grant
 	}
 	fair := s.trunk.fairRecvTgt()
 	// Assessment, at most once a second: a window far
-	// above the fair share, or one whose sender uses
-	// only a small slice of it per second, decays
-	// toward the lower of half the window and the
-	// fair share. The target only moves down while
-	// decay runs, so the promised sum shrinks
-	// monotonically; renewed activity does not disarm
-	// it, and the rate floor shapes a newly set target
-	// only, keeping an active stream a window far
-	// above its BDP. A target set before an idle gap
-	// is the exception: it was shaped by the rate
+	// above the fair share, or one far above what the
+	// measured rate can clock, decays toward the
+	// fair share or the rate-sized window. A target
+	// set before an idle gap is the exception: it
+	// was shaped by the rate
 	// before the gap, so the first assessment on
 	// resumed traffic may raise or clear it when the
 	// sustained rate proves the window is filling a
@@ -4529,34 +4540,49 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 		// charged window decay may already have
 		// shrunk below it.
 		ceil := s.ceilLocked()
+		// The window the measured rate needs: four
+		// BDPs, or two seconds of rate when no RTT
+		// baseline is known. Decay is judged against
+		// that need, not against a fraction of the
+		// ceiling per second: a ceiling-sized target
+		// halved every assessment while withholding
+		// lowered the ceiling far slower, so the
+		// target ran away below the BDP, credit return
+		// stayed halved against a ceiling that never
+		// reached it, and the sender starved at a
+		// rate that justified a still smaller target.
+		rateWin := int64(2 * s.recvRate)
+		if rtt := s.trunk.grantRTT(now); rtt > 0 {
+			if bdp := int64(4 * s.recvRate *
+				rtt.Seconds()); bdp > rateWin {
+				rateWin = bdp
+			}
+		}
+		// Decay judges fair-share excess, and a
+		// trickle sender holding a window far above
+		// its rate. A bulk window within its fair
+		// share is already charged to the promised
+		// budget; shrinking it toward the measured
+		// BDP only withholds credit return from a
+		// sender that is using the path, and the
+		// rate measured under that withholding then
+		// justifies a smaller window still.
 		var desired int64
 		switch {
-		case ceil > muxMinWin &&
-			s.recvRate < float64(ceil)/2:
-			desired = ceil / 2
-			floor := int64(2 * s.recvRate)
-			if rtt := s.trunk.grantRTT(now); rtt > 0 {
-				if bdp := int64(4 * s.recvRate *
-					rtt.Seconds()); bdp > floor {
-					floor = bdp
-				}
-			}
-			if desired < floor {
-				desired = floor
-			}
-			if desired > fair {
-				desired = fair
-			}
 		case ceil > fair:
 			desired = fair
+		case ceil > muxMinWin &&
+			s.recvRate < 64<<10 && ceil > 2*rateWin:
+			desired = rateWin
+			if desired < muxMinWin {
+				desired = muxMinWin
+			}
 		}
-		if s.decayStale &&
-			s.recvRate*2 >= float64(ceil) &&
-			ceil <= fair {
-			// Sustained rate uses at least half
-			// the window per second: the window
-			// is filling a path, and the stale
-			// target has no claim left.
+		if rateWin*2 >= ceil && ceil <= fair {
+			// The measured rate needs at least
+			// half the window: it is filling a
+			// path, and a standing target has no
+			// claim left.
 			s.decayTarget = 0
 			s.decayCarry = 0
 			desired = 0
@@ -4565,13 +4591,31 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 			if desired < muxMinWin {
 				desired = muxMinWin
 			}
+			// A shrink still in progress (ceiling
+			// above its target) does not take a
+			// lower target: the rate measured
+			// while credit return is withheld is
+			// partly the withholding's own doing,
+			// and re-judging from it spirals the
+			// target down. The next assessment
+			// after the ceiling reaches the target
+			// judges the unwithheld rate. A stale
+			// target may still rise or fall to
+			// the rate-sized value.
+			shrinking := s.decayTarget > 0 &&
+				!s.decayStale && ceil > s.decayTarget
 			if desired < ceil &&
-				(s.decayTarget == 0 ||
-					desired < s.decayTarget ||
-					s.decayStale) {
-				// A stale target rises to the
-				// rate-floored desired value;
-				// a current one only moves down.
+				(s.decayTarget == 0 || s.decayStale ||
+					desired > s.decayTarget ||
+					(desired < s.decayTarget &&
+						!shrinking)) {
+				// A target may always rise to a
+				// rate- or fair-proven value: it
+				// only stops withholding sooner,
+				// and a trickle-sized target left
+				// standing under resumed bulk
+				// withholds half its grants toward
+				// a window below its BDP.
 				s.decayTarget = desired
 			} else if s.decayStale &&
 				desired >= ceil {
@@ -4799,6 +4843,7 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 			}
 		}
 	}
+	s.grantSent += grant
 	return grant
 }
 
@@ -5171,7 +5216,20 @@ func (s *muxStream) pushInbound(data []byte, fin bool) bool {
 		return false
 	}
 	if len(data) > 0 {
-		if int64(s.inBytes+len(data)) > s.ceilLocked()+(16<<10) ||
+		// Credit already granted is a promise: data
+		// sent against it is accepted however far the
+		// acceptance ceiling has decayed since the
+		// grant (withholding and the ceiling clock
+		// shrink future credit, they cannot revoke
+		// credit in flight, and resetting in-credit
+		// DATA for that divergence kills healthy
+		// streams whose data was delayed by loss
+		// recovery). The trunk queue cap still bounds
+		// aggregate memory. Only data past both the
+		// ceiling and the granted credit is refused.
+		inCredit := s.grantSent-s.recvTotal >= int64(len(data))
+		if (int64(s.inBytes+len(data)) > s.ceilLocked()+(16<<10) &&
+			!inCredit) ||
 			s.trunk.queued.Load()+int64(len(data)) > muxTrunkQueueCap {
 			return false
 		}
@@ -5187,6 +5245,7 @@ func (s *muxStream) pushInbound(data []byte, fin bool) bool {
 			s.inQ = append(s.inQ, append([]byte(nil), data...))
 		}
 		s.inBytes += len(data)
+		s.recvTotal += int64(len(data))
 		s.receivedSince += int64(len(data))
 		s.trunk.queued.Add(int64(len(data)))
 	}
@@ -6067,9 +6126,17 @@ func (t *muxTrunk) sendWINFor(sid uint32, credit uint32, stream *muxStream) {
 		// merge into the new stream's entry.
 		e = winEntry{stream: stream}
 	}
+	// Pending credit is not capped at one WIN frame's
+	// maximum: capping here silently discarded earned
+	// credit whenever grants coalesced past it, and
+	// the sender never received the difference. The
+	// writer emits it in bounded WIN frames and keeps
+	// any remainder pending. The bound here only
+	// keeps a pathological grant stream from growing
+	// the counter without limit.
 	e.credit += uint64(credit)
-	if e.credit > muxMaxCredit {
-		e.credit = muxMaxCredit
+	if e.credit > 4*muxMaxCredit {
+		e.credit = 4 * muxMaxCredit
 	}
 	t.winPending[sid] = e
 	t.winMu.Unlock()
@@ -10333,7 +10400,20 @@ func (t *muxTrunk) writerLoop() {
 			t.winMu.Unlock()
 			c := e.credit
 			if c > muxMaxCredit {
+				// Emit one bounded WIN frame and
+				// keep the remainder pending for
+				// the next pass instead of
+				// discarding earned credit past
+				// the frame maximum.
 				c = muxMaxCredit
+				t.winMu.Lock()
+				rest := t.winPending[sid]
+				if rest.stream != e.stream {
+					rest = winEntry{stream: e.stream}
+				}
+				rest.credit += e.credit - c
+				t.winPending[sid] = rest
+				t.winMu.Unlock()
 			}
 			if c == 0 {
 				continue
@@ -10431,6 +10511,13 @@ func (t *muxTrunk) writerLoop() {
 		establishedWaiting := len(small)+len(rest) > 0
 		freshBytes := 0
 		smallBytes := 0
+		// smallServed bounds one stream's small-lane
+		// share of a batch: a stream that refills its
+		// queue to just under the quantum as fast as
+		// it drains otherwise stays in the priority
+		// lane indefinitely and takes the lane's whole
+		// half batch ahead of bulk every pass.
+		smallServed := map[uint32]int{}
 		// Frames are capped near the DRR quantum so bulk
 		// interleaves finely with interactive streams.
 		frameDataCap := writerDRRQuantum - muxFrameHdr
@@ -10458,7 +10545,9 @@ func (t *muxTrunk) writerLoop() {
 					continue
 				}
 				if smallSet[id] && len(rest) > 0 &&
-					smallBytes >= batchCap/2 {
+					(smallBytes >= batchCap/2 ||
+						smallServed[id] >=
+							2*writerDRRQuantum) {
 					continue
 				}
 				s.mu.Lock()
@@ -10578,6 +10667,7 @@ func (t *muxTrunk) writerLoop() {
 						// the first bulk frame still
 						// fits past the cap beside it.
 						smallBytes += est
+						smallServed[id] += est
 						smallCursor = id
 					} else {
 						servedEstablished = true
@@ -12569,6 +12659,7 @@ func (t *muxTrunk) openStream(target []byte, wait bool) (*muxStream, error) {
 	s := &muxStream{
 		trunk: t, id: id, changed: make(chan struct{}),
 		recvTgt: initWin, recvCeil: initWin,
+		grantSent:   initWin,
 		recvCounted: true,
 		openRes:     make(chan byte, 1),
 	}
@@ -12584,18 +12675,20 @@ func (t *muxTrunk) openStream(target []byte, wait bool) (*muxStream, error) {
 	t.promisedMu.Unlock()
 	t.order = append(t.order, id)
 	t.mu.Unlock()
-	// A window below the fixed initial window is
-	// advertised as a u32 trailer after the target
-	// address in the SYN; no trailer means the fixed
-	// initial window, which is also the only form a
-	// peer that predates the trailer accepts.
-	synData := target
-	if initWin < muxInitWin {
-		synData = make([]byte, len(target)+4)
-		copy(synData, target)
-		binary.BigEndian.PutUint32(
-			synData[len(target):], uint32(initWin))
-	}
+	// The initial window is always advertised as a
+	// u32 trailer after the target address in the
+	// SYN. No trailer means the fixed initial window
+	// of the original protocol, which is smaller than
+	// muxInitWin: omitting the trailer at the full
+	// window left the peer granting only the fixed
+	// window while this side accounted the full one,
+	// so the advertised credit never reached the
+	// sender and decay judged a ceiling the sender
+	// never held.
+	synData := make([]byte, len(target)+4)
+	copy(synData, target)
+	binary.BigEndian.PutUint32(
+		synData[len(target):], uint32(initWin))
 	if !t.sendControlFor(muxFrame(id, muxSYN, 0, synData), s) {
 		// SYN could not be queued: fail only this open (the caller
 		// retries on another trunk), never the whole trunk.
@@ -13799,7 +13892,20 @@ func (u *udpSession) paceRateLocked() float64 {
 			rate = r
 		}
 	} else if minRTT := u.ccMinRTTLocked(); minRTT > 0 {
-		if r := u.cwnd / rateSRTT(minRTT).Seconds(); r < rate {
+		// Before the first sample the window is in
+		// slow start; pacing at cwnd/RTT exactly
+		// clocks one window per RTT and the flight
+		// cannot grow into the next, so the fallback
+		// carries the startup gain, capped at the
+		// implied rate of the floored RTT so a
+		// millisecond baseline cannot imply an
+		// unbounded rate.
+		r := bbrStartupGain * u.cwnd /
+			rateSRTT(minRTT).Seconds()
+		if cap := u.cwnd / rateSRTTFloor.Seconds(); r > cap {
+			r = cap
+		}
+		if r < rate {
 			rate = r
 		}
 	} else {
@@ -13807,7 +13913,7 @@ func (u *udpSession) paceRateLocked() float64 {
 		// over an idle gap): pace from the probe window over an
 		// assumed 100ms RTT instead of dumping at the ceiling
 		// until the first sample lands.
-		if r := u.cwnd / 0.1; r < rate {
+		if r := bbrStartupGain * u.cwnd / 0.1; r < rate {
 			rate = r
 		}
 	}
@@ -14472,7 +14578,12 @@ func (u *udpSession) ackDeferCapLocked(exemptNeed, dataNeed float64,
 // exempt refill rate, floored at 5ms. The refill rate is
 // floored by the ACK need at the current receive rate, so
 // ACKs for a fast download are not throttled by a collapsed
-// upload estimate.
+// upload estimate. The interval is also capped at half
+// the propagation RTT (bounded to [10ms, 50ms]): when the
+// estimate and the receive rate have both collapsed, the
+// uncapped interval stretches toward seconds, the peer's
+// window stalls behind the delayed ACK, the receive rate
+// falls further, and the deferral feeds itself.
 func (u *udpSession) ackShareIntervalLocked() time.Duration {
 	budget := u.exemptBudgetRateLocked(u.paceRateLocked(),
 		time.Now())
@@ -14480,6 +14591,16 @@ func (u *udpSession) ackShareIntervalLocked() time.Duration {
 		(budget / 2) * float64(time.Second))
 	if share < 5*time.Millisecond {
 		share = 5 * time.Millisecond
+	}
+	capShare := 50 * time.Millisecond
+	if u.minRTT > 0 && u.minRTT/2 < capShare {
+		capShare = u.minRTT / 2
+	}
+	if capShare < 10*time.Millisecond {
+		capShare = 10 * time.Millisecond
+	}
+	if share > capShare {
+		share = capShare
 	}
 	return share
 }
@@ -15451,7 +15572,7 @@ func (u *udpSession) sendLoop() {
 		if u.droppableLast.IsZero() {
 			u.droppableTokens = droppableBurst
 		} else {
-			u.droppableTokens += ccDroppableRate(rate) *
+			u.droppableTokens += u.droppableBudgetRateLocked(rate, now) *
 				now.Sub(u.droppableLast).Seconds()
 			if u.droppableTokens > droppableBurst {
 				u.droppableTokens = droppableBurst

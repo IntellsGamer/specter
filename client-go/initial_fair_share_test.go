@@ -23,9 +23,10 @@ func initialShareTrunk() *muxTrunk {
 // receive-window sum inside the trunk queue budget,
 // with the minimum window still reserved for every
 // free stream slot, and every stream is admitted.
-// The SYN for a window below the fixed initial window
-// carries that window as a u32 trailer after the
-// target; a full initial window carries no trailer.
+// Every SYN carries its initial window as a u32
+// trailer after the target, including a full initial
+// window: no trailer means the smaller fixed window
+// of the original protocol.
 func TestClientInitialFairShareManyStreams(t *testing.T) {
 	target := []byte{1, 127, 0, 0, 1, 0, 80}
 	for _, count := range []int{128, muxMaxStreams} {
@@ -81,13 +82,6 @@ func TestClientInitialFairShareManyStreams(t *testing.T) {
 				t.Fatalf("stream %d has no SYN frame", s.id)
 			}
 			payload := frame[muxFrameHdr:]
-			if s.recvTgt == muxInitWin {
-				if len(payload) != len(target) {
-					t.Fatalf("stream %d full-window SYN payload %d bytes, want %d",
-						s.id, len(payload), len(target))
-				}
-				continue
-			}
 			if len(payload) != len(target)+4 {
 				t.Fatalf("stream %d SYN payload %d bytes, want %d",
 					s.id, len(payload), len(target)+4)

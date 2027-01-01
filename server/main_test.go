@@ -646,8 +646,8 @@ func TestClassifyNetUnreach(t *testing.T) {
 func TestOnAckClampsRwnd(t *testing.T) {
 	s := &udpSession{unacked: map[uint64]*udpPkt{}, cwnd: 16 << 10, ssthresh: 2 << 20}
 	s.onAck(0, 0, 64<<20, 0)
-	if s.peerRwnd != 2<<20 {
-		t.Fatalf("peerRwnd %d, want clamped to 2MiB", s.peerRwnd)
+	if s.peerRwnd != 4<<20 {
+		t.Fatalf("peerRwnd %d, want clamped to 4MiB", s.peerRwnd)
 	}
 }
 
@@ -698,7 +698,7 @@ func TestDeliverCountsWriterChannelBytes(t *testing.T) {
 		t.Fatal("item should have gone straight to the writer channel")
 	}
 	_, _, rwnd := s.ackFields()
-	if rwnd != (512<<10)-5 {
+	if rwnd != udpDeliverCap-5 {
 		t.Fatalf("rwnd %d must reflect writer-channel bytes", rwnd)
 	}
 }

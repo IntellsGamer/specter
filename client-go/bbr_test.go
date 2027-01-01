@@ -254,12 +254,13 @@ func TestBBRProbeRTT(t *testing.T) {
 	if u.bbr.mode != bbrProbeRTT {
 		t.Fatalf("mode = %v, want PROBE_RTT", u.bbr.mode)
 	}
-	if cap := u.ccInflightCapLocked(); cap != 4*bbrMSS {
-		t.Fatalf("PROBE_RTT cap = %d, want %d", cap, 4*bbrMSS)
+	if cap := u.ccInflightCapLocked(); cap != bbrProbeDrained {
+		t.Fatalf("PROBE_RTT cap = %d, want %d", cap,
+			bbrProbeDrained)
 	}
-	if u.cwnd != 4*bbrMSS {
+	if u.cwnd != bbrProbeDrained {
 		t.Fatalf("PROBE_RTT cwnd = %v, want %d", u.cwnd,
-			4*bbrMSS)
+			bbrProbeDrained)
 	}
 	// Still probing inside the 200ms interval.
 	u.inflightByt = 0

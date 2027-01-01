@@ -223,8 +223,8 @@ func TestGrantCapSettlesBelowInitWin(t *testing.T) {
 
 // Idle resume: a decay target shaped before the gap
 // does not halve grants once sustained bulk rate is
-// assessed, and a stale target rises to the
-// rate-floored desired value.
+// assessed, and a stale target clears when the
+// measured rate needs half the window.
 func TestGrantIdleResumeStaleDecay(t *testing.T) {
 	trunk := &muxTrunk{}
 	s := &muxStream{
@@ -260,9 +260,9 @@ func TestGrantIdleResumeStaleDecay(t *testing.T) {
 	}
 	s.lastAssess = now.Add(-time.Second)
 	s.grantLocked(now)
-	if s.decayTarget != 4<<20 {
-		t.Fatalf("stale decay target %d, want raised "+
-			"to 4MiB", s.decayTarget)
+	if s.decayTarget != 0 {
+		t.Fatalf("stale decay target %d, want cleared "+
+			"by sustained rate", s.decayTarget)
 	}
 }
 

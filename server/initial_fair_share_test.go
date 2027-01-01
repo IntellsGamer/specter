@@ -18,9 +18,10 @@ func synPayload(win *uint32) []byte {
 }
 
 // A SYN without a trailer keeps the fixed initial
-// window; a trailer is clamped to the minimum and
-// initial windows; any other trailing length is
-// malformed, in the parser and in activity checks.
+// window; a trailer is clamped to the minimum window
+// and the largest initial window; any other trailing
+// length is malformed, in the parser and in activity
+// checks.
 func TestParseSYNDataClientWindow(t *testing.T) {
 	u32 := func(v uint32) *uint32 { return &v }
 	for _, tc := range []struct {
@@ -33,7 +34,7 @@ func TestParseSYNDataClientWindow(t *testing.T) {
 		{"advertised", synPayload(u32(128 << 10)), 128 << 10, true},
 		{"zero", synPayload(u32(0)), minInitialWin, true},
 		{"below minimum", synPayload(u32(1)), minInitialWin, true},
-		{"above initial", synPayload(u32(16 << 20)), muxInitWindow, true},
+		{"above initial", synPayload(u32(16 << 20)), muxInitWindowMax, true},
 		{"trailer 1", append(synPayload(nil), 0), 0, false},
 		{"trailer 3", append(synPayload(nil), 0, 0, 0), 0, false},
 		{"trailer 5", append(synPayload(nil), 0, 0, 0, 0, 0), 0, false},
