@@ -200,11 +200,17 @@ func TestCCBwEstStallAndDecay(t *testing.T) {
 	if u.bwEst < 9e6 {
 		t.Fatalf("bwEst decayed too fast per sample: %v", u.bwEst)
 	}
-	// Upward tracking is fast but bounded per sample: an ACK
-	// compression burst must not multiply the estimate without
-	// limit in one interval.
+	// Upward tracking is bounded: an ACK compression
+	// burst over a short interval measures the burst,
+	// not capacity, and does not raise the estimate;
+	// delivery sustained over a meaningful fraction of
+	// srtt raises it at most a probe gain per srtt.
 	u.ccSampleLocked(0, 200000, now.Add(2*time.Second+10*time.Millisecond))
-	if u.bwEst < 15e6 || u.bwEst > 21e6 {
+	if u.bwEst > 10e6 {
+		t.Fatalf("bwEst rose on a compression burst: %v", u.bwEst)
+	}
+	u.ccSampleLocked(0, 400000, now.Add(2*time.Second+35*time.Millisecond))
+	if u.bwEst < 11e6 || u.bwEst > 13e6 {
 		t.Fatalf("bwEst upward tracking out of bounds: %v", u.bwEst)
 	}
 }

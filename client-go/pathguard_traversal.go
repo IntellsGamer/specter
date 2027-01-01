@@ -415,6 +415,25 @@ type winStackEntry struct {
 	handle any
 }
 
+// winQueueComp is one queued component with its source:
+// a component a reparse hop spliced in is marked, so a
+// share change the hop causes can be refused on the
+// same terms as a hop naming another share outright,
+// while a share the named path itself spells stays the
+// user's choice.
+type winQueueComp struct {
+	name string
+	hop  bool
+}
+
+func winQueueComps(comps []string, hop bool) []winQueueComp {
+	out := make([]winQueueComp, len(comps))
+	for i, c := range comps {
+		out[i] = winQueueComp{c, hop}
+	}
+	return out
+}
+
 // parseReparseTarget reads the substitute name from a
 // symlink or junction reparse buffer and returns it as a
 // path the next hop can open. The declared reparse data
@@ -543,7 +562,7 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 	if err != nil {
 		return nil, err
 	}
-	queue := parts.comps
+	queue := winQueueComps(parts.comps, false)
 	root := parts.root
 	server, share := parts.server, parts.share
 	if parts.relative || parts.rooted {
@@ -560,8 +579,8 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 		root, server, share = cwdParts.root,
 			cwdParts.server, cwdParts.share
 		if parts.relative {
-			queue = append(append([]string{},
-				cwdParts.comps...), queue...)
+			queue = append(winQueueComps(
+				cwdParts.comps, false), queue...)
 		}
 	}
 	// held records every handle the walk opens, and
@@ -585,6 +604,13 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 	record(rootHandle, aceAccessAncestor, root)
 	var stack []winStackEntry
 	aboveShare := false
+	// aboveShareFromHop marks an above-share state a
+	// hop component caused: the share named next may
+	// only be the share the walk is already on, since
+	// a hop into another share is refused outright
+	// and reaching it through dot-dot components
+	// must not launder it.
+	aboveShareFromHop := false
 	cleanup := func() {
 		seen := map[any]bool{}
 		for _, h := range held {
@@ -678,7 +704,8 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			return result(rootHandle, resolved,
 				true, true), nil
 		}
-		comp := queue[0]
+		comp := queue[0].name
+		compFromHop := queue[0].hop
 		queue = queue[1:]
 		if comp == "." {
 			continue
@@ -700,10 +727,25 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				// refused instead of opened.
 				rootHandle = nil
 				aboveShare = true
+				aboveShareFromHop = compFromHop
 			}
 			continue
 		}
 		if aboveShare {
+			if aboveShareFromHop &&
+				!strings.EqualFold(comp, share) {
+				// The hop climbed above the share
+				// root and named another share:
+				// the same escape an absolute hop
+				// target is refused for, reached
+				// through relative or rooted
+				// dot-dot components. Re-entering
+				// the same share contacts nothing
+				// new and stays allowed.
+				cleanup()
+				return nil, fmt.Errorf(
+					"%s is not a regular file", path)
+			}
 			// A share component carrying a literal
 			// suffix keeps it, and the root is rebuilt
 			// in long-path form so the share opened is
@@ -731,6 +773,7 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			}
 			record(rootHandle, aceAccessAncestor, root)
 			aboveShare = false
+			aboveShareFromHop = false
 			continue
 		}
 		final := len(queue) == 0
@@ -769,15 +812,15 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 			}
 			switch {
 			case target.relative:
-				queue = append(append([]string{},
-					target.comps...), queue...)
+				queue = append(winQueueComps(
+					target.comps, true), queue...)
 			case target.rooted:
 				// Directories left behind stay held
 				// and checked as traversed link
 				// parents and ancestors.
 				stack = nil
-				queue = append(append([]string{},
-					target.comps...), queue...)
+				queue = append(winQueueComps(
+					target.comps, true), queue...)
 			default:
 				// A link naming a UNC root the walk
 				// is not already on would make the
@@ -806,8 +849,9 @@ func traverseWindowsPath(path, cwd string, followFinal bool,
 				}
 				record(rootHandle, aceAccessAncestor, root)
 				aboveShare = false
-				queue = append(append([]string{},
-					target.comps...), queue...)
+				aboveShareFromHop = false
+				queue = append(winQueueComps(
+					target.comps, true), queue...)
 			}
 			continue
 		}

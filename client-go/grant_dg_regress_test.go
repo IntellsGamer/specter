@@ -142,22 +142,30 @@ func TestClientEstablishedSmallQueuePriority(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	interactive.mu.Lock()
 	served := interactive.sentFrames
+	remaining := interactive.outBytes
 	interactive.mu.Unlock()
-	if served != 6 {
-		t.Fatalf("interactive sentFrames %d, want served within first batches",
-			served)
+	// The lane frame slices to the fair-share credit
+	// standing beside 64 bulk streams, so the 100
+	// bytes may take two lane frames; both ride ahead
+	// of bulk within the first batches.
+	if served < 6 || remaining != 0 {
+		t.Fatalf("interactive sentFrames %d remaining %d, "+
+			"want served within first batches", served, remaining)
 	}
 	bulkServed := 0
 	for _, s := range bulk {
 		s.mu.Lock()
-		bulkServed += s.sentFrames - 5
+		bulkServed += 65536 - s.outBytes
 		s.mu.Unlock()
 	}
 	if bulkServed == 0 {
 		t.Fatal("bulk made no progress beside the small-queue lane")
 	}
-	if bulkServed > 16 {
-		t.Fatalf("bulk frames gathered %d, want backlog-bounded handful",
+	// Gathered bulk bytes stay backlog-bounded; the
+	// frame count is not the bound, since bulk frames
+	// slice to the rate-sized batch room.
+	if bulkServed > 128<<10 {
+		t.Fatalf("bulk bytes gathered %d, want backlog-bounded",
 			bulkServed)
 	}
 }

@@ -45,7 +45,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		qcow2 vhd vhdx ova ovf img kdb keytab jceks
 		pkcs12 age keychain mobileprovision mdb accdb
 		ldb wal journal ear nupkg whl gem msix appx
-		sql rdb`)
+		sql rdb enc jwk encrypted cipher crt cer cert
+		p7b pkcs7 rdp salt seed mnemonic vault history`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -77,7 +78,18 @@ func TestGitignoreMatrix(t *testing.T) {
 		"service_account", "serviceaccount",
 		"kubeconfig", "kube-config", "privkey",
 		"priv-key", "shadow", "gshadow", "cookie",
-		"cookies", "ssh_key", "ssh-key", "sshkey"}
+		"cookies", "ssh_key", "ssh-key", "sshkey",
+		"specter-config", "foo-config", "specter_config",
+		"specterconfig", "aws-credentials",
+		"aws_credentials", "gcp-credentials",
+		"preshared-key", "preshared_key", "presharedkey",
+		"pre-shared-key", "shared-key", "signing-key",
+		"seed", "seed-phrase", "mnemonic",
+		"recovery-phrase", "backup-codes", "vault",
+		"wallet", "bearer", "htpasswd", "passwd",
+		"history", ".bash_history", ".zsh_history",
+		"shell-history", "specter-history", "totp",
+		"jwt", "oauth", "truststore", "keypair"}
 	// The same names with a copy suffix after the
 	// log-test segment, in the opposite order: a
 	// trailing suffix does not turn the secret-bearing
@@ -246,7 +258,30 @@ func TestGitignoreMatrix(t *testing.T) {
 		"Dockerfile.service-account",
 		"gcp-service-account.json", "cookie-jar.txt",
 		"netscape-cookies.txt", "server-privkey.pem",
-		".kubeconfig")
+		".kubeconfig",
+		// Separator-led config and credentials names,
+		// preshared keys, seed and mnemonic files,
+		// vault and wallet files, histories, and
+		// encrypted or key-set extensions.
+		"specter-config.txt", "specter-config.md",
+		"my-config.txt", "prod_config", "app.config",
+		"aws-credentials.txt", "aws-credentials.csv",
+		"preshared-key.txt", "seed.txt", "seed.md",
+		"mnemonic.txt", "mnemonic.md", "vault.txt",
+		"vault.md", "file.enc", "file.jwk",
+		"key.jwk", "secret.enc", "backup.enc",
+		".python_history", ".node_repl_history",
+		".psql_history", ".mysql_history",
+		".rediscli_history", ".irb_history",
+		".lesshst", ".wget-hsts", ".histfile",
+		"history.txt", "history.md", "wallet.txt",
+		"bearer.txt", "otp.txt", "totp.txt",
+		"backup-codes.txt", "recovery-phrase.txt",
+		"Dockerfile.vault", "Dockerfile.seed",
+		"Dockerfile.config", "SPECTER-CONFIG",
+		"AWS-Credentials", "Seed.Txt", "VAULT",
+		"Copy of specter-config", "seed copy",
+		"vault copy", "history copy")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -280,7 +315,21 @@ func TestGitignoreMatrix(t *testing.T) {
 		"service-account_test.go", "kubeconfig_test.go",
 		"privkey_test.go", "shadow_test.go",
 		"cookie_test.go", "cookies_test.go",
-		"ssh_key_test.go"}
+		"ssh_key_test.go",
+		"specter-config.go", "specter-config_test.go",
+		"client-config.go", "server-config.go",
+		"specterconfig.go", "aws-credentials.go",
+		"preshared-key.go", "preshared-key_test.go",
+		"shared-key.go", "signing-key.go",
+		"seed.go", "seed_test.go", "seed-phrase.go",
+		"mnemonic.go", "mnemonic_test.go",
+		"vault.go", "vault_test.go",
+		"wallet.go", "wallet_test.go",
+		"bearer.go", "history.go", "history_test.go",
+		"htpasswd.go", "passwd.go", "totp.go",
+		"jwt.go", "oauth.go", "truststore.go",
+		"keypair.go", "recovery-phrase.go",
+		"backup-codes.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

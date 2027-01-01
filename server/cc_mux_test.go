@@ -124,26 +124,38 @@ func TestCCInflightCap(t *testing.T) {
 
 func TestCCDelayFactor(t *testing.T) {
 	min := 300 * time.Millisecond
-	if f := ccDelayFactor(min+20*time.Millisecond, min); f != 1 {
+	if f := ccDelayFactor(min+20*time.Millisecond, min, 0); f != 1 {
 		t.Fatalf("within target factor = %v", f)
 	}
 	// Threshold is max(25ms, minRTT/10) = 30ms here.
-	if f := ccDelayFactor(min+30*time.Millisecond, min); f != 1 {
+	if f := ccDelayFactor(min+30*time.Millisecond, min, 0); f != 1 {
 		t.Fatalf("at threshold factor = %v", f)
 	}
-	f := ccDelayFactor(600*time.Millisecond, min)
+	f := ccDelayFactor(600*time.Millisecond, min, 0)
 	want := float64(min+ccQueueTarget) / float64(600*time.Millisecond)
 	if f != want {
 		t.Fatalf("inflated factor = %v want %v", f, want)
 	}
-	if f := ccDelayFactor(10*time.Second, min); f != 0.5 {
+	if f := ccDelayFactor(10*time.Second, min, 0); f != 0.5 {
 		t.Fatalf("extreme factor = %v want clamp 0.5", f)
 	}
-	if f := ccDelayFactor(0, min); f != 1 {
+	if f := ccDelayFactor(0, min, 0); f != 1 {
 		t.Fatalf("zero srtt factor = %v", f)
 	}
-	if f := ccDelayFactor(min, 0); f != 1 {
+	if f := ccDelayFactor(min, 0, 0); f != 1 {
 		t.Fatalf("zero minRTT factor = %v", f)
+	}
+	// Jitter shape: srtt inflated by an 80ms mean with
+	// matching variance is not queueing and must not
+	// cut; the same srtt with low variance is a
+	// standing queue and cuts.
+	if f := ccDelayFactor(185*time.Millisecond+80*time.Millisecond,
+		185*time.Millisecond, 60*time.Millisecond); f != 1 {
+		t.Fatalf("jitter-shaped factor = %v, want 1", f)
+	}
+	if f := ccDelayFactor(185*time.Millisecond+80*time.Millisecond,
+		185*time.Millisecond, 2*time.Millisecond); f >= 1 {
+		t.Fatalf("standing-queue factor = %v, want cut", f)
 	}
 }
 

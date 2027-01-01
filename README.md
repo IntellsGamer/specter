@@ -454,21 +454,23 @@ stream slot, so a first stream cannot take the whole budget while
 others are pending, while growth may still spend that reserve
 down to half the fair share within the queue cap's headroom
 after those future minimums, and decay and admission sweeps
-shrink an idle or trickle window's charged share to its fair
-share immediately by its unused part, so maxed incumbents
-cannot pin a new bulk stream at the minimum; credit already
-granted to a sender stays usable through an acceptance
-ceiling that withholding earned credit — the whole grant at
-trickle rates, half at bulk rates, smooth between — and a
-decay clock halving the ceiling's excess over its target
-every ten seconds lower toward the charged window, so a
-trickle or idle sender's unused credit expires in tens of
-seconds instead of standing at its granted size; the decay
-only lowers what future grants may add — it never resets a
-stream for data sent within credit already granted, and
-data parked against a promised window stays bounded by
-that promise, so an in-credit sender is never punished for
-the ceiling moving under it).
+shrink an idle or trickle window toward its fair share by
+its unused part, so maxed incumbents cannot pin a new bulk
+stream at the minimum; the budget charges the larger of
+the window and the credit already promised to the sender,
+and that charge returns only as the promise retires —
+withholding earned credit (the whole grant at trickle
+rates, half at bulk rates, smooth between) and a decay
+clock halving the excess over its target every ten seconds
+lower both the acceptance ceiling and the promised window
+toward the charged window, so a trickle or idle sender's
+unused credit expires in tens of seconds instead of
+standing at its granted size, and its budget share is
+re-spent only once the promise it backed has retired.
+Data parked against a promised window stays bounded by
+that promise and the promised sum stays inside the queue
+cap, so streams bursting credit they were granted park
+instead of resetting each other).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -483,18 +485,26 @@ quarter of the batch respectively),
 pending WIN credit rotates across stream ids in both writers so a
 share smaller than the pending set cannot re-serve the same streams
 every gather, and stream data is scheduled by deficit round-robin:
-deficit accrues to every backlogged stream on every gather,
-served or not, so a stream a gather's control, WIN or
-priority shares leave unserved keeps its accrued share
-into the next gather instead of restarting behind the
-streams that were served, and backlogged streams hold
-their fair shares within about a fifth over successive
-gathers. An established stream whose whole queue is at most one
+every backlogged stream accrues an equal share of the
+batch's data budget on every gather, served or not, capped
+at about one quantum past a share, so a stream a gather's
+control, WIN or priority shares leave unserved keeps its
+accrued share into the next gather instead of restarting
+behind the streams that were served, no stream banks
+credit gather after gather to dump full batches ahead of
+bulk at several times its fair share, and backlogged
+streams hold their fair shares within about a fifth over
+successive gathers. Accrual rounds repeat within a gather
+while the batch still has room, so a share below one frame
+beside many streams delays a frame by rounds, not by
+gathers, and the batch fills instead of truncating.
+An established stream whose whole queue is at most one
 quantum is served ahead of bulk within a bounded half-batch share in
-both writers, so interactive traffic does not wait a batch per
-bulk stream on a slow link, while the accrued deficit
-guarantees bulk progress across gathers even when one
-gather's priority share leaves it unserved.
+both writers, charged to its accrued credit, so interactive
+traffic does not wait a batch per bulk stream on a slow
+link, while the accrued deficit guarantees bulk progress
+across gathers even when one gather's priority share
+leaves it unserved.
 An aged oversize UDP-associate frame that waited beside backlogged
 bulk may take one turn past the control share per gather while the
 batch is at most half full; that turn does not consume the WIN
@@ -746,7 +756,33 @@ holds its queue cannot drain below the floor to prove the
 verdict, so the gate stands at the floor instead of
 dissolving for want of a lower level, and expiry and
 re-probing wait behind it until its deadline or invalid
-evidence. The mirror case is audited the other way: when
+evidence. A verdict whose sample was still moving
+monotonically across a large range when it fell due is
+inconclusive — the probe armed mid-transition and
+separated nothing — so it steps again from the settled
+sample instead of gating on its own collapsed rate and
+travelling sample, bounded so a swinging sample cannot
+ratchet the level; a verdict reached only by waiting out
+its span likewise keys invalid evidence to the pre-step
+rate and sample and gates shorter the larger the excess
+it leaves standing. The verdict floor gates at the
+smaller of the verdict level and the verdict's sizing
+want or pre-step level where the rate held across the
+step, so a judged excursion is not floored back up to
+its own standing queue at full rate, and regrows to the
+verdict level where the shrink dropped the rate in step
+with the level. Under a stable window-capped excess a
+queue verdict already judged, a slow share probe steps
+one level up: a sustained rate rise proves other traffic
+holds the rest of the queue and rekeys the verdict at
+the larger level, while no rise suppresses the next
+share probe for minutes, and a drain verdict's chain is
+never masked by a share step. At the floor, probe
+suppression holds the route probe while the judged rate
+stands, so a slow link dwells at the floor instead of
+cycling one level up into its own queue; a collapsed
+rate is new evidence and arms as before. The mirror
+case is audited the other way: when
 the lifetime minimum stands far below the baseline, a
 shortening the standing queue may be hiding is not left
 to the verdict's expiry alone — a drain step audits it,
@@ -1193,15 +1229,29 @@ Congestion control on reliable-UDP sessions is delay-based by default
 overridable by the same env var). Loss-based AIMD alone fills a slow
 link's modem buffer until RTT inflates to seconds and throughput
 oscillates; delay mode instead tracks a windowed minimum RTT (10 s) as
-the propagation baseline, estimates bottleneck rate from ACK delivery
-rate (max-filtered), caps inflight near estimated BDP plus a small
-queue allowance (25 ms on short paths, none on long ones; floor of a
-few datagrams, never the old flat 16 KiB that alone was 320 ms of
-queue at 400 kb/s), paces at the estimated rate (probing gain while no
-queue stands, at or below the estimate while one does, so the queue
-drains), and cuts window and estimate when RTT inflates past the
-baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
-slow start on that signal. Loss still halves the window. The first
+the propagation baseline — rotation and rise defer while a
+queue stands, bounded by a five-minute memory, so
+queue-inflated samples do not ratchet the baseline blind
+and a lengthened route still re-baselines — estimates
+bottleneck rate from ACK delivery rate (max-filtered; a
+rise must be proven over a meaningful fraction of the
+smoothed RTT and at most a probe gain per smoothed RTT,
+and never while a queue stands, so ACK bunching behind
+jitter cannot inflate the estimate), caps inflight near
+estimated BDP plus a small queue allowance (25 ms on short
+paths, none on long ones; floor of a few datagrams, never
+the old flat 16 KiB that alone was 320 ms of queue at
+400 kb/s), paces at the estimated rate (probing gain while
+no queue stands, at or below the estimate while one does,
+so the queue drains), and cuts window and estimate when
+RTT inflates past the baseline by more than
+max(25 ms, minRTT/10) plus a capped jitter allowance from
+the RTT variance — positive jitter inflates the smoothed
+RTT by roughly its mean with matching variance and is not
+cut against, while a standing queue inflates it with
+little variance and crosses early — before loss, and
+exiting slow start on that signal. Loss still halves the
+window. The first
 rate seed is bounded against ACK compression (at most twice the
 window per effective RTT and at most 2 MiB/s), its numerator is
 one proven minimum window however large the completing chunk —
@@ -1305,7 +1355,11 @@ working directory is
 never searched for a default config, so a stray config there cannot
 silently shadow the operator's configuration. The server never
 creates a config file unasked: with no file present it runs on
-environment variables and defaults alone.
+environment variables and defaults alone. The config read is bounded
+at 64 KiB (65536 bytes): a larger file is a startup error, and a
+migration rewrite that would expand the file past that bound is
+refused with a warning, leaving the original byte-identical, rather
+than writing a file the next start would refuse as too large.
 
 A config file writable by group or others — by mode bits or by
 an ACL grant to a named user or group — is refused however it
@@ -1418,9 +1472,13 @@ and a group/world-accessible PSK file named by one is refused,
 where an explicitly named config or PSK file only draws a
 warning for that readability (below). The placeholder PSK
 is not a PSK for this refusal: it is a publicly known dummy
-value, so a group/world-readable auto-discovered config
+value — the all-zero key or a `REPLACE`-prefixed spelling such
+as `REPLACE_WITH_64_HEX_CHARS` — so a group/world-readable
+auto-discovered config
 whose only PSK value is the placeholder is not refused for
-that readability alone — the placeholder is judged as the
+that readability alone, and draws no readable-PSK warning
+either; a list mixing a placeholder with a real key is not
+placeholder-only and keeps both. The placeholder is judged as the
 invalid value below, fatal when effective and inert when
 an environment or credential PSK source overrides it, and
 the readability refusal applies once a real PSK stands in
@@ -1435,7 +1493,12 @@ duplicate stays fatal even when an environment override masks
 the duplicated key), and an invalid present value — malformed,
 wrong type, out of range, or
 an empty string for a non-PSK key — is fatal when it is the
-effective value, so a typo can no longer silently enable a
+effective value. A number literal outside float64 range
+(`1e999`) is an invalid value for its key on these terms,
+nested inside an invalid value included, not a document
+shape error: masked by an override it is preserved verbatim,
+and effective it is fatal scoped to its key, while an
+unknown key beside it stays fatal either way. A typo can no longer silently enable a
 transport you meant to disable or resurrect a dangerous
 default. When an environment (or credential) override makes an
 invalid file value inert for that start, the override is logged
@@ -1779,6 +1842,14 @@ cp client/config.example.json client/config.json
 **Go client (fast, use this):** download the `specter-client-*` binary for
 your platform, put it next to `config.json`, run it (double-click works on
 Windows). Or build: `(cd client-go && go build -o ../specter-client .)`.
+It takes at most one config path (`--` separates it from options).
+Version and help print and exit without loading a config: the bare
+words `version` and `help` count only as the sole argument, while the
+flag spellings `-version`, `--version`, `-help`, `--help`, and `-h`
+count alone or beside one config path in either order, so
+`specter-client config.json --version` prints the version instead of
+refusing the flag. A flag after `--` is a literal path, and any other
+option is an error rather than a silently ignored flag.
 
 **Python client (legacy, portable, slower):** `client/client.py` — same
 config file at the same kind of default location (beside the
@@ -2330,6 +2401,15 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_PSK`, `SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_SOCKS_LISTEN`,
 `SPECTER_SOCKS_USER`, `SPECTER_SOCKS_PASS`, `SPECTER_UDP_MBPS`,
 `SPECTER_UDP_CC`, `SPECTER_LOG` (plus `SPECTER_STRICT_CONFIG=1`, above).
+`SPECTER_PORT` takes the exact plain decimal spelling only — no
+sign, no leading zeros, no padding, no fraction or exponent
+(`43117`, not `+43117`, `043117`, ` 43117`, or `43117.0`) — and the
+value must still land in 1–65535. The SOCKS credentials are taken
+exactly as written in the file and in the environment alike in the
+Go client, so a whitespace-only `socks_user`/`socks_pass` pair is a
+set credential in both; only a truly empty environment value is the
+set-but-empty error for those two names, while every other
+recognized name keeps the whitespace-only spelling as that error.
 An unrecognized `SPECTER_*` variable is warned about by name
 and ignored by the server and both clients, so a typo
 cannot silently leave the intended setting at its default.
@@ -2409,7 +2489,22 @@ secret-bearing names `secret.txt`, `credentials` and
 `keys`, `auth`, `private-key.txt`, `private_key.txt`,
 `privatekey` and `privatekey.txt`, the credential-store
 names `.git-credentials`, `git-credentials`, and their
-underscore and concatenated spellings, `config.txt`,
+underscore and concatenated spellings, separator-led
+config and credentials names (`specter-config`,
+`foo-config`, `aws-credentials`, suffix copies included),
+preshared and shared keys (`preshared-key`, `shared-key`,
+and separator-led `*-key` names generally), seed and
+mnemonic files (`seed.txt`, `mnemonic.txt`, `seed-phrase`,
+`recovery-phrase`, `backup-codes`), vault and wallet files
+(`vault`, `wallet`), histories (`history`, `.bash_history`
+and the other shell and tool history names), bearer, OTP
+and TOTP, JWT, OAuth, htpasswd and passwd, and truststore
+names, and encrypted or key-set extensions (`*.enc`,
+`*.jwk`, `*.encrypted`, `*.cipher`, certificate and
+related containers), with ordinary source under those
+stems (`specter-config.go`, `seed.go`, `vault.go`,
+`history.go`, `secret_test.go`) staying trackable,
+`config.txt`,
 `config.md`, `ticket.txt`, `tickets.txt`, `ticket.md`,
 `tickets.md`, `pass.txt`, and `pass.md`, with their copy
 forms (`pass copy`, `Copy of pass.txt`) and suffix copies

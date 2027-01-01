@@ -1315,3 +1315,143 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 ![sS][sS][hH][kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
 ![sS][sS][hH]_[kK][eE][yY][sS].[gG][oO]
 ![sS][sS][hH]_[kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]
+
+# Config, credential, key, seed, vault, wallet and
+# history names beyond the families above, in any
+# letter case and under suffix copies, trailing-dot/
+# space, stream and log-test spellings on the same
+# terms: a config under a separator-led config name
+# (specter-config, foo-config), a credential store
+# under a separator-led credentials name
+# (aws-credentials), a preshared or shared key, a seed
+# or mnemonic file, a vault or wallet file, a shell
+# or tool history, and encrypted or key-set
+# extensions (enc, jwk and kin) carry the same
+# material as the names above. This block stands
+# after the log-test and example negations, so those
+# spellings stay ignored here. Ordinary source under
+# these stems stays trackable on the same terms as
+# the stems above.
+*[._-][cC][oO][nN][fF][iI][gG]
+*[._-][cC][oO][nN][fF][iI][gG][._0-9 :-]*
+*[._-][cC][oO][nN][fF][iI][gG][sS]
+*[._-][cC][oO][nN][fF][iI][gG][sS][._0-9 :-]*
+[sS][pP][eE][cC][tT][eE][rR][cC][oO][nN][fF][iI][gG]*
+*[._-][cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]*
+*[._-][cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]
+*[._-][cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][._0-9 :-]*
+*[pP][rR][eE][sS][hH][aA][rR][eE][dD][-_ ][kK][eE][yY]*
+*[pP][rR][eE]-[sS][hH][aA][rR][eE][dD][-_ ][kK][eE][yY]*
+*[pP][rR][eE][sS][hH][aA][rR][eE][dD][kK][eE][yY]*
+*[sS][hH][aA][rR][eE][dD][-_ ][kK][eE][yY]*
+*[sS][hH][aA][rR][eE][dD][kK][eE][yY]*
+*[._-][kK][eE][yY]
+*[._-][kK][eE][yY][._0-9 :-]*
+*[kK][eE][yY][pP][aA][iI][rR]*
+*[kK][eE][yY][-_][pP][aA][iI][rR]*
+[sS][eE][eE][dD]
+[sS][eE][eE][dD][._0-9 :-]*
+*[._-][sS][eE][eE][dD]
+*[._-][sS][eE][eE][dD][._0-9 :-]*
+*.[sS][eE][eE][dD]
+*.[sS][eE][eE][dD][._0-9 :-]*
+*[sS][eE][eE][dD][-_ ][pP][hH][rR][aA][sS][eE]*
+*[rR][eE][cC][oO][vV][eE][rR][yY][-_ ][pP][hH][rR][aA][sS][eE]*
+*[bB][aA][cC][kK][uU][pP][-_ ][cC][oO][dD][eE]*
+*[mM][nN][eE][mM][oO][nN][iI][cC]*
+*[vV][aA][uU][lL][tT]*
+*[wW][aA][lL][lL][eE][tT]*
+*[bB][eE][aA][rR][eE][rR]*
+*[hH][tT][pP][aA][sS][sS][wW][dD]*
+[pP][aA][sS][sS][wW][dD]*
+*[._-][pP][aA][sS][sS][wW][dD]*
+*[hH][iI][sS][tT][oO][rR][yY]*
+*[hH][iI][sS][tT][fF][iI][lL][eE]*
+*[lL][eE][sS][sS][hH][sS][tT]*
+*[wW][gG][eE][tT][-_][hH][sS][tT][sS]*
+*[tT][oO][tT][pP]*
+[oO][tT][pP]
+[oO][tT][pP][._0-9 :-]*
+*[._-][oO][tT][pP]
+*[._-][oO][tT][pP][._0-9 :-]*
+*[jJ][wW][tT]*
+*[oO][aA][uU][tT][hH]*
+*[tT][rR][uU][sS][tT][sS][tT][oO][rR][eE]*
+*.[eE][nN][cC]
+*.[eE][nN][cC][._0-9 :-]*
+*.[jJ][wW][kK]
+*.[jJ][wW][kK][._0-9 :-]*
+*.[eE][nN][cC][rR][yY][pP][tT][eE][dD]
+*.[eE][nN][cC][rR][yY][pP][tT][eE][dD][._0-9 :-]*
+*.[cC][iI][pP][hH][eE][rR]
+*.[cC][iI][pP][hH][eE][rR][._0-9 :-]*
+*.[cC][rR][tT]
+*.[cC][rR][tT][._0-9 :-]*
+*.[cC][eE][rR]
+*.[cC][eE][rR][._0-9 :-]*
+*.[cC][eE][rR][tT]
+*.[cC][eE][rR][tT][._0-9 :-]*
+*.[pP]7[bB]
+*.[pP]7[bB][._0-9 :-]*
+*.[pP][kK][cC][sS]7
+*.[pP][kK][cC][sS]7[._0-9 :-]*
+*.[rR][dD][pP]
+*.[rR][dD][pP][._0-9 :-]*
+*.[sS][aA][lL][tT]
+*.[sS][aA][lL][tT][._0-9 :-]*
+![sS][pP][eE][cC][tT][eE][rR]-[cC][oO][nN][fF][iI][gG].[gG][oO]
+![sS][pP][eE][cC][tT][eE][rR]-[cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![cC][lL][iI][eE][nN][tT]-[cC][oO][nN][fF][iI][gG].[gG][oO]
+![cC][lL][iI][eE][nN][tT]-[cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![sS][eE][rR][vV][eE][rR]-[cC][oO][nN][fF][iI][gG].[gG][oO]
+![sS][eE][rR][vV][iI][cC][eE]-[cC][oO][nN][fF][iI][gG].[gG][oO]
+![kK][uU][bB][eE]-[cC][oO][nN][fF][iI][gG].[gG][oO]
+![kK][uU][bB][eE]-[cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![sS][pP][eE][cC][tT][eE][rR][cC][oO][nN][fF][iI][gG].[gG][oO]
+![sS][pP][eE][cC][tT][eE][rR][cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![aA][wW][sS]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[gG][oO]
+![aA][wW][sS]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_[tT][eE][sS][tT].[gG][oO]
+![gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[gG][oO]
+![gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][eE][sS][hH][aA][rR][eE][dD]-[kK][eE][yY].[gG][oO]
+![pP][rR][eE][sS][hH][aA][rR][eE][dD]-[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][hH][aA][rR][eE][dD]-[kK][eE][yY].[gG][oO]
+![sS][sS][hH]-[kK][eE][yY].[gG][oO]
+![sS][sS][hH]-[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][iI][gG][nN][iI][nN][gG]-[kK][eE][yY].[gG][oO]
+![kK][eE][yY][pP][aA][iI][rR].[gG][oO]
+![kK][eE][yY][pP][aA][iI][rR]_[tT][eE][sS][tT].[gG][oO]
+![sS][eE][eE][dD].[gG][oO]
+![sS][eE][eE][dD]_[tT][eE][sS][tT].[gG][oO]
+![sS][eE][eE][dD]-[pP][hH][rR][aA][sS][eE].[gG][oO]
+![rR][eE][cC][oO][vV][eE][rR][yY]-[pP][hH][rR][aA][sS][eE].[gG][oO]
+![bB][aA][cC][kK][uU][pP]-[cC][oO][dD][eE][sS].[gG][oO]
+![mM][nN][eE][mM][oO][nN][iI][cC].[gG][oO]
+![mM][nN][eE][mM][oO][nN][iI][cC]_[tT][eE][sS][tT].[gG][oO]
+![vV][aA][uU][lL][tT].[gG][oO]
+![vV][aA][uU][lL][tT]_[tT][eE][sS][tT].[gG][oO]
+![wW][aA][lL][lL][eE][tT].[gG][oO]
+![wW][aA][lL][lL][eE][tT]_[tT][eE][sS][tT].[gG][oO]
+![bB][eE][aA][rR][eE][rR].[gG][oO]
+![bB][eE][aA][rR][eE][rR]_[tT][eE][sS][tT].[gG][oO]
+![hH][tT][pP][aA][sS][sS][wW][dD].[gG][oO]
+![pP][aA][sS][sS][wW][dD].[gG][oO]
+![hH][iI][sS][tT][oO][rR][yY].[gG][oO]
+![hH][iI][sS][tT][oO][rR][yY]_[tT][eE][sS][tT].[gG][oO]
+![tT][oO][tT][pP].[gG][oO]
+![tT][oO][tT][pP]_[tT][eE][sS][tT].[gG][oO]
+![jJ][wW][tT].[gG][oO]
+![jJ][wW][tT]_[tT][eE][sS][tT].[gG][oO]
+![oO][aA][uU][tT][hH].[gG][oO]
+![oO][aA][uU][tT][hH]_[tT][eE][sS][tT].[gG][oO]
+![tT][rR][uU][sS][tT][sS][tT][oO][rR][eE].[gG][oO]
+![kK][uU][bB][eE]_[cC][oO][nN][fF][iI][gG].[gG][oO]
+![kK][uU][bB][eE]_[cC][oO][nN][fF][iI][gG]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV]-[kK][eE][yY].[gG][oO]
+![pP][rR][iI][vV]-[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![pP][rR][iI][vV]_[kK][eE][yY].[gG][oO]
+![pP][rR][iI][vV]_[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY][sS].[gG][oO]
+![sS][sS][hH]_[kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]

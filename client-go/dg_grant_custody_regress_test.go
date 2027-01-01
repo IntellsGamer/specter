@@ -244,10 +244,14 @@ func TestDGSettlementIdempotentGenBound(t *testing.T) {
 // Three idle streams at the maximum window must not
 // pin a new bulk stream at the minimum window
 // forever. Admission sweeps the idle windows,
-// shrinking their charged windows to the minimum
-// immediately by the unused part while the ceiling
-// decays on the clock toward the fair share, and
-// records the fair share as their stale decay target.
+// shrinking them to the minimum immediately by the
+// unused part while the ceiling and the promised
+// window decay on the clock toward the fair share,
+// and records the fair share as their stale decay
+// target. The budget charges the standing promise
+// until it retires, so the new stream admits at the
+// minimum and grows into the headroom the retired
+// excess leaves, not into promise still parkable.
 func TestClientGrantIdleIncumbency(t *testing.T) {
 	trunk := initialShareTrunk()
 	defer trunk.kill()
@@ -265,6 +269,9 @@ func TestClientGrantIdleIncumbency(t *testing.T) {
 	for _, s := range idle {
 		s.mu.Lock()
 		s.recvTgt = muxMaxWin
+		s.recvCeil = muxMaxWin
+		s.ceilPromised = muxMaxWin
+		s.chargedWin = muxMaxWin
 		s.mu.Unlock()
 		promised += muxMaxWin
 		old := now.Add(-time.Hour).UnixNano()
@@ -281,9 +288,10 @@ func TestClientGrantIdleIncumbency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bulk.recvTgt != muxInitWin {
-		t.Fatalf("new bulk window %d, want initial %d",
-			bulk.recvTgt, muxInitWin)
+	if bulk.recvTgt != muxMinWin {
+		t.Fatalf("new bulk window %d, want minimum %d "+
+			"while idle promise stands charged",
+			bulk.recvTgt, muxMinWin)
 	}
 	fair := trunk.fairRecvTgt()
 	for _, s := range idle {
@@ -316,20 +324,22 @@ func TestClientGrantIdleIncumbency(t *testing.T) {
 			bulk.decayTarget)
 	}
 	bulk.mu.Unlock()
-	for round := 0; round < 32 &&
-		bulk.recvTgt < fair/2; round++ {
+	for round := 0; round < 32; round++ {
 		bulk.mu.Lock()
 		bulk.totalRead += bulk.recvTgt
 		bulk.consumed = 16 << 10
 		bulk.grantLocked(now)
 		bulk.mu.Unlock()
 	}
-	if bulk.recvTgt < fair/2 {
-		t.Fatalf("bulk window %d never reached half fair %d",
-			bulk.recvTgt, fair/2)
+	// Growth spends the queue-cap headroom past the
+	// future-minimum reserve: well past the minimum,
+	// bounded while the idle promises stand at fair.
+	if bulk.recvTgt <= muxInitWin {
+		t.Fatalf("bulk window %d pinned near minimum "+
+			"beside idle incumbents", bulk.recvTgt)
 	}
-	if got := trunk.promisedRecv.Load(); got > muxRecvBudget {
-		t.Fatalf("promised %d past budget %d",
-			got, muxRecvBudget)
+	if got := trunk.promisedRecv.Load(); got > muxTrunkQueueCap {
+		t.Fatalf("promised %d past queue cap %d",
+			got, muxTrunkQueueCap)
 	}
 }

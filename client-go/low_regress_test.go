@@ -296,17 +296,15 @@ func TestWindowsTrailingDotTraversal(t *testing.T) {
 			fs.opened, res.resolved)
 	}
 
-	// Above the share root, a literal share name keeps
-	// its suffix and the root is rebuilt in long form.
-	fs = &fakeWinFS{
-		dirs: map[string]bool{},
-		links: map[string]string{
-			`\\?\UNC\server\share\link`: `..\share.\config.json`,
-		},
-	}
+	// Above the share root, a literal share name the
+	// named path itself spells keeps its suffix and
+	// the root is rebuilt in long form. The same
+	// spelling reached through a hop is a share change
+	// and is refused with the other hop escapes.
+	fs = &fakeWinFS{dirs: map[string]bool{}}
 	if _, err := traverseWindowsPath(
-		`\\?\UNC\server\share\link`, `C:\cwd`, true,
-		fs.ops()); err != nil {
+		`\\?\UNC\server\share\..\share.\config.json`,
+		`C:\cwd`, true, fs.ops()); err != nil {
 		t.Fatal(err)
 	}
 	found = false

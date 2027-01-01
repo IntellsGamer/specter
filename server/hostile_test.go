@@ -121,7 +121,7 @@ func TestDelayCutDeliveryProof(t *testing.T) {
 	s2.onAck(2, 0, 2<<20, echo)
 	if s2.estRate >= 7_300_000 {
 		t.Fatalf("unproven inflation not cut: estRate=%v srtt=%v minRTT=%v inflight=%d factor=%v lastSample=%v",
-			s2.estRate, s2.srtt, s2.minRTT, s2.inflight, ccDelayFactor(s2.srtt, s2.minRTT), s2.lastSample)
+			s2.estRate, s2.srtt, s2.minRTT, s2.inflight, ccDelayFactor(s2.srtt, s2.minRTT, s2.rttvar), s2.lastSample)
 	}
 }
 

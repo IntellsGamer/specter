@@ -469,6 +469,32 @@ func TestGateNonceSaturationAfterDrain(t *testing.T) {
 		cookieValidates(state) {
 		t.Fatalf("staged cookie fresh after drain = %v", state)
 	}
+
+	// Issuance tombstones seeded beside a saturated
+	// consumed filter: the first presentation cannot
+	// record its consumption and marks the epoch, and
+	// the presentation after the drain must not
+	// validate on the tombstone path while that mark
+	// stands.
+	nc = fullNonceCache()
+	now := time.Now()
+	k := nonceKey([]byte{0x74}, []byte("id"))
+	nc.issuedBloom.addLocked(k, now)
+	nc.issuedIPBloom.addLocked(
+		nonceIPKey([]byte{0x74}, []byte("id"), ip), now)
+	nc.consumedBloom.start = now
+	nc.consumedBloom.adds[0] = nonceBloomMaxAdds
+	if state := nc.checkAndRecordCookieState(
+		[]byte{0x74}, []byte("id"), ip); state != nonceUnknownSaturated {
+		t.Fatalf("saturated tombstone cookie = %v", state)
+	}
+	drain(nc)
+	if state := nc.checkAndRecordCookieState(
+		[]byte{0x74}, []byte("id"), ip); state == nonceFresh ||
+		cookieValidates(state) {
+		t.Fatalf("tombstone cookie validates after drain = %v",
+			state)
+	}
 }
 
 // popFront keeps order queues from pinning a growing
