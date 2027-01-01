@@ -1742,11 +1742,18 @@ lane can each move a stream well past a fifth of fair share
 over short horizons. The accrued deficit, not the ±20%
 figure, guarantees bulk progress across gathers even when one
 gather's priority share leaves it unserved. Accrual rounds repeat within a gather while
-the batch still has room a backlogged frame fits, later
+the batch still has room a backlogged frame or a
+room-sized slice of one can fill, large bulk queues
+accruing in the rounds too, later
 rounds accruing a share of the room left, so a share
 below one frame beside many streams delays a frame by
 rounds, not by gathers, and the batch fills instead of
-truncating to a guaranteed frame. Priority-lane service
+truncating to a guaranteed frame. In the reference
+server writer a DATA head too large for the batch room
+left slices to that room at its credit standing (slice
+floor 128 payload bytes), so a maximum frame on a
+rate-sized batch fills the batch instead of moving
+only a guarantee slice per gather. Priority-lane service
 is charged to the stream's accrued credit. In the reference
 server writer, priority-lane DATA slices to the credit
 standing and to a per-stream share of twice the batch's
@@ -1758,7 +1765,18 @@ the same share, queued-large streams are exempt from the
 share cap in DRR service, a SYNACK head is exempt from the
 credit slice so setup is never queued behind debt (beside
 bulk it serves only through the lane), and with no bulk
-waiting the lane is work-conserving. Debt from a guarantee
+waiting the lane is work-conserving. The bulk guarantee
+slice is one fair share of the batch among the bulk
+queues it rotates over (reference: batchCap over the
+large bulk queues, or over all bulk queues when none is
+large, floored at 64 bytes, capped at 1 KiB and at a
+quarter of the batch beside a large bulk queue), and the
+priority and DRR shares leave that slice's room open
+while a large bulk queue waits: counting every
+backlogged stream in the slice denominator let fresh
+streams churning through the lane shrink it to its floor
+while filling the batch, collapsing bulk share for as
+long as the churn lasted. Debt from a guarantee
 frame stands, guarantee frames included, and is repaid by
 accrual while the guarantee rotates, instead of being
 forgiven when priority shares filled the batch. The Python
@@ -2588,7 +2606,10 @@ cannot pin the sender at that small window, while a window
 update that acknowledges nothing new can still unblock it. An
 ACK that advances cumulative state or acknowledges new bytes
 carries a fresh window reading and may shrink `rwnd`, including
-to 0. `rwnd` is clamped to at most 2 MiB. The initial
+to 0. `rwnd` is clamped to the receiver buffer cap
+of the endpoint applying it: at most 16 MiB in the
+reference client and at most 32 MiB in the reference
+server. The initial
 `ackNext` is 1 (the hello consumed sequence 0). When FIN at sequence
 `f` is delivered, `ackNext` advances to `f + 1`; a buffered FIN
 behind a hole is reported in the sack mask like buffered data.
@@ -3505,8 +3526,11 @@ Receiver rules:
 
 - Out-of-order datagrams are buffered up to a per-implementation cap;
   excess is dropped and reported via SACK, never answered with RST.
-  Reference caps: server 256 datagrams / 512 KiB, Go client
-  2048 datagrams / 2 MiB, Python client 4096 datagrams / 2 MiB.
+  Reference caps: server 8192 datagrams / a receive window
+  scaling with proven receive BDP from 512 KiB to 16 MiB,
+  Go client 16384 datagrams / a receive window scaling
+  with proven receive BDP from 2 MiB to 16 MiB, Python
+  client 4096 datagrams / 2 MiB.
   Duplicate datagrams and gaps trigger an immediate ACK,
   rate-limited for duplicates. When a FIN-with-hole resolves, its
   hole timer is cleared.
@@ -3523,7 +3547,8 @@ Receiver rules:
   retransmits it); a duplicate is never re-dispatched.
 - Delayed ACK: every second data datagram or after 10 ms (reference
   Python client: 25 ms); immediate ACK on gap, duplicate, or FIN.
-- The delivery queue is capped at 2 MiB; overflow resets the session.
+- The delivery queue is capped at 16 MiB in the reference
+  server and Go client; overflow resets the session.
   Received data is never silently dropped mid-stream.
 - DATA after a received FIN is never delivered. FIN is retransmitted
   until acknowledged and half-closes its direction.
@@ -4251,8 +4276,10 @@ global, 128 control frames queued per trunk of which droppable
 frames may fill at most 64, 4096 retained stream generations per
 trunk, RST and SYNFAIL emission at most 100/s per trunk, empty
 DATA flood over 1000/s closes the trunk; UDP unacknowledged
-2 MiB / 1024 datagrams, delivery queue 2 MiB, out-of-order
-(reorder) cap 256 datagrams / 512 KiB, unacknowledged MUXCTRL
+2 MiB / 1024 datagrams, delivery queue 16 MiB, out-of-order
+(reorder) cap 8192 datagrams / a receive window scaling
+with proven receive BDP from 512 KiB to 16 MiB,
+unacknowledged MUXCTRL
 128 datagrams / 64 KiB, UDPDG duplicate-suppression window 1024
 counter units, aggregate server control datagrams 4 MiB/s with a
 256 KiB burst, plus the configured per-session and global UDP

@@ -122,11 +122,19 @@ const (
 	udpHdrLen       = 25
 	udpDataPrefix   = 24
 	udpMaxChunk     = 1200
-	udpReadQCap     = 2 << 20
-	earlyMaxBytes   = 16 << 10
-	earlyMaxDgrams  = 64
-	dialTimeout     = 10 * time.Second
-	statusTimeout   = 12 * time.Second
+	// udpReadQCap is the per-session receive memory
+	// bound the delivery and reorder queues share.
+	// The advertised window starts at
+	// udpRecvCapBase and scales with proven receive
+	// BDP toward this bound, so a fast long path is
+	// not capped at a fixed window over its RTT.
+	udpReadQCap    = 16 << 20
+	udpRecvCapBase = 2 << 20
+	udpPendingMax  = 16384
+	earlyMaxBytes  = 16 << 10
+	earlyMaxDgrams = 64
+	dialTimeout    = 10 * time.Second
+	statusTimeout  = 12 * time.Second
 )
 
 // maxPayloadForMode is the record data cap for a TCP mode.
@@ -258,7 +266,9 @@ var (
 // from options, and an unknown option is an error rather
 // than a path or a silently ignored flag. Version and
 // help are handled by main through clientCommand, never
-// as a config path here.
+// as a config path here. Argument values are never
+// echoed in the error: a credential pasted where a flag
+// or path belongs must not reach the log.
 func parseClientArgs(args []string) (string, bool, error) {
 	var path string
 	literal := false
@@ -272,11 +282,11 @@ func parseClientArgs(args []string) (string, bool, error) {
 		}
 		if !literal && strings.HasPrefix(a, "-") {
 			return "", false,
-				fmt.Errorf("unknown argument: %s", a)
+				errors.New("unknown argument (redacted)")
 		}
 		if path != "" {
 			return "", false,
-				fmt.Errorf("unexpected extra argument: %s", a)
+				errors.New("unexpected extra argument (redacted)")
 		}
 		path = a
 	}
@@ -422,12 +432,12 @@ var configDefaults = map[string]string{
 var errDuplicateConfigKey = errors.New("duplicate config key")
 
 // safeConfigKeyName is the form of a config key that
-// may appear in an error: a known key, or a short
-// plain identifier that cannot be a misplaced
-// credential. A long hex string in key position is
-// a key pasted where a name belongs, and echoing it
-// would put the credential in the log; anything
-// else is named only as redacted.
+// may appear in an error: a known key only. Any other
+// spelling is named only as redacted, however short
+// or plain it looks: a credential split into short
+// chunks in key position is still a credential, and
+// echoing one chunk per error would reassemble it in
+// the log.
 func safeConfigKeyName(key string) string {
 	switch key {
 	case "server", "port", "psk", "transport", "mux",
@@ -437,28 +447,7 @@ func safeConfigKeyName(key string) string {
 		"idle_timeout_sec", "udp_mbps", "udp_cc":
 		return strconv.Quote(key)
 	}
-	if len(key) == 0 || len(key) > 32 {
-		return "<redacted>"
-	}
-	hexOnly := true
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		switch {
-		case c == '_' || ('a' <= c && c <= 'z') ||
-			('A' <= c && c <= 'Z'):
-			if !(('a' <= c && c <= 'f') ||
-				('A' <= c && c <= 'F')) {
-				hexOnly = false
-			}
-		case '0' <= c && c <= '9':
-		default:
-			return "<redacted>"
-		}
-	}
-	if hexOnly && len(key) >= 16 {
-		return "<redacted>"
-	}
-	return strconv.Quote(key)
+	return "<redacted>"
 }
 
 // parseConfigFields decodes a config object preserving each
@@ -1339,6 +1328,33 @@ func specterEnvSetButEmpty(name, value string) bool {
 	return strings.TrimSpace(value) == ""
 }
 
+// envNameCarriesHexSecret reports whether the suffix
+// of an unknown SPECTER_* name carries hex material
+// no setting name carries: a suffix that is itself
+// one hex string, or a long hex run anywhere inside
+// it, as in a credential pasted after a setting word
+// or split into a chunk beside one. Such a name is
+// not echoed into the warning.
+func envNameCarriesHexSecret(suffix string) bool {
+	run := 0
+	hexOnly := len(suffix) > 0
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		if ('0' <= c && c <= '9') ||
+			('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F') {
+			run++
+			if run >= 12 {
+				return true
+			}
+			continue
+		}
+		hexOnly = false
+		run = 0
+	}
+	return hexOnly && len(suffix) >= 8
+}
+
 // unknownSpecterEnv names SPECTER_* variables no
 // component reads, so a misspelled setting is visible
 // instead of silently falling back to defaults. Names
@@ -1346,12 +1362,12 @@ func specterEnvSetButEmpty(name, value string) bool {
 // known because both may share one environment. A name
 // carrying characters no setting name carries is not
 // echoed, so a crafted environment cannot inject log
-// lines through it. A long hex suffix is a credential
-// pasted where a name belongs and is not echoed
-// either. Environment names are case-insensitive on
-// Windows, where a case variant of a known name is
-// honored by lookup, so it is known there and must
-// not be warned about as ignored.
+// lines through it. A name carrying hex material is a
+// credential pasted where a name belongs and is not
+// echoed either. Environment names are
+// case-insensitive on Windows, where a case variant of
+// a known name is honored by lookup, so it is known
+// there and must not be warned about as ignored.
 func unknownSpecterEnv(environ []string) []string {
 	return unknownSpecterEnvFor(environ,
 		runtime.GOOS == "windows")
@@ -1415,23 +1431,9 @@ func unknownSpecterEnvFor(environ []string,
 		if !plain {
 			continue
 		}
-		// A suffix that is one long hex string is
-		// not a setting name; naming it would echo
-		// a misplaced credential into the log.
-		if suffix := name[len("SPECTER_"):]; len(suffix) >= 16 {
-			hexOnly := true
-			for i := 0; i < len(suffix); i++ {
-				c := suffix[i]
-				if !(('0' <= c && c <= '9') ||
-					('a' <= c && c <= 'f') ||
-					('A' <= c && c <= 'F')) {
-					hexOnly = false
-					break
-				}
-			}
-			if hexOnly {
-				continue
-			}
+		if envNameCarriesHexSecret(
+			name[len("SPECTER_"):]) {
+			continue
 		}
 		seen[name] = true
 		unknown = append(unknown, name)
@@ -1704,7 +1706,11 @@ func loadConfig() {
 	}
 	psk = b
 	if net.ParseIP(cfg.Server) == nil && cfg.ServerIP == "" {
-		warnConfigf("server %q is a hostname: it resolves via the local resolver (leak/poison risk); prefer an IP literal or set server_ip", cfg.Server)
+		// The value is not quoted: a credential
+		// pasted into the server field is a
+		// hostname-shaped string and must not
+		// reach the log through this warning.
+		warnConfigf("server is a hostname: it resolves via the local resolver (leak/poison risk); prefer an IP literal or set server_ip")
 	}
 	// The config parsed and validated; fill in any missing keys
 	// on disk so the file shows the full effective configuration.
@@ -11044,9 +11050,29 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	if auditInterval > 140*time.Second {
 		auditInterval = 140 * time.Second
 	}
+	// A baseline more than three times the lifetime
+	// minimum with the sample standing past it is
+	// a route that shortened back under its own
+	// queue: the sample cannot fall under the
+	// baseline while the window stands, so no
+	// suspect or reseed separates it, and the
+	// audit interval set by an earlier flat
+	// verdict on the long route must not hold the
+	// queue for minutes. The drain step bypasses
+	// the interval; the verdict chain still
+	// learns the baseline only as the sample
+	// falls with the window at a held rate.
+	flapAudit := b.lifeMinRTT >= 100*time.Millisecond &&
+		rate >= 300_000 &&
+		b.minRTT > 3*b.lifeMinRTT &&
+		suspectSample > b.minRTT+50*time.Millisecond &&
+		suspectSample <= b.minRTT+250*time.Millisecond &&
+		(b.lifeAuditDrain ||
+			b.routeVerdictAt.IsZero() ||
+			now.Sub(b.routeVerdictAt) > 10*time.Second)
 	if b.lifeMinRTT > 0 &&
 		b.minRTT > b.lifeMinRTT*5/4+25*time.Millisecond &&
-		(b.lifeAuditAt.IsZero() ||
+		(flapAudit || b.lifeAuditAt.IsZero() ||
 			now.Sub(b.lifeAuditAt) > auditInterval) &&
 		(b.baselineUpAt.IsZero() ||
 			now.Sub(b.baselineUpAt) > 90*time.Second) &&
@@ -15310,12 +15336,18 @@ type udpSession struct {
 	pendByt     int
 	readQ       [][]byte
 	readByt     int
-	recvFIN     bool
-	finHole     time.Time // FIN parked behind a hole since
-	finSeq      uint64
-	dead        bool
-	deadErr     error
-	finQueued   bool
+	// Proven in-order receive rate, for scaling
+	// the advertised receive window.
+	recvRate     float64
+	recvRateAt   time.Time
+	recvWinBytes int
+	recvWinStart time.Time
+	recvFIN      bool
+	finHole      time.Time // FIN parked behind a hole since
+	finSeq       uint64
+	dead         bool
+	deadErr      error
+	finQueued    bool
 
 	ackNextRemote uint64
 	rwndRemote    uint32
@@ -16056,10 +16088,22 @@ const (
 	// until the memory passes.
 	ccMinRTTMemory = 5 * time.Minute
 	ccInflightGain = 1.25 // probing headroom while no queueing
-	ccPaceProbe    = 1.25
-	ccPaceDrain    = 0.9
-	ccFloorBytes   = 4 << 10
-	ccMinWindow    = 4 * (udpMaxChunk + udpDataPrefix)
+	// ccWireRatio is the wire cost of a maximum-size
+	// datagram per payload byte. The delivery
+	// estimate counts payload bytes and the pacer
+	// charges wire bytes, so a pacing gain under
+	// this ratio delivers under the estimate and no
+	// sample can prove more: a long path, whose
+	// probe gain scales down toward unity, seals
+	// far under the link. The probe gain floor sits
+	// above the ratio plus ACK-window dilution; the
+	// inflight cap bounds the queue it can build.
+	ccWireRatio      = float64(udpMaxTotal) / float64(udpMaxChunk)
+	ccProbeGainFloor = 1.15
+	ccPaceProbe      = 1.25
+	ccPaceDrain      = 0.9
+	ccFloorBytes     = 4 << 10
+	ccMinWindow      = 4 * (udpMaxChunk + udpDataPrefix)
 	// ccSeedChunk is half a minimum window: the inflight plus
 	// backlog a sender must still hold for an acked chunk
 	// below a minimum window to count as capacity-limited
@@ -16343,6 +16387,29 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 		// traffic present from the start, buys
 		// share on the slow clock instead of
 		// absorbing the standing queue at once.
+		u.ccSuspectFast = true
+	}
+	if collapsed && minRTT <= 300*time.Millisecond &&
+		excess <= 100*time.Millisecond &&
+		u.ccBwEstLocked() <= peakRef*21/20 &&
+		u.srtt-trough <= 25*time.Millisecond {
+		// Sealed share at a moderate stable
+		// excess on a short baseline: the slow
+		// clock leaves delivery sealed under
+		// the proven peak for tens of seconds
+		// while the window the stale baseline
+		// admits clocks under it. Low spread
+		// separates a cross queue from jitter,
+		// whose trough excess is bunching, not
+		// share to buy. An estimate standing
+		// above the proven peak is not sealed
+		// by the window it sizes: the excess
+		// is then this sender's own queue, as
+		// a shortened route leaves behind an
+		// estimate ACK bunching inflated, and
+		// absorbing it installs that queue as
+		// the baseline. The chain cap bounds
+		// absorption.
 		u.ccSuspectFast = true
 	}
 	if collapsed && u.ccAbsorbBase <= 0 {
@@ -17190,8 +17257,25 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 			if seeding {
 				u.rateChunks = append(u.rateChunks,
 					rateChunk{at: now, bytes: ackedBytes})
+				// Slide only once the retained
+				// interval can complete a sample:
+				// sliding at a steady fast ACK
+				// clock pins the span at one
+				// minimum window over the rate,
+				// under the sample window
+				// forever, and the estimate
+				// never seeds.
 				for len(u.rateChunks) > 1 &&
-					u.rateBytes-u.rateChunks[0].bytes >= ccMinWindow {
+					u.rateBytes-u.rateChunks[0].bytes >= ccMinWindow &&
+					(now.Sub(u.rateChunks[0].at) >=
+						5*time.Millisecond ||
+						u.ccTroughExcessLocked(now) >
+							250*time.Millisecond ||
+						u.srtt-u.ccTroughLocked(now) >
+							25*time.Millisecond ||
+						(u.srtt > 50*time.Millisecond &&
+							u.ccMinRTTAtLocked(now) <
+								100*time.Millisecond)) {
 					dropped := u.rateChunks[0]
 					u.rateBytes -= dropped.bytes
 					u.rateSince = dropped.at
@@ -17221,19 +17305,70 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 		if iv := now.Sub(effectiveSince); iv >= 5*time.Millisecond &&
 			u.rateBytes > 0 &&
 			(u.bwEst > 0 || (provenSeed && seedReady)) {
-			// The first estimate counts at most one
-			// proven window in its numerator, however
-			// large the completing chunk: a coalesced
-			// ACK chunk acking many windows over the
+			// The first estimate counts bytes from
+			// earlier chunks across the retained
+			// interval plus at most one proven
+			// window of the completing chunk,
+			// however large it is: a coalesced ACK
+			// chunk acking many windows over the
 			// accumulation interval, including one
 			// resuming after a Karn pause, proves a
 			// minimum window delivered in that span,
-			// not the whole chunk at that spacing.
-			// Later samples may double the estimate
-			// per interval toward a faster rate.
+			// not the whole chunk at that spacing,
+			// while steady fast delivery across the
+			// interval counts in full. Later
+			// samples may double the estimate per
+			// interval toward a faster rate.
 			numerator := u.rateBytes
 			if seeding && numerator > ccMinWindow {
-				numerator = ccMinWindow
+				// Bytes counted in earlier
+				// chunks prove their spacing
+				// over the interval; the
+				// completing instant proves at
+				// most one minimum window.
+				// Counting a bunched completing
+				// chunk whole scales the seed
+				// with the chunk size, while
+				// capping the whole numerator
+				// understates steady fast
+				// delivery across the retained
+				// interval.
+				numerator = 0
+				for _, ch := range u.rateChunks {
+					if ch.at.Before(now) {
+						numerator += ch.bytes
+					}
+				}
+				if ackedBytes < ccMinWindow {
+					numerator += ackedBytes
+				} else {
+					numerator += ccMinWindow
+				}
+				if numerator > u.rateBytes {
+					numerator = u.rateBytes
+				}
+				if numerator < ccMinWindow {
+					numerator = ccMinWindow
+				}
+				if u.ccTroughExcessLocked(now) >
+					250*time.Millisecond ||
+					u.srtt-u.ccTroughLocked(now) >
+						25*time.Millisecond ||
+					(u.srtt > 30*time.Millisecond &&
+						u.ccMinRTTAtLocked(now) <
+							150*time.Millisecond) {
+					// Under a deep trough
+					// excess or wide jitter
+					// spread the counted
+					// bytes crossed a queue
+					// other traffic holds or
+					// arrived bunched; seeding
+					// at the full counted rate
+					// paces into that queue and
+					// absorbs its delay into
+					// the baseline.
+					numerator = ccMinWindow
+				}
 			}
 			inst := float64(numerator) / iv.Seconds()
 			acked := u.rateBytes
@@ -17422,6 +17557,34 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				alpha := 1 - math.Exp(
 					-iv.Seconds()/tau.Seconds())
 				u.bwEst += (inst - u.bwEst) * alpha
+			case !u.ccSealedProbe && u.ccDelivered > 0 &&
+				u.bwEst > u.ccDelivered*21/20 &&
+				inst < u.bwEst &&
+				u.ccMinRTTAtLocked(now) >= 100*time.Millisecond &&
+				u.srtt-u.ccTroughLocked(now) > 40*time.Millisecond &&
+				u.ccTroughExcessLocked(now) > 0 &&
+				u.ccTroughExcessLocked(now) <= 250*time.Millisecond:
+				// Estimate inflated past delivery
+				// while pacing still injects above
+				// delivery and a queue stands: ACK
+				// bunching under jitter reads as
+				// capacity, the drain-gain floor
+				// paces above the link, and the
+				// max-filter hold below keeps the
+				// inflated estimate standing in its
+				// own queue until the baseline
+				// absorbs it. Decay toward the
+				// sample on a short time constant;
+				// a sealed share probe is exempt,
+				// since there delivery is window-
+				// limited, not capacity-limited.
+				tau := 2 * u.srtt
+				if tau < 100*time.Millisecond {
+					tau = 100 * time.Millisecond
+				}
+				alpha := 1 - math.Exp(
+					-iv.Seconds()/tau.Seconds())
+				u.bwEst += (inst - u.bwEst) * alpha
 			case now.Sub(u.bwEstAt) < max(8*u.srtt, 500*time.Millisecond):
 				// Max-filter hold: a lower delivery sample taken
 				// while pacing or the inflight cap limits sending
@@ -17438,8 +17601,8 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				// retransmission; discard it.
 			case u.ccTroughExcessLocked(now) > ccQueueTarget &&
 				u.bwEst <= inst*23/20 &&
-				inst >= u.paceRateLocked()*17/20 &&
-				(u.paceRateLocked() <= inst ||
+				inst >= u.paceRateLocked()/ccWireRatio*17/20 &&
+				(u.paceRateLocked()/ccWireRatio <= inst ||
 					u.bwEst <= inst*21/20 ||
 					(u.ccAbsorbBase > 0 &&
 						u.ccAbsorbBase <=
@@ -17687,18 +17850,29 @@ func (u *udpSession) ccProbeGainLocked(
 			probe = g
 		}
 	}
-	if probe < 1.1 &&
-		(u.ccSealedProbe ||
-			u.ccMinRTTAtLocked(now) > time.Second &&
-				u.ccTroughExcessLocked(now) <=
-					ccQueueTarget) {
-		// The floor is for ramping and for the
-		// sealed probe, not for standing queue:
-		// with excess past the target the scaled
-		// gain is what lets drain pacing empty
-		// the queue a shortened route leaves
-		// behind a learned baseline.
-		probe = 1.1
+	if floor := ccProbeGainFloor; probe < floor {
+		// The floor clears wire overhead plus
+		// ACK-window dilution at any baseline:
+		// under it, payload delivery sits under
+		// the estimate and no sample can prove
+		// more. Drain pacing past a standing
+		// excess still interpolates down from
+		// the probe gain, so the floor does not
+		// hold a queue a shortened route leaves.
+		// Past a long baseline the floor steps
+		// down toward the overhead ratio: the
+		// full floor there buys share into a
+		// deep standing queue faster than the
+		// trough verdict can answer.
+		if u.ccMinRTTAtLocked(now) > 900*time.Millisecond {
+			floor = 1.05
+		} else if u.ccMinRTTAtLocked(now) >
+			450*time.Millisecond {
+			floor = 1.10
+		}
+		if probe < floor {
+			probe = floor
+		}
 	}
 	return probe
 }
@@ -18293,6 +18467,59 @@ func (u *udpSession) processAckLocked(ackNext uint64, sack uint64, rwnd uint32, 
 	}
 }
 
+// noteRecvBytesLocked folds in-order delivered
+// bytes into the proven receive-rate estimate.
+func (u *udpSession) noteRecvBytesLocked(n int, now time.Time) {
+	if n <= 0 {
+		return
+	}
+	if u.recvWinStart.IsZero() {
+		u.recvWinStart = now
+	}
+	u.recvWinBytes += n
+	span := now.Sub(u.recvWinStart)
+	if span < 20*time.Millisecond {
+		return
+	}
+	inst := float64(u.recvWinBytes) / span.Seconds()
+	if inst > u.recvRate {
+		u.recvRate = inst
+	} else {
+		u.recvRate += (inst - u.recvRate) / 4
+	}
+	u.recvRateAt = now
+	u.recvWinBytes = 0
+	u.recvWinStart = now
+}
+
+// recvCapLocked is the advertised-window ceiling:
+// base plus twice the proven receive BDP, under
+// the receive memory bound. The effective RTT
+// floors at 100ms so autotuning still steps up
+// from a rate proven under the standing window. A
+// stale proof decays back toward the base.
+func (u *udpSession) recvCapLocked() int {
+	capBytes := udpRecvCapBase
+	if u.recvRate > 0 && !u.recvRateAt.IsZero() &&
+		time.Since(u.recvRateAt) < 5*time.Second {
+		eff := u.srtt
+		if minRTT := u.ccMinRTTLocked(); minRTT > eff {
+			eff = minRTT
+		}
+		if eff < 100*time.Millisecond {
+			eff = 100 * time.Millisecond
+		}
+		if want := udpRecvCapBase +
+			int(u.recvRate*eff.Seconds()*2); want > capBytes {
+			capBytes = want
+		}
+	}
+	if capBytes > udpReadQCap {
+		capBytes = udpReadQCap
+	}
+	return capBytes
+}
+
 func (u *udpSession) ackDataLocked() []byte {
 	var sack uint64
 	for i := 0; i < 64; i++ {
@@ -18300,7 +18527,7 @@ func (u *udpSession) ackDataLocked() []byte {
 			sack |= 1 << uint(i)
 		}
 	}
-	rwnd := udpReadQCap - u.pendByt - u.readByt
+	rwnd := u.recvCapLocked() - u.pendByt - u.readByt
 	if rwnd < 0 {
 		rwnd = 0
 	}
@@ -18811,6 +19038,7 @@ func (u *udpSession) deliverContiguousLocked() bool {
 		u.pendByt -= len(p.data)
 		u.expect++
 		if len(p.data) > 0 {
+			u.noteRecvBytesLocked(len(p.data), time.Now())
 			u.readQ = append(u.readQ, p.data)
 			u.readByt += len(p.data)
 		}
@@ -19015,7 +19243,7 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 			u.mu.Unlock()
 			return true
 		}
-		if len(u.pending) >= 2048 && seq != u.expect {
+		if len(u.pending) >= udpPendingMax && seq != u.expect {
 			// Beyond the reorder cap: do not dispatch what we
 			// cannot dedup/SACK; sender retransmits.
 			u.scheduleAckLocked(true)
@@ -19057,7 +19285,7 @@ func (u *udpSession) handleDatagram(dg []byte) bool {
 		afterFIN := u.recvFIN ||
 			(u.finSeq != 0 && seq > u.finSeq)
 		accepted := !dup && !afterFIN &&
-			(seq == u.expect || len(u.pending) < 2048 &&
+			(seq == u.expect || len(u.pending) < udpPendingMax &&
 				u.pendByt+len(payload) <= udpReadQCap)
 		if accepted && early {
 			// The early budget is charged here, at
@@ -19544,6 +19772,12 @@ func (u *udpSession) sendLoop() {
 			droppable  float64 // droppable share charge, for rollback
 			prevSentAt time.Time
 			transition sendTransition
+			// notes snapshots the packet's routing
+			// custody under the lock: the write
+			// loop runs unlocked, and teardown
+			// clears the packet's slice under the
+			// lock while a pass is in flight.
+			notes []*dgNote
 		}
 		var dgrams []sendItem
 		pacerBlocked := false
@@ -20184,6 +20418,7 @@ func (u *udpSession) sendLoop() {
 				p.firstSent = now
 			}
 			p.sentAt = now
+			item.notes = p.dgNotes
 			dgrams = append(dgrams, item)
 		}
 		keepalive := now.Sub(u.lastSend) > 25*time.Second
@@ -20215,7 +20450,7 @@ func (u *udpSession) sendLoop() {
 				// destination, and the retransmit
 				// commits when it goes out.
 				now := time.Now()
-				for _, note := range item.p.dgNotes {
+				for _, note := range item.notes {
 					note.commit(now)
 				}
 			}

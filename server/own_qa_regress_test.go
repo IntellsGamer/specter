@@ -694,7 +694,9 @@ func TestMaskedOverflowLiteralConfig(t *testing.T) {
 		`{"udp_mbps":1e999,"bogus":1}`, 0o600)
 	_, err = parseTestConfig(t, p, nil, env)
 	if err == nil || !bytes.Contains([]byte(err.Error()),
-		[]byte(`unknown key "bogus"`)) {
+		[]byte(`unknown key "(redacted)"`)) ||
+		bytes.Contains([]byte(err.Error()),
+			[]byte("bogus")) {
 		t.Fatalf("unknown key beside overflow error = %v", err)
 	}
 }

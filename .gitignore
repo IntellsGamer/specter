@@ -1377,36 +1377,86 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 # Unit files, launcher scripts and office exports can
 # carry a PSK or a converted config just as a config
 # file can, under the same plain, suffix-copy,
-# trailing, stream and log-test spellings. The
-# checked-in unit stays trackable by exact path.
+# trailing, stream and log-test spellings: every
+# systemd unit type and its drop-in directory, the
+# run and start launcher spellings, desktop entries,
+# and office documents including the macro-enabled
+# forms and plain csv and pdf exports. The
+# checked-in unit stays trackable by exact path, and
+# ordinary source under these stems (path.go,
+# target.go, timer.go, csv.go, pdf.go) stays
+# trackable: no bare stem wildcard is used.
 *.[sS][eE][rR][vV][iI][cC][eE]
+*.[sS][oO][cC][kK][eE][tT]
+*.[tT][iI][mM][eE][rR]
+*.[mM][oO][uU][nN][tT]
+*.[tT][aA][rR][gG][eE][tT]
+*.[pP][aA][tT][hH]
+*.[dD][eE][sS][kK][tT][oO][pP]
 *.[dD][oO][cC]
 *.[dD][oO][cC][xX]
+*.[dD][oO][cC][mM]
 *.[xX][lL][sS]
 *.[xX][lL][sS][xX]
+*.[xX][lL][sS][mM]
 *.[pP][pP][tT]
 *.[pP][pP][tT][xX]
+*.[pP][pP][tT][mM]
 *.[oO][dD][tT]
 *.[oO][dD][sS]
 *.[oO][dD][pP]
 *.[rR][tT][fF]
+*.[cC][sS][vV]
+*.[pP][dD][fF]
 [rR][uU][nN].[sS][hH]
 [rR][uU][nN].[pP][sS]1
 [rR][uU][nN].[bB][aA][tT]
+[rR][uU][nN].[cC][mM][dD]
+[sS][tT][aA][rR][tT].[sS][hH]
+[sS][tT][aA][rR][tT].[pP][sS]1
+[sS][tT][aA][rR][tT].[bB][aA][tT]
+[sS][tT][aA][rR][tT].[cC][mM][dD]
 *.[sS][eE][rR][vV][iI][cC][eE][ .:0-9_-]*
+*.[sS][oO][cC][kK][eE][tT][ .:0-9_-]*
+*.[tT][iI][mM][eE][rR][ .:0-9_-]*
+*.[mM][oO][uU][nN][tT][ .:0-9_-]*
+*.[tT][aA][rR][gG][eE][tT][ .:0-9_-]*
+*.[pP][aA][tT][hH][ .:0-9_-]*
+*.[dD][eE][sS][kK][tT][oO][pP][ .:0-9_-]*
 *.[dD][oO][cC][ .:0-9_-]*
 *.[dD][oO][cC][xX][ .:0-9_-]*
+*.[dD][oO][cC][mM][ .:0-9_-]*
 *.[xX][lL][sS][ .:0-9_-]*
 *.[xX][lL][sS][xX][ .:0-9_-]*
+*.[xX][lL][sS][mM][ .:0-9_-]*
 *.[pP][pP][tT][ .:0-9_-]*
 *.[pP][pP][tT][xX][ .:0-9_-]*
+*.[pP][pP][tT][mM][ .:0-9_-]*
 *.[oO][dD][tT][ .:0-9_-]*
 *.[oO][dD][sS][ .:0-9_-]*
 *.[oO][dD][pP][ .:0-9_-]*
 *.[rR][tT][fF][ .:0-9_-]*
+*.[cC][sS][vV][ .:0-9_-]*
+*.[pP][dD][fF][ .:0-9_-]*
 [rR][uU][nN].[sS][hH][ .:0-9_-]*
 [rR][uU][nN].[pP][sS]1[ .:0-9_-]*
 [rR][uU][nN].[bB][aA][tT][ .:0-9_-]*
+[rR][uU][nN].[cC][mM][dD][ .:0-9_-]*
+[sS][tT][aA][rR][tT].[sS][hH][ .:0-9_-]*
+[sS][tT][aA][rR][tT].[pP][sS]1[ .:0-9_-]*
+[sS][tT][aA][rR][tT].[bB][aA][tT][ .:0-9_-]*
+[sS][tT][aA][rR][tT].[cC][mM][dD][ .:0-9_-]*
+# Drop-in directories of the unit types above, and
+# everything under them under any name: an override
+# drop-in carries the same environment and credential
+# settings as the unit it overrides, with or without
+# a .conf suffix.
+*.[sS][eE][rR][vV][iI][cC][eE].[dD]/
+*.[sS][oO][cC][kK][eE][tT].[dD]/
+*.[tT][iI][mM][eE][rR].[dD]/
+*.[mM][oO][uU][nN][tT].[dD]/
+*.[tT][aA][rR][gG][eE][tT].[dD]/
+*.[pP][aA][tT][hH].[dD]/
 !/specter-server.service
 
 # Release-style binary names carrying a version, with

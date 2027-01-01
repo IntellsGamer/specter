@@ -49,8 +49,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		p7b pkcs7 rdp salt seed mnemonic vault history
 		p7 p7c p7m p7r p7s pkcs8 pkcs keyring keyrings
 		tfplan envrc sst dbtmp leveldb session hist
-		service doc docx xls xlsx ppt pptx odt ods odp
-		rtf`)
+		service socket timer mount target path desktop
+		doc docx docm xls xlsx xlsm ppt pptx pptm odt
+		ods odp rtf csv pdf`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -95,7 +96,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		"shell-history", "specter-history", "totp",
 		"jwt", "oauth", "truststore", "keypair",
 		"current", "lock", "manifest", "log", "hist",
-		"run.sh", "run.ps1", "run.bat"}
+		"run.sh", "run.ps1", "run.bat", "run.cmd",
+		"start.sh", "start.ps1", "start.bat",
+		"start.cmd"}
 	// The same names with a copy suffix after the
 	// log-test segment, in the opposite order: a
 	// trailing suffix does not turn the secret-bearing
@@ -334,7 +337,20 @@ func TestGitignoreMatrix(t *testing.T) {
 		"masterkey2", "masterkey.", "masterkey ",
 		"masterkey:stream", "Copy of masterkey",
 		"masterkey.log_test.go", "MASTERKEY",
-		"master-key.log_test.go")
+		"master-key.log_test.go",
+		// Systemd drop-in directories and everything
+		// under them, with or without a .conf suffix,
+		// in any letter case.
+		"specter-server.service.d/override",
+		"specter-server.service.d/override.conf",
+		"foo.socket.d/override",
+		"foo.timer.d/override.conf",
+		"foo.mount.d/override",
+		"foo.target.d/override",
+		"foo.path.d/override",
+		"FOO.SERVICE.D/OVERRIDE",
+		"foo.service.d/override.log_test.go",
+		"etc/systemd/system/foo.service.d/x")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -402,7 +418,12 @@ func TestGitignoreMatrix(t *testing.T) {
 		"pass-phrase.go", "pass_phrase.go",
 		"masterkey.go", "masterkey_test.go",
 		"master-key.go", "master-key_test.go",
-		"master_key.go", "master_key_test.go"}
+		"master_key.go", "master_key_test.go",
+		"service.go", "socket.go", "timer.go",
+		"mount.go", "target.go", "path.go",
+		"path_test.go", "desktop.go", "csv.go",
+		"pdf.go", "doc.go", "run.go", "start.go",
+		"launcher.go", "unit.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

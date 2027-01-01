@@ -170,8 +170,11 @@ func TestConfigSecretEchoRedacted(t *testing.T) {
 	if got := safeKeyName(hexKey); strings.Contains(got, hexKey[:16]) {
 		t.Fatalf("safeKeyName echoed hex key: %q", got)
 	}
-	if got := safeKeyName("listen_addr"); got != "listen_addr" {
-		t.Fatalf("safeKeyName plain identifier = %q", got)
+	if got := safeKeyName("listen_addr"); got != "(redacted)" {
+		t.Fatalf("safeKeyName unknown identifier = %q", got)
+	}
+	if got := safeKeyName("listen"); got != "listen" {
+		t.Fatalf("safeKeyName known key = %q", got)
 	}
 	dir := t.TempDir()
 	path := writeConfig(t, dir, "specter-server.json",

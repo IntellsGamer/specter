@@ -200,7 +200,10 @@ func TestTunerSocketBufferActual(t *testing.T) {
 // share-cut sids behind it are served on the next
 // gather instead of the same following sids again.
 func TestWinRotationSynackHeldNoPin(t *testing.T) {
-	trunk, w := regateWriter(t, 40_000) // batch 2000, WIN share 500
+	// Batch 5000 beside large bulk: the guarantee
+	// reserve leaves a WIN share of 577, three WIN
+	// frames at their 159-byte wire length.
+	trunk, w := regateWriter(t, 100_000)
 	addBulk(t, trunk, w, 99, 20)
 	queues := map[uint32]*outQueue{}
 	for sid := uint32(1); sid <= 8; sid++ {

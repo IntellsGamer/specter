@@ -62,9 +62,12 @@ func TestCCInflightCapAndPaceRate(t *testing.T) {
 	rate := u.paceRateLocked()
 	// Probe gain scales with the baseline delay so
 	// the queue built per round trip stays near the
-	// target: at 300ms it is 1+25/300, not 1.25.
-	if rate < 52000 || rate > 56000 {
-		t.Fatalf("pace rate = %v, want ~54k (estimate*scaled probe gain)", rate)
+	// target, floored above wire overhead plus
+	// ACK-window dilution: at 300ms the scaled
+	// 1+25/300 sits under the floor, so pacing is
+	// the estimate times the floor gain.
+	if rate < 56000 || rate > 59000 {
+		t.Fatalf("pace rate = %v, want ~57.5k (estimate*probe gain floor)", rate)
 	}
 	if b := paceBurst(rate); b != 2*(udpMaxChunk+udpDataPrefix) {
 		t.Fatalf("slow-link burst = %v, want 2-packet floor", b)

@@ -157,8 +157,10 @@ UDP mux; with mux off, single against `udp-stream`.
 > **Warning — server mux off breaks a default client.** Client
 > `mux:"auto"` is only a shared-file alias for `mux:"on"`; it is
 > not a fallback that discovers a non-mux server. A server with
-> `SPECTER_MUX=off` (or `"mux": false`) silently refuses both mux
-> carriers (TCP mux and udp-mux), so a Go client left at the
+> `SPECTER_MUX=off` (or `"mux": false`) refuses both mux
+> carriers (TCP mux and udp-mux) — the server warns at startup
+> that mux is off and mux clients will be refused — so a Go
+> client left at the
 > default `mux:"auto"` — or set to `mux:"on"` — cannot connect at
 > all, on either transport, and the failure looks like a handshake
 > timeout. There is no network-selected downgrade. To use a
@@ -614,9 +616,15 @@ each move a stream well past a fifth of fair share over short
 horizons, and the accrued deficit, not the ±20% figure, is
 what guarantees an unserved backlogged stream its turn over
 successive gathers. Accrual rounds repeat within a gather
-while the batch still has room, so a share below one frame
+while the batch still has room a backlogged frame or a
+room-sized slice of one can fill, large bulk queues
+accruing in the rounds too, so a share below one frame
 beside many streams delays a frame by rounds, not by
-gathers, and the batch fills instead of truncating.
+gathers, and the batch fills instead of truncating. In
+the server writer a DATA head too large for the batch
+room left slices to that room at its credit standing, so
+a maximum frame on a rate-sized batch fills the batch
+instead of moving only a guarantee slice per gather.
 An established stream whose whole queue is at most one
 quantum is served ahead of bulk within a bounded half-batch share in
 both writers, charged to its accrued credit, so interactive
@@ -635,7 +643,15 @@ counted across the lane and DRR service together while bulk
 waits, so a queue refilling one small frame per gather cannot
 take that frame whole at several times its share; queued-large
 streams are exempt from that share cap in DRR service, and
-with no bulk waiting the lane is work-conserving. Debt from a
+with no bulk waiting the lane is work-conserving. The bulk
+guarantee slice is one fair share of the batch among the
+bulk queues it rotates over, capped at a quarter of the
+batch beside a large bulk queue, and the priority and DRR
+shares leave that slice's room open: counting every
+backlogged stream in the slice denominator let fresh
+streams churning through the lane shrink it to its floor
+while filling the batch, collapsing bulk share for as
+long as the churn lasted. Debt from a
 guarantee frame stands and is repaid by accrual instead of
 being forgiven when priority shares filled the batch, so the
 guarantee rotates instead of re-serving the same queue.
@@ -1778,13 +1794,21 @@ whose only PSK value is the placeholder is not refused for
 that readability alone, and draws no readable-PSK warning
 either; a list mixing a placeholder with a real key is not
 placeholder-only and keeps both. Readability is judged on
-the raw `psk` value as written, not the decoded string: a
-non-placeholder secret wrapped in an array or object, or a
-non-string scalar that could carry it in another spelling,
-counts as a PSK standing in the file for the refusal and
-the warning even under an environment override, while a
-value whose strings are all placeholders, or an empty
-container, is exempt on the same terms. The placeholder is judged as the
+every raw config value as written, not only the decoded
+`psk` string: a non-placeholder secret wrapped in an array
+or object, split across several plain object keys,
+whitespace-encoded, carried in nested or repeated
+container structure, spelled as a non-string scalar, or
+standing under a wrong key (a long hex or token value, or
+a non-empty container, under `listen`, `transport`, or any
+other scalar key) counts as a PSK standing in the file for
+the refusal and the warning even under an environment
+override. The exemption is narrow: an empty or null value,
+an exact placeholder (a short placeholder list included),
+an empty container, a short array of exact placeholders,
+and a single-entry object wrapping a placeholder are
+exempt on the same terms; anything more structured is
+judged as material. The placeholder is judged as the
 invalid value below, fatal when effective and inert when
 an environment or credential PSK source overrides it, and
 the readability refusal applies once a real PSK stands in
@@ -1827,7 +1851,7 @@ and the defaults in memory, so no defaults were filled in on
 disk either; and an invalid environment override itself is
 fatal before any migration, with no rewrite. Unknown keys,
 duplicate keys (nested duplicates included), nesting deeper
-than 1000 levels, trailing data,
+than 10000 levels, trailing data,
 and a non-object document are not invalid values eligible
 for override preservation — they stay fatal even when a key
 is overridden. Setting both `psk` and `psk_file` non-empty
@@ -1996,7 +2020,17 @@ and beside the binary for an auto-discovered config — never
 against the working directory; a relative `SPECTER_PSK_FILE`, by
 contrast, resolves against the working directory, since no config
 file anchors it. A `psk_file` value made inert by an environment
-PSK source is not resolved or opened at all. The effective
+PSK source is never read for its contents, but the file it
+names is still judged on the effective file's access verdict,
+bound to the opened inode: owner, symlink components,
+ancestors, writable mode or ACL, and an unverifiable
+filesystem refuse it however the config was named, group/world
+readability by mode or ACL refuses an auto-discovered config
+and warns otherwise, and a wrapped, control-char, or otherwise
+unverifiable value (one naming no clean path spelling) is
+refused for an auto-discovered config and warned about
+otherwise rather than silently inert. A named file that does
+not exist holds no secret and is not judged. The effective
 listen address is parsed as `host:port` without trimming, in
 its exact spelling: the host is empty (dual-stack wildcard)
 or a canonical IP literal, brackets belonging only to an
@@ -2016,8 +2050,11 @@ about. In the server and the Go client the warning is
 capped: at most 32 names, names over 128 characters not
 echoed, only plain variable-name characters echoed — a name
 that could forge a log line is omitted, never quoted raw —
-and values never logged, so a crafted environment
-cannot inject log lines through the warning. The Python
+a name carrying hex material (a hex suffix, or a long hex
+run inside it, as in a credential pasted where a name
+belongs) is omitted the same way, and values never logged,
+so a crafted environment cannot inject log lines or a
+misplaced credential through the warning. The Python
 client warns about every plain-named unrecognized variable,
 with no count or length cap, on the same name-only terms.
 Because the recognized names include the client variables, one
@@ -2741,8 +2778,16 @@ not warned about. In the server and the Go client the
 warning is capped: at most 32 names are warned about, a name
 longer than 128 characters is not echoed, only plain
 variable-name characters are echoed at all — a name that
-could forge a log line is omitted, never quoted raw — and
-values are never logged. The Python client warns about
+could forge a log line is omitted, never quoted raw — a
+name carrying hex material (a hex suffix, or a long hex run
+inside it, as in a credential pasted where a name belongs)
+is omitted the same way, and values are never logged. On
+Windows, environment names are case-insensitive: a
+case variant of a known name (`specter_psk`, `Specter_Port`)
+is honored by lookup in the Go client and is recognized,
+not warned about as ignored, while an unrecognized name is
+warned about in the spelling it was set with. The Python
+client warns about
 every plain-named unrecognized variable, with no count or
 length cap, on the same name-only terms. That recognition
 is what lets one environment serve both components, but the
@@ -2914,7 +2959,20 @@ included, plus the renamed `*.zipx`, numbered
 split-archive parts such as `config.7z.001`, and suffix
 copies of any of them such as `archive.zip.copy`), since
 an archive of a config
-directory carries the PSK and tickets inside it. Trailing-dot,
+directory carries the PSK and tickets inside it; systemd
+unit files of every type (`*.service`, `*.socket`,
+`*.timer`, `*.mount`, `*.target`, `*.path`) and their
+drop-in directories (`*.service.d/` and kin, everything
+under them with or without a `.conf` suffix), the checked-in
+`specter-server.service` staying trackable by exact path;
+launcher scripts and desktop entries (`run.sh`, `run.ps1`,
+`run.bat`, `run.cmd`, `start.sh`, `start.ps1`, `start.bat`,
+`start.cmd`, `*.desktop`); and office exports (`*.doc`,
+`*.docx`, `*.docm`, `*.xls`, `*.xlsx`, `*.xlsm`, `*.ppt`,
+`*.pptx`, `*.pptm`, `*.odt`, `*.ods`, `*.odp`, `*.rtf`,
+`*.csv`, `*.pdf`), macro-enabled forms included, while
+ordinary source under those stems (`path.go`, `target.go`,
+`timer.go`, `csv.go`, `pdf.go`) stays trackable. Trailing-dot,
 trailing-space, and alternate-data-stream spellings of these
 names stay out as well — `archive.zip` with a trailing space,
 `specter-server` with a trailing dot, and
@@ -3121,7 +3179,8 @@ console shows access logs; server defaults `warn`). Nothing secret
 (no keys, no PSKs) is ever logged. Startup configuration
 warnings print even at `error` in the server and the Go
 client — a config or PSK file accessible beyond its owner,
-private blocking off, an unknown environment variable, a
+private blocking off, mux off on the server (mux and udp-mux
+clients will be refused), an unknown environment variable, a
 hostname `server` leaking to the local resolver, a migration
 that could not be written, an unauthenticated non-loopback
 SOCKS listener — since each names a state the operator has to
@@ -3130,7 +3189,8 @@ The Python client's warnings follow the level, `error`
 included, so those same states are silent there at `error`.
 
 - `warn`: configuration warnings (world-readable PSK file,
-  private blocking off), failed connects, carrier failures. Repeated
+  private blocking off, server mux off), failed connects,
+  carrier failures. Repeated
   noise is rate-limited with a suppressed count.
 - `info`: startup line, periodic counters summary, and a client
   access log with the full target.
