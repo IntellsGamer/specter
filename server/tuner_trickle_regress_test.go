@@ -192,13 +192,15 @@ func TestTunerWireBounds(t *testing.T) {
 func TestTunerMinRTTExpiryRecentSample(t *testing.T) {
 	var tuner trunkBufTuner
 	now := time.Now()
+	var acked uint64
 	window := func(recent time.Duration) {
 		now = now.Add(250 * time.Millisecond)
+		acked += 12_500
 		tuner.observeAtSample(nil, 12_500, true, now,
 			trunkInfoSample{
 				minRTT:    185 * time.Millisecond,
 				recentRTT: recent,
-				acked:     uint64(now.UnixNano() / 1e6),
+				acked:     acked,
 				ackedOK:   true})
 	}
 	window(185 * time.Millisecond)

@@ -1009,3 +1009,56 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [sS][pP][eE][cC][tT][eE][rR][-_][iI][lL][lL][uU][mM][oO][sS]*
 [sS][pP][eE][cC][tT][eE][rR][-_][aA][iI][xX]*
 [sS][pP][eE][cC][tT][eE][rR][-_][dD][rR][aA][gG][oO][nN][fF][lL][yY]*
+
+# Secret-bearing container and credential formats:
+# databases, property lists, PuTTY keys, tool
+# credential files, and state files, with suffix
+# copies on the same terms as the families above.
+*.[dD][bB]
+*.[dD][bB][._0-9 :-]*
+*.[sS][qQ][lL][iI][tT][eE]
+*.[sS][qQ][lL][iI][tT][eE][._0-9 :-]*
+*.[sS][qQ][lL][iI][tT][eE]3
+*.[sS][qQ][lL][iI][tT][eE]3[._0-9 :-]*
+*.[pP][lL][iI][sS][tT]
+*.[pP][lL][iI][sS][tT][._0-9 :-]*
+*.[pP][pP][kK]
+*.[pP][pP][kK][._0-9 :-]*
+*.[cC][nN][fF]
+*.[cC][nN][fF][._0-9 :-]*
+*.[tT][fF][sS][tT][aA][tT][eE]
+*.[tT][fF][sS][tT][aA][tT][eE][._0-9 :-]*
+*.[tT][fF][vV][aA][rR][sS]
+*.[tT][fF][vV][aA][rR][sS][._0-9 :-]*
+*.[dD][aA][tT]
+*.[dD][aA][tT][._0-9 :-]*
+*.[bB][iI][nN]
+*.[bB][iI][nN][._0-9 :-]*
+*.[dD][uU][mM][pP]
+*.[dD][uU][mM][pP][._0-9 :-]*
+*.[hH][cC][lL]
+*.[hH][cC][lL][._0-9 :-]*
+*.[rR][eE][gG]
+*.[rR][eE][gG][._0-9 :-]*
+[aA][uU][tT][hH].[tT][xX][tT]
+[aA][uU][tT][hH].[tT][xX][tT][._0-9 :-]*
+[nN][eE][tT][rR][cC]
+[nN][eE][tT][rR][cC][._0-9 :-]*
+.[nN][eE][tT][rR][cC]
+.[nN][eE][tT][rR][cC][._0-9 :-]*
+[pP][gG][pP][aA][sS][sS]
+[pP][gG][pP][aA][sS][sS][._0-9 :-]*
+.[pP][gG][pP][aA][sS][sS]
+.[pP][gG][pP][aA][sS][sS][._0-9 :-]*
+[nN][pP][mM][rR][cC]
+[nN][pP][mM][rR][cC][._0-9 :-]*
+.[nN][pP][mM][rR][cC]
+.[nN][pP][mM][rR][cC][._0-9 :-]*
+[dD][oO][cC][kK][eE][rR][cC][fF][gG]
+[dD][oO][cC][kK][eE][rR][cC][fF][gG][._0-9 :-]*
+.[dD][oO][cC][kK][eE][rR][cC][fF][gG]
+.[dD][oO][cC][kK][eE][rR][cC][fF][gG][._0-9 :-]*
+[pP][yY][pP][iI][rR][cC]
+[pP][yY][pP][iI][rR][cC][._0-9 :-]*
+.[pP][yY][pP][iI][rR][cC]
+.[pP][yY][pP][iI][rR][cC][._0-9 :-]*

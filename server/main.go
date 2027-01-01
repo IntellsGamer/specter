@@ -488,6 +488,7 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		return nil, errors.New("at most 64 PSKs may be configured")
 	}
 	var out [][]byte
+	seen := map[string]bool{}
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		b, err := hex.DecodeString(part)
@@ -507,6 +508,15 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		if zero {
 			return nil, errors.New("each PSK must not be all zero")
 		}
+		if seen[string(b)] {
+			// A duplicate masks rotation: removing
+			// one copy would not revoke the key,
+			// and every hello pays one trial per
+			// copy.
+			return nil, errors.New(
+				"duplicate PSK configured")
+		}
+		seen[string(b)] = true
 		out = append(out, b)
 	}
 	return out, nil
@@ -2016,6 +2026,7 @@ func fileValueValid(key string, fc *fileConfig) bool {
 		if len(parts) > 64 {
 			return false
 		}
+		seen := map[string]bool{}
 		for _, part := range parts {
 			b, err := hex.DecodeString(strings.TrimSpace(part))
 			if err != nil || len(b) != 32 {
@@ -2034,9 +2045,10 @@ func fileValueValid(key string, fc *fileConfig) bool {
 					break
 				}
 			}
-			if zero {
+			if zero || seen[string(b)] {
 				return false
 			}
+			seen[string(b)] = true
 		}
 		return true
 	case "psk_file":
@@ -6442,6 +6454,7 @@ type trunkBufDir struct {
 	// the reseed rule alone can never learn.
 	suspectWindows int
 	downWindows    int
+	downLast       time.Duration
 	// satWindows counts consecutive mature windows
 	// whose BDP sits within a quarter of the usable
 	// window without reaching the strong saturation
@@ -6501,6 +6514,8 @@ type trunkBufDir struct {
 	routeFromLevel int
 	routeRate      float64
 	routeRecent    time.Duration
+	routeMin       time.Duration
+	routeMax       time.Duration
 	routeDelta     int
 	routeWindows   int
 	routeAt        time.Time
@@ -7163,7 +7178,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// confirms the baseline and the confirmation
 	// clock is always stale, and suspect evidence
 	// needs the longer persistence below.
-	nearFull := fullRatio > 0.60 && fullRatio <= 1.60
+	nearFull := fullRatio > 0.60 && fullRatio <= 1.90
 	loaded := dir.minRTT > 0 &&
 		rate*dir.minRTT.Seconds() > usableNow
 	// A small excess over the baseline at a bulk rate
@@ -7201,11 +7216,22 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// route shorter than the standing baseline but
 	// above the lifetime minimum, which the reseed
 	// rule below rightly refuses.
+	// Near a full window persistence alone never
+	// expires the baseline: cross-traffic queue and a
+	// lengthened route capped by the same window are
+	// indistinguishable by persistence at any ratio
+	// the window can explain, and only the route
+	// probe's step separates them. Suspect expiry is
+	// for samples the window cannot explain at all.
 	routeSuspect := dir.minRTT > 0 && suspectSample > 0 &&
 		suspectSample-dir.minRTT > 50*time.Millisecond &&
 		suspectSample >
 			dir.minRTT+trunkBaselineBand(dir.minRTT) &&
-		!ambiguousFull && !loaded
+		(!nearFull || fullRatio > 1.60 &&
+			rate*(dir.minRTT+
+				50*time.Millisecond).Seconds()/
+				trunkUsableRatio <
+				float64(dir.level)*0.65) && !loaded
 	// The downward threshold is half the confirmation
 	// band: queueing only adds delay, so a sustained
 	// sample that far under the baseline proves the
@@ -7331,6 +7357,13 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			dir.suspectMin = suspectSample
 		}
 		dir.suspectWindows++
+		if dir.suspectWindows > 1 &&
+			suspectSample == dir.suspectMin {
+			// A sample standing still is a route,
+			// not jitter flicker: it counts
+			// double toward persistence.
+			dir.suspectWindows++
+		}
 		dir.downWindows = 0
 		// Near a full window the excess is as
 		// consistent with jitter pushing a standing
@@ -7342,45 +7375,60 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// clock is always stale exactly where the
 		// shortcut would ratchet it. Far from full,
 		// a few windows or a stale clock suffice.
-		suspectNeeded := 3
-		if nearFull {
-			// Mature windows are spaced by about
-			// the baseline RTT, so the count
-			// scales to a persistence time, not
-			// a fixed count that stretches over
-			// tens of seconds on a long route.
-			suspectNeeded = int(2400 *
-				time.Millisecond / dir.minRTT)
-			if suspectNeeded < 3 {
-				suspectNeeded = 3
-			}
-			if suspectNeeded > 12 {
-				suspectNeeded = 12
-			}
+		// Persistence scales to a time, not a fixed
+		// count: mature windows are spaced by about
+		// the baseline RTT, and jitter flickering a
+		// standing queue past the near-full edge
+		// must not expire it in a few windows, while
+		// a genuine lengthening still learns within
+		// seconds. The stale-confirmation shortcut
+		// does not apply for the same reason: a
+		// queue sample never confirms the baseline,
+		// so that clock is always stale exactly
+		// where the shortcut would ratchet it.
+		suspectNeeded := int(2400 *
+			time.Millisecond / dir.minRTT)
+		if suspectNeeded < 3 {
+			suspectNeeded = 3
 		}
-		if dir.suspectWindows >= suspectNeeded ||
-			!nearFull && dir.suspectWindows >= 2 &&
-				now.Sub(dir.minRTTAt) > 30*time.Second {
+		if suspectNeeded > 12 {
+			suspectNeeded = 12
+		}
+		// A sample far past what the window can
+		// explain is not jitter flicker: it learns
+		// on the short persistence.
+		if fullRatio > 2.2 && suspectNeeded > 3 {
+			suspectNeeded = 3
+		} else if fullRatio > 1.7 && suspectNeeded > 4 {
+			suspectNeeded = 4
+		} else if suspectSample == dir.suspectMin &&
+			now.Sub(dir.minRTTAt) > 30*time.Second &&
+			suspectNeeded > 4 {
+			suspectNeeded = 4
+		}
+		if dir.suspectWindows >= suspectNeeded {
 			expireBaseline(dir.suspectMin)
 		}
 	} else if downSuspect && !dir.warmup && mature &&
 		dir.routeFromLevel == 0 && !dir.drainPending {
 		dir.downWindows++
+		if sample.recentRTT == dir.downLast {
+			dir.downWindows++
+		}
+		dir.downLast = sample.recentRTT
 		dir.suspectWindows = 0
-		// A sample under the baseline at a full
-		// window is still queue-inflated, so near
-		// full it persists longer before the
-		// baseline expires down to it.
-		downNeeded := 3
-		if nearFull {
-			downNeeded = int(2400 *
-				time.Millisecond / dir.minRTT)
-			if downNeeded < 3 {
-				downNeeded = 3
-			}
-			if downNeeded > 12 {
-				downNeeded = 12
-			}
+		// A sample under the baseline persists
+		// before expiring it down: jitter around a
+		// standing queue dips under the baseline
+		// for a few windows, while a shortened
+		// route stands still and counts double.
+		downNeeded := int(2400 *
+			time.Millisecond / dir.minRTT)
+		if downNeeded < 6 {
+			downNeeded = 6
+		}
+		if downNeeded > 12 {
+			downNeeded = 12
 		}
 		if dir.downWindows >= downNeeded {
 			expireBaseline(sample.recentRTT)
@@ -7396,14 +7444,23 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// across flickers until it expired to the
 		// queued sample.
 		if !routeSuspect {
-			if ambiguousFull && mature {
-				if dir.suspectWindows > 0 {
-					dir.suspectWindows--
+			if nearFull && mature {
+				// Jitter flickering either side of
+				// the ambiguous band decays the
+				// count: both tails are the same
+				// standing queue, and counting
+				// only the outside tail while
+				// decaying only the middle is a
+				// random walk that expires the
+				// baseline to the queued sample.
+				dir.suspectWindows -= 2
+				if dir.suspectWindows < 0 {
+					dir.suspectWindows = 0
 				}
 				if dir.suspectWindows == 0 {
 					dir.suspectMin = 0
 				}
-			} else if !ambiguousFull {
+			} else if !nearFull {
 				dir.suspectWindows = 0
 				dir.suspectMin = 0
 			}
@@ -7517,6 +7574,13 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		case !dir.warmup && wireProof && !wireYoung &&
 			sample.recentRTT > 0 && dir.routeRate > 0:
 			dir.routeWindows++
+			if dir.routeMin == 0 ||
+				sample.recentRTT < dir.routeMin {
+				dir.routeMin = sample.recentRTT
+			}
+			if sample.recentRTT > dir.routeMax {
+				dir.routeMax = sample.recentRTT
+			}
 			// Mature windows are spaced by about
 			// the baseline RTT, the anchor span,
 			// so the verdict waits about two
@@ -7535,6 +7599,22 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			if needed > 5 {
 				needed = 5
 			}
+			if dir.routeRecent > dir.minRTT+
+				50*time.Millisecond && needed < 6 {
+				// An excess verdict that could
+				// expire the baseline up waits
+				// longer: jitter around a
+				// standing queue is flat over a
+				// few windows by chance, and
+				// the sample range over six
+				// separates it from a route
+				// standing still.
+				needed = 6
+			}
+			if dir.routeMax == dir.routeMin &&
+				dir.routeWindows >= 3 {
+				needed = 3
+			}
 			if dir.routeWindows >= needed {
 				delta := float64(dir.routeDelta)
 				if delta < 0 {
@@ -7545,12 +7625,22 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					float64(time.Second))
 				moved := sample.recentRTT -
 					dir.routeRecent
-				flatTol := expected / 4
-				if flatTol < 15*time.Millisecond {
-					flatTol = 15 * time.Millisecond
+				// The flat tolerance is tight: a
+				// smoothed sample under rate and
+				// sample jitter moves tens of
+				// milliseconds window to window
+				// around a standing queue, and a
+				// quarter of the expected step
+				// called that movement flat and
+				// expired the baseline to the
+				// queued sample.
+				flatTol := expected / 16
+				if flatTol < 5*time.Millisecond {
+					flatTol = 5 * time.Millisecond
 				}
 				flat := moved <= flatTol &&
-					moved >= -flatTol
+					moved >= -flatTol &&
+					dir.routeMax-dir.routeMin <= flatTol/2
 				queueMoved := dir.routeDelta > 0 &&
 					moved > expected/2 ||
 					dir.routeDelta < 0 &&
@@ -7568,9 +7658,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					dir.routeDelta < 0 &&
 						moved < -expected*3/4
 				rateMoved := dir.routeDelta > 0 &&
-					rate >= dir.routeRate*1.15 ||
+					rate >= dir.routeRate*1.25 ||
 					dir.routeDelta < 0 &&
-						rate <= dir.routeRate*0.87
+						rate <= dir.routeRate*0.80
 				// A sample drifting in the queue
 				// direction inside the flat
 				// tolerance is a smoothed sample
@@ -7586,9 +7676,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						moved < -flatTol/4
 				switch {
 				case (flat || rateMoved) &&
-					(!driftQueue ||
-						dir.routeWindows >= needed+5) &&
-					!queueMoved:
+					!driftQueue && !queueMoved:
 					to := sample.recentRTT
 					if dir.routeRecent < to {
 						to = dir.routeRecent
@@ -7610,14 +7698,11 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					// draining, and expiring to
 					// it ratchets the baseline
 					// by allowance steps.
-					if to > dir.minRTT+
-						trunkBaselineBand(
-							dir.minRTT) &&
+					if to > dir.minRTT*115/100 &&
+						to <= dir.minRTT+700*time.Millisecond &&
 						to > dir.minRTT+
 							50*time.Millisecond ||
-						to < dir.minRTT-
-							trunkBaselineBand(
-								dir.minRTT)/2 {
+						to < dir.minRTT*85/100 {
 						// A flat sample far
 						// under the baseline
 						// is the drained
@@ -7907,9 +7992,20 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	queueStanding := !dir.queueUntil.IsZero() &&
 		now.Before(dir.queueUntil) && dir.queueLevel > 0 &&
 		dir.queueRate > 0
+	// The explained band stays wide so jitter does
+	// not dissolve the verdict, but the invalid band
+	// is narrow: a moderate route change behind the
+	// gate moves the rate or the sample by more than
+	// jitter but less than the explained bounds, and
+	// gating it for the whole cooldown held a
+	// double-digit rate loss or queue the verdict
+	// never judged. Invalid evidence re-arms the
+	// probe below even while the verdict still
+	// explains the window for capping purposes; the
+	// probe's own persistence filters jitter.
 	queueExplained := queueStanding &&
 		(dir.level <= trunkBufLevelUp(dir.queueLevel) ||
-			dir.level <= want) &&
+			float64(dir.level) <= float64(want)*1.25) &&
 		rate >= dir.queueRate*0.75 &&
 		rate <= dir.queueRate*1.25 &&
 		(dir.queueRecent == 0 || suspectSample == 0 ||
@@ -7917,11 +8013,15 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				trunkBaselineBand(dir.minRTT) &&
 				suspectSample >= dir.queueRecent*3/4-
 					trunkBaselineBand(dir.minRTT))
+	// Invalid is rate-only: the verdict sample is a
+	// drained or allowance sample, and the standing
+	// sample legitimately sits far from it at the
+	// settled level, so sample distance re-armed the
+	// probe in a cycle. A lengthened route caps the
+	// rate; a shortened one is learned by the drain
+	// gate and the downward suspect.
 	queueInvalid := queueStanding &&
-		(rate < dir.queueRate*0.75 ||
-			dir.queueRecent > 0 && suspectSample >
-				dir.queueRecent*5/4+
-					trunkBaselineBand(dir.minRTT))
+		rate < dir.queueRate*0.90
 	queueCapWant := queueExplained && dir.queueCap &&
 		dir.level <= dir.queueLevel &&
 		(suspectSample > dir.minRTT+50*time.Millisecond ||
@@ -8109,13 +8209,24 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// learn it. A demand-limited want in the same
 	// range is the allowance standing as sized and
 	// does not probe.
+	// The probe arms across the whole near-full
+	// range, not only the ambiguous band: above the
+	// band a cross-traffic queue is exactly as
+	// consistent with the sample as a lengthened
+	// route, and persistence expiry there ratcheted
+	// the baseline through the queue. The step
+	// verdict separates them at any ratio the
+	// window can explain.
 	ambiguousExcess := minRTT > 0 &&
 		suspectSample > 0 &&
 		suspectSample-minRTT > 50*time.Millisecond &&
+		(suspectSample-minRTT > 75*time.Millisecond ||
+			dir.queueUntil.IsZero() ||
+			now.After(dir.queueUntil.Add(time.Minute))) &&
 		(suspectSample >
 			minRTT+trunkBaselineBand(minRTT) ||
 			wantRaw >= float64(dir.level)*0.9) &&
-		fullRatio > 0.80 && fullRatio <= 1.15
+		fullRatio > 0.80 && fullRatio <= 1.90
 	// Jump and saturation growth also wait on any
 	// standing excess near a full window, not only
 	// the ambiguous band: jitter flickering the
@@ -8131,7 +8242,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	probeBlock := probePending && want < dir.level &&
 		!queueInvalid
 	if !wireYoung && wireProof {
-		if ambiguousExcess && !queueExplained &&
+		if ambiguousExcess &&
+			(!queueExplained || queueInvalid) &&
 			dir.routeFromLevel == 0 && !probeBlock {
 			dir.excessWindows++
 			if probePending && want >= dir.level &&
@@ -8156,7 +8268,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				dir.probeRate = 0
 				dir.excessWindows = 0
 			}
-		} else if queueExplained || probeBlock ||
+		} else if queueExplained && !queueInvalid ||
+			probeBlock ||
 			!ambiguousExcess &&
 				!(suspectSample-minRTT >
 					50*time.Millisecond &&
@@ -8244,9 +8357,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		wireProof && dir.routeFromLevel == 0 &&
 		!routeShrinkRaised {
 		dir.excessWindows = 0
-		if (want >= dir.level/2 && want < dir.level &&
-			suspectSample <=
-				minRTT+100*time.Millisecond ||
+		if (want >= dir.level*3/4 && want < dir.level ||
 			queueInvalid) &&
 			dir.level < trunkBufMax &&
 			(dir.maxLevel == 0 ||
@@ -8442,6 +8553,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					dir.routeRate = routeRaiseRate
 					dir.routeRecent =
 						routeRaiseRecent
+					dir.routeMin = routeRaiseRecent
+					dir.routeMax = routeRaiseRecent
 					dir.routeDelta = int(
 						trunkUsableRatio *
 							float64(got-dir.level))
@@ -8495,14 +8608,12 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// span measures the rate it judges. The low
 		// count stands, neither grown nor cleared,
 		// until a mature window speaks.
-	} else if want < dir.level && !wireProof &&
-		!wireAnchored {
-		// A dip or missing counter bounds nothing
-		// about demand, so it neither shrinks nor
-		// clears the low count. A first counter
-		// reading is different: the app rate there
-		// is an upper bound on demand, and a low
-		// one still counts below.
+	} else if want < dir.level && !wireProof {
+		// A dip, missing counter, or first counter
+		// reading bounds nothing about demand, so it
+		// neither shrinks nor clears the low count:
+		// an anchored window judges nothing, on the
+		// same terms as the client.
 	} else if want < dir.level && routeSuspect {
 		// The want is sized by a baseline the
 		// recent sample contradicts: counting
@@ -8519,7 +8630,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// route step itself records one.
 	} else if want < dir.level && !routeShrinkRaised &&
 		(!probePending || queueInvalid) &&
-		ambiguousExcess && !queueExplained {
+		ambiguousExcess &&
+		(!queueExplained || queueInvalid) {
 		// The excess sample is inside the ambiguous
 		// band and the route probe is arming or
 		// standing: shrinking on the stale baseline
@@ -8600,6 +8712,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					dir.routeRate = routeRaiseRate
 					dir.routeRecent =
 						routeRaiseRecent
+					dir.routeMin = routeRaiseRecent
+					dir.routeMax = routeRaiseRecent
 					dir.routeDelta = int(
 						trunkUsableRatio *
 							float64(got-fromLevel))
@@ -8804,14 +8918,28 @@ type natCharge struct {
 	bucket   *tokenBucket
 	amount   int
 	queuedAt time.Time
-	onCommit func()
+	onCommit func(time.Time)
 	settled  atomic.Bool
 }
 
 func (c *natCharge) commit() {
 	if c != nil && c.settled.CompareAndSwap(false, true) &&
 		c.onCommit != nil {
-		c.onCommit()
+		// The refresh instant is capped at the
+		// queue-age bound: a carrier write that
+		// blocked past it delivered the reply
+		// early in the batch long before
+		// completion, and refreshing from
+		// completion would let the destination
+		// outlive the client's routing entry.
+		refreshAt := time.Now()
+		if !c.queuedAt.IsZero() {
+			if bound := c.queuedAt.Add(
+				natQueueMaxAge); bound.Before(refreshAt) {
+				refreshAt = bound
+			}
+		}
+		c.onCommit(refreshAt)
 	}
 }
 
@@ -8854,7 +8982,13 @@ type natDest struct {
 	createdAt time.Time
 	wireUsed  atomic.Bool
 	writing   int
-	pending   [][]byte
+	// writingUntil is the queue-age bound of the
+	// in-flight write, guarded by the table mutex:
+	// expiry must not reap the destination under a
+	// young write the writer already took from the
+	// queue, whose custody no longer stands there.
+	writingUntil time.Time
+	pending      [][]byte
 	// pendingCharges is the bucket charge of each
 	// pending datagram, parallel to pending: a
 	// destination that never becomes ready refunds
@@ -9114,10 +9248,13 @@ func (nt *natTable) writeDest(d *natDest) {
 				d.wqCustody = d.wqCustody[1:]
 			}
 			d.writing++
+			d.writingUntil = natWriteDeadline(charge,
+				time.Now())
 			nt.mu.Unlock()
 			settle := func() {
 				nt.mu.Lock()
 				d.writing--
+				d.writingUntil = time.Time{}
 				nt.mu.Unlock()
 			}
 			if charge.aged(time.Now()) {
@@ -9242,11 +9379,15 @@ func (nt *natTable) createDest(key string, d *natDest, host string, port int) {
 }
 
 // hasYoungQueued reports whether a write inside the
-// queue-age bound is still queued for the destination.
+// queue-age bound is still queued or in flight for
+// the destination.
 func (nt *natTable) hasYoungQueued(d *natDest) bool {
 	nt.mu.Lock()
 	defer nt.mu.Unlock()
 	now := time.Now()
+	if d.writing > 0 && now.Before(d.writingUntil) {
+		return true
+	}
 	for _, charge := range d.wqCustody {
 		if charge != nil && !charge.aged(now) {
 			return true
@@ -9350,8 +9491,15 @@ func (nt *natTable) pumpDest(key string, d *natDest) {
 		custody := &natCharge{
 			bucket: nt.bucket, amount: charge,
 			queuedAt: time.Now(),
-			onCommit: func() {
-				d.lastUse.Store(time.Now().UnixNano())
+			onCommit: func(refreshAt time.Time) {
+				for {
+					cur := d.lastUse.Load()
+					if refreshAt.UnixNano() <= cur ||
+						d.lastUse.CompareAndSwap(cur,
+							refreshAt.UnixNano()) {
+						break
+					}
+				}
 				d.wireUsed.Store(true)
 			},
 		}
@@ -13086,6 +13234,20 @@ func (s *muxStream) maybeGrant(force bool) {
 		s.recvRate = 0
 		s.lastAutotune = time.Now()
 		if s.decayTarget > 0 {
+			s.decayStale = true
+		}
+		// Fair-share excess is current demand, not
+		// stale rate evidence: a stream bursting
+		// under a second and idling past the gap
+		// never reached an assessment, and its
+		// autotuned window held incumbency over
+		// new streams indefinitely. Record the
+		// fair target stale, so withholding on
+		// resume is at most half until sustained
+		// rate judges it.
+		if fairCap := s.trunk.fairWindowCap(0); s.targetWin > fairCap &&
+			(s.decayTarget == 0 || fairCap < s.decayTarget) {
+			s.decayTarget = fairCap
 			s.decayStale = true
 		}
 	} else if elapsed >= time.Second {
@@ -23007,7 +23169,28 @@ func (s *udpSession) recordSuppressedTrigger(typ byte,
 		}
 	}
 	if len(s.migSuppressed) >= migSuppressedCap {
-		s.migSuppressed = s.migSuppressed[1:]
+		// Evict the oldest datagram before any RST:
+		// a dropped datagram is ordinary loss, a
+		// dropped close leaves the session standing.
+		evict := -1
+		for i, rec := range s.migSuppressed {
+			if rec.typ == udpUDPDG {
+				evict = i
+				break
+			}
+		}
+		if evict < 0 {
+			if typ == udpUDPDG {
+				// Every record is a close; the
+				// incoming datagram drops
+				// instead of evicting one.
+				return
+			}
+			evict = 0
+		}
+		s.migSuppressed = append(
+			s.migSuppressed[:evict],
+			s.migSuppressed[evict+1:]...)
 	}
 	s.migSuppressed = append(s.migSuppressed,
 		migSuppressedTrigger{
@@ -24938,10 +25121,35 @@ func udpLoop(conn *net.UDPConn) {
 
 // ---- main ----
 
+// explicitConfigPath distinguishes an unset -config
+// (auto-discovery) from an explicitly empty one: the
+// empty value is an operator error, not a request to
+// discover whatever file sits beside the binary.
+func explicitConfigPath(fs *flag.FlagSet,
+	value string) (string, error) {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			set = true
+		}
+	})
+	if set && strings.TrimSpace(value) == "" {
+		return "", errors.New("-config path is empty")
+	}
+	return value, nil
+}
+
 func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	configPath := flag.String("config", "", "path to JSON config file (default: specter-server.json beside the binary, if present)")
 	flag.Parse()
+	resolvedConfig, err := explicitConfigPath(
+		flag.CommandLine, *configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	*configPath = resolvedConfig
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected arguments: %q\n", flag.Args())
 		flag.Usage()

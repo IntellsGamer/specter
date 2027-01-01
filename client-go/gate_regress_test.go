@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -418,6 +421,19 @@ func TestTicketPersistPrunesExpired(t *testing.T) {
 	}
 	ticketDirty = true
 	ticketMu.Unlock()
+	// Age the file entry too: merge correctly keeps a
+	// fresh file entry over expired memory.
+	m := readTicketFile(t)
+	for k := range m {
+		m[k] = base64.StdEncoding.EncodeToString(expired)
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ticketFile(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	persistTickets()
 	if m := readTicketFile(t); len(m) != 0 {
 		t.Fatalf("cache file %d entries after expired persist, "+
@@ -491,7 +507,12 @@ func TestTrunkBufTunerMinRTTAging(t *testing.T) {
 		t.Fatalf("fresh baseline moved to %v", tn.minRTT)
 	}
 	now = now.Add(31 * time.Second)
-	tunerWindow(&tn, &now, 29_000, 700*time.Millisecond)
+	// Near a full window the probe/persistence path
+	// learns it over a few windows rather than one
+	// stale-clock expiry.
+	for i := 0; i < 20 && tn.minRTT != 700*time.Millisecond; i++ {
+		tunerWindow(&tn, &now, 29_000, 700*time.Millisecond)
+	}
 	if tn.minRTT != 700*time.Millisecond {
 		t.Fatalf("stale baseline %v, want re-seeded 700ms",
 			tn.minRTT)

@@ -594,45 +594,64 @@ func parseDecimalInt(s string) (int, error) {
 	return strconv.Atoi(s)
 }
 
-// parsePlainDecimalFloat reads a number in plain decimal
-// notation only: no underscores, hexadecimal form, nan or
-// inf spellings a general float parser would accept.
+// parsePlainDecimalFloat reads a number in the exact
+// JSON number spelling the server accepts for the same
+// shared variable: no leading plus, leading zeros,
+// surrounding space, bare fraction point, underscores,
+// hexadecimal form, or nan/inf spellings.
 func parsePlainDecimalFloat(s string) (float64, error) {
-	text := strings.TrimSpace(s)
-	if text == "" || len(text) > 32 {
+	if len(s) == 0 || len(s) > 32 ||
+		!exactNumberSpelling(s, true) {
 		return 0, errors.New("not a plain decimal number")
 	}
-	body := text
-	if body[0] == '+' || body[0] == '-' {
-		body = body[1:]
+	return strconv.ParseFloat(s, 64)
+}
+
+// exactNumberSpelling reports whether s is a JSON
+// number literal: an optional minus, an integer part
+// with no leading zeros, and, when fraction is set, an
+// optional fraction and exponent.
+func exactNumberSpelling(s string, fraction bool) bool {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
 	}
-	mantissa, exponent, hasExp := strings.Cut(
-		strings.ToLower(body), "e")
-	digits := strings.Replace(mantissa, ".", "", 1)
-	if digits == "" {
-		return 0, errors.New("not a plain decimal number")
+	if i >= len(s) {
+		return false
 	}
-	for _, r := range digits {
-		if r < '0' || r > '9' {
-			return 0, errors.New("not a plain decimal number")
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if fraction && i < len(s) && s[i] == '.' {
+		i++
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return false
 		}
 	}
-	if hasExp {
-		exp := exponent
-		if exp != "" && (exp[0] == '+' || exp[0] == '-') {
-			exp = exp[1:]
+	if fraction && i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
 		}
-		if exp == "" {
-			return 0, errors.New("not a plain decimal number")
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
 		}
-		for _, r := range exp {
-			if r < '0' || r > '9' {
-				return 0,
-					errors.New("not a plain decimal number")
-			}
+		if i == start {
+			return false
 		}
 	}
-	return strconv.ParseFloat(text, 64)
+	return i == len(s)
 }
 
 // serverUnset reports whether a server value is an
@@ -1749,7 +1768,13 @@ func recordTicketTombstoneLocked(key string,
 		ticketDeletedBound[key] = bound
 	}
 	if identity == nil {
-		delete(ticketDeletedHashes, key)
+		// Bound-only marker: deleting the set let a
+		// later identity record revive identity mode
+		// with only itself recorded, resurrecting
+		// distinct tickets at or under the bound.
+		ticketDeletedHashes[key] = map[[32]byte]struct{}{
+			{}: {},
+		}
 		return
 	}
 	hashes := ticketDeletedHashes[key]
@@ -4291,6 +4316,20 @@ func (s *muxStream) grantLocked(now time.Time) int64 {
 		if s.decayTarget > 0 {
 			s.decayStale = true
 		}
+		// Fair-share excess is current demand, not
+		// stale rate evidence: a stream bursting
+		// under a second and idling past the gap
+		// never reached an assessment, and its
+		// autotuned window held incumbency over
+		// new streams indefinitely. Record the
+		// fair target stale, so withholding on
+		// resume is at most half until sustained
+		// rate judges it.
+		if s.recvTgt > fair &&
+			(s.decayTarget == 0 || fair < s.decayTarget) {
+			s.decayTarget = fair
+			s.decayStale = true
+		}
 	} else if elapsed >= time.Second {
 		s.recvRate = float64(s.receivedSince) /
 			elapsed.Seconds()
@@ -4926,6 +4965,7 @@ type muxTrunk struct {
 	dgMu     sync.Mutex
 	dgSinks  map[dgSink]bool
 	dgByDest map[string]dgDestEntry
+	dgGen    uint64
 }
 
 type dgDestEntry struct {
@@ -4948,6 +4988,26 @@ type dgDestEntry struct {
 	// exact canonical address.
 	domain bool
 	port   int
+	// tombstone marks an entry whose association ended
+	// while the server destination may still be live:
+	// it counts toward the destination cap and blocks
+	// conflicting claims until expiry, but routes no
+	// replies. Re-admitting the same destination
+	// reuses its slot.
+	tombstone bool
+	// pending counts admitted datagrams whose custody
+	// has not settled; committed records that one of
+	// them reached the wire. The base fields snapshot
+	// the entry before the pending chain began, so
+	// undoing every note in the chain restores it
+	// exactly instead of resurrecting a phantom.
+	pending       int
+	committed     bool
+	gen           uint64
+	baseExisted   bool
+	baseTombstone bool
+	baseSink      dgSink
+	baseSeen      time.Time
 }
 
 func muxFrame(sid uint32, typ, flags byte, data []byte) []byte {
@@ -6125,6 +6185,7 @@ type trunkBufTuner struct {
 	// the reseed rule alone can never learn.
 	suspectWindows int
 	downWindows    int
+	downLast       time.Duration
 	// satWindows counts consecutive mature windows
 	// whose BDP sits within a quarter of the usable
 	// window without reaching the strong saturation
@@ -6184,6 +6245,8 @@ type trunkBufTuner struct {
 	routeFromLevel int
 	routeRate      float64
 	routeRecent    time.Duration
+	routeMin       time.Duration
+	routeMax       time.Duration
 	routeDelta     int
 	routeWindows   int
 	routeAt        time.Time
@@ -6850,7 +6913,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	}
 	ambiguousFull := b.minRTT > 0 && suspectSample > 0 &&
 		fullRatio > 0.80 && fullRatio <= 1.15
-	nearFull := fullRatio > 0.60 && fullRatio <= 1.60
+	nearFull := fullRatio > 0.60 && fullRatio <= 1.90
 	loaded := b.minRTT > 0 &&
 		rate*b.minRTT.Seconds() > usableNow
 	// A small excess over the baseline at a bulk rate
@@ -6896,11 +6959,22 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// route shorter than the standing baseline but
 	// above the lifetime minimum, which the reseed
 	// rule below rightly refuses.
+	// Near a full window persistence alone never
+	// expires the baseline: cross-traffic queue and a
+	// lengthened route capped by the same window are
+	// indistinguishable by persistence at any ratio
+	// the window can explain, and only the route
+	// probe's step separates them. Suspect expiry is
+	// for samples the window cannot explain at all.
 	routeSuspect := b.minRTT > 0 && suspectSample > 0 &&
 		suspectSample-b.minRTT > 50*time.Millisecond &&
 		suspectSample >
 			b.minRTT+trunkBaselineBand(b.minRTT) &&
-		!ambiguousFull && !loaded
+		(!nearFull || fullRatio > 1.60 &&
+			rate*(b.minRTT+
+				50*time.Millisecond).Seconds()/
+				trunkUsableRatio(factor) <
+				float64(b.level)*0.65) && !loaded
 	// The downward threshold is half the confirmation
 	// band: queueing only adds delay, so a sustained
 	// sample that far under the baseline proves the
@@ -7023,6 +7097,13 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			b.suspectMin = suspectSample
 		}
 		b.suspectWindows++
+		if b.suspectWindows > 1 &&
+			suspectSample == b.suspectMin {
+			// A sample standing still is a route,
+			// not jitter flicker: it counts
+			// double toward persistence.
+			b.suspectWindows++
+		}
 		b.downWindows = 0
 		// Near a full window the excess is as
 		// consistent with jitter pushing a standing
@@ -7034,45 +7115,60 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// clock is always stale exactly where the
 		// shortcut would ratchet it. Far from full,
 		// a few windows or a stale clock suffice.
-		suspectNeeded := 3
-		if nearFull {
-			// Mature windows are spaced by about
-			// the baseline RTT, so the count
-			// scales to a persistence time, not
-			// a fixed count that stretches over
-			// tens of seconds on a long route.
-			suspectNeeded = int(2400 *
-				time.Millisecond / b.minRTT)
-			if suspectNeeded < 3 {
-				suspectNeeded = 3
-			}
-			if suspectNeeded > 12 {
-				suspectNeeded = 12
-			}
+		// Persistence scales to a time, not a fixed
+		// count: mature windows are spaced by about
+		// the baseline RTT, and jitter flickering a
+		// standing queue past the near-full edge
+		// must not expire it in a few windows, while
+		// a genuine lengthening still learns within
+		// seconds. The stale-confirmation shortcut
+		// does not apply for the same reason: a
+		// queue sample never confirms the baseline,
+		// so that clock is always stale exactly
+		// where the shortcut would ratchet it.
+		suspectNeeded := int(2400 *
+			time.Millisecond / b.minRTT)
+		if suspectNeeded < 3 {
+			suspectNeeded = 3
 		}
-		if b.suspectWindows >= suspectNeeded ||
-			!nearFull && b.suspectWindows >= 2 &&
-				now.Sub(b.minRTTAt) > 30*time.Second {
+		if suspectNeeded > 12 {
+			suspectNeeded = 12
+		}
+		// A sample far past what the window can
+		// explain is not jitter flicker: it learns
+		// on the short persistence.
+		if fullRatio > 2.2 && suspectNeeded > 3 {
+			suspectNeeded = 3
+		} else if fullRatio > 1.7 && suspectNeeded > 4 {
+			suspectNeeded = 4
+		} else if suspectSample == b.suspectMin &&
+			now.Sub(b.minRTTAt) > 30*time.Second &&
+			suspectNeeded > 4 {
+			suspectNeeded = 4
+		}
+		if b.suspectWindows >= suspectNeeded {
 			expireBaseline(b.suspectMin)
 		}
 	} else if downSuspect && b.warm && mature &&
 		b.routeFromLevel == 0 && !b.drainPending {
 		b.downWindows++
+		if sample.recentRTT == b.downLast {
+			b.downWindows++
+		}
+		b.downLast = sample.recentRTT
 		b.suspectWindows = 0
-		// A sample under the baseline at a full
-		// window is still queue-inflated, so near
-		// full it persists longer before the
-		// baseline expires down to it.
-		downNeeded := 3
-		if nearFull {
-			downNeeded = int(2400 *
-				time.Millisecond / b.minRTT)
-			if downNeeded < 3 {
-				downNeeded = 3
-			}
-			if downNeeded > 12 {
-				downNeeded = 12
-			}
+		// A sample under the baseline persists
+		// before expiring it down: jitter around a
+		// standing queue dips under the baseline
+		// for a few windows, while a shortened
+		// route stands still and counts double.
+		downNeeded := int(2400 *
+			time.Millisecond / b.minRTT)
+		if downNeeded < 6 {
+			downNeeded = 6
+		}
+		if downNeeded > 12 {
+			downNeeded = 12
 		}
 		if b.downWindows >= downNeeded {
 			expireBaseline(sample.recentRTT)
@@ -7088,14 +7184,23 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// across flickers until it expired to the
 		// queued sample.
 		if !routeSuspect {
-			if ambiguousFull && mature {
-				if b.suspectWindows > 0 {
-					b.suspectWindows--
+			if nearFull && mature {
+				// Jitter flickering either side of
+				// the ambiguous band decays the
+				// count: both tails are the same
+				// standing queue, and counting
+				// only the outside tail while
+				// decaying only the middle is a
+				// random walk that expires the
+				// baseline to the queued sample.
+				b.suspectWindows -= 2
+				if b.suspectWindows < 0 {
+					b.suspectWindows = 0
 				}
 				if b.suspectWindows == 0 {
 					b.suspectMin = 0
 				}
-			} else if !ambiguousFull {
+			} else if !nearFull {
 				b.suspectWindows = 0
 				b.suspectMin = 0
 			}
@@ -7217,6 +7322,13 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		case b.warm && wireProof && !wireYoung &&
 			sample.recentRTT > 0 && b.routeRate > 0:
 			b.routeWindows++
+			if b.routeMin == 0 ||
+				sample.recentRTT < b.routeMin {
+				b.routeMin = sample.recentRTT
+			}
+			if sample.recentRTT > b.routeMax {
+				b.routeMax = sample.recentRTT
+			}
 			// Mature windows are spaced by about
 			// the baseline RTT, the anchor span,
 			// so the verdict waits about two
@@ -7235,6 +7347,22 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 			if needed > 5 {
 				needed = 5
 			}
+			if b.routeRecent > b.minRTT+
+				50*time.Millisecond && needed < 6 {
+				// An excess verdict that could
+				// expire the baseline up waits
+				// longer: jitter around a
+				// standing queue is flat over a
+				// few windows by chance, and
+				// the sample range over six
+				// separates it from a route
+				// standing still.
+				needed = 6
+			}
+			if b.routeMax == b.routeMin &&
+				b.routeWindows >= 3 {
+				needed = 3
+			}
 			if b.routeWindows >= needed {
 				delta := float64(b.routeDelta)
 				if delta < 0 {
@@ -7245,12 +7373,22 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					float64(time.Second))
 				moved := sample.recentRTT -
 					b.routeRecent
-				flatTol := expected / 4
-				if flatTol < 15*time.Millisecond {
-					flatTol = 15 * time.Millisecond
+				// The flat tolerance is tight: a
+				// smoothed sample under rate and
+				// sample jitter moves tens of
+				// milliseconds window to window
+				// around a standing queue, and a
+				// quarter of the expected step
+				// called that movement flat and
+				// expired the baseline to the
+				// queued sample.
+				flatTol := expected / 16
+				if flatTol < 5*time.Millisecond {
+					flatTol = 5 * time.Millisecond
 				}
 				flat := moved <= flatTol &&
-					moved >= -flatTol
+					moved >= -flatTol &&
+					b.routeMax-b.routeMin <= flatTol/2
 				queueMoved := b.routeDelta > 0 &&
 					moved > expected/2 ||
 					b.routeDelta < 0 &&
@@ -7268,9 +7406,9 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					b.routeDelta < 0 &&
 						moved < -expected*3/4
 				rateMoved := b.routeDelta > 0 &&
-					rate >= b.routeRate*1.15 ||
+					rate >= b.routeRate*1.25 ||
 					b.routeDelta < 0 &&
-						rate <= b.routeRate*0.87
+						rate <= b.routeRate*0.80
 				// A sample drifting in the queue
 				// direction inside the flat
 				// tolerance is a smoothed sample
@@ -7286,9 +7424,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 						moved < -flatTol/4
 				switch {
 				case (flat || rateMoved) &&
-					(!driftQueue ||
-						b.routeWindows >= needed+5) &&
-					!queueMoved:
+					!driftQueue && !queueMoved:
 					to := sample.recentRTT
 					if b.routeRecent < to {
 						to = b.routeRecent
@@ -7310,14 +7446,11 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					// draining, and expiring to
 					// it ratchets the baseline
 					// by allowance steps.
-					if to > b.minRTT+
-						trunkBaselineBand(
-							b.minRTT) &&
+					if to > b.minRTT*115/100 &&
+						to <= b.minRTT+700*time.Millisecond &&
 						to > b.minRTT+
 							50*time.Millisecond ||
-						to < b.minRTT-
-							trunkBaselineBand(
-								b.minRTT)/2 {
+						to < b.minRTT*85/100 {
 						// A flat sample far
 						// under the baseline
 						// is the drained
@@ -7601,9 +7734,20 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	queueStanding := !b.queueUntil.IsZero() &&
 		now.Before(b.queueUntil) && b.queueLevel > 0 &&
 		b.queueRate > 0
+	// The explained band stays wide so jitter does
+	// not dissolve the verdict, but the invalid band
+	// is narrow: a moderate route change behind the
+	// gate moves the rate or the sample by more than
+	// jitter but less than the explained bounds, and
+	// gating it for the whole cooldown held a
+	// double-digit rate loss or queue the verdict
+	// never judged. Invalid evidence re-arms the
+	// probe below even while the verdict still
+	// explains the window for capping purposes; the
+	// probe's own persistence filters jitter.
 	queueExplained := queueStanding &&
 		(b.level <= trunkBufLevelUp(b.queueLevel) ||
-			b.level <= want) &&
+			float64(b.level) <= float64(want)*1.25) &&
 		rate >= b.queueRate*0.75 &&
 		rate <= b.queueRate*1.25 &&
 		(b.queueRecent == 0 || suspectSample == 0 ||
@@ -7611,11 +7755,15 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				trunkBaselineBand(b.minRTT) &&
 				suspectSample >= b.queueRecent*3/4-
 					trunkBaselineBand(b.minRTT))
+	// Invalid is rate-only: the verdict sample is a
+	// drained or allowance sample, and the standing
+	// sample legitimately sits far from it at the
+	// settled level, so sample distance re-armed the
+	// probe in a cycle. A lengthened route caps the
+	// rate; a shortened one is learned by the drain
+	// gate and the downward suspect.
 	queueInvalid := queueStanding &&
-		(rate < b.queueRate*0.75 ||
-			b.queueRecent > 0 && suspectSample >
-				b.queueRecent*5/4+
-					trunkBaselineBand(b.minRTT))
+		rate < b.queueRate*0.90
 	queueCapWant := queueExplained && b.queueCap &&
 		b.level <= b.queueLevel &&
 		(suspectSample > b.minRTT+50*time.Millisecond ||
@@ -7805,13 +7953,24 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	// learn it. A demand-limited want in the same
 	// range is the allowance standing as sized and
 	// does not probe.
+	// The probe arms across the whole near-full
+	// range, not only the ambiguous band: above the
+	// band a cross-traffic queue is exactly as
+	// consistent with the sample as a lengthened
+	// route, and persistence expiry there ratcheted
+	// the baseline through the queue. The step
+	// verdict separates them at any ratio the
+	// window can explain.
 	ambiguousExcess := b.minRTT > 0 &&
 		suspectSample > 0 &&
 		suspectSample-b.minRTT > 50*time.Millisecond &&
+		(suspectSample-b.minRTT > 75*time.Millisecond ||
+			b.queueUntil.IsZero() ||
+			now.After(b.queueUntil.Add(time.Minute))) &&
 		(suspectSample >
 			b.minRTT+trunkBaselineBand(b.minRTT) ||
 			wantRaw >= float64(b.level)*0.9) &&
-		fullRatio > 0.80 && fullRatio <= 1.15
+		fullRatio > 0.80 && fullRatio <= 1.90
 	// Jump and saturation growth also wait on any
 	// standing excess near a full window, not only
 	// the ambiguous band: jitter flickering the
@@ -7827,7 +7986,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 	probeBlock := probePending && want < b.level &&
 		!queueInvalid
 	if b.warm && !wireYoung && wireProof {
-		if ambiguousExcess && !queueExplained &&
+		if ambiguousExcess &&
+			(!queueExplained || queueInvalid) &&
 			b.routeFromLevel == 0 && !probeBlock {
 			b.excessWindows++
 			if probePending && want >= b.level &&
@@ -7852,7 +8012,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 				b.probeRate = 0
 				b.excessWindows = 0
 			}
-		} else if queueExplained || probeBlock ||
+		} else if queueExplained && !queueInvalid ||
+			probeBlock ||
 			!ambiguousExcess &&
 				!(suspectSample-b.minRTT >
 					50*time.Millisecond &&
@@ -7940,9 +8101,7 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		!wireYoung && wireProof &&
 		b.routeFromLevel == 0 && !routeShrinkRaised {
 		b.excessWindows = 0
-		if (want >= b.level/2 && want < b.level &&
-			suspectSample <=
-				b.minRTT+100*time.Millisecond ||
+		if (want >= b.level*3/4 && want < b.level ||
 			queueInvalid) &&
 			b.level < trunkBufMax &&
 			(b.maxLevel == 0 || b.maxLevel > b.level) {
@@ -8127,6 +8286,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					b.routeFromLevel = b.level
 					b.routeRate = routeRaiseRate
 					b.routeRecent = routeRaiseRecent
+					b.routeMin = routeRaiseRecent
+					b.routeMax = routeRaiseRecent
 					b.routeDelta = int(
 						trunkUsableRatio(factor) *
 							float64(got-b.level))
@@ -8191,7 +8352,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 		// route step itself records one.
 	case want < b.level && !routeShrinkRaised &&
 		(!probePending || queueInvalid) &&
-		ambiguousExcess && !queueExplained:
+		ambiguousExcess &&
+		(!queueExplained || queueInvalid):
 		// The excess sample is inside the ambiguous
 		// band and the route probe is arming or
 		// standing: shrinking on the stale baseline
@@ -8271,6 +8433,8 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int,
 					b.routeFromLevel = fromLevel
 					b.routeRate = routeRaiseRate
 					b.routeRecent = routeRaiseRecent
+					b.routeMin = routeRaiseRecent
+					b.routeMax = routeRaiseRecent
 					b.routeDelta = int(
 						trunkUsableRatio(factor) *
 							float64(got-fromLevel))
@@ -9225,7 +9389,12 @@ func (t *muxTrunk) writerLoop() {
 					}
 					continue
 				}
-				t.commitDGItems(pendingData, time.Now())
+				// Backlog acceptance is not the
+				// wire send: the carrier packets
+				// hold the entries, commit them
+				// when a packet actually sends,
+				// and refresh them at the ack. A
+				// failed send refreshes nothing.
 				// Only FINs actually written count as flushed.
 				finStreams = nil
 				for _, item := range pendingData {
@@ -9261,16 +9430,31 @@ func (t *muxTrunk) writerLoop() {
 				wire = sealRecord(wire, t.ks.c2s, t.ks.c2sIV, t.sendSeq, modeMux, recData, frame, &t.rng)
 				t.sendSeq++
 			}
+			// Datagram entries hold against expiry
+			// while the batch write blocks: the
+			// refresh lands at completion, at or
+			// after the server receipt that
+			// refreshes its destination, and the
+			// hold keeps the entry unclaimable
+			// throughout instead of expiring it
+			// under a write still in flight.
+			for _, item := range items {
+				item.dgNote.hold()
+			}
 			_ = t.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if _, err := t.conn.Write(wire); err != nil {
 				for _, item := range items {
+					item.dgNote.unhold()
 					item.dgNote.undo()
 				}
 				logf(logWarn, "mux trunk write failed (last RTT %v): %v", t.lastRTT(), err)
 				t.kill()
 				return
 			}
-			t.commitDGItems(items, time.Now())
+			now := time.Now()
+			for _, item := range items {
+				item.dgNote.release(now)
+			}
 			tuner.observe(t.conn, len(wire))
 			t.writeLastAt = time.Now()
 			if tuner.provenLevel > 0 &&
@@ -9842,8 +10026,17 @@ func (t *muxTrunk) unregisterDG(sink dgSink) {
 	t.dgMu.Lock()
 	delete(t.dgSinks, sink)
 	for k, v := range t.dgByDest {
-		if v.sink == sink {
-			delete(t.dgByDest, k)
+		if v.sink == sink && !v.tombstone {
+			// The server destination may outlive
+			// the association: tombstone the entry
+			// so it keeps its cap slot and blocks
+			// conflicting claims until expiry,
+			// instead of freeing the slot while
+			// the server table still holds it.
+			v.tombstone = true
+			v.pending = 0
+			v.committed = false
+			t.dgByDest[k] = v
 		}
 	}
 	t.dgMu.Unlock()
@@ -9899,8 +10092,7 @@ type dgNote struct {
 	key     string
 	sink    dgSink
 	notedAt time.Time
-	prev    dgDestEntry
-	existed bool
+	gen     uint64
 }
 
 // hold pins the routing entry against expiry while
@@ -9941,14 +10133,60 @@ func (n *dgNote) release(now time.Time) {
 		if entry.held > 0 {
 			entry.held--
 		}
-		entry.seen = now
+		if now.After(entry.seen) {
+			entry.seen = now
+		}
+		entry.committed = true
+		t.dgByDest[n.key] = entry
+	}
+}
+
+// unhold drops one hold without refreshing, for a
+// carrier write that failed: the admission then rolls
+// back through undo on the usual terms.
+func (n *dgNote) unhold() {
+	if n == nil {
+		return
+	}
+	t := n.trunk
+	t.dgMu.Lock()
+	defer t.dgMu.Unlock()
+	if entry, present := t.dgByDest[n.key]; present &&
+		entry.sink == n.sink && entry.held > 0 {
+		entry.held--
+		t.dgByDest[n.key] = entry
+	}
+}
+
+// commit refreshes the entry when the carrier packet
+// carrying the datagram reaches the wire, not when it
+// is packetized: a failed send must not refresh a
+// destination for a datagram that never went out.
+func (n *dgNote) commit(now time.Time) {
+	if n == nil {
+		return
+	}
+	t := n.trunk
+	t.dgMu.Lock()
+	defer t.dgMu.Unlock()
+	if entry, present := t.dgByDest[n.key]; present &&
+		entry.sink == n.sink && !entry.tombstone {
+		if now.After(entry.seen) {
+			entry.seen = now
+		}
+		entry.committed = true
 		t.dgByDest[n.key] = entry
 	}
 }
 
 // undo rolls the admission back when the datagram
-// fails to send or is dropped at emission, restoring
-// any entry the admission refreshed.
+// fails to send or is dropped at emission. Custody is
+// chain-aware: several admissions of one destination
+// share a generation, and the base entry is restored
+// only when the last pending note settles with no
+// commit in the chain. Restoring each note's own
+// snapshot in order resurrected the entry after every
+// datagram had been dropped.
 func (n *dgNote) undo() {
 	if n == nil {
 		return
@@ -9957,15 +10195,29 @@ func (n *dgNote) undo() {
 	t.dgMu.Lock()
 	defer t.dgMu.Unlock()
 	cur, present := t.dgByDest[n.key]
-	if !present || cur.sink != n.sink || cur.held > 0 ||
-		!cur.seen.Equal(n.notedAt) {
+	if !present || cur.gen != n.gen || cur.pending == 0 {
 		return
 	}
-	if n.existed {
-		t.dgByDest[n.key] = n.prev
-	} else {
-		delete(t.dgByDest, n.key)
+	cur.pending--
+	if cur.held > 0 {
+		// A carrier packet is in flight; its ack
+		// refresh stands for the chain.
+		cur.committed = true
 	}
+	if cur.pending > 0 || cur.committed {
+		t.dgByDest[n.key] = cur
+		return
+	}
+	if !cur.baseExisted {
+		delete(t.dgByDest, n.key)
+		return
+	}
+	cur.sink = cur.baseSink
+	cur.seen = cur.baseSeen
+	cur.tombstone = cur.baseTombstone
+	cur.baseExisted = false
+	cur.baseSink = nil
+	t.dgByDest[n.key] = cur
 }
 
 // canonicalDGDest renders one datagram address as the
@@ -10089,11 +10341,17 @@ func (t *muxTrunk) noteDestCustody(sink dgSink,
 	now := time.Now()
 	for k, v := range t.dgByDest {
 		if (now.Sub(v.seen) > dgDestExpiry &&
-			v.held == 0) || !t.dgSinks[v.sink] {
+			v.held == 0) ||
+			(!v.tombstone && !t.dgSinks[v.sink]) {
 			delete(t.dgByDest, k)
 			continue
 		}
 		if v.sink == sink || v.port != port {
+			continue
+		}
+		if k == key && v.tombstone {
+			// Re-admitting a tombstoned
+			// destination reuses its slot.
 			continue
 		}
 		if domain || v.domain || k == key {
@@ -10117,19 +10375,40 @@ func (t *muxTrunk) noteDestCustody(sink dgSink,
 		// destination.
 		return false, nil
 	}
-	held := 0
-	if existed && prev.sink == sink {
+	entry := dgDestEntry{
+		sink: sink, seen: now, domain: domain, port: port}
+	if existed {
 		// Re-admission refreshes the entry; packets
 		// from earlier datagrams may still be unacked
 		// and their holds stand.
-		held = prev.held
+		entry.held = prev.held
+		if prev.pending > 0 && !prev.tombstone {
+			// Join the pending chain: its base
+			// snapshot and commit state stand.
+			entry.pending = prev.pending
+			entry.committed = prev.committed
+			entry.gen = prev.gen
+			entry.baseExisted = prev.baseExisted
+			entry.baseTombstone = prev.baseTombstone
+			entry.baseSink = prev.baseSink
+			entry.baseSeen = prev.baseSeen
+		} else {
+			t.dgGen++
+			entry.gen = t.dgGen
+			entry.baseExisted = true
+			entry.baseTombstone = prev.tombstone
+			entry.baseSink = prev.sink
+			entry.baseSeen = prev.seen
+		}
+	} else {
+		t.dgGen++
+		entry.gen = t.dgGen
 	}
-	t.dgByDest[key] = dgDestEntry{
-		sink: sink, seen: now, domain: domain, port: port,
-		held: held}
+	entry.pending++
+	t.dgByDest[key] = entry
 	return true, &dgNote{
 		trunk: t, key: key, sink: sink, notedAt: now,
-		prev: prev, existed: existed,
+		gen: entry.gen,
 	}
 }
 
@@ -10157,7 +10436,8 @@ func (t *muxTrunk) prepareDGItems(items []ctrlItem,
 		t.dgMu.Lock()
 		entry, present := t.dgByDest[item.dgNote.key]
 		t.dgMu.Unlock()
-		if !present || entry.sink != item.dgNote.sink {
+		if !present || entry.sink != item.dgNote.sink ||
+			entry.tombstone {
 			item.dgNote.undo()
 			continue
 		}
@@ -10167,27 +10447,19 @@ func (t *muxTrunk) prepareDGItems(items []ctrlItem,
 }
 
 // commitDGItems refreshes the routing entry of each
-// admitted datagram in a batch that reached the wire
-// or the carrier backlog, aligning its expiry with
-// the send rather than the earlier admission. On the
-// UDP carrier the packets also hold the entry until
-// acked, and the ack refreshes it again, so a backlog
-// delay past the expiry margin cannot free the
-// destination for another association while the
-// server destination behind the datagram is live.
+// admitted datagram in a batch that reached the wire,
+// aligning its expiry with the send rather than the
+// earlier admission. Carrier backlog acceptance is not
+// a wire send: on the UDP carrier the packets hold the
+// entry until acked, the send itself commits it, and
+// the ack refreshes it again, so a backlog delay past
+// the expiry margin cannot free the destination for
+// another association while the server destination
+// behind the datagram is live.
 func (t *muxTrunk) commitDGItems(items []ctrlItem,
 	now time.Time) {
 	for _, item := range items {
-		if item.dgNote == nil {
-			continue
-		}
-		t.dgMu.Lock()
-		if entry, present := t.dgByDest[item.dgNote.key]; present &&
-			entry.sink == item.dgNote.sink {
-			entry.seen = now
-			t.dgByDest[item.dgNote.key] = entry
-		}
-		t.dgMu.Unlock()
+		item.dgNote.commit(now)
 	}
 }
 
@@ -10238,11 +10510,12 @@ func (t *muxTrunk) deliverDG(data []byte) bool {
 	var matched []string
 	for k, v := range t.dgByDest {
 		if (now.Sub(v.seen) > dgDestExpiry &&
-			v.held == 0) || !t.dgSinks[v.sink] {
+			v.held == 0) ||
+			(!v.tombstone && !t.dgSinks[v.sink]) {
 			delete(t.dgByDest, k)
 			continue
 		}
-		if v.port != port {
+		if v.tombstone || v.port != port {
 			continue
 		}
 		if k == key || (v.domain && !domain) {
@@ -10255,7 +10528,8 @@ func (t *muxTrunk) deliverDG(data []byte) bool {
 		for s := range candidates {
 			sink = s
 		}
-		_, exact := t.dgByDest[key]
+		exactEntry, exact := t.dgByDest[key]
+		exact = exact && !exactEntry.tombstone
 		for _, k := range matched {
 			if exact && k != key {
 				continue
@@ -10263,8 +10537,10 @@ func (t *muxTrunk) deliverDG(data []byte) bool {
 			if !exact && len(matched) > 1 {
 				continue
 			}
-			if entry := t.dgByDest[k]; entry.sink == sink {
+			if entry := t.dgByDest[k]; entry.sink == sink &&
+				!entry.tombstone {
 				entry.seen = now
+				entry.committed = true
 				t.dgByDest[k] = entry
 			}
 		}
@@ -10682,15 +10958,11 @@ func init() { udpCCDelayCached.Store(true) }
 func udpCCDelay() bool { return udpCCDelayCached.Load() }
 
 func udpCeiling() float64 {
-	v := os.Getenv("SPECTER_UDP_MBPS")
-	if v == "" {
-		return cfg.UdpMbps * 1e6 / 8
-	}
-	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 1 || f > 10000 {
-		log.Fatal("SPECTER_UDP_MBPS must be a number 1..10000 (Mbit/s)")
-	}
-	return f * 1e6 / 8
+	// The validated startup value only: re-reading the
+	// environment here used a wider grammar than the
+	// startup parse and could fatal mid-session on a
+	// value startup had already judged.
+	return cfg.UdpMbps * 1e6 / 8
 }
 
 type udpPkt struct {
@@ -14642,6 +14914,15 @@ func (u *udpSession) sendLoop() {
 			} else {
 				sentAny = true
 				succeeded = append(succeeded, item)
+				// Routing custody commits at the
+				// wire send, not at packetization:
+				// a failed send above refreshes no
+				// destination, and the retransmit
+				// commits when it goes out.
+				now := time.Now()
+				for _, note := range item.p.dgNotes {
+					note.commit(now)
+				}
 			}
 		}
 		if len(failed) > 0 {

@@ -14,6 +14,7 @@ func newDGWriterTrunk(t *testing.T) (*muxTrunk,
 	t.Helper()
 	u := testUDPSession(t, modeUDPMux)
 	u.bwEst = 2_000_000
+	go u.sendLoop()
 	sink := &recordingDGSink{}
 	tr := &muxTrunk{udp: u,
 		streams:    map[uint32]*muxStream{},

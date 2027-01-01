@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -245,6 +246,77 @@ func TestMuxDGSameIPAndUndo(t *testing.T) {
 	}
 }
 
+// Chained admissions of one destination undo as a
+// chain: undoing every note in order leaves no phantom
+// entry, and a commit in the chain stands when the
+// other notes undo.
+func TestMuxDGUndoChain(t *testing.T) {
+	a, b := &recordingDGSink{}, &recordingDGSink{}
+	trunk := newDGTrunk(t, a, b)
+	var notes []*dgNote
+	for i := 0; i < 3; i++ {
+		admitted, note := trunk.noteDestCustody(a,
+			dgIPv4Addr("192.0.2.1", 53))
+		if !admitted {
+			t.Fatal("chained admission refused")
+		}
+		notes = append(notes, note)
+	}
+	for _, note := range notes {
+		note.undo()
+	}
+	if len(trunk.dgByDest) != 0 {
+		t.Fatalf("phantom entry after undoing chain: %v",
+			trunk.dgByDest)
+	}
+	if admitted, _ := trunk.noteDest(b,
+		dgIPv4Addr("192.0.2.1", 53)); !admitted {
+		t.Fatal("destination not freed by chain undo")
+	}
+	trunk.unregisterDG(b)
+	notes = notes[:0]
+	for i := 0; i < 3; i++ {
+		admitted, note := trunk.noteDestCustody(a,
+			dgIPv4Addr("192.0.2.3", 53))
+		if !admitted {
+			t.Fatal("second chain admission refused")
+		}
+		notes = append(notes, note)
+	}
+	notes[0].commit(time.Now())
+	notes[1].undo()
+	notes[2].undo()
+	notes[0].undo()
+	if _, present := trunk.dgByDest[notes[0].key]; !present {
+		t.Fatal("committed chain entry rolled back")
+	}
+}
+
+// A torn-down association's destinations tombstone:
+// they keep their cap slots and block conflicting
+// claims until expiry, while re-admitting the same
+// destination reuses its slot.
+func TestMuxDGTombstoneCap(t *testing.T) {
+	a, b := &recordingDGSink{}, &recordingDGSink{}
+	trunk := newDGTrunk(t, a, b)
+	for i := 0; i < dgDestCap; i++ {
+		addr := dgIPv4Addr(
+			"192.0.2."+strconv.Itoa(i+1), 53)
+		if admitted, _ := trunk.noteDest(a, addr); !admitted {
+			t.Fatalf("destination %d refused", i)
+		}
+	}
+	trunk.unregisterDG(a)
+	if admitted, _ := trunk.noteDest(b,
+		dgIPv4Addr("198.51.100.1", 53)); admitted {
+		t.Fatal("new destination admitted past tombstone cap")
+	}
+	if admitted, _ := trunk.noteDest(b,
+		dgIPv4Addr("192.0.2.1", 53)); !admitted {
+		t.Fatal("tombstoned destination not re-admitted")
+	}
+}
+
 // A reply matching no live destination is dropped even
 // when the trunk carries a single association: it may
 // be a stale reply to a destination an earlier
@@ -432,28 +504,6 @@ func TestMuxDGCapRefusesLiveEntries(t *testing.T) {
 	}
 }
 
-func resetTicketPruneState(t *testing.T) {
-	t.Helper()
-	ticketMu.Lock()
-	oldPending, oldBackoff := ticketPrunePending,
-		ticketPruneBackoff
-	oldBound := ticketDeletedBound
-	oldHashes := ticketDeletedHashes
-	ticketPrunePending = false
-	ticketPruneBackoff = 0
-	ticketDeletedBound = map[string]int64{}
-	ticketDeletedHashes = map[string]map[[32]byte]struct{}{}
-	ticketMu.Unlock()
-	t.Cleanup(func() {
-		ticketMu.Lock()
-		ticketPrunePending = oldPending
-		ticketPruneBackoff = oldBackoff
-		ticketDeletedBound = oldBound
-		ticketDeletedHashes = oldHashes
-		ticketMu.Unlock()
-	})
-}
-
 // A persist that prunes expired entries from memory and
 // then fails to write keeps the prune pending: the
 // retry writes even though its snapshot is empty, the
@@ -462,7 +512,6 @@ func resetTicketPruneState(t *testing.T) {
 // same holds for an expired tombstone.
 func TestTicketPrunePendingRetry(t *testing.T) {
 	setupTicketCache(t)
-	resetTicketPruneState(t)
 	if broad, err := parentChainBroadlyAccessible(
 		ticketFile()); err != nil || broad {
 		t.Skipf("cache parent chain not persistable "+
@@ -558,7 +607,6 @@ func TestTicketPrunePendingRetry(t *testing.T) {
 // presented, and a cold hello evicts nothing.
 func TestTicketSaveForgetGuards(t *testing.T) {
 	setupTicketCache(t)
-	resetTicketPruneState(t)
 	now := time.Now().Unix()
 	older := freshTicket(0x71)
 	binary.BigEndian.PutUint32(older[0:4],
@@ -613,7 +661,6 @@ func TestTicketSaveForgetGuards(t *testing.T) {
 // instead of the last writer winning.
 func TestTicketSameSecondDistinctIdentity(t *testing.T) {
 	setupTicketCache(t)
-	resetTicketPruneState(t)
 	a := freshTicket(0x81)
 	b := freshTicket(0x82)
 	if ticketIssuedAt(a) != ticketIssuedAt(b) {
@@ -763,7 +810,6 @@ func TestTicketMergeDistinctSameSecondBothOrders(
 func TestTicketLoadExpiredResiduePrunePending(
 	t *testing.T) {
 	setupTicketCache(t)
-	resetTicketPruneState(t)
 	persistable := true
 	if broad, err := parentChainBroadlyAccessible(
 		ticketFile()); err != nil || broad {

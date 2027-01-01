@@ -598,10 +598,11 @@ against it, unless the sample inside the band at the want
 proves the level is the sizing want standing in its
 allowance and clears the return.
 The probe steps the level one finer level — up where the
-want reaches half the level but not the level itself and
-the sample stands within the allowance, or where a standing
+want reaches three quarters of the level but not the level
+itself, or where a standing
 queue verdict was invalidated below, down where the want
-already reaches the level or does not reach half of it —
+already reaches the level or does not reach three quarters
+of it —
 and reads the response over about two route RTTs of mature
 windows: queue delay moves with the window, route delay
 stands still while the rate moves past jitter or demand is
@@ -1281,8 +1282,9 @@ where an explicitly named config or PSK file only draws a
 warning for that readability (below).
 
 Environment variables override config file values, key by key;
-an environment variable set to an empty value is fatal rather
-than a silent fallback to the file. Configuration parsing is
+a recognized server variable set to an empty value is fatal
+rather than a silent fallback to the file, while the other
+component's variables are ignored. Configuration parsing is
 strict: unknown and duplicate config keys are fatal (a
 duplicate stays fatal even when an environment override masks
 the duplicated key), and an invalid present value — malformed,
@@ -1510,7 +1512,9 @@ there is no silent
 precedence within a source. An empty `CREDENTIALS_DIRECTORY`, a
 credentials directory without the `specter-psk` credential, and
 an empty credential are all fatal rather than a fallthrough to
-the config file. At most 64 PSKs. A PSK file writable by group
+the config file. At most 64 PSKs, and a duplicate PSK is
+fatal from every source. An explicitly empty `-config` value
+is fatal; only an unset flag auto-discovers. A PSK file writable by group
 or others (mode or ACL) is refused — anyone who can write it
 can replace the credential — and a PSK file owned by anyone
 other than root or the account running the server is refused
@@ -1864,9 +1868,10 @@ same handle the config was read from, with the parent
 directories held during the walk, so a swapped path cannot
 substitute a different file for the check, and a check that
 cannot be made is fatal under strict mode rather than a
-silent pass. An environment
+silent pass. A recognized client environment
 variable set to an empty value is fatal in both clients, never a
-silent fallback to the file. Remediation for a broad-access
+silent fallback to the file, while the other component's
+variables are ignored. Remediation for a broad-access
 warning is the same as for the server, above: restrict the
 file and its parent directory to the owner, remove ACL grants
 beyond the owner, and move the config and its parent directory
@@ -2084,8 +2089,9 @@ after the eviction — and after 125 seconds in the Python
 client, which can therefore prune it up to about a second
 before that last fresh instant at the boundary. Either way a
 fresh ticket another process saved for the same key is not
-blocked indefinitely, and a fresh ticket for the key clears
-the tombstone at once. The merge itself is order aware
+blocked indefinitely, and a ticket issued past the
+tombstone's bound clears it; a distinct same-second ticket
+does not. The merge itself is order aware
 in the Go client: tickets order by issued-at, then by
 identity hash, so distinct same-second tickets converge
 on the same one across saves and merges, a stored entry
@@ -2186,7 +2192,9 @@ server, which takes only `on` or `off`; a comma-separated
 `SPECTER_PSK` list is fatal to a client, which takes exactly
 one PSK, while a single shared PSK overrides every client's
 file PSK; `SPECTER_UDP_MBPS` sets the server's per-session
-egress ceiling and the client's pacing ceiling at once;
+egress ceiling and the Go client's pacing ceiling at once,
+in the same exact JSON number spelling on both sides
+(`400`, `4e2`, `400.0`; not `+400`, `0400`, or `400.`);
 `SPECTER_UDP_CC` and `SPECTER_LOG` set both sides (the
 Python client still runs legacy AIMD, and the log defaults
 differ). The unshared names do not cross over either:
@@ -2229,6 +2237,13 @@ file, `id_rsa*` and friends); the plain-text names
 `private-key.txt`, `private_key.txt`, `config.txt`, and
 `tickets.txt`, suffix copies included — deliberately not every
 `.txt` file, so notes under other names stay trackable;
+secret-bearing containers and credential files (`*.db`,
+`*.sqlite`, `*.sqlite3`, `*.plist`, `*.ppk`, `*.cnf`,
+`*.tfstate`, `*.tfvars`, `*.dat`, `*.bin`, `*.dump`, `*.hcl`,
+`*.reg`, `auth.txt`, and bare or dotfile `netrc`, `pgpass`,
+`npmrc`, `dockercfg`, and `pypirc`, suffix copies included,
+while a longer extension such as `database.md` or
+`registry.go` stays trackable);
 migration and editor temporaries and
 backups (`.config-*`, `.specter-server.json.tmp-*`,
 `*.tmp`, `*.bak*`, `*.orig`, `*.old`, `*.save`, `*.backup`, `*~`,

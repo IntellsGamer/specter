@@ -69,10 +69,12 @@ func TestVerifyReplyEarlyTicketClockSkew(t *testing.T) {
 		uint32(time.Now().Unix()-3600))
 	reject("nonzero reserved bytes on an old ticket", reserved)
 
-	for _, offset := range []int64{-3600, 3600} {
+	for i, offset := range []int64{-3600, 3600} {
 		// Seed a cached ticket so the outcome shows
-		// in what a later hello would present.
-		saveTicket(freshTicket(0x11),
+		// in what a later hello would present. Each
+		// seed is distinct: the first eviction
+		// tombstones its ticket identity.
+		saveTicket(freshTicket(byte(0x11+i)),
 			transportUDP, modeUDPStream)
 		skewed := freshTicket(0x42)
 		binary.BigEndian.PutUint32(skewed[0:4],

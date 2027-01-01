@@ -40,7 +40,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		msi pkg apk aab appimage snap flatpak zipx exe
 		dll so dylib test o a obj lib pdb out prof pprof
 		pyc log pcap pcapng cap har trace etl dmp mdmp
-		hprof core json env`)
+		hprof core json env db sqlite sqlite3 plist ppk
+		cnf tfstate tfvars dat bin dump hcl reg`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -63,7 +64,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		"thumbs.db", "desktop.ini", ".DS_Store",
 		"secret.txt", "private-key.txt",
 		"private_key.txt", "config.txt", "tickets.txt",
-		"id_rsa", "id_ed25519"}
+		"id_rsa", "id_ed25519", "auth.txt", "netrc",
+		".netrc", "pgpass", ".pgpass", "npmrc", ".npmrc",
+		"dockercfg", ".dockercfg", "pypirc", ".pypirc"}
 	// The same names with a copy suffix after the
 	// log-test segment, in the opposite order: a
 	// trailing suffix does not turn the secret-bearing
@@ -181,7 +184,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		"main-foo.go", "specter-foo.go",
 		"config_test.go", "ticket_test.go",
 		"tickets_test.go", "config-foo.go",
-		"ticket-foo.go", "config.go", "ticket.go"}
+		"ticket-foo.go", "config.go", "ticket.go",
+		"database.md", "registry.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

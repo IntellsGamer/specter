@@ -69,10 +69,20 @@ func setupTicketCache(t *testing.T) {
 	oldMem, oldDirty := ticketMem, ticketDirty
 	oldDeleted := ticketDeleted
 	oldWarned := ticketPersistWarned
+	oldBound := ticketDeletedBound
+	oldHashes := ticketDeletedHashes
+	oldPending, oldBackoff := ticketPrunePending,
+		ticketPruneBackoff
+	oldRetry := ticketRetryScheduled
 	ticketMem = map[string][]byte{}
 	ticketDeleted = map[string]time.Time{}
+	ticketDeletedBound = map[string]int64{}
+	ticketDeletedHashes = map[string]map[[32]byte]struct{}{}
 	ticketDirty = false
 	ticketPersistWarned = false
+	ticketPrunePending = false
+	ticketPruneBackoff = 0
+	ticketRetryScheduled = false
 	ticketMu.Unlock()
 	t.Cleanup(func() {
 		cfg, cfgPath, psk = oldCfg, oldCfgPath, oldPsk
@@ -80,6 +90,11 @@ func setupTicketCache(t *testing.T) {
 		ticketMem, ticketDirty = oldMem, oldDirty
 		ticketDeleted = oldDeleted
 		ticketPersistWarned = oldWarned
+		ticketDeletedBound = oldBound
+		ticketDeletedHashes = oldHashes
+		ticketPrunePending = oldPending
+		ticketPruneBackoff = oldBackoff
+		ticketRetryScheduled = oldRetry
 		ticketMu.Unlock()
 	})
 	psk = bytes.Repeat([]byte{0xab}, 32)

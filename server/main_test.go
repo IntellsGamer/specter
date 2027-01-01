@@ -287,13 +287,16 @@ func TestUDPReorderNoSplice(t *testing.T) {
 }
 
 func TestParseMbpsRejectsNaNInf(t *testing.T) {
-	for _, s := range []string{"NaN", "nan", "+Inf", "-Inf", "Infinity", "1e999", "0", "-5", "10001", "abc"} {
+	for _, s := range []string{"NaN", "nan", "+Inf", "-Inf", "Infinity", "1e999", "0", "-5", "10001", "abc",
+		"+400", "0400", " 400", "400.", ".5", "4_00", "0x1p8"} {
 		if _, ok := parseMbps(s, 1, 10000); ok {
 			t.Errorf("parseMbps(%q) should fail", s)
 		}
 	}
-	if v, ok := parseMbps("400", 1, 10000); !ok || v != 400 {
-		t.Errorf("parseMbps(400) = %v %v", v, ok)
+	for _, s := range []string{"400", "4e2", "400.0"} {
+		if v, ok := parseMbps(s, 1, 10000); !ok || v != 400 {
+			t.Errorf("parseMbps(%q) = %v %v", s, v, ok)
+		}
 	}
 	if v, ok := parseMbps("0", 0, 100000); !ok || v != 0 {
 		t.Errorf("parseMbps(0, global) = %v %v", v, ok)

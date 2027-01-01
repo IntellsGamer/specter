@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"flag"
 	"io"
 	"net"
 	"net/netip"
@@ -481,6 +482,61 @@ func TestWhitespaceConfigPathRefused(t *testing.T) {
 		`{"psk":"`+testPSKHex+`"}`, 0o600)
 	if _, err := parseTestConfig(t, " ", []string{dir}, nil); err == nil {
 		t.Fatal("whitespace -config fell back to discovery")
+	}
+}
+
+// An explicitly empty -config is fatal; only an unset
+// flag auto-discovers.
+func TestExplicitEmptyConfigRefused(t *testing.T) {
+	for _, args := range [][]string{
+		{}, {"-config", "x"},
+	} {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		v := fs.String("config", "", "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := explicitConfigPath(fs, *v); err != nil {
+			t.Fatalf("args %v refused: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"-config", ""}, {"-config="},
+		{"-config", "x", "-config", ""},
+	} {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		v := fs.String("config", "", "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := explicitConfigPath(fs, *v); err == nil {
+			t.Fatalf("args %v accepted", args)
+		}
+	}
+}
+
+// Duplicate PSKs are refused from every source: a
+// repeated key masks rotation and multiplies trial
+// work per hello.
+func TestDuplicatePSKRefused(t *testing.T) {
+	upper := strings.ToUpper(testPSKHex)
+	env := map[string]string{
+		"SPECTER_PSK": testPSKHex + "," + upper}
+	if _, err := parseTestConfig(t, "", nil, env); err == nil {
+		t.Fatal("duplicate env PSK accepted")
+	}
+	dir := t.TempDir()
+	p := writeConfig(t, dir, "specter-server.json",
+		`{"psk":"`+testPSKHex+`,`+upper+`"}`, 0o600)
+	if _, err := parseTestConfig(t, p, nil, nil); err == nil {
+		t.Fatal("duplicate config PSK accepted")
+	}
+	other := strings.Repeat("cd", 32)
+	env = map[string]string{
+		"SPECTER_PSK": testPSKHex + "," + other}
+	c, err := parseTestConfig(t, "", nil, env)
+	if err != nil || len(c.psks) != 2 {
+		t.Fatalf("distinct PSKs: %v %d", err, len(c.psks))
 	}
 }
 

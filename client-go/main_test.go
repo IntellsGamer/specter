@@ -472,3 +472,30 @@ func TestControlSeqUDPDG(t *testing.T) {
 		t.Fatalf("udpMaxChunk %d, want 1200", udpMaxChunk)
 	}
 }
+
+// The shared SPECTER_UDP_MBPS spelling matches the
+// server's exact JSON number grammar, and the ceiling
+// reads the validated startup value, not the
+// environment again.
+func TestUdpMbpsSpelling(t *testing.T) {
+	for _, s := range []string{"400", "4e2", "400.0"} {
+		if v, err := parsePlainDecimalFloat(s); err != nil ||
+			v != 400 {
+			t.Errorf("parsePlainDecimalFloat(%q) = %v %v",
+				s, v, err)
+		}
+	}
+	for _, s := range []string{"+400", "0400", " 400",
+		"400.", ".5", "4_00", "0x1p8"} {
+		if _, err := parsePlainDecimalFloat(s); err == nil {
+			t.Errorf("parsePlainDecimalFloat(%q) accepted", s)
+		}
+	}
+	old := cfg.UdpMbps
+	cfg.UdpMbps = 400
+	defer func() { cfg.UdpMbps = old }()
+	t.Setenv("SPECTER_UDP_MBPS", "0x1p8")
+	if got := udpCeiling(); got != 400*1e6/8 {
+		t.Fatalf("udpCeiling %v, want startup value", got)
+	}
+}

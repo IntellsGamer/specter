@@ -262,6 +262,45 @@ func TestGrantIdleResumeStaleDecay(t *testing.T) {
 	}
 }
 
+// A stream bursting under a second and idling past
+// the gap never reached an assessment; its window
+// above the fair share decays on resume instead of
+// holding incumbency over new streams.
+func TestGrantIdleBurstFairDecay(t *testing.T) {
+	trunk := &muxTrunk{}
+	trunk.liveStreams.Store(64)
+	fair := trunk.fairRecvTgt()
+	s := &muxStream{
+		trunk: trunk, recvTgt: 8 << 20,
+		consumed: 1 << 20, recvCounted: true,
+		changed: make(chan struct{}),
+	}
+	trunk.promisedRecv.Store(8 << 20)
+	now := time.Now()
+	s.lastAssess = now.Add(-time.Minute)
+	grant := s.grantLocked(now)
+	if s.decayTarget != fair || !s.decayStale {
+		t.Fatalf("decay target %d stale %v, want fair "+
+			"%d stale", s.decayTarget, s.decayStale, fair)
+	}
+	if grant != (1<<20)/2 {
+		t.Fatalf("grant %d, want half withheld", grant)
+	}
+	if s.recvTgt != (8<<20)-(1<<19) {
+		t.Fatalf("recvTgt %d, want shrunk by withheld "+
+			"half", s.recvTgt)
+	}
+	for i := 0; i < 40 && s.recvTgt > fair; i++ {
+		now = now.Add(time.Minute)
+		s.consumed = 1 << 20
+		s.grantLocked(now)
+	}
+	if s.recvTgt > fair {
+		t.Fatalf("recvTgt %d after idle/burst cycles, "+
+			"want at most fair %d", s.recvTgt, fair)
+	}
+}
+
 // The PING minimum expires when samples stop
 // confirming it, and reports stale after two minutes
 // without confirmation.

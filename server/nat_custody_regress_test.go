@@ -29,7 +29,7 @@ func custodyCharge(t *testing.T, b *tokenBucket,
 	t.Helper()
 	c := regressCharge(t, b, n)
 	c.queuedAt = time.Now()
-	c.onCommit = func() { committed.Store(true) }
+	c.onCommit = func(time.Time) { committed.Store(true) }
 	return c
 }
 

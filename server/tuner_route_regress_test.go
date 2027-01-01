@@ -367,3 +367,42 @@ func TestGrantIdleResumeStaleDecay(t *testing.T) {
 			"at least 90%% of consumption", win)
 	}
 }
+
+// A stream bursting under a second and idling past
+// the gap never reached an assessment; its window
+// above the fair share decays on resume instead of
+// holding incumbency over new streams.
+func TestGrantIdleBurstFairDecay(t *testing.T) {
+	trunk, w := regateWriter(t, 40_000)
+	trunk.reservationCount.Store(64)
+	fair := trunk.fairWindowCap(0)
+	q := newOutQueue()
+	w.register(7, q)
+	t.Cleanup(q.drain)
+	s := &muxStream{
+		id: 7, trunk: trunk, outQ: q,
+		inQ:          newInboundQueue(8 << 20),
+		dead:         make(chan struct{}),
+		targetWin:    8 << 20,
+		grantPending: 1 << 20,
+		lastAutotune: time.Now().Add(-time.Minute),
+	}
+	s.maybeGrant(true)
+	if s.decayTarget != fair || !s.decayStale {
+		t.Fatalf("decay target %d stale %v, want fair "+
+			"%d stale", s.decayTarget, s.decayStale, fair)
+	}
+	if s.targetWin != (8<<20)-(1<<19) {
+		t.Fatalf("targetWin %d, want shrunk by withheld "+
+			"half", s.targetWin)
+	}
+	for i := 0; i < 40 && s.targetWin > fair; i++ {
+		s.lastAutotune = time.Now().Add(-time.Minute)
+		s.grantPending = 1 << 20
+		s.maybeGrant(true)
+	}
+	if s.targetWin > fair {
+		t.Fatalf("targetWin %d after idle/burst cycles, "+
+			"want at most fair %d", s.targetWin, fair)
+	}
+}

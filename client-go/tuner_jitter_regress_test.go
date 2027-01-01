@@ -91,7 +91,7 @@ func (s *tunerJitterSim) run(seconds float64) float64 {
 // window, and expiry to it sizes a larger window and
 // a larger queue in turn.
 func TestTunerJitterSlowLinkNoRatchet(t *testing.T) {
-	for _, jitter := range []float64{0.05, 0.10} {
+	for _, jitter := range []float64{0.05, 0.10, 0.20} {
 		for _, tc := range []struct {
 			prop time.Duration
 			link float64

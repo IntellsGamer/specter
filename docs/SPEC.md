@@ -436,7 +436,8 @@ and after 125 seconds in the Python reference client, which
 can therefore prune it up to about a second before that last
 fresh instant at the boundary. Either way, a fresh ticket another process saved for
 the same key is not blocked or merged away indefinitely, and
-a fresh ticket for the key clears the tombstone at once. In
+a ticket issued past the tombstone's bound clears it; a
+distinct same-second ticket does not. In
 the Go reference client the merge is order aware: a
 stored entry ordering after the saving process's ticket for
 the same key is kept rather than overwritten by the older
@@ -1462,7 +1463,12 @@ after an idle interval starts no new decay assessment on the
 stale counters from before the gap — the assessment window
 restarts — while a decay already running keeps withholding,
 and idle reclaim bounds the reservation while the stream sits
-quiet. This admission
+quiet. Fair-share excess is current demand rather than stale
+rate evidence: a window above its fair share records that
+share as a stale decay target on resume, withholding at most
+half until sustained rate judges it, so bursting under a
+second and idling past the gap cannot evade decay forever.
+The client applies the same resume rule. This admission
 accounting is server-side. The client's receive window is
 admitted against the same kind of budget on its trunk queue
 cap (the cap less a headroom reserve): a new stream's initial
@@ -1702,7 +1708,7 @@ confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed, on a mature
 window outside the ambiguous band below — never on a warmup
 window, never near a full window (reference: the product
-below within 60% to 160% of the usable window) where the
+below within 60% to 190% of the usable window) where the
 queue sample never confirms it, and never to a stale minimum
 from an earlier transient: a window-full recent sample
 carries queueing delay the buffer itself holds, and expiring
@@ -1715,7 +1721,7 @@ persistence rules) advances it: application jitter alone
 otherwise flickers a full window in and out of the band.
 That band is a window standing full by the recent sample
 (the wire-bounded rate times the sample near the usable
-window, reference: past 80% and at most 115% of it, wide
+window, reference: past 80% and at most 190% of it, wide
 because jitter and a lagging smoothed sample move the
 product by tens of percent around a full window): a slow
 link whose floor window exceeds its BDP stands in queue the
@@ -1739,12 +1745,11 @@ pending return with the drain step instead of deadlocking
 against it, unless the sample inside the confirmation band
 at the want proves the level is the sizing want standing in
 its allowance and clears the return. The probe steps the
-level one finer level — up where the want reaches half the
-level but not the level itself and the sample stands within
-the allowance (reference: baseline plus 100 ms), or where a
+level one finer level — up where the want reaches three
+quarters of the level but not the level itself, or where a
 standing queue verdict was invalidated below, down where
-the want already reaches the level, does not reach half of
-it, or the ceiling leaves no room up — and reads the
+the want already reaches the level, does not reach three
+quarters of it, or the ceiling leaves no room up — and reads the
 response over about two route RTTs of mature windows:
 queue delay moves with the window by about the usable
 change over the rate (a move past three quarters of it is
@@ -1777,10 +1782,8 @@ minutes), and holds the want at the level it landed on
 while it explains the window, so sizing by a stale-high
 baseline does not regrow the queue the verdict drained or
 escape the gate's keying; a level at or under the sizing
-want is explained at any gate level. A rate collapsed far
-under the verdict rate (reference: under 75%) or a sample
-jumped far past the verdict sample (reference: past 125%
-plus the confirmation band) is new evidence the verdict
+want is explained at any gate level. A rate under the
+verdict rate (reference: under 90%) is new evidence the verdict
 does not explain: the shrink holds however far under the
 level the stale want sits, the probe re-arms up, and a route
 that lengthened behind the gate is learned within seconds
@@ -1795,17 +1798,22 @@ the baseline expires to it within a few windows (reference:
 three) once the excess stands still — a sample still rising
 is a queue building, and one falling far is a queue draining
 through a lagging smoothed sample, and either restarts the
-count instead of expiring the baseline to a queued value;
-near a full window the excess persists far longer first
-(reference: about 2.4 seconds of mature windows, three to
-twelve by spacing), the stale-confirmation shortcut does not
-apply there and elsewhere needs a second suspect window, and
-ambiguous windows decay the count rather than holding it
-across band flickers — low windows do not count while the
-excess stands, and the level does not collapse against the
-stale baseline. Sustained recent samples below the baseline
-expire it downward to the recent sample on the same count,
-longer near a full window, learning a route shortened above
+count instead of expiring the baseline to a queued value.
+Near a full window persistence alone never expires the
+baseline: cross-traffic queue and jitter around a standing
+queue are indistinguishable from a lengthened route there,
+so the route probe separates them; suspect expiry is for
+samples the window cannot explain, or far past it with a
+want well under the level. The count persists about
+2.4 seconds of mature windows (three to twelve by spacing,
+shorter far past the window), the stale-confirmation
+shortcut does not apply, and near-full windows decay the
+count rather than holding it across band flickers — low
+windows do not count while the excess stands, and the level
+does not collapse against the stale baseline. Sustained
+recent samples below the baseline expire it downward on a
+similar count, an exactly stable sample counting double,
+learning a route shortened above
 the lifetime minimum, which the reseed rule alone refuses,
 and drift inside the confirmation band is learned the same
 way downward, and upward on unloaded low-rate windows where
@@ -3390,7 +3398,10 @@ association holds the same canonical address and port, or any
 destination at the same port where either side is a domain
 name, since the name may resolve to the other side's address.
 The refused datagram succeeds once the conflicting destination
-expires or its association ends. A reply is delivered only
+expires; an ended association's destination tombstones until
+expiry, keeping its cap slot and blocking conflicting claims
+while the server destination may still be live, though
+re-admitting that same destination reuses its slot. A reply is delivered only
 when exactly one association could own it — an exact canonical
 IP match, or a live domain destination at the reply's port —
 and delivery refreshes that destination's routing entry, so
@@ -3415,14 +3426,21 @@ its admission rolled back, since the server would otherwise
 refresh its destination long after admission and hold it past
 the routing entry for another association to claim, and a
 queued-then-dropped datagram leaves no refresh standing.
-On the udp-mux carrier, emission is acceptance into the
-reliable session's backlog, whose wire send pacing, window,
-or loss recovery can delay past that margin: the carrier
-packets therefore hold the routing entry against expiry
-while unacknowledged, and the acknowledgement refreshes it,
-so the entry cannot expire and free the destination for
-another association while the server destination behind a
-late send is still live.
+Admission custody is chain-aware: several admissions of one
+destination settle together, restoring the entry that stood
+before the chain only when every note rolls back with no
+commit among them. On the TCP carrier the entry holds
+against expiry while the batch write blocks and refreshes
+at completion. On the udp-mux carrier, backlog acceptance
+is not the wire send: the carrier packets hold the routing
+entry against expiry while unacknowledged, the packet's
+actual send commits it, and the acknowledgement refreshes
+it again, so a failed send refreshes nothing and the entry
+cannot expire and free the destination for another
+association while the server destination behind a late
+send is still live. A server reply refresh is capped at
+its queue-age bound, so a blocked carrier write cannot
+extend the destination past the client's entry.
 The routing table holds at most 64 destinations, matching the
 server NAT cap: a new destination at the cap is refused
 locally while the standing entries are live, and only an
@@ -3572,7 +3590,9 @@ unauthenticated handshakes globally and 32 per per-address key
 and global budgets for streams (4096), queued bytes (64 MiB),
 target connections (8192), and concurrent dials (256). Excess
 work is refused with a STATUS or SYNFAIL code, or dropped on UDP.
-At most 64 PSKs may be configured.
+At most 64 PSKs may be configured, and a duplicate PSK is
+refused from every source. An explicitly empty `-config`
+value is fatal; only an unset flag auto-discovers.
 
 Per-address limits key on a per-address key derived from the
 client address exactly as follows: IPv4-mapped IPv6 forms are
