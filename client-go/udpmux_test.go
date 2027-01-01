@@ -66,7 +66,9 @@ func TestCCInflightCapAndPaceRate(t *testing.T) {
 			2*bdp)
 	}
 	// Constant-rate rounds exit STARTUP through DRAIN to
-	// PROBE_BW, whose first phase paces at 1.25x.
+	// PROBE_BW; entry phase is randomized for fairness,
+	// pin the up phase, which paces at 1.25x.
+	u.bbr.cycleIdx = 0
 	rate := u.paceRateLocked()
 	if rate < 60000 || rate > 65000 {
 		t.Fatalf("pace rate = %v, want ~62.5k (estimate*1.25)", rate)
@@ -118,9 +120,9 @@ func TestCCDelayBackoffAndSlowStartExit(t *testing.T) {
 		t.Fatalf("cwnd moved without delivery: %v", u.cwnd)
 	}
 	// Delivery seeds the estimate and cwnd takes the BBR
-	// target: 2*BDP at 50000 B/s and 300ms is 30000,
-	// far below the inflated window, without any
-	// delay-cut step limit.
+	// target: STARTUP gain 1.5*BDP at 50000 B/s and
+	// 300ms is 22500, far below the inflated window,
+	// without any delay-cut step limit.
 	u.ccSampleLocked(900*time.Millisecond, 5000,
 		now.Add(100*time.Millisecond))
 	u.ccSampleLocked(900*time.Millisecond, 5000,
@@ -128,8 +130,8 @@ func TestCCDelayBackoffAndSlowStartExit(t *testing.T) {
 	if u.bwEst < 45000 || u.bwEst > 55000 {
 		t.Fatalf("bwEst = %v, want near 50000", u.bwEst)
 	}
-	if u.cwnd < 27000 || u.cwnd > 45000 {
-		t.Fatalf("cwnd = %v, want near 2*BDP 30000", u.cwnd)
+	if u.cwnd < 20000 || u.cwnd > 34000 {
+		t.Fatalf("cwnd = %v, want near 1.5*BDP 22500", u.cwnd)
 	}
 	// Loss does not cut the BBR window.
 	cwnd := u.cwnd

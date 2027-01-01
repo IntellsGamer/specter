@@ -129,7 +129,7 @@ func TestBBRPacingGains(t *testing.T) {
 	}{
 		{bbrStartup, 2.89},
 		{bbrDrain, 1.0 / 2.89},
-		{bbrProbeRTT, 1},
+		{bbrProbeRTT, 0.5},
 	}
 	for _, c := range cases {
 		s.bbr.mode = c.mode

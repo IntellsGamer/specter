@@ -190,9 +190,9 @@ func TestEssentialChurnLeavesWinAndRetxProgress(t *testing.T) {
 // would always be zero, and a charge capped at empty
 // forgives an ACK stream past the first bucketful. The
 // charge is the full datagram into debt in the exempt
-// bucket, bounded by its debt floor, with further ACKs
-// deferred at the true refill rate; the data pacing
-// tokens are never charged. A pending ACK is deferred
+// bucket and the data pacing tokens, bounded by their
+// debt floors, with further ACKs deferred at the true
+// refill rate. A pending ACK is deferred
 // while a WIN packet waits for the bucket instead of
 // pinning it below the WIN gate.
 func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
@@ -210,11 +210,12 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 	u.mu.Lock()
 	// The charge is the actual sealed length: bucket
 	// padding with jitter seals the 67-byte ACK to 128
-	// or 192 bytes, charged to the exempt bucket only.
-	if u.tokens != paceBurst(rate) ||
+	// or 192 bytes, charged to both buckets.
+	if (u.tokens != paceBurst(rate)-128 &&
+		u.tokens != paceBurst(rate)-192) ||
 		(u.exemptTokens != burst-128 &&
 			u.exemptTokens != burst-192) {
-		t.Fatalf("ACK charge at floor: tokens=%v exempt=%v, want tokens untouched, exempt burst-128 or burst-192",
+		t.Fatalf("ACK charge at floor: tokens=%v exempt=%v, want both charged 128 or 192",
 			u.tokens, u.exemptTokens)
 	}
 	u.mu.Unlock()
@@ -222,11 +223,10 @@ func TestAckChargeNonzeroAtPacingFloor(t *testing.T) {
 		u.sendAck()
 	}
 	u.mu.Lock()
-	// One bounded burst: the exempt bucket drains through
-	// empty into debt at its floor, then ACKs defer
+	// One bounded burst: both buckets drain through
+	// empty into debt at their floors, then ACKs defer
 	// instead of escaping the aggregate budget uncharged.
-	// Data tokens stay full throughout.
-	if u.tokens != paceBurst(rate) ||
+	if u.tokens < ccDebtFloor(rate) || u.tokens >= 0 ||
 		u.exemptTokens < -reserve || u.exemptTokens >= 0 ||
 		!u.ackPending || u.ctrlSeq > 29 {
 		t.Fatalf("ACK aggregate escape: tokens=%v exempt=%v pending=%v sent=%d",

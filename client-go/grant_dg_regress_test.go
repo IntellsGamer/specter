@@ -156,7 +156,10 @@ func TestClientEstablishedSmallQueuePriority(t *testing.T) {
 	if bulkServed == 0 {
 		t.Fatal("bulk made no progress beside the small-queue lane")
 	}
-	if bulkServed > 16 {
+	// Frames are capped at half the batch cap on a slow
+	// link, so the same gathered bytes are more, smaller
+	// frames than one quantum-sized frame per batch.
+	if bulkServed > 40 {
 		t.Fatalf("bulk frames gathered %d, want backlog-bounded handful",
 			bulkServed)
 	}

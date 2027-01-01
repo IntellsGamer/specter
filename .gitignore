@@ -1237,3 +1237,13 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 !.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]_[tT][eE][sS][tT].[gG][oO]
 ![pP][rR][iI][vV][aA][tT][eE][kK][eE][yY].[gG][oO]
 ![pP][rR][iI][vV][aA][tT][eE][kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
+
+# The generic creds abbreviation, in any letter case and
+# under any prefix or suffix: a creds.txt beside the
+# credential spellings above carries the same material,
+# and no family above reaches it. Ordinary source under
+# the creds stem stays trackable on the same terms as
+# the stems above.
+*[cC][rR][eE][dD][sS]*
+![cC][rR][eE][dD][sS].[gG][oO]
+![cC][rR][eE][dD][sS]_[tT][eE][sS][tT].[gG][oO]

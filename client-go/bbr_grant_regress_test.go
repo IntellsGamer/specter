@@ -248,11 +248,14 @@ func TestAckAndWinBudgetBounds(t *testing.T) {
 	}
 	u.recvRate = 1e6
 	u.recvRateAt = now
-	need := u.ackNeedRateLocked(now)
+	need := u.winNeedRateLocked(now)
 	if got := u.droppableBudgetRateLocked(
-		u.paceRateLocked(), now); got < need/2 {
+		u.paceRateLocked(), now); got < need {
 		t.Fatalf("droppable refill %v below WIN need %v",
-			got, need/2)
+			got, need)
+	}
+	if q := u.grantQuantumLocked(now); q < 256<<10 {
+		t.Fatalf("grant quantum %d did not scale", q)
 	}
 }
 

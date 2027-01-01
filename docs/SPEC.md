@@ -1442,6 +1442,12 @@ budgets across trunk, address, and global demand (divisor floors
 bandwidth-delay target above that is divided by actual demand at
 each scope instead of the divisor floors, and either form divides
 only the growth-usable budget, future-minimum headroom excluded.
+Outstanding granted-but-unused credit is charged against these
+budgets until consumption or expiry (below) releases it:
+shrinking a window or reclaiming its reservation does not free
+the charge while the sender can still spend credit already
+granted, so the promised sum never undercounts credit a sender
+may still legitimately deliver.
 Autotune growth is capped at the current fair share, so
 a stream that starts first cannot take the whole budget while others
 are pending. Initial top-ups, autotune growth, and outbound regrowth
@@ -1487,14 +1493,22 @@ the reservation only shrinks while it runs; renewed activity does
 not disarm it or regrow the window past the target, and regrowth
 after decay completes needs fresh sustained demand rather than
 activity accumulated while shrinking. Decay and reclaim
-shrink the charged window by its unused part, never below
-queued bytes, while an acceptance ceiling of queued bytes
-plus credit already granted and unused keeps accepting data
-sent against that credit; withholding earned-but-ungranted
+shrink the window by its unused part, never below
+queued bytes, while an acceptance ceiling whose floor is
+queued bytes
+plus credit already granted and unused and earned credit
+pending grant keeps accepting data
+sent against that credit; the outstanding granted credit
+remains charged against the promised-window budgets for that
+grace period, and the charge is released only as consumption
+spends it or expiry lowers the ceiling past it — reclaim does
+not free the reservation ahead of the credit it promised.
+Withholding earned-but-ungranted
 credit and a decay clock (reference: the ceiling's excess
 over its target halves every ten seconds, applied on grants
 and on reclaim sweeps, anchored when an idle stream went
-quiet, never below queued bytes or the charged window) lower
+quiet, never below queued bytes, the charged window, or the
+promised floor above while the grace stands) lower
 the ceiling toward the charged window, so a trickle or idle
 sender's unused credit expires in tens of seconds instead of
 standing at its granted size until consumption withholds it.
@@ -1534,7 +1548,9 @@ trunk queue cap: growth is capped at a fair share of that cap (the cap
 less a headroom reserve, divided by the live stream count
 with a floor of four, so the sum of fair windows stays
 inside the cap) and claimed against the same promised
-budget as admission, leaving the 64 KiB minimum for every
+budget as admission — outstanding granted-but-unused credit
+charged until consumption or ceiling expiry releases it, on
+the same terms as the server — leaving the 64 KiB minimum for every
 free stream slot, with admission and growth claims
 serialized so the bound holds however they race. That
 reserve must not pin an active stream at the minimum
@@ -1598,8 +1614,8 @@ timers, or queue state from its previous incarnation.
 Per-stream queued data is capped (256 KiB outbound per stream at the
 writer; inbound at the window plus 16 KiB slack). Queues are capped
 by chunk count as well as bytes. Overflow resets the offending stream,
-not the trunk. The reference server caps queued data at 18 MiB per
-trunk, 24 MiB per per-address key (Section 13) across trunks, and 64 MiB globally,
+not the trunk. The reference server caps queued data at 20 MiB per
+trunk, 28 MiB per per-address key (Section 13) across trunks, and 72 MiB globally,
 partitioned by direction and reserved at stream admission;
 a stream that would exceed a cap is reset. The reference client caps
 its trunk queue at 64 MiB.
@@ -1611,8 +1627,18 @@ floored at 16 KiB and capped at 64 KiB. On udp-mux both size the
 batch to about 50 ms of the estimated rate, peak-held with a
 one-second decay, clamped to [2 KiB, 64 KiB]; while no estimate
 stands both use the 2 KiB floor (a zero estimate is a probe rate,
-not an unknown one; the client uses about 50 ms of the aged
-post-idle estimate when one stands). Overshoot is bounded —
+not an unknown one, and a reset to zero clears the held peak at
+once rather than after its decay; the client uses about 50 ms
+of the aged
+post-idle estimate when one stands). The rate and propagation
+hints behind grant sizing are timestamped and decay: the
+received-rate hint decays with a 500 ms time constant, the
+send-rate hint decays and expires after 10 s, and the
+propagation hint expires rather than sizing grants from a
+stale path; the writer batch peak decays on the one-second
+clock and a decayed peak is not re-stamped as fresh. Hint
+rates are wire rates and are scaled to payload before sizing
+a grant. Overshoot is bounded —
 at most half a batch plus one maximum frame — so a guaranteed
 bulk frame always makes progress. Control and WIN frames have
 bounded shares of each batch (at most half and a quarter
@@ -2748,9 +2774,15 @@ Sender rules:
 - Congestion window starts at 16 KiB with `ssthresh` 2 MiB. In slow
   start (`cwnd < ssthresh`) each ACK grows `cwnd` by the newly
   acknowledged byte count; above `ssthresh`, by
-  `1200 * ackedBytes / cwnd` (AIMD). On loss, `ssthresh` becomes
-  `max(cwnd / 2, 16 KiB)` and `cwnd` becomes `ssthresh` (fast
-  retransmit) or 16 KiB (RTO loss), at most once per window of data.
+  `1200 * ackedBytes / cwnd` (AIMD). On loss, at most once per
+  window of data, the reference server sets `ssthresh` to
+  `max(cwnd / 2, 16 KiB)` and `cwnd` to `ssthresh` (fast
+  retransmit) or 16 KiB (RTO loss); the reference client halves
+  `cwnd` to a 16 KiB floor (lower under a post-idle aged bound)
+  and sets `ssthresh` to the halved `cwnd`. An RTO
+  loss cuts the window at both endpoints on the same terms as a
+  fast-retransmit loss; neither endpoint leaves `cwnd` standing
+  through an RTO.
   The send window is the minimum of congestion window, peer `rwnd`,
   the unacknowledged cap, and (in BBR mode, below) the inflight
   cap. Sending is paced by a token bucket checked before each write,
@@ -2782,10 +2814,16 @@ Sender rules:
     and scales wire targets by the payload fraction of a
     maximum-size datagram, 1200/1280, where the two meet).
     App-limited samples never enter the bandwidth filter and never
-    seed it: delivery then measures demand, not capacity. The
+    seed it: delivery then measures demand, not capacity. Samples
+    clocked by the PROBE_RTT inflight cap are cap-limited on the
+    same terms and likewise never enter or rotate the filter, nor
+    advance rounds. The
     reference endpoints judge app-limited differently — the client
-    by inflight plus backlog under half the congestion window, the
-    server by inflight plus send-buffer backlog under half its
+    by inflight plus backlog under half the congestion window (at
+    send, and again at ACK time with the acknowledged bytes
+    counted), the
+    server by inflight plus send-buffer and writer-queue backlog
+    under half its
     four-datagram minimum window with less than four datagrams
     acknowledged, plus a sample whose interval spans an idle gap
     before its packet was sent — and a round with no usable sample
@@ -2794,76 +2832,137 @@ Sender rules:
     delivery sample; there is no separate bounded seed rate.
     STARTUP gain finds the bottleneck from there. Loss does not cut
     the window or the estimate in BBR mode. One exception to the
-    10-round filter: a non-app-limited sample under a quarter of
+    10-round filter: bottleneck collapse expires the filter, but
+    only on two consecutive qualifying non-app-limited ACK
+    batches — a sample under a quarter of
     the estimate together with RTT over twice the propagation
-    baseline expires the filter at once, so the estimate follows
+    baseline (smoothed RTT on the server) — so one jittered batch
+    cannot discard the estimate, and the estimate then follows
     measured delivery instead of pacing into a standing queue for
-    ten queue-inflated rounds. The minimum-RTT filter expires
+    ten queue-inflated rounds. The test is gated so a low rate the
+    sender imposed itself cannot qualify: on the client it does
+    not run in DRAIN, in the PROBE_BW down phase, or in
+    PROBE_RTT; the server applies the same pacing-limited
+    exclusion and additionally requires a standing queue
+    (inflight at least 1.5 BDP) so a lengthened route does
+    not false-trigger. Cap-limited samples (peer window below
+    the congestion window with demand filling it, or a sample
+    at the window/RTT bound far below the estimate under
+    queue-inflated RTT) are treated like app-limited samples:
+    they do not enter the filter, advance rounds or the gain
+    cycle, or trigger collapse; a sustained cap episode
+    ending, or empty-queue delivery above the estimate for
+    two rounds, re-enters STARTUP (rate-limited). The
+    minimum-RTT filter expires
     10 s after its sample: on the reference client an expired
-    baseline reports as absent and the next sample replaces it,
-    while caps fall back to the last measured value (then smoothed
-    RTT) so they do not collapse during the refresh; on the
-    reference server a stale baseline also rises gradually toward
-    fresh samples outside PROBE_RTT (halfway once older than 10 s,
-    replaced outright past 30 s), keeping its stale timestamp so
-    expiry still enters PROBE_RTT.
+    baseline reports as absent, while caps fall back to the last
+    measured value (then smoothed
+    RTT) so they do not collapse during the refresh, and a larger
+    sample replaces it only from a drained PROBE_RTT, from a
+    drained sample with nothing acknowledged, or (stamp only)
+    from a drained sample within a quarter above it — a
+    queue-inflated sample taken as the filter expires does not
+    become the new baseline. Before expiry, a confirmation
+    refreshes the stamp at most once per baseline value: on
+    the client a sample very near the baseline at high
+    inflight, or a low-inflight near-baseline sample, in the
+    second half of the window; on the server a sample within
+    an eighth above it in the second half, or within a
+    quarter above it drained after expiry. A poisoned
+    baseline therefore cannot confirm itself forever, and a
+    60 s age cap on the client forces PROBE_RTT regardless.
+    On the reference server a sample at or below the baseline
+    refreshes it and its stamp, a rising baseline outside
+    PROBE_RTT is accepted only from drained samples, and with
+    a bandwidth estimate standing, expiry enters PROBE_RTT
+    first and the probe measurement settles the baseline; a
+    sustained queue-inflated RTT on a lengthened route can
+    enter an early probe before expiry.
   - State machine: STARTUP paces at gain 2.89 with cwnd gain 2
     until bandwidth growth stays under 25% for three rounds with a
     usable delivery sample; DRAIN paces at 1/2.89 until inflight
     falls to one BDP; PROBE_BW cycles pacing gains
     [1.25, 0.75, 1, 1, 1, 1, 1, 1], one round each (the reference
     client also requires at least one propagation delay in the
-    phase, advancing without a round boundary after two); PROBE_RTT
-    paces at gain 1 and caps inflight at four datagrams. PROBE_RTT
+    phase, advancing without a round boundary after two), entered
+    at a randomized starting phase, so concurrent flows do
+    not synchronize their gain cycles (a post-idle probe on
+    the server resumes at the 0.75 phase); PROBE_RTT caps
+    inflight at four datagrams and paces at gain 1 on the
+    client and 0.5 on the server, where the four-datagram
+    cap can exceed the BDP of a slow link. PROBE_RTT
     is entered when the minimum-RTT sample is over 10 s old, but
     the reference endpoints enter and leave it differently. The
     client enters only on a non-app-limited ACK batch with more
     than four datagrams inflight — at or below that, the sample
     already measures a queue-free path and only refreshes the
-    filter — and leaves after 200 ms once an ACK has clocked
-    through and inflight has drained to the cap, or after a
-    further second if loss keeps inflight above it. The server
-    enters on an RTT sample that finds the baseline expired,
-    replaces the expired baseline only from a packet sent into the
-    capped window, and leaves once such a sample has arrived and
-    200 ms have passed, or after one second with no usable sample
-    (refreshing the baseline timestamp so the next probe is a full
-    window away); a post-idle probe on the server leaves on the
-    first fresh sample instead of holding the cap for 200 ms.
+    filter — and leaves after 200 ms once inflight has drained
+    to the cap and the smallest RTT sample from a packet sent
+    during the probe stands (that sample becomes the baseline),
+    or after a bounded overrun of twice the minimum RTT plus
+    600 ms from entry if loss keeps inflight above the cap or
+    the probe flight unacknowledged. The server likewise
+    replaces the baseline only from drained samples of
+    packets sent into the capped window, taking the minimum
+    over the probe at exit rather than the first sample, and
+    leaves after at least 200 ms once such a sample stands
+    with inflight drained to the cap, or after the same
+    bounded overrun with the baseline timestamp set half a
+    filter window back so the path is re-probed in half a
+    window; a post-idle probe on the server leaves on the
+    first fresh sample instead of holding the cap.
   - Inflight cap: twice the bandwidth-delay product plus an
     extra-acked allowance for ACK aggregation (an exponentially
-    weighted average of acknowledgement surplus, bounded by one
-    BDP), never below four datagrams; PROBE_RTT caps at four
+    weighted average of acknowledgement surplus, bounded by half
+    a BDP at both reference endpoints, and by zero in STARTUP
+    and a quarter BDP in DRAIN on the reference client), never below
+    four datagrams; PROBE_RTT caps at four
     datagrams. The congestion window is set from this target on
     each ACK batch rather than grown or halved. Absolute ceilings
     differ by endpoint: the reference server caps the wire target
     at 4 MiB, the payload-scaled inflight cap at 2 MiB, and cwnd
     at 2 MiB; the reference client clamps the cap and cwnd at
     64 MiB. Before any estimate exists, the reference server caps
-    inflight at 32 KiB and grows cwnd by slow start, while the
-    reference client applies no BBR inflight cap and its 16 KiB
-    initial window bounds the first flight.
+    inflight at 32 KiB and grows cwnd by slow start, and the
+    reference client likewise caps pre-estimate inflight and
+    cwnd at 32 KiB, so an app-limited trickle cannot grow an
+    unbounded window to dump when bulk arrives; a prompt
+    limited sample seeds a lower-bound estimate.
   - Pacing: pacing gain times the bandwidth estimate, ceiling-
-    capped, with a one-datagram-per-second floor so a collapsed
+    capped, with a one-packet-per-second floor (1224 B/s on the
+    reference client — a maximum chunk plus its prefix — and one
+    maximum datagram, 1280 B/s, on the reference server) so a
+    collapsed
     estimate can still clock ACKs without a fixed-rate floor
     flooding a slow link. Before any estimate exists the reference
-    client paces at cwnd over the propagation baseline, or over an
+    client paces at the STARTUP gain times cwnd over the
+    propagation baseline (RTT floored at 10 ms for the implied
+    rate, and the result capped at cwnd over that floor), or at
+    the same gain times cwnd over an
     assumed 100 ms where no baseline stands; the reference server
     paces at cwnd over smoothed RTT where a sample stands, and at
     the configured ceiling before any RTT sample. Burst is about
-    5 ms of rate (server) or 10 ms (client), clamped to
-    [2 datagrams, 256 KiB]. Standalone ACKs are never starved by
+    5 ms of rate clamped to [2560 B, 256 KiB] on the server in
+    BBR mode with an estimate standing (about 10 ms clamped to
+    [1280 B, 64 KiB] otherwise) and about 10 ms clamped to
+    [2448 B, 256 KiB] on the client. Standalone ACKs are never
+    starved by
     pacing: the exempt-bucket refill is floored by the ACK rate the
     receive stream needs (one worst-case ACK datagram per two
     maximum-size packets received, with half again of headroom), so
     an upload-only flow keeps its ACK clock in either direction.
+    The received rate behind that floor is measured, not assumed:
+    at both endpoints as a leaky integrator with a 500 ms
+    time constant, so a single burst cannot seed a fantasy
+    rate, and decaying with silence on the same constant.
     After an idle
     gap over 10 s with no RTT sample, both reference endpoints age
     congestion state, differently by mode. In BBR mode the
     bandwidth estimate is retained at both ends and pacing resumes
     from it; what expires is the propagation baseline. The client
-    clears smoothed RTT, bounds cwnd by the retained model's
-    inflight cap, clamps token balances to their burst sizes so
+    clears smoothed RTT, bounds cwnd to half the retained
+    model's inflight cap (about one BDP, floored at four
+    packets), clamps token balances to their burst sizes so
     resume cannot dump an accumulated burst, and arms PROBE_RTT
     for the first non-app-limited ACK batch. The server clamps
     cwnd and ssthresh to 64 KiB, floors smoothed RTT at 100 ms,
@@ -3761,7 +3860,7 @@ host bits ignored. Every per-address limit uses that one key:
 the handshake, dial, and reply-resend rate buckets; the
 unauthenticated-handshake count (32) and the UDP session count
 (256); and the queued-byte and admission-reservation accounting
-(24 MiB queued per key, Section 7.3). Rotating source addresses
+(28 MiB queued per key, Section 7.3). Rotating source addresses
 inside one IPv6 /64 therefore earns no fresh allowance — the
 whole /64 shares one bucket and one set of counts — while
 rotating across distinct /64 prefixes (or distinct IPv4
@@ -3790,8 +3889,8 @@ datagram zero padding at most 512 bytes (Sections 3.1, 3.2,
 streams per trunk, 64 pending streams, 64 KiB parked per pending
 stream before SYNACK in at most 1024 queue chunks (Section 7.2),
 256 KiB outbound queue per stream, 4096 chunks
-per queue, 18 MiB queued per trunk / 24 MiB per per-address key /
-64 MiB global queued, admission reservations 16 MiB inbound /
+per queue, 20 MiB queued per trunk / 28 MiB per per-address key /
+72 MiB global queued, admission reservations 16 MiB inbound /
 2 MiB outbound per trunk, 16 MiB / 8 MiB per key, 48 MiB / 16 MiB
 global, 128 control frames queued per trunk of which droppable
 frames may fill at most 64, 4096 retained stream generations per

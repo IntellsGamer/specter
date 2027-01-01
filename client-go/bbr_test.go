@@ -48,12 +48,14 @@ func TestBBRStartupDrainProbeBWGains(t *testing.T) {
 			now.Add(time.Duration(i)*50*time.Millisecond))
 	}
 	// Inflight is zero, at or below the BDP, so DRAIN
-	// exits to PROBE_BW at the 1.25 gain in the same
-	// batch that leaves STARTUP.
+	// exits to PROBE_BW in the same batch that leaves
+	// STARTUP. The entry phase is randomized for flow
+	// fairness; pin it to the up phase for gain checks.
 	at := now.Add(400 * time.Millisecond)
 	if u.bbr.mode != bbrProbeBW {
 		t.Fatalf("mode = %v, want PROBE_BW", u.bbr.mode)
 	}
+	u.bbr.cycleIdx = 0
 	if rate := u.paceRateLocked(); rate < 1.25*99000 ||
 		rate > 1.25*101000 {
 		t.Fatalf("PROBE_BW up pacing = %v, want 1.25x", rate)
@@ -139,9 +141,10 @@ func TestBBRBwMaxFilterWindow(t *testing.T) {
 	}
 }
 
-// App-limited batches measure demand, not capacity: they do
-// not seed or move the estimate. Backlogged delivery seeds
-// from the first sampled batch.
+// App-limited batches measure demand, not capacity: they
+// seed only a lower bound before any estimate exists, so
+// cwnd and pacing are bounded when bulk follows trickle,
+// and never move a standing estimate.
 func TestBBRAppLimitedExcluded(t *testing.T) {
 	now := time.Now()
 	u := bbrTestSession(now)
@@ -150,8 +153,8 @@ func TestBBRAppLimitedExcluded(t *testing.T) {
 		u.ccSampleLocked(50*time.Millisecond, 1224,
 			now.Add(time.Duration(i)*50*time.Millisecond))
 	}
-	if u.bbr.started || u.bwEst != 0 {
-		t.Fatalf("app-limited batches seeded: bwEst=%v", u.bwEst)
+	if !u.bbr.started || u.bwEst <= 0 || u.bwEst > 30000 {
+		t.Fatalf("app-limited lower-bound seed: bwEst=%v", u.bwEst)
 	}
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, 5000,
@@ -358,6 +361,7 @@ func TestBBRExtraAckedAllowance(t *testing.T) {
 		t.Fatalf("extraAcked = %v on steady ACKs",
 			u.bbr.extraAcked)
 	}
+	u.bbr.mode = bbrProbeBW
 	// 20000 bytes acked 10ms after the previous batch:
 	// the estimate predicts 1000.
 	u.ccSampleLocked(50*time.Millisecond, 20000,
@@ -372,9 +376,10 @@ func TestBBRExtraAckedAllowance(t *testing.T) {
 }
 
 // The exempt budget is floored by the ACK need at the
-// receive rate, and ACK charges never touch the data
-// pacing tokens, so upload at the pacing floor progresses
-// beside a fast download.
+// receive rate, with the ACK threshold scaled so the
+// need stays a bounded share of the uplink estimate,
+// and ACK charges share the data pacing tokens down to
+// the debt floor instead of summing past the uplink.
 func TestAckBudgetFlooredByRecvRate(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	u := testUDPSession(t, modeUDPMux)
@@ -386,29 +391,39 @@ func TestAckBudgetFlooredByRecvRate(t *testing.T) {
 		900*time.Millisecond
 	u.tokens = paceBurst(u.paceRateLocked())
 	u.exemptTokens = 10000
-	// A 1MB/s download needs about 120KB/s of ACK budget.
+	// A 1MB/s download beside a collapsed uplink
+	// estimate: the ACK threshold scales up so the
+	// ACK stream is a bounded share, not the whole
+	// uplink several times over.
 	u.recvRate = 1e6
 	u.recvRateAt = now
 	need := u.ackNeedRateLocked(now)
 	budget := u.exemptBudgetRateLocked(u.paceRateLocked(), now)
 	share := u.ackShareIntervalLocked()
 	tokens := u.tokens
+	threshold := u.ackThresholdLocked(now)
 	u.mu.Unlock()
-	if need < 100000 || budget < need {
-		t.Fatalf("ACK budget %v below need %v", budget, need)
+	if threshold < 8 {
+		t.Fatalf("ACK threshold %d did not scale", threshold)
 	}
-	if share > 5*time.Millisecond {
-		t.Fatalf("ACK share interval = %v, want 5ms floor",
-			share)
+	if need > 30000 || budget < need {
+		t.Fatalf("ACK budget %v need %v unbounded", budget, need)
+	}
+	if share > 25*time.Millisecond {
+		t.Fatalf("ACK share interval = %v unbounded", share)
 	}
 	for i := 0; i < 20; i++ {
 		u.sendAck()
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.tokens != tokens {
-		t.Fatalf("ACK stream charged data tokens: %v -> %v",
+	if u.tokens >= tokens {
+		t.Fatalf("ACK stream did not charge pacing tokens: %v -> %v",
 			tokens, u.tokens)
+	}
+	if floor := ccDebtFloor(u.paceRateLocked()); u.tokens < floor {
+		t.Fatalf("ACK token debt %v below floor %v",
+			u.tokens, floor)
 	}
 	if u.ctrlSeq == 0 {
 		t.Fatal("no ACK sent beside fast download")

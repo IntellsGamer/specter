@@ -22,9 +22,10 @@ import (
 //   - PROBE_RTT caps inflight at four packets for 200ms when
 //     the minRTT filter expires, so a fresh propagation
 //     sample is measured with an empty queue.
-//   - The cwnd gain is 2 in STARTUP, DRAIN, and PROBE_BW, so
-//     the inflight cap is 2*BDP plus an ACK-aggregation
-//     allowance. Loss does not cut cwnd in this mode.
+//   - The cwnd gain is 2 in DRAIN and PROBE_BW and 1.5 in
+//     STARTUP, so the inflight cap is gain*BDP plus an
+//     ACK-aggregation allowance. Loss does not cut cwnd
+//     in this mode.
 //
 // All rates and byte counts here are wire bytes: delivery
 // samples count sealed datagram lengths, pacing tokens are
@@ -125,6 +126,47 @@ type bbrState struct {
 	// only on the second, so one jittered batch cannot
 	// discard the estimate.
 	collapseCount int
+	// minRTTConfirms counts low-inflight confirmations
+	// accepted for the standing baseline value, and
+	// minRTTBornAt is when that value was set. At most
+	// one low-inflight confirmation extends the filter,
+	// and no confirmation extends a baseline older than
+	// sixty seconds, so a baseline set above the true
+	// propagation delay cannot be confirmed forever by
+	// queue-inflated samples.
+	minRTTConfirms int
+	minRTTBornAt   time.Time
+	// capLimitedSince is when the current receive-window
+	// cap episode began, and capLimitedHighRTT whether
+	// samples during it ran far above the baseline. The
+	// end of a sustained episode re-enters STARTUP: the
+	// estimate was frozen or seeded at the cap while the
+	// path may have had far more capacity.
+	capLimitedSince   time.Time
+	capLimitedHighRTT bool
+	// highRTTRounds counts consecutive rounds with RTT
+	// far above the baseline and delivery below the
+	// estimate, the standing-queue signature that
+	// triggers a drain and filter cap.
+	highRTTRounds int
+	// lastStartupAt bounds STARTUP re-entry from
+	// probe and cap-open triggers.
+	lastStartupAt time.Time
+	// roundDelivered and roundAt anchor the current
+	// round's delivered count and start, so a sample
+	// can be bounded by the round's average delivery
+	// rate instead of one compressed ACK batch.
+	roundDelivered int64
+	roundAt        time.Time
+	// probeUpRepeats counts up-probe phase repeats and
+	// probeUpPending records delivery above the estimate
+	// with an empty queue since the last cycle advance,
+	// evidence that arrives a round after the up phase
+	// that sent it.
+	probeUpRepeats int
+	probeUpPending bool
+	probeUpRounds  int
+	maxSampleRatio float64
 
 	// pending carries the per-packet snapshot of the latest
 	// packet an ACK batch retired, filled by
@@ -141,6 +183,15 @@ type bbrAckInfo struct {
 	firstSent   time.Time
 	sentAt      time.Time
 	appLimited  bool
+	capLimited  bool
+	// batchFirstSent is the first-send time of the
+	// earliest packet the batch retired, so the sample
+	// can be bounded by the batch's send span.
+	// batchDelivered and batchDeliveredAt are that
+	// packet's delivery snapshot.
+	batchFirstSent   time.Time
+	batchDelivered   int64
+	batchDeliveredAt time.Time
 }
 
 // pacingGainLocked is the pacing gain for the current mode.
@@ -199,7 +250,18 @@ func (u *udpSession) bbrInflightCapLocked(now time.Time) int {
 	if bdp <= 0 {
 		return 0
 	}
-	capF := bbrCwndGain*bdp + u.bbr.extraAcked
+	gain := bbrCwndGain
+	if u.bbr.started && u.bbr.mode == bbrStartup {
+		// A smaller inflight gain in STARTUP bounds
+		// the queue the startup pacing gain builds:
+		// at gain two the standing queue is a full
+		// BDP before full-bandwidth detection exits,
+		// which on a slow link is the whole delay
+		// budget. Delivery still grows by half per
+		// round, past the full-bandwidth threshold.
+		gain = 1.5
+	}
+	capF := gain*bdp + u.bbr.extraAcked
 	if capF < 4*bbrMSS {
 		capF = 4 * bbrMSS
 	}
@@ -239,9 +301,28 @@ func (u *udpSession) bbrStampLocked(p *udpPkt, now time.Time) {
 	p.bbrFirstSent = now
 	// App-limited at send: less than half the window was
 	// inflight or backlogged, so delivery measures demand
-	// rather than capacity.
-	p.bbrAppLimited = float64(u.inflightByt+u.backlogByt+len(p.data)) <
-		u.cwnd/2
+	// rather than capacity. Backlog already includes
+	// this packet at stamp time. The backlog form covers
+	// a window that has already shrunk to the trickle
+	// rate: inflight then fills much of the small window
+	// and the half-window test alone reads demand as
+	// capacity, exiting STARTUP at the trickle rate.
+	// With almost nothing backlogged behind it and
+	// inflight well inside the window, the sender is
+	// demand-limited however small the window has become.
+	p.bbrAppLimited = float64(u.inflightByt+u.backlogByt) <
+		u.cwnd/2 ||
+		(u.backlogByt <= udpMaxChunk &&
+			float64(u.inflightByt) < u.cwnd/2)
+	// Cap-limited at send: the advertised receive window
+	// is the binding window while demand is backlogged,
+	// so delivery measures the cap, not the path. The
+	// inflight cap from the bandwidth model is not an
+	// external cap and does not count here.
+	p.bbrCapLimited = u.rwndRemote > 0 &&
+		float64(u.rwndRemote) < u.cwnd &&
+		float64(u.inflightByt+u.backlogByt) >=
+			float64(u.rwndRemote)/2
 }
 
 // bbrIdleLocked applies delay-mode idle aging: the bandwidth
@@ -308,18 +389,26 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 	// minRTT expiry is judged before this sample refreshes
 	// the filter, so an expired filter arms PROBE_RTT even
 	// when the sample itself is the fresh measurement.
+	if b.minRTTBornAt.IsZero() && !u.minRTTAt.IsZero() {
+		b.minRTTBornAt = u.minRTTAt
+	}
 	expired := b.probeRTTPending ||
 		(u.minRTT > 0 && !u.minRTTAt.IsZero() &&
-			now.Sub(u.minRTTAt) > bbrMinRTTWindow)
+			now.Sub(u.minRTTAt) > bbrMinRTTWindow) ||
+		(u.minRTT > 0 && !b.minRTTBornAt.IsZero() &&
+			now.Sub(b.minRTTBornAt) > 6*bbrMinRTTWindow)
 
 	ackedWire := int64(0)
 	sample := 0.0
+	var sampleInterval time.Duration
 	haveSample := false
 	appLimited := false
+	capLimited := false
 	pktDelivered := b.delivered
 	if haveInfo && info.wire > 0 {
 		ackedWire = info.wire
 		appLimited = info.appLimited
+		capLimited = info.capLimited
 		pktDelivered = info.delivered
 		// Delivery rate over the longer of the ACK-side
 		// interval (snapshot delivered stamp to now) and
@@ -330,10 +419,45 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 			interval = send
 		}
 		if interval > 0 {
+			sampleInterval = interval
 			delivered := b.delivered + ackedWire - info.delivered
 			if delivered > 0 {
 				sample = float64(delivered) / interval.Seconds()
 				haveSample = true
+			}
+		}
+		// The earliest packet in the batch carries an
+		// older snapshot: its interval spans the whole
+		// batch, so a jitter-compressed ACK burst that
+		// inflates the latest packet's sample is bounded
+		// by the batch-span sample. The send span bounds
+		// it the same way from the other side: delivery
+		// over the batch cannot exceed the rate the
+		// batch was sent at, plus one packet interval.
+		if haveSample && !info.batchDeliveredAt.IsZero() {
+			if iv := now.Sub(info.batchDeliveredAt); iv > 0 {
+				delivered := b.delivered + ackedWire -
+					info.batchDelivered
+				if delivered > 0 {
+					if s := float64(delivered) /
+						iv.Seconds(); s < sample {
+						sample = s
+					}
+				}
+			}
+		}
+		if haveSample && !info.batchFirstSent.IsZero() &&
+			info.sentAt.After(info.batchFirstSent) {
+			span := info.sentAt.Sub(info.batchFirstSent)
+			// Add one average packet interval: the
+			// span between first and last send
+			// excludes the last packet's own spacing.
+			if ackedWire > 0 && span > 0 {
+				span += span / time.Duration(
+					max(1, ackedWire/(udpMaxChunk+udpDataPrefix)-1))
+			}
+			if s := float64(ackedWire) / span.Seconds(); s < sample {
+				sample = s
 			}
 		}
 	} else if ackedBytes > 0 {
@@ -342,8 +466,9 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 			u.cwnd/2
 		pktDelivered = b.delivered
 		if !b.lastAckAt.IsZero() && now.After(b.lastAckAt) {
+			sampleInterval = now.Sub(b.lastAckAt)
 			sample = float64(ackedWire) /
-				now.Sub(b.lastAckAt).Seconds()
+				sampleInterval.Seconds()
 			haveSample = true
 		}
 	}
@@ -353,6 +478,33 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		float64(u.inflightByt+u.backlogByt)+float64(ackedWire) <
 			u.cwnd/2 {
 		appLimited = true
+	}
+	// Cap-limited delivery measures the advertised
+	// window, not the path, exactly as app-limited
+	// delivery measures demand: both are limited for
+	// filter, round, and full-bandwidth purposes.
+	limited := appLimited || capLimited
+	bwBefore := b.bw
+	// Bound the sample by the current round's average
+	// delivery rate: ACK compression inside a round
+	// cannot create delivered bytes, so a batch sample
+	// far above the round average is timing, not
+	// capacity. The allowance covers a probe phase
+	// whose delivery is still ramping inside the round.
+	if haveSample && !limited && ackedWire > 0 &&
+		rtt > 0 && u.minRTT > 0 && rtt > u.minRTT*5/4 &&
+		!b.roundAt.IsZero() && now.After(b.roundAt) {
+		elapsed := now.Sub(b.roundAt)
+		if u.minRTT <= 0 || elapsed >= u.minRTT/4 {
+			delivered := b.delivered + ackedWire -
+				b.roundDelivered
+			if delivered > 0 {
+				avg := float64(delivered) / elapsed.Seconds()
+				if cap := avg * 1.03; sample > cap {
+					sample = cap
+				}
+			}
+		}
 	}
 
 	// minRTT filter update. A sample below the standing
@@ -371,6 +523,8 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		case u.minRTT == 0 || rtt < u.minRTT:
 			u.minRTT, u.minRTTAt = rtt, now
 			u.minRTTPrev = 0
+			b.minRTTConfirms = 0
+			b.minRTTBornAt = now
 			minRTTRefreshed = true
 		case b.mode == bbrProbeRTT &&
 			u.inflightByt <= bbrProbeDrained &&
@@ -388,24 +542,39 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 			// the path lengthened.
 			u.minRTT, u.minRTTAt = rtt, now
 			u.minRTTPrev = 0
+			b.minRTTConfirms = 0
+			b.minRTTBornAt = now
 			minRTTRefreshed = true
 		case expired && u.inflightByt <= bbrProbeDrained &&
 			rtt <= u.minRTT+u.minRTT/4:
 			u.minRTTAt = now
+			b.minRTTConfirms++
 			minRTTRefreshed = true
 		case !expired && !u.minRTTAt.IsZero() &&
 			now.Sub(u.minRTTAt) > bbrMinRTTWindow/2 &&
-			rtt <= u.minRTT+u.minRTT/8:
-			// A sample near the baseline in the
-			// second half of the filter window
-			// confirms it still describes the
-			// path, so steady traffic does not pay
-			// a PROBE_RTT stall every window for a
-			// baseline it keeps confirming. A
-			// lengthened or queue-inflated path
-			// stops confirming and the filter
-			// expires into the probe as before.
+			rtt <= u.minRTT+u.minRTT/8 &&
+			((u.inflightByt <= bbrProbeDrained &&
+				b.minRTTConfirms < 1) ||
+				rtt <= u.minRTT+u.minRTT/16):
+			// A sample near the baseline in the second
+			// half of the filter window confirms it
+			// still describes the path, so steady
+			// traffic does not pay a PROBE_RTT stall
+			// every window for a baseline it keeps
+			// confirming. At high inflight only a
+			// sample very near the baseline confirms,
+			// and low-inflight confirmation is capped
+			// once per baseline value: a queue-inflated
+			// sample near a baseline that was itself
+			// set above the propagation delay otherwise
+			// confirms it forever, PROBE_RTT never
+			// runs, and every BDP stays inflated. The
+			// baseline age cap in the expiry test
+			// bounds even confirmed baselines.
 			u.minRTTAt = now
+			if u.inflightByt <= bbrProbeDrained {
+				b.minRTTConfirms++
+			}
 		}
 	}
 
@@ -423,7 +592,7 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		// decayed and capped at half a BDP, so jittered
 		// ACK return cannot add a whole extra BDP of
 		// standing queue on top of the cwnd gain.
-		if b.bw > 0 && !appLimited && !probeSample &&
+		if b.bw > 0 && !limited && !probeSample &&
 			!b.lastAckAt.IsZero() && now.After(b.lastAckAt) {
 			expected := b.bw * now.Sub(b.lastAckAt).Seconds()
 			extra := float64(ackedWire) - expected
@@ -431,19 +600,35 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 				extra = 0
 			}
 			b.extraAcked = 0.75*b.extraAcked + 0.25*extra
+			// The allowance is smaller in STARTUP and
+			// DRAIN, where the inflight cap already
+			// stands at twice the BDP and aggregation
+			// headroom adds directly to the queue
+			// STARTUP builds.
+			allow := 0.5
+			if b.mode == bbrStartup {
+				allow = 0
+			} else if b.mode == bbrDrain {
+				allow = 0.25
+			}
 			if bdp := u.bbrBDPLocked(now); bdp > 0 &&
-				b.extraAcked > bdp/2 {
-				b.extraAcked = bdp / 2
+				b.extraAcked > bdp*allow {
+				b.extraAcked = bdp * allow
 			}
 		}
 		b.delivered += ackedWire
 		b.deliveredAt = now
 		b.lastAckAt = now
-		if !appLimited && !probeSample &&
+		if !limited && !probeSample &&
 			pktDelivered >= b.nextRoundDelivered {
 			b.round++
 			b.nextRoundDelivered = b.delivered
+			b.roundDelivered = b.delivered
+			b.roundAt = now
 			roundStart = true
+		} else if b.roundAt.IsZero() && !limited && !probeSample {
+			b.roundDelivered = b.delivered
+			b.roundAt = now
 		}
 	}
 
@@ -466,7 +651,7 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 	pacingLimited := probeSample || b.mode == bbrDrain ||
 		(b.mode == bbrProbeBW &&
 			bbrProbeBWGains[b.cycleIdx] < 1)
-	if b.started && haveSample && !appLimited &&
+	if b.started && haveSample && !limited &&
 		!pacingLimited && sample > 0 &&
 		b.bw > 0 && sample < b.bw/4 && rtt > 0 &&
 		u.minRTT > 0 && rtt > 2*u.minRTT {
@@ -475,10 +660,41 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 			b.filter = nil
 			b.collapseCount = 0
 		}
-	} else if haveSample && !appLimited && !probeSample {
+	} else if haveSample && !limited && !probeSample {
 		b.collapseCount = 0
 	}
-	if haveSample && !appLimited && !probeSample && sample > 0 &&
+	// A limited sample before any estimate exists still
+	// proves a lower bound on capacity: delivery at that
+	// rate happened. Seeding from it bounds pacing and
+	// the inflight cap when bulk follows trickle or a
+	// capped window opens, instead of leaving cwnd to
+	// grow unbounded with no estimate to check it. It
+	// seeds only; limited samples never update a
+	// standing estimate.
+	seedPrompt := sampleInterval > 0 &&
+		sampleInterval <= 250*time.Millisecond
+	if u.minRTT > 0 && sampleInterval > 0 &&
+		sampleInterval <= 4*u.minRTT {
+		seedPrompt = true
+	}
+	if haveSample && limited && !probeSample && !b.started &&
+		u.bwEst <= 0 && seedPrompt &&
+		sample >= 4096 && !math.IsNaN(sample) &&
+		!math.IsInf(sample, 0) {
+		if u.ceiling > 0 && sample > u.ceiling {
+			sample = u.ceiling
+		}
+		b.filter = []bbrBwSample{{round: b.round, bw: sample}}
+		b.bw = sample
+		b.started = true
+		b.mode = bbrStartup
+		b.fullBw = sample
+		b.fullBwCount = 0
+		u.bwEst = sample
+		u.bwEstAt = now
+		u.clearAgedLocked()
+	}
+	if haveSample && !limited && !probeSample && sample > 0 &&
 		!math.IsNaN(sample) && !math.IsInf(sample, 0) {
 		if u.ceiling > 0 && sample > u.ceiling {
 			sample = u.ceiling
@@ -523,12 +739,119 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		return
 	}
 
+	// Cap-episode and standing-queue tracking, and
+	// STARTUP re-entry. A sustained receive-window cap
+	// freezes or seeds the estimate at the cap rate;
+	// when it opens, the PROBE_BW cycle would take many
+	// rounds to probe back to capacity, so a sustained
+	// episode ends in STARTUP instead. Delivery above
+	// the estimate with an empty queue in PROBE_BW is
+	// the same signature from a capacity increase: the
+	// up-probe found more than the estimate, and
+	// STARTUP follows it at startup gain rather than
+	// one cycle phase at a time. Both are rate-limited
+	// so a stable path does not cycle through STARTUP.
+	enterStartup := func() {
+		if !b.lastStartupAt.IsZero() &&
+			now.Sub(b.lastStartupAt) < 5*time.Second {
+			return
+		}
+		b.lastStartupAt = now
+		b.mode = bbrStartup
+		b.fullBw = b.bw
+		b.fullBwCount = 0
+	}
+	if capLimited && ackedWire > 0 {
+		if b.capLimitedSince.IsZero() {
+			b.capLimitedSince = now
+			b.capLimitedHighRTT = false
+		}
+		if rtt > 0 && u.minRTT > 0 && rtt > u.minRTT*3/2 {
+			b.capLimitedHighRTT = true
+		}
+	} else if !b.capLimitedSince.IsZero() && ackedWire > 0 &&
+		!limited {
+		sustained := now.Sub(b.capLimitedSince)
+		need := time.Second
+		if u.minRTT > 0 && 2*u.minRTT > need {
+			need = 2 * u.minRTT
+		}
+		b.capLimitedSince = time.Time{}
+		highRTT := b.capLimitedHighRTT
+		b.capLimitedHighRTT = false
+		if sustained >= need &&
+			(b.mode == bbrProbeBW || b.mode == bbrDrain) &&
+			(highRTT || sustained >= 2*need) {
+			enterStartup()
+		}
+	}
+	// The up-probe phase repeats while it keeps finding
+	// capacity with an empty queue (see the cycle
+	// advance below), which ramps a capacity increase
+	// at probe gain per round instead of one up phase
+	// per cycle.
+	if b.mode == bbrProbeBW && haveSample && bwBefore > 0 {
+		if ratio := sample / bwBefore; ratio > b.maxSampleRatio {
+			b.maxSampleRatio = ratio
+		}
+	}
+	if b.mode == bbrProbeBW && haveSample && !limited &&
+		bwBefore > 0 && sample > bwBefore*1.03 &&
+		rtt > 0 && u.minRTT > 0 && rtt <= u.minRTT*6/5 {
+		if bdp := u.bbrBDPLocked(now); bdp <= 0 ||
+			float64(u.inflightByt) <= bdp*1.5 {
+			b.probeUpPending = true
+			if roundStart {
+				b.probeUpRounds++
+				if b.probeUpRounds >= 2 {
+					b.probeUpRounds = 0
+					enterStartup()
+				}
+			}
+		}
+	} else if roundStart && b.mode == bbrProbeBW {
+		b.probeUpRounds = 0
+	}
+	// Standing queue: RTT far above the baseline for
+	// consecutive rounds while delivery runs below the
+	// estimate means the estimate stands above the
+	// bottleneck share and pacing keeps the queue full.
+	// Drain it and cap the filter at the measured
+	// delivery, instead of waiting out the max filter.
+	// A lengthened route delivers at the estimate and
+	// does not trigger this.
+	if roundStart && haveSample && !limited && !probeSample &&
+		b.mode == bbrProbeBW && rtt > 0 && u.minRTT > 0 &&
+		rtt > u.minRTT*7/4 && bwBefore > 0 &&
+		sample < bwBefore*0.95 {
+		b.highRTTRounds++
+		if b.highRTTRounds >= 3 {
+			b.highRTTRounds = 0
+			// Drain pacing empties the queue; the
+			// filter is left standing, since the
+			// sample under cross traffic measures
+			// the share, not the path, and capping
+			// to it would strand the estimate when
+			// the cross traffic ends. A sustained
+			// collapse still expires the filter
+			// through the collapse test above.
+			b.mode = bbrDrain
+		}
+	} else if roundStart && rtt > 0 && u.minRTT > 0 &&
+		rtt < u.minRTT*5/4 {
+		// Hysteresis: only a round near the baseline
+		// clears the standing-queue count, so jittered
+		// RTT samples do not reset it between rounds
+		// that each show the queue.
+		b.highRTTRounds = 0
+	}
+
 	// PROBE_RTT entry: the minRTT filter expired and this
 	// batch is real delivery, not app-limited idle trickle.
 	// Inflight already at or below four packets measures a
 	// queue-free RTT without the cap, so it only refreshes
 	// the filter.
-	if expired && ackedWire > 0 && !appLimited &&
+	if expired && ackedWire > 0 && !limited &&
 		b.mode != bbrProbeRTT {
 		if u.inflightByt > 4*bbrMSS {
 			b.probeRTTPrev = b.mode
@@ -564,7 +887,7 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		// with a real delivery sample: app-limited rounds
 		// measure demand, so their lack of growth says
 		// nothing about the path.
-		if roundStart && !appLimited && haveSample {
+		if roundStart && !limited && haveSample {
 			if b.bw >= b.fullBw*1.25 {
 				b.fullBw = b.bw
 				b.fullBwCount = 0
@@ -581,7 +904,14 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 			if bdp := u.bbrBDPLocked(now); bdp > 0 &&
 				float64(u.inflightByt) <= bdp {
 				b.mode = bbrProbeBW
-				b.cycleIdx = 0
+				// Randomize the probe phase: flows
+				// that start together otherwise
+				// probe up and down in lockstep and
+				// the phase-locked split persists.
+				u.rngMu.Lock()
+				b.cycleIdx = int(splitmix(&u.rng) %
+					uint64(len(bbrProbeBWGains)))
+				u.rngMu.Unlock()
 				b.cycleAt = now
 			}
 		}
@@ -590,10 +920,41 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		if minRTT <= 0 {
 			minRTT = u.minRTT
 		}
-		if ackedWire > 0 && !appLimited && minRTT > 0 &&
+		if ackedWire > 0 && !limited && minRTT > 0 &&
 			now.Sub(b.cycleAt) >= minRTT &&
 			(roundStart || now.Sub(b.cycleAt) >= 2*minRTT) {
-			b.cycleIdx = (b.cycleIdx + 1) % len(bbrProbeBWGains)
+			// Stay in the up-probe phase while it
+			// keeps finding capacity above the
+			// estimate with the queue empty: a
+			// capacity increase then ramps at probe
+			// gain per round instead of waiting out
+			// the rest of the cycle between up
+			// phases. On a stable path the up phase
+			// builds queue, RTT rises past the gate,
+			// and the cycle advances as usual.
+			// The evidence arrives a round after the
+			// up phase sent it, during the down
+			// phase: bounce back to the up phase
+			// there as well.
+			stayUp := b.probeUpPending ||
+				(b.cycleIdx <= 1 && haveSample &&
+					bwBefore > 0 &&
+					sample > bwBefore*1.02 &&
+					rtt > 0 && rtt <= minRTT*6/5)
+			b.probeUpPending = false
+			if stayUp {
+				if bdp := u.bbrBDPLocked(now); bdp > 0 &&
+					float64(u.inflightByt) > bdp*1.5 {
+					stayUp = false
+				}
+			}
+			if stayUp {
+				b.cycleIdx = 0
+				b.probeUpRepeats++
+			} else {
+				b.cycleIdx = (b.cycleIdx + 1) %
+					len(bbrProbeBWGains)
+			}
 			b.cycleAt = now
 		}
 	case bbrProbeRTT:
@@ -614,7 +975,16 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 			if b.probeMinRTT > 0 {
 				u.minRTT, u.minRTTAt = b.probeMinRTT, now
 				u.minRTTPrev = 0
+				b.minRTTConfirms = 0
+				b.minRTTBornAt = now
 				b.probeMinRTT = 0
+			} else {
+				// Exit by overrun without a drained
+				// sample: the standing baseline gets
+				// a fresh age bound from the probe,
+				// so the age cap does not re-enter
+				// PROBE_RTT on the next batch.
+				b.minRTTBornAt = now
 			}
 			b.mode = b.probeRTTPrev
 			if b.mode == bbrProbeRTT {
@@ -629,14 +999,16 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 	// cwnd is set from the BBR target each ACK batch, not
 	// grown or halved: gain*BDP plus aggregation allowance,
 	// floored at four packets, capped at four packets in
-	// PROBE_RTT. An app-limited batch does not move it:
-	// demand, not the path, sized that delivery, and
-	// re-deriving the window from it either dumps the
-	// window to a trickle-sized target or re-expands it
-	// ahead of resumed demand. Idle aging bounds the
-	// retained window instead.
+	// PROBE_RTT. A limited batch does not raise it:
+	// demand or the advertised cap, not the path, sized
+	// that delivery, and re-expanding the window ahead
+	// of resumed demand dumps it into the bottleneck.
+	// It does cap the window down to the target, so a
+	// window grown before the estimate seeded cannot
+	// stand above the model through a trickle.
 	if cap := u.bbrInflightCapLocked(now); cap > 0 &&
-		(!appLimited || b.mode == bbrProbeRTT) {
+		(!limited || b.mode == bbrProbeRTT ||
+			u.cwnd > float64(cap)) {
 		u.cwnd = float64(cap)
 		if u.cwnd > 64<<20 {
 			u.cwnd = 64 << 20
@@ -672,23 +1044,81 @@ func (u *udpSession) recvRateLocked(now time.Time) float64 {
 	return u.recvRate
 }
 
+// ackThresholdLocked is how many received data packets
+// one ACK covers. Two is the default for ACK clocking,
+// but on an asymmetric path ACK wire bytes at that rate
+// can rival the whole uplink estimate: the threshold
+// rises so the ACK stream stays a bounded share of the
+// pacing rate. ACKs are cumulative and the advertised
+// window is large, so covering more packets per ACK
+// costs no window clocking at bulk rates, and the
+// delayed-ACK timer still bounds latency at low rates.
+func (u *udpSession) ackThresholdLocked(now time.Time) int {
+	recv := u.recvRateLocked(now)
+	if recv <= 0 {
+		return 2
+	}
+	rate := u.paceRateLocked()
+	need := recv / (2 * udpMaxChunk) * ackDatagramBytes * 1.25
+	switch {
+	case need <= rate/4:
+		return 2
+	case need <= rate/2:
+		return 4
+	default:
+		return 8
+	}
+}
+
 // ackNeedRateLocked is the ACK datagram rate the current
-// receive rate needs: one worst-case ACK per two full
-// packets received, with half again of headroom.
+// receive rate needs at the current ACK threshold: one
+// worst-case ACK per threshold of full packets received,
+// with a quarter of headroom.
 func (u *udpSession) ackNeedRateLocked(now time.Time) float64 {
-	return u.recvRateLocked(now) / (2 * udpMaxChunk) *
-		ackDatagramBytes * 1.5
+	threshold := float64(u.ackThresholdLocked(now))
+	return u.recvRateLocked(now) / (threshold * udpMaxChunk) *
+		ackDatagramBytes * 1.25
+}
+
+// grantQuantumLocked is the consumed-credit quantum one
+// WIN grant covers. It grows on asymmetric paths, where
+// a fixed small quantum makes WIN datagrams a material
+// share of the uplink, and stays small where credit
+// return latency clocks the sender.
+func (u *udpSession) grantQuantumLocked(now time.Time) int64 {
+	recv := u.recvRateLocked(now)
+	rate := u.paceRateLocked()
+	switch {
+	case recv > 8*rate:
+		return 256 << 10
+	case recv > 2*rate:
+		return 128 << 10
+	default:
+		return 64 << 10
+	}
+}
+
+// winNeedRateLocked is the WIN datagram rate credit
+// return needs at the current receive rate and grant
+// quantum, at a worst-case datagram per grant.
+func (u *udpSession) winNeedRateLocked(now time.Time) float64 {
+	return u.recvRateLocked(now) /
+		float64(u.grantQuantumLocked(now)) * ackDatagramBytes
 }
 
 // exemptBudgetRateLocked is the aggregate pacing-exempt
 // refill rate: the exempt share of the pacing rate, floored
-// by the ACK need at the current receive rate. Without the
-// floor, a collapsed upload estimate starves ACKs for a
-// fast download and the peer's window stalls.
+// by the ACK and WIN need at the current receive rate.
+// Without the floor, a collapsed upload estimate starves
+// ACKs for a fast download and the peer's window stalls.
+// The need terms are themselves bounded by the ACK
+// threshold and grant quantum scaling above, so the
+// floor cannot claim multiples of a slow uplink.
 func (u *udpSession) exemptBudgetRateLocked(rate float64,
 	now time.Time) float64 {
 	budget := ccBudgetRate(rate)
-	if need := u.ackNeedRateLocked(now); need > budget {
+	if need := u.ackNeedRateLocked(now) +
+		u.winNeedRateLocked(now); need > budget {
 		budget = need
 	}
 	return budget
@@ -696,16 +1126,17 @@ func (u *udpSession) exemptBudgetRateLocked(rate float64,
 
 // droppableBudgetRateLocked is the droppable-lane refill
 // rate: the droppable share of the pacing rate, floored
-// by half the ACK need at the current receive rate. WIN
+// by the WIN need at the current receive rate. WIN
 // credit return rides this lane, and its need scales
-// with the download rate, not with the upload estimate:
-// tying the refill to a collapsed upload estimate alone
-// rations credit return to a packet per refill interval
-// and spirals the download down with it.
+// with the download rate and grant quantum, not with
+// the upload estimate: tying the refill to a collapsed
+// upload estimate alone rations credit return to a
+// packet per refill interval and spirals the download
+// down with it.
 func (u *udpSession) droppableBudgetRateLocked(rate float64,
 	now time.Time) float64 {
 	budget := ccDroppableRate(rate)
-	if need := u.ackNeedRateLocked(now) / 2; need > budget {
+	if need := u.winNeedRateLocked(now); need > budget {
 		budget = need
 	}
 	return budget

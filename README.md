@@ -451,16 +451,21 @@ stream slot, so a first stream cannot take the whole budget while
 others are pending, while growth may still spend that reserve
 down to half the fair share within the queue cap's headroom
 after those future minimums, and decay and admission sweeps
-shrink an idle or trickle window's charged share to its fair
-share immediately by its unused part, so maxed incumbents
-cannot pin a new bulk stream at the minimum; credit already
-granted to a sender stays usable through an acceptance
-ceiling that withholding earned credit — the whole grant at
+shrink an idle or trickle window toward its fair share by its
+unused part, so maxed incumbents cannot pin a new bulk stream
+at the minimum; credit already granted to a sender stays
+usable through an acceptance ceiling whose floor is queued
+bytes plus granted and pending credit, and that outstanding
+granted-but-unused credit remains charged against the
+promised-window budget until consumption or expiry releases
+it — shrinking the window or reclaiming the reservation does
+not free the charge while the sender can still spend the
+credit. Withholding earned credit — the whole grant at
 trickle rates, half at bulk rates, smooth between — and a
 decay clock halving the ceiling's excess over its target
-every ten seconds lower toward the charged window, so a
-trickle or idle sender's unused credit expires in tens of
-seconds instead of standing at its granted size).
+every ten seconds lower the ceiling toward the charged
+window, so a trickle or idle sender's unused credit expires
+in tens of seconds instead of standing at its granted size).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -1154,22 +1159,51 @@ the maximum delivery rate (wire bytes, padding included) over a
 10-round window, propagation delay is the minimum RTT over 10 s, and
 the sender paces at a gain times the bandwidth estimate while capping
 inflight at twice the bandwidth-delay product plus an
-ACK-aggregation allowance. STARTUP probes at
+ACK-aggregation allowance (an exponentially weighted average of
+acknowledgement surplus, bounded by half a BDP at both ends).
+STARTUP probes at
 gain 2.89 until bandwidth growth stalls for three rounds, DRAIN paces
 at 1/2.89 until inflight falls to one BDP, PROBE_BW cycles pacing
-gains [1.25, 0.75, 1, 1, 1, 1, 1, 1] one round each, and PROBE_RTT
+gains [1.25, 0.75, 1, 1, 1, 1, 1, 1] one round each, entered at
+a randomized phase so flows do not synchronize (the server
+resumes a post-idle probe at the 0.75 phase), and PROBE_RTT
 caps inflight at four datagrams when the minimum-RTT sample is over
 10 s old — on the client only where more than four datagrams are
-inflight, for 200 ms; on the server until a packet sent into the
-capped window re-measures the path, with a post-idle probe ending
-on the first fresh sample. Delivery samples use per-packet
+inflight, leaving after 200 ms once inflight has drained to the
+cap and a packet sent during the probe has been acknowledged, or
+after a bounded overrun of twice the minimum RTT plus 600 ms if
+loss keeps inflight above the cap or the probe flight
+unacknowledged; on the server holding for at least the longer of
+200 ms and the minimum RTT until a packet sent into the capped
+window re-measures the path with inflight drained to the cap,
+with a post-idle probe ending on the first fresh sample and a
+one-second bound after which an unmeasured baseline is re-probed
+half a filter window later. A minimum-RTT sample near the
+standing baseline in the second half of its 10 s window confirms
+and refreshes it on the client, so steady traffic does not pay a
+probe every window for a baseline it keeps confirming; a
+lengthened path stops confirming and expires into the probe.
+Delivery samples use per-packet
 snapshots, so ACK aggregation does not inflate the estimate, and
-app-limited samples never enter the bandwidth filter or seed it;
-the first non-app-limited ACK batch seeds the estimate directly.
-A sample under a quarter of the estimate with RTT over twice the
-propagation baseline expires the filter at once, so a collapsed
-path is followed instead of paced into. Loss does not cut the
+app-limited samples — including samples clocked by the
+PROBE_RTT cap itself — never enter the bandwidth filter or seed
+it; the first non-app-limited ACK batch seeds the estimate
+directly. Bottleneck collapse expires the filter only on two
+consecutive qualifying ACK batches (a sample under a quarter of
+the estimate with RTT over twice the propagation baseline), so
+one jittered batch cannot discard the estimate: on the client
+the test does not run while pacing is held below the estimate
+(DRAIN, the PROBE_BW down phase, or PROBE_RTT, where a low rate
+is the sender's own doing), and on the server each qualifying
+batch must carry at least four datagrams of delivered bytes
+behind a standing backlog. A collapsed path is then followed
+instead of paced into. Loss does not cut the
 window in BBR mode; retransmission still recovers the bytes.
+Pacing is floored at one packet per second (1224 B/s on the
+client, one maximum datagram of 1280 B/s on the server), with a
+burst of about 10 ms of rate clamped to [2448 B, 256 KiB] on the
+client and about 5 ms clamped to [2560 B, 256 KiB] on the server
+in BBR mode.
 Standalone ACKs are never starved by the pacing budget: the exempt
 bucket refill is floored by the ACK rate the receive stream needs, so
 an upload-only flow keeps its ACK clock in either direction.
@@ -1181,7 +1215,11 @@ is all per session: N udp-mux trunks run N independent controllers,
 so on a very slow link use few trunks (`mux_trunks: 1` or `2`).
 `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
 loss-only congestion behavior (the out-of-band control lane and other
-correctness fixes stay). The Python client accepts `udp_cc` for
+correctness fixes stay): at both Go endpoints a loss event cuts
+the window at most once per window of data, and an RTO loss cuts
+it to the 16 KiB floor, not only a fast-retransmit loss (the
+exact `ssthresh` formulas differ by endpoint; SPEC Section 9.4).
+The Python client accepts `udp_cc` for
 config compatibility but always runs the legacy AIMD behavior.
 Receivers ACK every second data datagram or
 after 10 ms (Python: 25 ms), whichever comes first. Full constants:
@@ -1650,8 +1688,8 @@ Caches and queues have hard caps, in full in SPEC Section 13:
 nonce cache 262144 entries / 130 s, DNS cache 10000 entries / 60 s
 with 1024 concurrent lookups, 1024 concurrent TCP connections,
 4096 UDP sessions (256 per per-address key, below), 4096 streams,
-8192 target connections, 256 concurrent dials, 64 MiB queued
-globally (18 MiB per trunk, 24 MiB per key), 256 streams and 64
+8192 target connections, 256 concurrent dials, 72 MiB queued
+globally (20 MiB per trunk, 28 MiB per key), 256 streams and 64
 pending per trunk, 128 queued control frames per trunk, and
 rate-bucket maps of at most 10000 keys each (further keys share
 one overflow bucket, so key flooding cannot reset a victim's
@@ -1660,8 +1698,12 @@ and globally: handshakes burst 240, refill 80/s per key, with
 caps of 256 concurrent unauthenticated handshakes globally and
 32 per key; target dials burst 300, refill 60/s per key and burst
 1500, refill 300/s globally; reply resends burst 20, refill 5/s
-per key. Server mux flow-control grants are batched in 64 KiB
-quanta (client: 16 KiB). The server logs target hostnames at
+per key. Mux flow-control grants are batched: the server
+flushes consumed credit at a window-scaled quantum (one
+thirty-second of the window, clamped to [16 KiB, 128 KiB]) or
+after a delay of one fiftieth of the propagation delay clamped
+to [1 ms, 5 ms]; the client at 64 KiB consumed, at once when a
+read empties the queue, or after 2 ms. The server logs target hostnames at
 debug level only, never at warn/info.
 **Per-address keying, exactly:** IPv4-mapped forms are unmapped,
 an IPv4 client keys on its exact address, and an IPv6 client keys
@@ -1727,11 +1769,13 @@ retry timing, the eviction tombstone lifetime, which
 warnings `SPECTER_LOG=error` silences, and cache eviction
 order are not identical between the two clients,
 and neither client should be read as a byte-for-byte
-reference for the other in those corners. Packaged frozen (for
-example as a one-file executable), the default config and
-ticket cache anchor beside the resolved executable, never
-inside a temporary extraction directory; pass an explicit
-config path when a packaging cannot guarantee that anchor.
+reference for the other in those corners. The Python client
+anchors its default config and ticket cache beside the real
+`client.py` (through `__file__`); it has no frozen or one-file
+executable anchoring, so a packaged form whose `__file__`
+points into a temporary extraction directory does not anchor
+beside the executable — pass an explicit config path there
+instead of relying on the default location.
 Uses `cryptography` if installed (fast AEAD and
 constant-time X25519), else a pure-Python fallback (browsing only; the
 pure-Python X25519 ladder is not constant-time, though low-order points

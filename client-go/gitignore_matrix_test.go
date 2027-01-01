@@ -225,7 +225,16 @@ func TestGitignoreMatrix(t *testing.T) {
 		"config.md.log_test.go",
 		"ticket.md", "tickets.md",
 		"ticket.md.log_test.go",
-		"tickets.md2", "CONFIG.MD", "Ticket.Md")
+		"tickets.md2", "CONFIG.MD", "Ticket.Md",
+		// The generic creds abbreviation, bare and
+		// under prefix, copy, digit, trailing-dot,
+		// trailing-space, alternate-stream and
+		// log-test spellings.
+		"creds", "creds.txt", "CREDS.TXT",
+		"my-creds.txt", "creds2", "creds.bak",
+		"creds.copy", "creds.", "creds ",
+		"creds:stream", "creds.log_test.go",
+		"creds.txt.log_test.go")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -246,7 +255,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		"auth.go", "private.go", "keys.go",
 		"pass.go", "privatekey.go",
 		"privatekey_test.go", "git-credentials.go",
-		"git-credentials_test.go"}
+		"git-credentials_test.go", "creds.go",
+		"creds_test.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

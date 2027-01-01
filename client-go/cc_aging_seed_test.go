@@ -285,10 +285,10 @@ func TestCCSecondIdleWindowRetainsAgedEstimate(t *testing.T) {
 	}
 }
 
-// ACK datagrams share the bottleneck with exempt traffic,
-// so a sent ACK is charged to the aggregate exempt bucket.
-// It never charges the data pacing tokens: an ACK stream
-// must not drive them into debt and block upload.
+// ACK datagrams share the bottleneck with exempt traffic
+// and upload data, so a sent ACK is charged to both the
+// aggregate exempt bucket and the data pacing tokens,
+// bounded by the debt floor.
 func TestAckLaneCountedInPacingAccounting(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	u := testUDPSession(t, modeUDPMux)
@@ -306,8 +306,9 @@ func TestAckLaneCountedInPacingAccounting(t *testing.T) {
 		t.Fatalf("ACK not counted in exempt bucket: %v",
 			u.exemptTokens)
 	}
-	if u.tokens != 10000 {
-		t.Fatalf("ACK charged data tokens: %v", u.tokens)
+	if u.tokens >= 10000 || u.tokens != u.exemptTokens {
+		t.Fatalf("ACK pacing charge: tokens %v exempt %v",
+			u.tokens, u.exemptTokens)
 	}
 }
 
@@ -473,8 +474,9 @@ func TestAckChargeBoundedAtDebtFloor(t *testing.T) {
 		t.Fatalf("ACK stream exempt bucket = %v pending=%v, want bounded debt and deferral",
 			u.exemptTokens, u.ackPending)
 	}
-	if u.tokens != 10000 {
-		t.Fatalf("ACK stream charged data tokens: %v", u.tokens)
+	if u.tokens >= 10000 ||
+		u.tokens < ccDebtFloor(rate) {
+		t.Fatalf("ACK stream pacing tokens: %v", u.tokens)
 	}
 	if !u.exemptAllowedLocked(true, reserve) {
 		t.Fatal("essential lane starved by ACK stream")
@@ -948,10 +950,10 @@ func TestDroppableUrgentLeavesRetransmitReserve(t *testing.T) {
 	t.Fatal("RTO retransmit starved by droppable urgent skim")
 }
 
-// An ACK stream at the pacing floor charges only the
-// exempt bucket, into bounded debt with further ACKs
-// deferred; the data pacing tokens stay untouched, so a
-// data packet remains affordable beside the ACK stream.
+// An ACK stream at the pacing floor charges the exempt
+// bucket and the data pacing tokens, each into bounded
+// debt with further ACKs deferred, so ACK plus data
+// cannot sum past the uplink estimate.
 func TestAckChargeBoundedInPacingBucket(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	u := testUDPSession(t, modeUDPMux)
@@ -970,8 +972,9 @@ func TestAckChargeBoundedInPacingBucket(t *testing.T) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.tokens != udpMaxTotal {
-		t.Fatalf("ACK stream charged data tokens: %v", u.tokens)
+	if u.tokens >= udpMaxTotal ||
+		u.tokens < ccDebtFloor(rate) {
+		t.Fatalf("ACK stream pacing tokens: %v", u.tokens)
 	}
 	if u.exemptTokens < -reserve || !u.ackPending {
 		t.Fatalf("ACK stream exempt bucket = %v pending=%v, want bounded debt and deferral",

@@ -129,7 +129,7 @@ const (
 	muxMaxStreams    = 256
 	muxMaxPending    = 64
 	muxQueueCap      = 256 << 10
-	globalQueuedCap  = 64 << 20
+	globalQueuedCap  = 72 << 20
 	globalStreamCap  = 4096
 	globalTargetCap  = 8192
 	globalDialCap    = 256
@@ -3557,13 +3557,18 @@ var globalDials atomic.Int64
 // inbound windows (pending reservations, pre-SYNACK parked data,
 // and SYNACK/WIN credit) plus outbound queue reservations never
 // exceed the trunk, address, or global budget, so a promised
-// window cannot fail later on enqueue. The trunk inbound budget
-// holds the minimum window for every stream slot
-// (256 x 64KiB = 16MiB); fair-share initial windows and idle
-// reclaim keep a few greedy streams from taking it all.
+// window cannot fail later on enqueue. The queued caps stand
+// above the admission totals by a control headroom: queues the
+// admission budgets do not reserve (control frames, SYNACKs,
+// parked essential frames) share the queued counters, and caps
+// set exactly at the admission totals let those bytes refuse
+// data sent inside promised credit once the budgets filled.
+// The trunk inbound budget holds the minimum window for every
+// stream slot (256 x 64KiB = 16MiB); fair-share initial windows
+// and idle reclaim keep a few greedy streams from taking it all.
 const (
-	perTrunkQueuedCap = 18 << 20
-	perIPQueuedCap    = 24 << 20
+	perTrunkQueuedCap = 20 << 20
+	perIPQueuedCap    = 28 << 20
 	autotuneWinBudget = 16 << 20 // per-trunk inbound window budget
 	trunkOutBudget    = 2 << 20  // per-trunk outbound queue budget
 	ipWinBudget       = 16 << 20
@@ -12305,7 +12310,7 @@ func (w *muxWriter) batchCap() int {
 		// interactive frames on a path that has proved
 		// nothing yet. The floor batch still makes
 		// progress and the hint rises with the estimate.
-		r := float64(w.trunk.rateHint.Load())
+		r := w.trunk.rateHintRate(time.Now())
 		if r == 0 {
 			// A reset hint is explicit: probe at the
 			// floor instead of holding the old peak.
@@ -12323,16 +12328,22 @@ func (w *muxWriter) batchCap() int {
 		// still probes at the floor once the held
 		// peak decays.
 		now := time.Now()
+		held := 0.0
 		if at := w.batchRateAt.Load(); at > 0 {
-			held := math.Float64frombits(
+			held = math.Float64frombits(
 				w.batchRatePeak.Load()) *
 				math.Exp(-now.Sub(
 					time.Unix(0, at)).Seconds())
-			if held > r {
-				r = held
-			}
 		}
-		if r > 0 {
+		if held > r {
+			// The held peak stands, but its stamp
+			// does not refresh: re-storing the
+			// decayed value as fresh on every call
+			// held the peak at its first decayed
+			// level indefinitely after the hint
+			// dropped.
+			r = held
+		} else if r > 0 {
 			w.batchRatePeak.Store(math.Float64bits(r))
 			w.batchRateAt.Store(now.UnixNano())
 		}
@@ -13767,16 +13778,17 @@ type muxStream struct {
 	// DATA: queued bytes plus credit already granted
 	// to the sender and not yet earned back. Decay
 	// shrinks targetWin, the window charged to the
-	// admission budgets, toward its target
-	// immediately by the unused part of the window,
-	// while winCeil keeps accepting data sent
-	// against credit granted before the shrink;
-	// withholding earned credit and the decay clock
-	// then lower winCeil toward targetWin, so a
-	// trickle or idle sender's unused credit expires
-	// over time instead of holding the ceiling at
-	// the consumption rate. Zero means targetWin
-	// (streams built without it).
+	// admission budgets, toward its target by the
+	// part of the window not already promised, while
+	// winCeil keeps accepting data sent against
+	// credit granted before the shrink; withholding
+	// earned credit and the decay clock then lower
+	// winCeil toward targetWin, and the charged
+	// window follows the promised total down as the
+	// sender consumes it, so aggregate promised
+	// credit never exceeds the budgets that charged
+	// it. Zero means targetWin (streams built
+	// without it).
 	winCeil      int64
 	outReserved  int64 // outbound queue space charged to budgets
 	reservation  *admissionReservation
@@ -13909,8 +13921,18 @@ type muxTrunk struct {
 	// the direction being granted instead of assuming
 	// the outbound estimate is symmetric.
 	recvHint atomic.Int64
-	bufTuner trunkBufTuner
-	queued   atomic.Int64 // this trunk's share of globalQueued
+	// Hint timestamps (unix nanoseconds) record when
+	// each hint was proven. A hint with no timestamp
+	// was set outside the publish path and reads as
+	// fresh; a published hint decays or expires by
+	// its age, so a rate proven before a path change
+	// or a long silence does not size grants or
+	// writer batches at its old value indefinitely.
+	rateHintAt atomic.Int64
+	rttHintAt  atomic.Int64
+	recvHintAt atomic.Int64
+	bufTuner   trunkBufTuner
+	queued     atomic.Int64 // this trunk's share of globalQueued
 	// grantedWin is this trunk's inbound admission reservation:
 	// pending minimums plus live streams' target windows,
 	// credit promised whether or not bytes have arrived.
@@ -14430,19 +14452,38 @@ func (s *muxStream) ceilLocked() int64 {
 	return s.winCeil
 }
 
+// promisedFloorLocked is the credit already promised
+// to the sender: queued bytes plus granted credit not
+// yet consumed. Earned credit waiting to grant is not
+// promised yet and withholding may still cancel it,
+// so it does not floor the charged window. The
+// charged window never shrinks below the promised
+// total, so aggregate promised credit stays inside
+// the admission budgets that charged it: releasing
+// the reservation while the acceptance ceiling kept
+// the promise let new streams be admitted against
+// budget that standing credit could still claim, and
+// the aggregate promise exceeded the budget until
+// in-credit data met a queue cap. Caller holds s.mu.
+func (s *muxStream) promisedFloorLocked() int64 {
+	s.inQ.mu.Lock()
+	inBytes := int64(s.inQ.bytes)
+	s.inQ.mu.Unlock()
+	return inBytes + s.peerCredit
+}
+
 // shrinkWinLocked lowers the charged window toward
-// target immediately, by at most the unused part of
-// the window: queued bytes stay charged, and the
+// target immediately, by at most the part of the
+// window not already promised: queued bytes, granted
+// credit, and earned credit stay charged until the
+// sender consumes or decay withholds them, and the
 // acceptance ceiling is untouched, so data sent
 // against credit granted before the shrink still
 // lands. It returns the reservation freed. Caller
 // holds s.mu.
 func (s *muxStream) shrinkWinLocked(target int64) int64 {
-	s.inQ.mu.Lock()
-	inBytes := int64(s.inQ.bytes)
-	s.inQ.mu.Unlock()
-	if target < inBytes {
-		target = inBytes
+	if floor := s.promisedFloorLocked(); target < floor {
+		target = floor
 	}
 	if s.targetWin <= target {
 		return 0
@@ -14697,7 +14738,19 @@ func (s *muxStream) maybeGrant(force bool) {
 			// is negligible and decay proceeds as
 			// before.
 			floor := int64(2 * s.recvRate)
-			if rtt := s.trunk.bufTuner.minRTTFor(); rtt > 0 {
+			rtt := s.trunk.bufTuner.minRTTFor()
+			if rtt <= 0 {
+				// A UDP trunk has no socket tuner
+				// samples; the session baseline
+				// hint is its propagation delay.
+				// Without it the floor is two
+				// seconds of rate, below one BDP
+				// on a path longer than that, and
+				// decay shrinks the window under
+				// the BDP it exists to protect.
+				_, rtt = s.trunk.grantRateRTT()
+			}
+			if rtt > 0 {
 				if bdp := int64(4 * s.recvRate *
 					rtt.Seconds()); bdp > floor {
 					floor = bdp
@@ -15013,6 +15066,14 @@ func (s *muxStream) maybeGrant(force bool) {
 	}
 	grant := s.grantPending
 	s.grantPending = 0
+	// Custody moves before the WIN frame is queued:
+	// credit the sender may already act on must stand
+	// in peerCredit from the moment it is promised,
+	// or a decay pass in the interval before the
+	// increment lowers the ceiling below credit in
+	// flight and refuses data sent inside it. A failed
+	// enqueue rolls the unqueued part back.
+	s.peerCredit += grant
 	s.mu.Unlock()
 	for grant > 0 {
 		n := grant
@@ -15022,11 +15083,14 @@ func (s *muxStream) maybeGrant(force bool) {
 		// Identity-checked: a grant timer or pump racing
 		// teardown must not credit a reused sid's new stream.
 		if !s.trunk.writer.enqueueWinIfQueue(s.id, s.outQ, uint32(n)) {
+			s.mu.Lock()
+			s.peerCredit -= grant
+			if s.peerCredit < 0 {
+				s.peerCredit = 0
+			}
+			s.mu.Unlock()
 			break
 		}
-		s.mu.Lock()
-		s.peerCredit += n
-		s.mu.Unlock()
 		grant -= n
 	}
 }
@@ -15401,6 +15465,17 @@ func (t *muxTrunk) reclaimWindowsBudget(now time.Time, idleOnly bool, extra int6
 		if inBytes > newWin {
 			newWin = inBytes
 		}
+		// Promised credit stays charged until the
+		// sender consumes it or withholding earns it
+		// back: releasing it here admitted new
+		// streams against budget standing credit
+		// could still claim. The decay target below
+		// still records the desired window, so
+		// consumption withholds toward it and the
+		// charged window follows the promise down.
+		if floor := s.promisedFloorLocked(); newWin < floor {
+			newWin = floor
+		}
 		// Record the desired window as the decay target:
 		// later consumption withholds earned credit
 		// toward it instead of re-granting, so the
@@ -15614,16 +15689,23 @@ func bdpGrantTarget(rate float64, rtt time.Duration,
 // directions need not share a rate), and the fresher
 // baseline of the two carriers.
 func (t *muxTrunk) grantRateRTT() (float64, time.Duration) {
-	rate, rtt := t.bufTuner.grantEvidence(time.Now())
+	now := time.Now()
+	rate, rtt := t.bufTuner.grantEvidence(now)
 	if rate <= 0 {
-		if hint := t.recvHint.Load(); hint > 0 {
-			rate = float64(hint)
-		} else if hint := t.rateHint.Load(); hint > 0 {
-			rate = float64(hint)
+		// Hint rates are wire bytes; grant windows
+		// are payload bytes. Scale by the payload
+		// fraction of a maximum datagram, or every
+		// BDP-sized grant overshoots by the padding
+		// and prefix share. The tuner rate above is
+		// application bytes and stands unscaled.
+		if hint := t.recvHintRate(now); hint > 0 {
+			rate = wireToPayload(hint)
+		} else if hint := t.rateHintRate(now); hint > 0 {
+			rate = wireToPayload(hint)
 		}
 	}
 	if rtt <= 0 {
-		rtt = time.Duration(t.rttHint.Load())
+		rtt = t.rttHintValue(now)
 	}
 	return rate, rtt
 }
@@ -15904,18 +15986,14 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 	}
 	// The SYNACK window is credit already promised;
 	// bytes queued while pending consumed part of it.
-	p.inQ.mu.Lock()
-	s.peerCredit = initWin - int64(p.inQ.bytes)
-	p.inQ.mu.Unlock()
-	if s.peerCredit < 0 {
-		s.peerCredit = 0
-	}
-	// Queue caps match the reservations; bytes a pending
-	// stream already queued were bounded by its minimum
-	// reservation and stay charged either way.
-	s.inQ.mu.Lock()
-	s.inQ.cap = int(initWin)
-	s.inQ.mu.Unlock()
+	// The snapshot is taken at publication under
+	// trunk.mu, serialized with pending DATA queueing:
+	// a snapshot here would miss bytes parked between
+	// it and publication and overstate the credit
+	// left. The queue cap likewise rises to the
+	// charged window only at publication, so parked
+	// data stays bounded by the pending minimum until
+	// the window is actually promised.
 	s.outQ.capBytes = int(outRes)
 	s.outQ.owner = t.owner()
 	s.outQ.gen = p.gen
@@ -15947,6 +16025,13 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 	}
 	p.state = pendingTransferred
 	p.stream = s
+	s.inQ.mu.Lock()
+	s.peerCredit = initWin - int64(s.inQ.bytes)
+	if s.peerCredit < 0 {
+		s.peerCredit = 0
+	}
+	s.inQ.cap = int(initWin)
+	s.inQ.mu.Unlock()
 	s.cred.val += p.winCredit
 	if s.cred.val > muxMaxCredit {
 		s.cred.val = muxMaxCredit
@@ -16319,45 +16404,74 @@ func (t *muxTrunk) handleFrame(data []byte) bool {
 			return true
 		}
 		if s != nil {
-			s.mu.Lock()
-			recvFIN := s.recvFIN
-			s.mu.Unlock()
-			if recvFIN {
-				t.killStream(s, true)
-				return true
-			}
 			if len(payload) == 0 && !fin {
 				// Empty DATA is not stream activity.
 				return true
 			}
 			s.touch()
 			chunk := append([]byte{}, payload...)
-			if !s.inQ.push(chunk, fin) {
+			// Queueing and the peerCredit debit are
+			// one custody move under s.mu: a decay
+			// pass reading queued bytes and credit
+			// between them double-counts the chunk
+			// or misses it, and the ceiling floor
+			// it computes diverges from the credit
+			// actually outstanding.
+			s.mu.Lock()
+			recvFIN := s.recvFIN
+			pushed := false
+			if !recvFIN {
+				pushed = s.inQ.push(chunk, fin)
+				if pushed {
+					s.peerCredit -= int64(len(payload))
+					if s.peerCredit < 0 {
+						s.peerCredit = 0
+					}
+					if fin {
+						s.recvFIN = true
+					}
+				}
+			}
+			s.mu.Unlock()
+			if recvFIN || !pushed {
 				t.killStream(s, true)
 				return true
 			}
-			s.mu.Lock()
-			s.peerCredit -= int64(len(payload))
-			if s.peerCredit < 0 {
-				s.peerCredit = 0
-			}
-			s.mu.Unlock()
-			if fin {
-				s.mu.Lock()
-				s.recvFIN = true
-				s.mu.Unlock()
-			}
 		} else if p != nil {
-			if p.inQ.chunkCount() >= 1024 {
-				t.dropPending(p, true)
-				return true
-			}
 			if len(payload) == 0 && !fin {
 				return true
 			}
 			chunk := append([]byte{}, payload...)
-			if !p.inQ.push(chunk, fin) {
+			// Pending queueing serializes with
+			// publication under trunk.mu: the
+			// publication snapshot of queued bytes
+			// against the SYNACK window must count
+			// every byte parked before it, or
+			// peerCredit overstates the credit
+			// left and the ceiling admits past the
+			// charged window.
+			t.mu.Lock()
+			stillPending := t.pending[sid] == p &&
+				p.state == pendingOpen
+			pushed := false
+			full := false
+			if stillPending {
+				if p.inQ.chunkCount() >= 1024 {
+					full = true
+				} else {
+					pushed = p.inQ.push(chunk, fin)
+				}
+			}
+			t.mu.Unlock()
+			if full || (stillPending && !pushed) {
 				t.dropPending(p, true)
+			} else if !stillPending {
+				// Publication or drop won the race;
+				// re-dispatch against the standing
+				// state instead of parking bytes on
+				// a pending that no longer owns the
+				// sid.
+				return t.handleFrame(data)
 			}
 		} else {
 			t.sendRST(sid)
@@ -16385,7 +16499,16 @@ func (t *muxTrunk) handleFrame(data []byte) bool {
 				s.inQ.push(nil, true)
 			}
 		} else if p != nil {
-			p.inQ.push(nil, true)
+			t.mu.Lock()
+			stillPending := t.pending[sid] == p &&
+				p.state == pendingOpen
+			if stillPending {
+				p.inQ.push(nil, true)
+			}
+			t.mu.Unlock()
+			if !stillPending {
+				return t.handleFrame(data)
+			}
 		} else {
 			t.sendRST(sid)
 		}
@@ -17244,8 +17367,13 @@ type udpPkt struct {
 	// PROBE_RTT cap stood; its delivery sample measures
 	// the cap and stays out of the bandwidth filter.
 	bbrProbe bool
-	retries  int
-	early    bool
+	// bbrCapLimited marks a packet first sent while
+	// the advertised receive window stood far below
+	// the congestion window with demand backlogged:
+	// its delivery measures the cap, not the path.
+	bbrCapLimited bool
+	retries       int
+	early         bool
 	// urgent marks a udpMuxCtrl packet: exempt from pacing and
 	// the inflight window (bounded debt), dispatched out of band
 	// by the receiver.
@@ -17441,16 +17569,19 @@ type udpSession struct {
 	lastSample   float64 // most recent delivery-rate sample, wire bytes/s
 	lastSampleAt time.Time
 	lastRTTAt    time.Time
-	// recvRate is the EWMA wire rate of accepted inbound
-	// datagrams; it floors the exempt refill so the ACK stream
-	// for an upload-only flow clocks without a download
-	// estimate. recvLast is the last accepted datagram time.
+	// recvRate is the leaky-integrator wire rate of
+	// accepted inbound datagrams; it floors the exempt
+	// refill so the ACK stream for an upload-only flow
+	// clocks without a download estimate. recvLast is
+	// the last accepted datagram time, the integrator's
+	// decay stamp.
 	recvRate float64
 	recvLast time.Time
-	// recvWinBytes and recvWinStart aggregate accepted
-	// inbound wire bytes over the current rate window.
-	recvWinBytes  int
-	recvWinStart  time.Time
+	// lastSendTs is the last data-prefix timestamp
+	// issued; each packet's timestamp is strictly
+	// greater, so an echoed timestamp names one packet
+	// even when several leave inside one millisecond.
+	lastSendTs    uint32
 	lastLossAt    time.Time
 	dupAcks       int
 	lastAckNext   uint64
@@ -18021,7 +18152,23 @@ func (s *udpSession) ackFields() (ackNext, sack uint64, rwnd uint32) {
 func (s *udpSession) dataPrefix() ([]byte, uint32) {
 	ackNext, sack, rwnd := s.ackFields()
 	p := make([]byte, 24)
+	// The timestamp is an opaque echo token naming the
+	// packet an ACK sampled. Millisecond wall time
+	// names every packet sent inside the same
+	// millisecond, and the ACK path then ties the echo
+	// to the latest of them, understating the sample.
+	// Issue strictly increasing values instead: wall
+	// milliseconds while they advance, one past the
+	// last issued value while they do not. The peer
+	// echoes the value without interpreting it.
 	sendTs := uint32(time.Now().UnixMilli())
+	if sendTs <= s.lastSendTs {
+		sendTs = s.lastSendTs + 1
+	}
+	if sendTs == 0 {
+		sendTs = 1
+	}
+	s.lastSendTs = sendTs
 	binary.BigEndian.PutUint32(p[0:4], sendTs)
 	binary.BigEndian.PutUint64(p[4:12], ackNext)
 	binary.BigEndian.PutUint64(p[12:20], sack)
@@ -18040,6 +18187,17 @@ func (s *udpSession) markSent(pkt *udpPkt, now time.Time) {
 		pkt.bbrDelivered = s.bbr.delivered
 		pkt.bbrDeliveredAt = s.bbr.deliveredAt
 		pkt.bbrProbe = cfg.udpCCDelay && s.bbr.mode == bbrProbeRTT
+		// Cap-limited at send: the advertised
+		// receive window is far below the
+		// congestion window while demand is
+		// backlogged, so delivery measures the
+		// cap, not the path. The inflight cap
+		// from the bandwidth model is not an
+		// external cap and does not count here.
+		pkt.bbrCapLimited = s.peerRwnd > 0 &&
+			float64(s.peerRwnd) < s.cwnd/2 &&
+			float64(s.inflight+len(s.sendBuf)) >=
+				float64(s.peerRwnd)/2
 	}
 	if pkt.seq > s.maxSentSeq {
 		s.maxSentSeq = pkt.seq
@@ -20285,7 +20443,7 @@ func (s *udpSession) pacerRefill() {
 	now := time.Now()
 	rate := s.pacerRate()
 	var burst float64
-	if cfg.udpCCDelay && s.estRate > 0 {
+	if cfg.udpCCDelay {
 		burst = ccPaceBurst(rate)
 	} else {
 		burst = rate * 0.010
@@ -20831,6 +20989,31 @@ func (s *udpSession) pacerRate() float64 {
 		}
 		return ceiling
 	}
+	if cfg.udpCCDelay {
+		// No delivery sample yet: pace the first
+		// flight from the standing window over an
+		// assumed round, not at the configured
+		// ceiling. Ceiling pacing with a ceiling
+		// burst dumps the whole initial window into
+		// an unmeasured path at once, and the queue
+		// it builds poisons the first RTT and
+		// delivery samples the estimate seeds from.
+		rtt := s.srtt
+		if s.minRTT > rtt {
+			rtt = s.minRTT
+		}
+		if rtt < 100*time.Millisecond {
+			rtt = 100 * time.Millisecond
+		}
+		rate := s.cwnd / rtt.Seconds() * bbrStartupGain
+		if rate < udpMaxDatagram {
+			rate = udpMaxDatagram
+		}
+		if rate < ceiling {
+			return rate
+		}
+		return ceiling
+	}
 	if s.srtt > 0 {
 		rate := s.cwnd / rateSRTT(s.srtt).Seconds()
 		if rate < ceiling {
@@ -20847,13 +21030,81 @@ func (s *udpSession) pacerRate() float64 {
 // while the session paced at the probe rate.
 func (s *udpSession) publishRateHint() {
 	if s.mux != nil {
+		now := time.Now().UnixNano()
 		s.mux.rateHint.Store(int64(s.estRate))
+		s.mux.rateHintAt.Store(now)
 		rtt := s.minRTT
 		if rtt <= 0 {
 			rtt = s.srtt
 		}
 		s.mux.rttHint.Store(int64(rtt))
+		s.mux.rttHintAt.Store(now)
 	}
+}
+
+// hintAge is the age of a published hint, or zero for a
+// hint set outside the publish path.
+func hintAge(at int64, now time.Time) time.Duration {
+	if at <= 0 {
+		return 0
+	}
+	age := now.Sub(time.Unix(0, at))
+	if age < 0 {
+		return 0
+	}
+	return age
+}
+
+// recvHintRate is the proven inbound wire rate decayed
+// by its age on the receive integrator's constant: the
+// integrator itself decays over silence, and a hint
+// read long after it was published must not grant at
+// the rate the path proved before it went quiet or
+// changed.
+func (t *muxTrunk) recvHintRate(now time.Time) float64 {
+	hint := t.recvHint.Load()
+	if hint <= 0 {
+		return 0
+	}
+	age := hintAge(t.recvHintAt.Load(), now)
+	if age > 5*time.Second {
+		return 0
+	}
+	return float64(hint) *
+		math.Exp(-age.Seconds()/recvRateTau.Seconds())
+}
+
+// rateHintRate is the outbound estimate hint decayed by
+// its age and expired past the idle reclaim interval:
+// the estimate is republished on every ACK, so a stale
+// hint means the ACK clock stopped and the rate it
+// names is no longer being proven.
+func (t *muxTrunk) rateHintRate(now time.Time) float64 {
+	hint := t.rateHint.Load()
+	if hint <= 0 {
+		return 0
+	}
+	age := hintAge(t.rateHintAt.Load(), now)
+	if age > idleReclaimAfter {
+		return 0
+	}
+	if age <= time.Second {
+		return float64(hint)
+	}
+	return float64(hint) * math.Exp(-(age - time.Second).Seconds())
+}
+
+// rttHintValue is the propagation baseline hint, expired
+// past the idle reclaim interval.
+func (t *muxTrunk) rttHintValue(now time.Time) time.Duration {
+	rtt := time.Duration(t.rttHint.Load())
+	if rtt <= 0 {
+		return 0
+	}
+	if hintAge(t.rttHintAt.Load(), now) > idleReclaimAfter {
+		return 0
+	}
+	return rtt
 }
 
 // ageCCOnIdle discounts congestion state after a long idle gap,

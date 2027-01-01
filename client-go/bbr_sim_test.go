@@ -126,7 +126,8 @@ func runBBRSim(cfg simCfg) simResult {
 					deliveredAt: p.bbrDeliveredAt,
 					firstSent:   p.bbrFirstSent,
 					sentAt:      now,
-					appLimited:  p.bbrAppLimited}}
+					appLimited:  p.bbrAppLimited,
+					capLimited:  p.bbrCapLimited}}
 			queue = append(queue, sp)
 			u.inflightByt += wire
 		}
@@ -156,6 +157,20 @@ func runBBRSim(cfg simCfg) simResult {
 			}
 			info := latest.snapshot
 			info.wire = wireSum
+			earliest := ackBatch[0]
+			info.batchFirstSent = earliest.sentAt
+			info.batchDelivered = earliest.snapshot.delivered
+			info.batchDeliveredAt = earliest.snapshot.deliveredAt
+			info.appLimited = true
+			info.capLimited = true
+			for _, sp := range ackBatch {
+				if !sp.snapshot.appLimited {
+					info.appLimited = false
+				}
+				if !sp.snapshot.capLimited {
+					info.capLimited = false
+				}
+			}
 			u.bbr.pending, u.bbr.pendingValid = info, true
 			rtt := now.Sub(latest.sentAt)
 			if u.srtt == 0 {

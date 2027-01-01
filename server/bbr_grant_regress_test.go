@@ -173,15 +173,18 @@ func TestRwndAdvertiseAndClamp(t *testing.T) {
 }
 
 // Grant sizing follows the proven inbound rate when one
-// exists, not the outbound estimate.
+// exists, not the outbound estimate, scaled from wire
+// bytes to the payload bytes grant windows count.
 func TestGrantRatePrefersInboundHint(t *testing.T) {
 	trunk := &muxTrunk{dead: make(chan struct{})}
 	trunk.rateHint.Store(999_999)
 	trunk.recvHint.Store(12_345)
 	trunk.rttHint.Store(int64(100 * time.Millisecond))
 	rate, rtt := trunk.grantRateRTT()
-	if rate != 12_345 || rtt != 100*time.Millisecond {
-		t.Fatalf("grant evidence rate %v rtt %v", rate, rtt)
+	want := wireToPayload(12_345)
+	if rate != want || rtt != 100*time.Millisecond {
+		t.Fatalf("grant evidence rate %v rtt %v, want %v",
+			rate, rtt, want)
 	}
 }
 

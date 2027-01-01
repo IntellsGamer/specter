@@ -402,6 +402,14 @@ func TestGrantIdleBurstFairDecay(t *testing.T) {
 	}
 	for i := 0; i < 40 && s.targetWin > fair; i++ {
 		s.lastAutotune = time.Now().Add(-time.Minute)
+		// The burst consumed granted credit before
+		// earning it back as grantPending.
+		s.mu.Lock()
+		s.peerCredit -= 1 << 20
+		if s.peerCredit < 0 {
+			s.peerCredit = 0
+		}
+		s.mu.Unlock()
 		s.grantPending = 1 << 20
 		s.maybeGrant(true)
 	}

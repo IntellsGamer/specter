@@ -174,8 +174,9 @@ func TestBBRBWFilter(t *testing.T) {
 	bbrAckChunk(s, 38400, 1<<20) // ~410k wire rate peak
 	peak := s.bbr.bw
 	peakAt := s.estPeakAt
-	// Nine lower rounds: the peak still stands.
-	for i := 0; i < 9; i++ {
+	// Eight lower rounds: the peak still stands inside
+	// the ten-round window including the current round.
+	for i := 0; i < 8; i++ {
 		bbrAckChunk(s, 4800, 1<<20)
 	}
 	if s.bbr.bw != peak {
@@ -191,7 +192,9 @@ func TestBBRBWFilter(t *testing.T) {
 	if s.bbr.bw != peak {
 		t.Fatalf("app-limited rounds expired the peak: %v", s.bbr.bw)
 	}
-	// The tenth lower backlogged round rotates the peak out.
+	// The ninth lower backlogged round rotates the peak out:
+	// the filter holds the last ten rounds including the
+	// current one, not eleven.
 	bbrAckChunk(s, 4800, 1<<20)
 	if s.bbr.bw >= peak {
 		t.Fatalf("bw %v still holds expired peak %v", s.bbr.bw, peak)
@@ -317,7 +320,7 @@ func TestBBRAckRefillFloor(t *testing.T) {
 	s.srtt = time.Second
 	// Receive 1280 wire bytes every 1.28ms: ~1MB/s upload.
 	now := time.Now()
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 1000; i++ {
 		s.noteRecvWire(1280, now.Add(time.Duration(i)*1280*time.Microsecond))
 	}
 	s.recvLast = time.Now()
