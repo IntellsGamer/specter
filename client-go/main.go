@@ -13691,6 +13691,20 @@ const (
 	ccProbeWindow = 64 << 10
 )
 
+// retxBackoff is the retransmit timer for a packet:
+// RTO doubled per retry, capped at four RTO and three
+// seconds. Uncapped doubling reaches tens of seconds,
+// past the retry budget, so one lost packet whose
+// retransmit is also lost freezes the trunk until the
+// budget kills it instead of recovering.
+func retxBackoff(rto time.Duration, retries int) time.Duration {
+	backoff := rto << min(retries, 2)
+	if backoff > 3*time.Second {
+		backoff = 3 * time.Second
+	}
+	return backoff
+}
+
 // ccMinRTTLocked is the effective propagation baseline.
 func (u *udpSession) ccMinRTTLocked() time.Duration {
 	return u.ccMinRTTAtLocked(time.Now())
@@ -14769,7 +14783,7 @@ func (u *udpSession) ackCompetingLocked(now time.Time,
 			}
 			continue
 		}
-		backoff := rto << min(p.retries, 4)
+		backoff := retxBackoff(rto, p.retries)
 		if !u.retxNow[seq] && now.Sub(p.sentAt) <= backoff {
 			continue
 		}
@@ -15874,7 +15888,7 @@ func (u *udpSession) sendLoop() {
 					}
 				}
 			default:
-				backoff := rto << min(p.retries, 4)
+				backoff := retxBackoff(rto, p.retries)
 				if now.Sub(p.sentAt) > backoff {
 					rtoRetx = append(rtoRetx, p)
 				}

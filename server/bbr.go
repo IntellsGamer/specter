@@ -41,6 +41,15 @@ const (
 	// window and the PROBE_RTT cap are 4 MSS of wire bytes, which
 	// scales to ccMinInflight payload bytes.
 	bbrMSS = udpMaxDatagram
+	// bbrMinWindow floors the inflight target outside
+	// PROBE_RTT: a four-packet window on a fast path
+	// cannot generate duplicate ACKs for loss recovery.
+	bbrMinWindow = 32 * bbrMSS
+	// bbrRTTFloor floors RTT for BDP sizing.
+	bbrRTTFloor = 5 * time.Millisecond
+	// bbrFilterMinAge keeps a filter sample at least
+	// this long against millisecond-round expiry.
+	bbrFilterMinAge = 100 * time.Millisecond
 	// bbrCwndGain bounds inflight to this multiple of the BDP.
 	bbrCwndGain = 2.0
 	// bbrStartupGain is 2/ln(2): pacing doubles the delivered
@@ -74,8 +83,9 @@ type bbrState struct {
 	bw float64
 	// bwFilter holds the maximum delivery-rate sample of each of
 	// the last bbrBWFilterRounds rounds, by round index.
-	bwFilter [bbrBWFilterRounds]float64
-	round    uint64
+	bwFilter   [bbrBWFilterRounds]float64
+	bwFilterAt [bbrBWFilterRounds]time.Time
+	round      uint64
 	// roundMax is the largest non-app-limited sample this round.
 	roundMax float64
 	// nextRoundDelivered is the delivered count at the start of
@@ -217,7 +227,11 @@ func (s *udpSession) bbrBDP() float64 {
 	if s.bbr.bw <= 0 || s.minRTT <= 0 {
 		return 0
 	}
-	return s.bbr.bw * s.minRTT.Seconds()
+	rtt := s.minRTT
+	if rtt < bbrRTTFloor {
+		rtt = bbrRTTFloor
+	}
+	return s.bbr.bw * rtt.Seconds()
 }
 
 // bbrCwndTargetWire is the inflight target in wire bytes, or 0
@@ -231,8 +245,8 @@ func (s *udpSession) bbrCwndTargetWire() float64 {
 		return 0
 	}
 	target := bbrCwndGain*bdp + s.bbr.extraAcked
-	if target < 4*bbrMSS {
-		target = 4 * bbrMSS
+	if target < bbrMinWindow {
+		target = bbrMinWindow
 	}
 	// The wire target caps at the wire equivalent of the
 	// payload inflight ceiling, so cwnd, the inflight cap,
@@ -846,7 +860,9 @@ func (s *udpSession) bbrOnAck(now time.Time, ackedPkts []*udpPkt, ackedWire int)
 		b.roundMax = sample
 		s.estPeakAt = now
 	}
-	if sample > 0 && !limited {
+	if sample > 0 && !limited &&
+		!(pacingLimited && b.bw > 0 && sample <= b.bw &&
+			s.minRTT > 0 && s.minRTT < 10*time.Millisecond) {
 		s.lastSample = sample
 		s.lastSampleAt = now
 		if sample > b.roundMax {
@@ -876,6 +892,7 @@ func (s *udpSession) bbrOnAck(now time.Time, ackedPkts []*udpPkt, ackedWire int)
 		b.nextRoundDelivered = b.delivered
 		if b.roundMax > 0 {
 			b.bwFilter[b.round%bbrBWFilterRounds] = b.roundMax
+			b.bwFilterAt[b.round%bbrBWFilterRounds] = now
 			// The next round's slot holds the sample
 			// from ten rounds ago; clearing it as
 			// the round turns keeps the filter to
@@ -884,7 +901,11 @@ func (s *udpSession) bbrOnAck(now time.Time, ackedPkts []*udpPkt, ackedWire int)
 			// with the current round's samples
 			// raising the estimate beside a peak
 			// that should already have expired.
-			b.bwFilter[(b.round+1)%bbrBWFilterRounds] = 0
+			if s.minRTT >= 10*time.Millisecond ||
+				now.Sub(b.bwFilterAt[(b.round+1)%bbrBWFilterRounds]) >=
+					bbrFilterMinAge {
+				b.bwFilter[(b.round+1)%bbrBWFilterRounds] = 0
+			}
 			b.round++
 			b.roundMax = 0
 			bw := 0.0

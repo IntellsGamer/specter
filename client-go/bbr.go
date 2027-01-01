@@ -54,6 +54,22 @@ const (
 	// bbrMSS is the wire size of a full packet, the unit of
 	// the four-packet minimum window and PROBE_RTT cap.
 	bbrMSS = udpMaxChunk + udpDataPrefix
+	// bbrMinWindow floors the inflight cap outside
+	// PROBE_RTT. On a fast path the propagation BDP can
+	// be a few packets while processing and queueing
+	// RTT is milliseconds; a four-packet window then
+	// cannot generate the duplicate ACKs loss recovery
+	// needs and one hole freezes the trunk.
+	bbrMinWindow = 32 * bbrMSS
+	// bbrRTTFloor floors the RTT used for BDP sizing:
+	// sub-millisecond propagation does not mean the
+	// ACK clock runs that fast.
+	bbrRTTFloor = 5 * time.Millisecond
+	// bbrFilterMinAge keeps a bandwidth sample in the
+	// max filter at least this long, so rounds at
+	// millisecond RTT cannot expire a proven estimate
+	// in ten milliseconds of batch gaps.
+	bbrFilterMinAge = 100 * time.Millisecond
 	// bbrProbeDrained is the inflight level that counts
 	// as drained to the PROBE_RTT cap: four full wire
 	// datagrams, since sealed packets run larger than
@@ -69,6 +85,7 @@ var bbrProbeBWGains = [8]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
 type bbrBwSample struct {
 	round int64
 	bw    float64
+	at    time.Time
 }
 
 type bbrState struct {
@@ -233,6 +250,9 @@ func (u *udpSession) bbrBDPLocked(now time.Time) float64 {
 	if rtt <= 0 {
 		return 0
 	}
+	if rtt < bbrRTTFloor {
+		rtt = bbrRTTFloor
+	}
 	return bw * rtt.Seconds()
 }
 
@@ -262,8 +282,8 @@ func (u *udpSession) bbrInflightCapLocked(now time.Time) int {
 		gain = 1.5
 	}
 	capF := gain*bdp + u.bbr.extraAcked
-	if capF < 4*bbrMSS {
-		capF = 4 * bbrMSS
+	if capF < bbrMinWindow {
+		capF = bbrMinWindow
 	}
 	return clampCapBytes(capF)
 }
@@ -651,8 +671,21 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 	pacingLimited := probeSample || b.mode == bbrDrain ||
 		(b.mode == bbrProbeBW &&
 			bbrProbeBWGains[b.cycleIdx] < 1)
+	// Window-limited delivery is not collapse: when
+	// inflight stands at the cap, delivery measures
+	// cap/RTT, so a lengthened route or delayed ACKs
+	// read as a rate drop the sender imposed on
+	// itself. Only delivery far below the estimate
+	// with inflight well above the BDP (a standing
+	// queue the path is not draining) is collapse.
+	windowLimited := false
+	if cap := u.bbrInflightCapLocked(now); cap > 0 &&
+		rtt > 0 && sample > 0 &&
+		sample >= 0.8*float64(cap)/rtt.Seconds() {
+		windowLimited = true
+	}
 	if b.started && haveSample && !limited &&
-		!pacingLimited && sample > 0 &&
+		!pacingLimited && !windowLimited && sample > 0 &&
 		b.bw > 0 && sample < b.bw/4 && rtt > 0 &&
 		u.minRTT > 0 && rtt > 2*u.minRTT {
 		b.collapseCount++
@@ -684,7 +717,7 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		if u.ceiling > 0 && sample > u.ceiling {
 			sample = u.ceiling
 		}
-		b.filter = []bbrBwSample{{round: b.round, bw: sample}}
+		b.filter = []bbrBwSample{{round: b.round, bw: sample, at: now}}
 		b.bw = sample
 		b.started = true
 		b.mode = bbrStartup
@@ -694,7 +727,13 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		u.bwEstAt = now
 		u.clearAgedLocked()
 	}
+	// Pacing-limited samples (drain or down-probe gain)
+	// measure the sender's own rate, not the path: they
+	// enter the filter only when they prove more than
+	// the standing estimate.
 	if haveSample && !limited && !probeSample && sample > 0 &&
+		!(pacingLimited && b.started && sample <= b.bw &&
+			u.minRTT > 0 && u.minRTT < 10*time.Millisecond) &&
 		!math.IsNaN(sample) && !math.IsInf(sample, 0) {
 		if u.ceiling > 0 && sample > u.ceiling {
 			sample = u.ceiling
@@ -703,20 +742,26 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 		// the best sample per round, drop rounds that fell
 		// out of the window, and take the maximum. Lower
 		// samples (drain pacing, aggregation gaps) do not
-		// drag the estimate down inside the window.
+		// drag the estimate down inside the window. A
+		// sample also stays for a minimum wall time, so
+		// millisecond rounds cannot expire it in a batch
+		// gap.
 		if n := len(b.filter); n > 0 &&
 			b.filter[n-1].round == b.round {
 			if sample > b.filter[n-1].bw {
 				b.filter[n-1].bw = sample
+				b.filter[n-1].at = now
 			}
 		} else {
 			b.filter = append(b.filter,
-				bbrBwSample{round: b.round, bw: sample})
+				bbrBwSample{round: b.round, bw: sample, at: now})
 		}
 		kept := b.filter[:0]
 		bw := 0.0
 		for _, s := range b.filter {
-			if s.round > b.round-bbrBwWindow {
+			if s.round > b.round-bbrBwWindow ||
+				(u.minRTT > 0 && u.minRTT < 10*time.Millisecond &&
+					now.Sub(s.at) < bbrFilterMinAge) {
 				kept = append(kept, s)
 				if s.bw > bw {
 					bw = s.bw
@@ -972,7 +1017,17 @@ func (u *udpSession) bbrSampleLocked(rtt time.Duration,
 				b.probeMinRTT > 0) ||
 				now.Sub(b.probeRTTAt) >=
 					2*u.minRTT+3*bbrProbeRTTTime) {
-			if b.probeMinRTT > 0 {
+			if b.probeMinRTT > 0 && u.minRTT > 0 &&
+				b.probeMinRTT > 4*u.minRTT {
+				// A drained probe far above the
+				// standing baseline measured a queue
+				// the probe cannot drain (cross
+				// traffic), not propagation: keep the
+				// baseline rather than legitimizing
+				// the queue in every BDP.
+				u.minRTTAt = now
+				b.probeMinRTT = 0
+			} else if b.probeMinRTT > 0 {
 				u.minRTT, u.minRTTAt = b.probeMinRTT, now
 				u.minRTTPrev = 0
 				b.minRTTConfirms = 0

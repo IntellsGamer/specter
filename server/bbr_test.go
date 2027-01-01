@@ -289,13 +289,13 @@ func TestBBRIdleProbe(t *testing.T) {
 func TestBBRExtraAcked(t *testing.T) {
 	bbrCfg(t)
 	s := bbrTestSession()
-	bbrAckChunk(s, 4800, 100<<10) // bw ~51.2k, BDP ~5120
+	bbrAckChunk(s, 48000, 100<<10) // bw ~512k, BDP ~51200
 	bdp := s.bbrBDP()
 	base := s.bbrCwndTargetWire()
 	// A bunched ACK: a full window acked almost immediately
 	// after the previous ACK is aggregation surplus.
 	s.bbr.lastAckAt = time.Now().Add(-time.Millisecond)
-	bbrAckChunk(s, 4800, 100<<10)
+	bbrAckChunk(s, 48000, 100<<10)
 	if s.bbr.extraAcked <= 0 {
 		t.Fatal("aggregation surplus did not raise extraAcked")
 	}

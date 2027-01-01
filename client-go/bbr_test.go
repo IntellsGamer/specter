@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -77,8 +78,9 @@ func TestBBRStartupDrainProbeBWGains(t *testing.T) {
 	// aggregation allowance, and cwnd follows it.
 	bdp := u.bwEst * 0.05
 	cap := u.ccInflightCapLocked()
-	if float64(cap) < 2*bdp || float64(cap) > 2*bdp+bdp {
-		t.Fatalf("cap = %d, want in [2*BDP, 3*BDP] (BDP %v)",
+	if float64(cap) < 2*bdp ||
+		float64(cap) > math.Max(2*bdp+bdp, bbrMinWindow) {
+		t.Fatalf("cap = %d, want in [2*BDP, max(3*BDP, minWindow)] (BDP %v)",
 			cap, bdp)
 	}
 	if u.cwnd != float64(cap) {
