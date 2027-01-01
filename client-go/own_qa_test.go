@@ -115,7 +115,7 @@ func TestValidateConfigFileValuesMaskedInvalid(t *testing.T) {
 		`{"port":null,"transport":null,"mux":"auto"}`,
 		`{"server":"203.0.113.10","psk":"` +
 			strings.Repeat("ab", 32) + `"}`,
-		`{"server":"REPLACE_ME","psk":"REPLACE_WITH_X"}`,
+		`{"server":"REPLACE_ME","psk":"REPLACE_WITH_64_HEX_CHARS"}`,
 		`{"socks_listen":"[::1]:1080","server_ip":"::1"}`,
 		`{"socks_user":"","socks_pass":""}`,
 	}

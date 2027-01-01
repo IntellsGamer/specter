@@ -1316,6 +1316,64 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 ![sS][sS][hH]_[kK][eE][yY][sS].[gG][oO]
 ![sS][sS][hH]_[kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]
 
+# Extensionless secret-bearing compound names: a config
+# backup, a ticket cache, a key file, a passphrase file, or a
+# master key under those names carries the same material as
+# the families above, with or without an extension, under
+# hyphen, underscore, space, and concatenated spellings and
+# any suffix copy (including a following log-test segment).
+# Ordinary source under those exact stems stays trackable by
+# the negations after the patterns; a differently-cased
+# source spelling stays ignored, which is the safe direction.
+*[cC][oO][nN][fF][iI][gG][-_ ][bB][aA][cC][kK][uU][pP]*
+*[cC][oO][nN][fF][iI][gG][bB][aA][cC][kK][uU][pP]*
+*[tT][iI][cC][kK][eE][tT][-_ ][cC][aA][cC][hH][eE]*
+*[tT][iI][cC][kK][eE][tT][sS][-_ ][cC][aA][cC][hH][eE]*
+*[tT][iI][cC][kK][eE][tT][cC][aA][cC][hH][eE]*
+*[tT][iI][cC][kK][eE][tT][sS][cC][aA][cC][hH][eE]*
+*[kK][eE][yY][fF][iI][lL][eE]*
+*[kK][eE][yY][-_ ][fF][iI][lL][eE]*
+*[pP][aA][sS][sS][pP][hH][rR][aA][sS][eE]*
+*[pP][aA][sS][sS][-_ ][pP][hH][rR][aA][sS][eE]*
+*[mM][aA][sS][tT][eE][rR][kK][eE][yY]*
+*[mM][aA][sS][tT][eE][rR][-_ ][kK][eE][yY]*
+!config-backup.[gG][oO]
+!config-backup_[tT][eE][sS][tT].[gG][oO]
+!config_backup.[gG][oO]
+!config_backup_[tT][eE][sS][tT].[gG][oO]
+!configbackup.[gG][oO]
+!configbackup_[tT][eE][sS][tT].[gG][oO]
+!ticket-cache.[gG][oO]
+!ticket-cache_[tT][eE][sS][tT].[gG][oO]
+!ticket_cache.[gG][oO]
+!ticket_cache_[tT][eE][sS][tT].[gG][oO]
+!ticketcache.[gG][oO]
+!ticketcache_[tT][eE][sS][tT].[gG][oO]
+!tickets-cache.[gG][oO]
+!tickets-cache_[tT][eE][sS][tT].[gG][oO]
+!tickets_cache.[gG][oO]
+!tickets_cache_[tT][eE][sS][tT].[gG][oO]
+!ticketscache.[gG][oO]
+!ticketscache_[tT][eE][sS][tT].[gG][oO]
+!keyfile.[gG][oO]
+!keyfile_[tT][eE][sS][tT].[gG][oO]
+!key-file.[gG][oO]
+!key-file_[tT][eE][sS][tT].[gG][oO]
+!key_file.[gG][oO]
+!key_file_[tT][eE][sS][tT].[gG][oO]
+!passphrase.[gG][oO]
+!passphrase_[tT][eE][sS][tT].[gG][oO]
+!pass-phrase.[gG][oO]
+!pass-phrase_[tT][eE][sS][tT].[gG][oO]
+!pass_phrase.[gG][oO]
+!pass_phrase_[tT][eE][sS][tT].[gG][oO]
+!masterkey.[gG][oO]
+!masterkey_[tT][eE][sS][tT].[gG][oO]
+!master-key.[gG][oO]
+!master-key_[tT][eE][sS][tT].[gG][oO]
+!master_key.[gG][oO]
+!master_key_[tT][eE][sS][tT].[gG][oO]
+
 # Release-style binary names carrying a version, with
 # either separator and any platform, suffix-copy,
 # trailing-dot/space, alternate-stream or log-test
@@ -1549,3 +1607,9 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 ![sS][sS][hH]_[kK][eE][yY]_[tT][eE][sS][tT].[gG][oO]
 ![sS][sS][hH]_[kK][eE][yY][sS].[gG][oO]
 ![sS][sS][hH]_[kK][eE][yY][sS]_[tT][eE][sS][tT].[gG][oO]
+# Source under the master-key stem, re-asserted after the
+# separator-led key patterns above.
+!master-key.[gG][oO]
+!master-key_[tT][eE][sS][tT].[gG][oO]
+!master_key.[gG][oO]
+!master_key_[tT][eE][sS][tT].[gG][oO]

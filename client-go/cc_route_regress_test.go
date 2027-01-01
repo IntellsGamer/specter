@@ -35,6 +35,7 @@ type ccSimChange struct {
 	prop   time.Duration // 0 = keep
 	link   float64       // 0 = keep
 	demand float64       // -1 = keep, else set (0 = backlogged)
+	cross  float64       // 0 = keep, else set cross window bytes
 }
 
 type ccSimOut struct {
@@ -73,6 +74,7 @@ func runCCSimCfg(t *testing.T, cfg ccSimCfg) ccSimOut {
 	measureFrom := end.Add(-time.Duration(measure *
 		float64(time.Second)))
 	prop, link, demand := cfg.prop, cfg.link, cfg.demand
+	crossWin := cfg.crossWin
 	type ackEvent struct {
 		at    time.Time
 		sent  time.Time
@@ -161,6 +163,9 @@ func runCCSimCfg(t *testing.T, cfg ccSimCfg) ccSimOut {
 				demand = ch.demand
 				demandTokens = 0
 			}
+			if ch.cross > 0 {
+				crossWin = ch.cross
+			}
 		}
 		if !lastRefill.IsZero() {
 			dt := now.Sub(lastRefill).Seconds()
@@ -201,8 +206,8 @@ func runCCSimCfg(t *testing.T, cfg ccSimCfg) ccSimOut {
 			}
 			enqueue(false)
 		}
-		for cfg.crossWin > 0 &&
-			float64(crossInflight+pkt) <= cfg.crossWin {
+		for crossWin > 0 &&
+			float64(crossInflight+pkt) <= crossWin {
 			crossInflight += pkt
 			enqueue(true)
 		}

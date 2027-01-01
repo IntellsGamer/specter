@@ -7,10 +7,18 @@ implementations of Specter 4.x. All multi-byte integers are big-endian
 unless stated otherwise. `||` denotes concatenation. Sizes are in bytes.
 
 The Go server and Go client are the reference implementations. The
-Python client is frozen legacy: it is not updated with the protocol,
-and where this document mentions it, the mention describes its frozen
-behavior as a difference from the reference implementations, never a
-normative requirement or a reference to copy. Configuration file and
+shipped Python client reports version 4.1.0 and implements the
+current 4.1.0 handshake, so it interoperates with a 4.1.0 server
+in its non-mux modes; it is frozen from this release onward and
+will not be updated for later protocol changes, so a later wire
+change can leave it unable to interoperate. Where this document
+mentions it, the mention describes its frozen behavior as a
+difference from the reference implementations, never a normative
+requirement or a reference to copy. The reference server is
+Linux-only: only Linux server builds are provided and supported,
+and its config/PSK trust checks assume Linux filesystem and ACL
+semantics; the reference client is provided for Linux, macOS,
+and Windows. Configuration file and
 environment schemas are not wire rules and are specified with the
 implementations instead: the server keys and environment variables in
 `server/env.example` and the README's server section, the client keys,
@@ -32,7 +40,11 @@ PSK, without early exit, and derives the session from the matched PSK.
 A client is configured with a single PSK. Where an implementation
 reads a JSON config file, duplicate keys in that file are fatal in
 every implementation, never resolved last-wins, and the file is
-left byte-identical. A string value that decodes lossily —
+left byte-identical. In the reference server, JSON nesting deeper
+than 10000 levels is likewise fatal as a document-shape error,
+including nesting inside a value an environment override masks:
+an override cannot make a deeply nested value inert or eligible
+for verbatim preservation during migration. A string value that decodes lossily —
 invalid UTF-8 bytes, or a lone surrogate escape — is an
 invalid value, never a silently repaired one, since a lenient
 decoder would replace the lossy part with U+FFFD and the value
@@ -94,6 +106,27 @@ still work, so UDP ASSOCIATE remains available over single mode
 (empty target, Section 6.2) and udp-dgram mode (Section 12) with
 mux off.
 
+That refusal is not discoverable by the client and there is no
+fallback: in the reference client `mux:"auto"` is a shared-file
+alias for `mux:"on"`, not a network-selected downgrade, so a
+default client (`mux:"auto"`) or a `mux:"on"` client cannot
+connect to a mux-off server at all, on either transport, and the
+failure presents as a handshake timeout. The working
+combinations are:
+
+| Server mux | Client `mux` | TCP | UDP | Client `transport:"auto"` |
+|---|---|---|---|---|
+| on (default) | `auto`/`on` (default `auto`) | mux | udp-mux | races mux vs udp-mux |
+| on (default) | `off` | single | udp-stream / udp-dgram | races single vs udp-stream |
+| off | `auto`/`on` | refused | refused | both legs refused |
+| off | `off` | single | udp-stream / udp-dgram | races single vs udp-stream |
+
+A mux-off server therefore requires `mux:"off"` in every Go
+client configuration; the Python client never muxes and is
+unaffected. The server's transport setting (`tcp`/`udp`/`both`)
+further limits which legs can establish and does not change
+this rule.
+
 Target addresses are encoded as `atyp(1) || addr || port(u16)`:
 
 | atyp | addr form |
@@ -123,8 +156,17 @@ shape is derived from the PSK: a per-PSK range or ratio is narrow
 enough that a few dozen samples estimate its endpoints, mean, or
 ratio and link the same deployment across client addresses, while
 a common distribution converges to the common mean and carries
-no PSK identity. Each value below is drawn uniformly from its
-inclusive range, independently of the PSK in use:
+no PSK identity. "Uniform" is uniform over a conditional range,
+never one fixed interval for every handshake: the UDP hello
+total's lower bound rises with the hello padding draw (`need`
+below), the RETRY total is truncated at the triggering hello's
+length, and the UDP reply padding draw is truncated by the
+amplification cap of Section 3.2. Acceptance ranges are wider
+than draw ranges (the 1024-byte hello framing cap, UDP hello
+totals of 576–1280, the waived UDP reply-pad minimum), so an
+accepted size outside a draw range carries no PSK identity
+either. Each value below is drawn uniformly from its
+inclusive conditional range, independently of the PSK in use:
 
 | Field | Draw range |
 |-------|------------|
@@ -134,8 +176,35 @@ inclusive range, independently of the PSK in use:
 | RETRY datagram total | 576–1214, truncated at the hello length (Section 3.5) |
 | padding one-bit ratio target | 400–600 permille, drawn per packet (per connection for the hello and reply pads) |
 
-The fixed first bytes (ver/transport/mode) and the ticket at its
-fixed offset remain visible; the padding does not hide those.
+The handshake is authenticated, not encrypted. Every field
+below travels in plaintext, in addition to packet sizes, timing,
+and endpoint addresses:
+
+- Client hello: `ver`, `transport`, `mode`, `padLenMasked`,
+  `random`, `nonce`, `ephC`, `ticket`, shaped padding, and the
+  hello tag; on UDP also `sid`, the datagram type and sequence
+  fields, and in the cookie-retry form the plaintext `expiry`
+  and `cookie` after the ciphertext (Section 9.3). The hello
+  target and early data are inside AEAD ciphertext.
+- Server reply: `ver`, `ephS`, `ticket'`, `earlyAccepted`,
+  `padLenMasked`, the reply tag, and shaped padding; on UDP the
+  `sid` prefix as well (Section 3.2).
+- RETRY: `sid`, type, sequence, `expiry`, `cookie`, and shaped
+  padding (Section 3.5).
+
+Residual linkability follows from the ticket fields: a reply
+carries a fresh `ticket'` in plaintext, the client presents that
+same value as `ticket` in its next hello while it stays fresh
+(Section 3.4), and `earlyAccepted` confirms in plaintext
+whether a valid ticket was presented. A passive observer of
+both handshakes therefore chains consecutive sessions of the
+same client deterministically — across a change of client
+address or port, since the chain is the ticket value, not the
+address it was issued to — for as long as each session mints
+the ticket the next presents. The common distributions remove
+PSK identity from sampled sizes and padding ratios only; they
+do not provide unlinkability between successive sessions
+against an observer of the handshake path.
 Stream data is chunked at the 1200-byte cap of Section 9.1; no
 handshake value alters DATA chunking.
 
@@ -376,8 +445,12 @@ early-dials in udp-stream mode only (Section 5.3).
 
 **A ticket is a plaintext bearer token.** It travels unencrypted in
 the client hello and in the server reply, so any observer of either
-handshake learns it. What capture buys, precisely: a ticket alone
-authenticates nothing and gains nothing without the PSK, because
+handshake learns it. What capture buys, precisely: it lets the
+observer chain this session to the next session that presents
+the minted ticket, and onward while the chain continues
+(Section 3.1) — that linkability needs no PSK. For access, a
+ticket alone authenticates nothing and gains nothing without
+the PSK, because
 early acceptance also requires a hello tag and early-data AEAD under
 keys derived from the PSK (Sections 3.1, 5.3). A captor who also
 holds the PSK (for example another holder of a shared PSK, or anyone
@@ -1038,16 +1111,22 @@ coalesces rather than drawing FS-sealed traffic to an unproven
 peer, and a malformed, duplicate, or replayed FS datagram
 neither proves FS nor retires the early keys.
 Retransmission of an early datagram is byte-identical and
-is not new early data, but the window still governs it in
-both clients: the frozen Python client re-sends an
+is not new early data, but the window still governs it at
+every sender: the frozen Python client re-sends an
 unacknowledged early datagram only inside the hello+3 s
 bound and re-seals it under FS keys after the reply, the
 Go client sends its early datagrams once during the
 handshake and re-seals the unacknowledged ones under FS
-keys after the reply, and the server may retransmit an
-early server-to-client datagram byte-identically until FS
-proof retires the early keys, with the receiver dropping
-any copy that arrives after its window closes.
+keys after the reply, and the server retransmits an early
+server-to-client datagram byte-identically only while its
+early window is still open — before the earlier of hello+3 s
+and reply+2 s, while early sending remains permitted for
+that session, and only until FS proof retires the early
+keys. Past that gate the server does not retransmit under
+early keys at all; the packet is re-sealed under FS keys
+after proof and recovered by the ordinary retransmission
+timer, and a receiver drops any early copy that arrives
+after its own window closes.
 
 The server counts an FS-sealed datagram or record as FS proof
 only when it is accepted as a message of its type: the AEAD
@@ -1649,11 +1728,20 @@ unserved keeps its accrued deficit into the next gather
 rather than restarting behind the streams that were
 served, no stream banks credit gather after gather to
 dump full batches ahead of bulk at several times its fair
-share, backlogged streams hold their fair shares within
-about a fifth (reference: ±20%) over successive gathers,
-and the accrued deficit guarantees bulk progress across
-gathers even when one gather's priority share leaves it
-unserved. Accrual rounds repeat within a gather while
+share. The fairness figure is a long-horizon bound, not a
+per-gather or short-window one: for streams continuously
+backlogged with comparable demand, over a horizon long enough
+that one quantum and one batch are small against each
+stream's accrued share (many gathers, not a handful),
+cumulative DRR service holds each such stream within about a
+fifth (reference: ±20%) of its fair share of the data budget.
+No such bound holds over a single gather or a short run:
+control, WIN, and priority shares, frame-size quantization,
+streams joining, leaving, or going idle, and the priority
+lane can each move a stream well past a fifth of fair share
+over short horizons. The accrued deficit, not the ±20%
+figure, guarantees bulk progress across gathers even when one
+gather's priority share leaves it unserved. Accrual rounds repeat within a gather while
 the batch still has room a backlogged frame fits, later
 rounds accruing a share of the room left, so a share
 below one frame beside many streams delays a frame by
@@ -1860,8 +1948,10 @@ A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed, on a mature
 window outside the ambiguous band below — never on a warmup
-window, never near a full window (reference: the product
-below within 60% to 190% of the usable window) where the
+window, never near a full window (the near-full band,
+reference: the product below past 60% and at most 190% of
+the usable window — a distinct, wider band than the
+ambiguous-full band below) where the
 queue sample never confirms it, and never to a stale minimum
 from an earlier transient: a window-full recent sample
 carries queueing delay the buffer itself holds, and expiring
@@ -1872,11 +1962,14 @@ application rate, and only mature wire proof (a counter span
 of an RTT, or the first anchoring reading under the
 persistence rules) advances it: application jitter alone
 otherwise flickers a full window in and out of the band.
-That band is a window standing full by the recent sample
-(the wire-bounded rate times the sample near the usable
-window, reference: past 80% and at most 190% of it, wide
-because jitter and a lagging smoothed sample move the
-product by tens of percent around a full window): a slow
+That ambiguous-full band is a window standing full by the
+recent sample (the wire-bounded rate times the sample near
+the usable window, reference: past 80% and at most 115% of
+it). It is narrower than, and must not be conflated with,
+the near-full band above (past 60% and at most 190%), which
+gates ordinary expiry and baseline confirmation, and with
+the ambiguous-excess judgment used for route probing (past
+80% and at most 190%): a slow
 link whose floor window exceeds its BDP stands in queue the
 window itself holds, and its sample is indistinguishable in
 one window from a lengthened route capped by the same
@@ -3378,14 +3471,31 @@ Sender rules:
     per-session pacing ceiling likewise applies per trunk, bounded
     server-side only by the global egress ceiling. Operators on
     very slow links should use few trunks.
-  With `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) the delay
-  estimates, inflight cap and delay cut are disabled and pacing is
-  bounded by `cwnd / srtt` with burst about 10 ms of rate clamped
-  to [1280 B, 64 KiB] on the reference server: the legacy
-  loss-only behavior. Each endpoint
-  selects its own mode for what it sends. Delay mode applies to
-  every reliable-UDP session (udp-stream, udp-mux, and the datagram
-  carrier's reliable side where present).
+  With `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) window
+  growth is loss-based AIMD and the delay cut and delay
+  inflight cap are disabled, with pacing bounded by
+  `cwnd / srtt` and burst about 10 ms of rate clamped to
+  [1280 B, 64 KiB] on the reference server. AIMD is not a
+  clean legacy escape hatch: current pacing, aging, and lane
+  mechanisms remain active, per this matrix (mirrored in the
+  README):
+
+  | Mechanism | `delay` (default) | `aimd` |
+  |---|---|---|
+  | Window growth / cut | Delay verdict plus loss halving | Loss-based AIMD only; no delay cut |
+  | Delivery-rate estimate | Tracked; sizes pacing, inflight cap, writer batch, retransmit budget | Not used for pacing or an inflight cap; on the reference server a discounted estimate still sizes the writer batch and retransmit budget |
+  | Pacing bound | Estimate × gain | `cwnd / srtt` (100 ms assumed RTT before a sample), ceiling-capped |
+  | Aged-rate pacing bound (reference client) | Post-idle pacing held at the aged rate until re-seed | Retained: aged rate caps pacing until proven delivery lifts it (doubling per proven minimum window, at most once per RTT) |
+  | Post-idle aging | Probe window, baselines re-seed | Retained at both reference ends: cwnd/ssthresh and rate estimate discounted after a long idle gap (server also floors srtt) |
+  | Pacing-exempt lanes | Aggregate exempt budget plus droppable share bucket | Retained unchanged in both modes |
+  | Seed / lift proof rules | Proven-delivery minimum, app-limited/Karn spans excluded | Retained for lifting the aged bound on the reference client |
+
+  Each endpoint selects its own mode for what it sends; the
+  two ends need not match. Delay mode applies to every
+  reliable-UDP session (udp-stream, udp-mux, and the datagram
+  carrier's reliable side where present). The Python client
+  accepts `udp_cc` for config compatibility and always runs
+  AIMD window behavior.
 
 Receiver rules:
 
@@ -4204,9 +4314,15 @@ carrier.
 - Handshake sizes and padding shape are drawn from distributions
   common to every PSK (Section 3.1), so sampled hello, reply, and
   RETRY sizes and padding ratios do not link connections to one
-  PSK or deployment across client addresses. The fixed hello
-  prefix bytes and ticket offset remain visible, and traffic
-  volume and timing are not hidden.
+  PSK or deployment across client addresses. That is the limit
+  of the property: the plaintext handshake fields listed in
+  Section 3.1 remain visible, and the ticket chain — `ticket'`
+  minted in one reply, presented as `ticket` in the next hello,
+  with `earlyAccepted` confirming valid presentation — lets a
+  passive observer of the handshake path deterministically link
+  a client's successive sessions, across address changes, for as
+  long as the chain continues. Traffic volume and timing are
+  not hidden either.
 - Reference-implementation file handling: the server judges trust
   before opening its config or PSK file for reading — ancestors,
   symlink components, owner, and mode first, an untrusted path

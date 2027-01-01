@@ -352,8 +352,10 @@ func TestDGCustodyCommitsAtWire(t *testing.T) {
 	}
 }
 
-// A partial TCP write of a charged reply commits its
-// charge instead of refunding bytes that went out.
+// A partial TCP write of a charged reply settles its
+// charge instead of refunding bytes that went out,
+// but does not refresh the NAT destination: the
+// record never arrived whole.
 func TestTCPPartialWriteChargeCommits(t *testing.T) {
 	bucket := custodyBucket()
 	before := regressBalance(bucket)
@@ -375,8 +377,8 @@ func TestTCPPartialWriteChargeCommits(t *testing.T) {
 	data := append([]byte{1, 192, 0, 2, 1, 0, 53},
 		"reply"...)
 	s.sendRecordCharged(data, charge)
-	if !committed.Load() {
-		t.Fatal("partial write did not commit the charge")
+	if committed.Load() {
+		t.Fatal("partial write refreshed the NAT destination")
 	}
 	if !balanceNear(bucket, before-100) {
 		t.Fatal("partial write refunded the charge")

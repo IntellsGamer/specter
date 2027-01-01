@@ -42,6 +42,15 @@ in the server log as well.
   `specter-client-windows-amd64.exe`, `specter-client-windows-arm64.exe`
 - Server: `specter-server-linux-amd64`, `specter-server-linux-arm64`
 
+The server is **Linux-only**: only Linux server builds are
+provided and supported, and the server's config/PSK trust
+checks assume Linux filesystem and ACL semantics. The Go
+client is provided for Linux, macOS, and Windows; the Python
+client is portable where its dependencies run. Windows and
+macOS client behavior beyond compilation and the checks
+stated in this document should not be read as server support
+on those platforms.
+
 Run the client once and it writes a dummy `config.json` at its
 default location — beside the resolved Go client binary, beside
 the real `client.py` for the Python client (a symlinked client
@@ -136,6 +145,32 @@ connections, UDP trunks are persistent reliable-UDP sessions carrying the
 same mux frames. In `auto` with mux on, the race is TCP mux against
 UDP mux; with mux off, single against `udp-stream`.
 
+> **Warning — server mux off breaks a default client.** Client
+> `mux:"auto"` is only a shared-file alias for `mux:"on"`; it is
+> not a fallback that discovers a non-mux server. A server with
+> `SPECTER_MUX=off` (or `"mux": false`) silently refuses both mux
+> carriers (TCP mux and udp-mux), so a Go client left at the
+> default `mux:"auto"` — or set to `mux:"on"` — cannot connect at
+> all, on either transport, and the failure looks like a handshake
+> timeout. There is no network-selected downgrade. To use a
+> mux-off server, set `mux:"off"` in every Go client config (the
+> Python client never muxes and is unaffected).
+
+| Server `SPECTER_MUX` | Client `mux` | `transport:"tcp"` | `transport:"udp"` | `transport:"auto"` |
+|---|---|---|---|---|
+| `on` (default) | `auto`/`on` (default `auto`) | TCP mux | udp-mux | races TCP mux vs udp-mux |
+| `on` (default) | `off` | single | udp-stream (CONNECT); udp-dgram (ASSOCIATE) | races single vs udp-stream (CONNECT) |
+| `off` | `auto`/`on` | refused — no connection | refused — no connection | both legs refused — no connection |
+| `off` | `off` | single | udp-stream (CONNECT); udp-dgram (ASSOCIATE) | races single vs udp-stream (CONNECT) |
+
+The server's own `SPECTER_TRANSPORT` (`tcp`/`udp`/`both`) further
+limits which legs can establish at all; it does not change the
+mux rule above. UDP ASSOCIATE with `mux:"off"` uses a
+single-stream session over TCP or a udp-dgram session over UDP
+(in `auto`, those two carriers race), so ASSOCIATE still works
+against a mux-off server only when the client is also mux-off
+(or is the Python client).
+
 ## Wire format (v4)
 
 All integers big-endian. The PSK is a 32-byte long-term key used for
@@ -150,7 +185,18 @@ instead). ChaCha20-Poly1305 everywhere.
 
 Handshake sizes are drawn per connection from distributions common
 to every PSK, so the sizes an observer samples do not depend on the
-PSK and cannot link a deployment across client addresses: hello
+PSK and cannot by themselves link a deployment across client
+addresses. "Uniform" here is always uniform over a conditional
+range, never over one fixed interval for every handshake: the
+UDP hello total's lower bound rises with the hello padding draw
+(`need`, below), a RETRY total is truncated at the triggering
+hello's length, and a UDP reply pad draw is truncated by the
+amplification cap (non-binding for a conforming hello, below).
+Acceptance ranges are wider than draw ranges — a receiver frames
+a hello pad up to the 1024-byte cap and accepts UDP hello totals
+from 576 to the 1280-byte datagram cap — so an accepted size
+outside a draw range is not by itself evidence about the sender's
+PSK either. Within those conditions: hello
 padding and reply padding are each uniform in 16–590 bytes, the UDP
 hello datagram total is uniform in `[max(576, need), 1214]` (where
 `need` is the smallest total that fits the hello, its tag, the
@@ -225,6 +271,47 @@ anything is dialed; on UDP the server validates the client ephemeral
 before issuing any RETRY cookie, so a low-order ephemeral earns no
 cookie and leaves no issuance record.
 
+**Plaintext handshake fields and residual linkability.** The
+handshake is authenticated, not encrypted. Every field below
+travels in plaintext and is visible to any observer of the
+handshake, in addition to the packet sizes, timing, and the
+endpoint addresses themselves:
+
+- Client hello: `ver`, `transport`, `mode`, `padLenMasked`,
+  `random`, `nonce`, `ephC`, `ticket`, the shaped padding, and
+  the 16-byte hello tag. On UDP also `sid`, the datagram type
+  and sequence fields, and — in the cookie-retry form — the
+  plaintext `expiry` and `cookie` appended after the ciphertext.
+  (The hello target and early data ride inside AEAD ciphertext;
+  their lengths are shaped by the padding, not hidden outright.)
+- Server reply: `ver`, `ephS`, `ticket'`, `earlyAccepted`,
+  `padLenMasked`, the 16-byte reply tag, and the shaped padding;
+  on UDP the `sid` prefix as well.
+- RETRY (UDP): `sid`, type, sequence, `expiry`, `cookie`, and
+  the shaped padding.
+
+The ticket fields make consecutive sessions **deterministically
+chainable** by a passive observer, and the common padding
+distributions do not prevent this: the reply to one handshake
+carries a fresh `ticket'` in plaintext, the client caches it and
+presents that same value as `ticket` in its next hello (while it
+stays fresh, up to its 120-second validity), and
+`earlyAccepted` in the next reply confirms in plaintext whether
+a valid ticket was presented. An observer who sees both
+handshakes therefore links them as the same client returning to
+the same server — across a change of client address or port as
+well, since the chain is the ticket value itself, not the
+address it was issued to — and can follow the chain for as long
+as each session mints the ticket the next one presents. What the
+common distributions buy is narrower: sampled sizes and padding
+ratios carry no PSK identity, so they do not link a deployment
+across addresses for an observer who cannot already chain
+tickets (for example one who sees only cold hellos, or only one
+side of each handshake). Specter does not provide unlinkability
+between a client's successive sessions against an observer of
+the handshake path; treat session chaining by ticket as a known
+property, not an anomaly.
+
 ### Keys
 
 ```
@@ -283,8 +370,11 @@ Early keys have no forward secrecy, so they are bounded hard:
   one ticket), valid 120 s, and bound to the exact client address and
   mode. A
   ticket is a **plaintext bearer token**: it travels unencrypted in
-  hello and reply, so an observer learns it — but alone it gains
-  nothing without the PSK, and even with the PSK it only skips the
+  hello and reply, so an observer learns it — alone it grants no
+  access without the PSK, but it does let that observer chain
+  this session to the next one that presents it (see "Plaintext
+  handshake fields and residual linkability" above), and even
+  with the PSK it only skips the
   RETRY round trip, from the same egress IP (NAT-mates share that
   binding), for the same mode, for 120 s. It is not a credential;
   a cookie is bound to the PSK, the client address and port, the
@@ -388,10 +478,12 @@ Early keys have no forward secrecy, so they are bounded hard:
   not unlock it, since a cookie never authorizes delivery of
   the client's early data, and an `earlyAccepted` reply to a
   cold hello is rejected as contradictory by both clients.
-  Early retransmission is byte-identical and window-bound in
-  the clients (Python re-sends only inside hello+3 s, Go sends
-  early datagrams once in the handshake; both re-seal
-  unacknowledged early data under FS keys after the reply).
+  Early retransmission is byte-identical and window-bound at
+  every sender (Python re-sends only inside hello+3 s, Go sends
+  early datagrams once in the handshake, and the server
+  retransmits early data only while its early window is still
+  open and before FS proof; past that gate unacknowledged
+  early data is re-sealed under FS keys instead).
   Early acceptance covers data only — early ACK/status/datagram/reset/
   FIN/mux-control frames are not acted on, and neither are the
   piggyback ACK fields or echo timestamp inside an accepted early
@@ -498,8 +590,20 @@ control, WIN or priority shares leave unserved keeps its
 accrued share into the next gather instead of restarting
 behind the streams that were served, no stream banks
 credit gather after gather to dump full batches ahead of
-bulk at several times its fair share, and backlogged
-streams hold their fair shares within about a fifth over
+bulk at several times its fair share. The fairness statement
+is a long-horizon one, not a per-gather or short-window bound:
+for streams that stay continuously backlogged with comparable
+demand, over a horizon long enough that one quantum and one
+batch are small against each stream's accrued share (many
+gathers, not a handful), cumulative DRR service holds each
+such stream within about a fifth (±20%) of its fair share of
+the data budget. No such bound holds over a single gather or
+a short run of gathers — control, WIN, and priority shares,
+frame-size quantization (a share below one frame), streams
+joining, leaving, or going idle, and the priority lane can
+each move a stream well past a fifth of fair share over short
+horizons, and the accrued deficit, not the ±20% figure, is
+what guarantees an unserved backlogged stream its turn over
 successive gathers. Accrual rounds repeat within a gather
 while the batch still has room, so a share below one frame
 beside many streams delays a frame by rounds, not by
@@ -666,7 +770,10 @@ A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed on a mature
 window outside the ambiguous band below — never on a warmup
-window, never near a full window where the queue sample
+window, never near a full window (a distinct, wider band
+than the ambiguous one: the product below past 60% and at
+most 190% of the usable window, against the ambiguous
+band's past 80% and at most 115%) where the queue sample
 never confirms it, and never to a stale minimum from an
 earlier transient — so a route change to a longer path does
 not pin sizing to the old delay, while queueing delay the
@@ -674,12 +781,13 @@ buffer itself holds does not ratchet the baseline up. Every
 judgment in this paragraph reads the wire-bounded rate,
 never the raw application rate, and only mature wire proof
 advances it: application jitter alone otherwise flickers a
-full window in and out of the band. That band is a window
-standing full by the recent sample (the wire-bounded rate
-times the sample between four fifths and about one and a
-sixth of the usable window, wide because jitter and a
-lagging smoothed sample move the product by tens of percent
-around a full window): a slow link whose floor window
+full window in and out of the band. That ambiguous band is a
+window standing full by the recent sample (the wire-bounded
+rate times the sample past 80% and at most 115% of the
+usable window — not the wider 60–190% near-full band above,
+which gates ordinary expiry and confirmation, while this
+narrower band is where queue and a lengthened route are
+indistinguishable): a slow link whose floor window
 exceeds its BDP stands in queue the window itself holds,
 and its sample is indistinguishable in one window from a
 lengthened route capped by the same window, so expiry and
@@ -918,8 +1026,9 @@ through a lagging sample, and either restarts the count
 instead of expiring the baseline to a queued value; near a
 full window the excess persists far longer first, scaled to
 mature-window spacing, and the stale-confirmation shortcut
-does not apply there, while ambiguous windows decay the
-count rather than holding it across band flickers — with
+does not apply there, while near-full windows (the wider
+60–190% band, not only the ambiguous-full 80–115% band)
+decay the count rather than holding it across band flickers — with
 low windows held while the excess stands, instead of
 collapsing the level against the stale baseline;
 sustained recent samples below the baseline expire it
@@ -1444,10 +1553,25 @@ consume, so early streams cannot starve later minimum windows, and
 trickle/idle autotuned windows decay. This is all
 per session: N udp-mux trunks run N independent controllers, so on a
 very slow link use few trunks (`mux_trunks: 1` or `2`).
-`SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
-loss-only congestion behavior (the out-of-band control lane and other
-correctness fixes stay). The Python client accepts `udp_cc` for
-config compatibility but always runs the legacy AIMD behavior.
+`SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) selects loss-based
+AIMD window growth. It is **not** a clean legacy escape hatch
+that restores an older sender wholesale: several current
+mechanisms stay active in AIMD mode, so AIMD traffic is still
+paced, aged, and lane-bounded as below. Each endpoint selects
+its own mode for what it sends; the two ends need not match.
+
+| Mechanism | `delay` (default) | `aimd` |
+|---|---|---|
+| Window growth / cut | Delay verdict (trough excess) plus loss halving | Loss-based AIMD only; no delay cut |
+| Delivery-rate estimate | Tracked; sizes pacing, inflight cap, writer batch, retransmit budget | Not used for pacing or an inflight cap; on the server a discounted estimate still sizes the writer batch and retransmit budget |
+| Pacing bound | Estimate × gain (probe/drain, jitter-trimmed) | `cwnd / srtt` (100 ms assumed RTT before a sample), still ceiling-capped |
+| Aged-rate pacing bound (client) | Post-idle pacing held at the aged rate until fresh delivery re-seeds the estimate | Retained: the aged rate caps pacing until proven delivery lifts it (doubling per proven minimum window, at most once per RTT) |
+| Post-idle aging | Congestion state ages to a small probe window; RTT baselines re-seed | Retained at both ends: cwnd/ssthresh and the rate estimate are discounted after a long idle gap (server also floors srtt), so resuming traffic does not burst at the stale window |
+| Pacing-exempt lanes | Control, retransmissions, standalone ACKs, server STATUS/RST share the aggregate exempt budget; droppable WIN/PING/PONG also spend the share bucket | Retained unchanged: the out-of-band control lane and the exempt/share budgets stay in both modes |
+| Seed / lift proof rules | Proven-delivery minimum window, app-limited and Karn-ambiguous spans excluded | Retained for lifting the aged bound on the client |
+
+The Python client accepts `udp_cc` for
+config compatibility but always runs AIMD window behavior.
 Receivers ACK every second data datagram or
 after 10 ms (Python: 25 ms), whichever comes first. Full constants:
 SPEC Section 9.4.
@@ -1633,8 +1757,11 @@ and a group/world-accessible PSK file named by one is refused,
 where an explicitly named config or PSK file only draws a
 warning for that readability (below). The placeholder PSK
 is not a PSK for this refusal: it is a publicly known dummy
-value — the all-zero key or a `REPLACE`-prefixed spelling such
-as `REPLACE_WITH_64_HEX_CHARS` — so a group/world-readable
+value — the all-zero key or an exact placeholder spelling,
+`REPLACE_WITH_64_HEX_CHARS` or
+`REPLACE_WITH_64_HEX_CHARS_FROM_SERVER` (a `REPLACE` prefix on
+any other value, a real key included, is not a placeholder) —
+so a group/world-readable
 auto-discovered config
 whose only PSK value is the placeholder is not refused for
 that readability alone, and draws no readable-PSK warning
@@ -1658,7 +1785,11 @@ rather than a silent fallback to the file, while the other
 component's variables are ignored. Configuration parsing is
 strict: unknown and duplicate config keys are fatal (a
 duplicate stays fatal even when an environment override masks
-the duplicated key), and an invalid present value — malformed,
+the duplicated key), JSON nesting deeper than 10000 levels is
+fatal as a document-shape error on the same terms — including
+nesting inside a value an environment override masks, so an
+override cannot make a deeply nested value inert or eligible
+for verbatim preservation — and an invalid present value — malformed,
 wrong type, out of range, or
 an empty string for a non-PSK key — is fatal when it is the
 effective value. A number literal outside float64 range
@@ -1684,7 +1815,8 @@ directory) leaves the original byte-identical with a warning
 and the defaults in memory, so no defaults were filled in on
 disk either; and an invalid environment override itself is
 fatal before any migration, with no rewrite. Unknown keys,
-duplicate keys (nested duplicates included), trailing data,
+duplicate keys (nested duplicates included), nesting deeper
+than 1000 levels, trailing data,
 and a non-object document are not invalid values eligible
 for override preservation — they stay fatal even when a key
 is overridden. Setting both `psk` and `psk_file` non-empty
@@ -1797,11 +1929,11 @@ export SPECTER_TRANSPORT=both                  # tcp | udp | both
 | `SPECTER_PSK_FILE` | `psk_file` | — | Read PSK(s) from this file instead (see below) |
 | `SPECTER_LISTEN` | `listen` | `:43117` | Listen address, TCP+UDP same port (port 1–65535) |
 | `SPECTER_TRANSPORT` | `transport` | `both` | `tcp`, `udp`, or `both` |
-| `SPECTER_MUX` | `mux` | `on` | `off` refuses mux and udp-mux trunks; single-stream (including ASSOCIATE), udp-stream, and udp-dgram ASSOCIATE still work |
+| `SPECTER_MUX` | `mux` | `on` | `off` refuses mux and udp-mux trunks, so a default (`mux:"auto"`/`"on"`) Go client cannot connect at all — set `mux:"off"` in every Go client too; then single-stream (including ASSOCIATE), udp-stream, and udp-dgram ASSOCIATE still work (matrix under Modes) |
 | `SPECTER_BLOCK_PRIVATE` | `block_private` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
 | `SPECTER_LOG` | `log` | `warn` | `error` \| `warn` \| `info` \| `debug` |
 | `SPECTER_STATS_SEC` | `stats_sec` | `300` | Counters summary interval, seconds (5–86400) |
-| `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (legacy loss-only) |
+| `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (loss-based window growth; pacing, post-idle aging, aged-rate bound, and exempt lanes retained — see the per-mode matrix in the UDP section) |
 | `SPECTER_UDP_MBPS` | `udp_mbps` | `400` | Per-session UDP pacing ceiling, true Mbit/s (1–10000) |
 | `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s (0–100000; `0` disables the global ceiling) |
 
@@ -2024,13 +2156,19 @@ option is an error rather than a silently ignored flag.
 config file at the same kind of default location (beside the
 script), with one change: it speaks single-stream TCP and UDP modes
 and has **no mux at all** — neither TCP mux nor UDP mux — and no trunk
-pool. The `mux` key means the same in the shared file for both
+pool. The shipped Python client reports version 4.1.0 and
+implements the current 4.1.0 handshake, so it interoperates with
+a 4.1.0 server in its non-mux modes; it is frozen from this
+release onward and will not be updated for later protocol
+changes, so a later wire change can leave it unable to
+interoperate. The `mux` key means the same in the shared file for both
 clients: `"on"` and `"auto"` select mux in the Go client and
 single-stream (with a warning) in the Python client, `"off"`
 selects single-stream in both, so one file serves either client.
 Mux writer batches, trunk-buffer tuning, WIN rotation, grant
 decay, and delay-based congestion control are Go-implementation
-behavior and do not apply to it — it always runs legacy AIMD.
+behavior and do not apply to it — it always runs AIMD window
+behavior.
 Config, ticket, path-safety, and wire-format rules are
 shared in intent, with the differences stated where they
 apply below: the macOS ACL entry and rights modeling, the
@@ -2554,9 +2692,9 @@ key order in the Python client, map order in the Go client.
 | `port` | `43117` | Server port, 1–65535 |
 | `psk` | — | 64 hex chars, must match one of the server's PSKs |
 | `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
-| `mux` | `auto` | Go client: `on` and `auto` = mux trunks (TCP and UDP carriers, no network-selected fallback); `off` = single-stream / udp-stream for CONNECT, and for UDP ASSOCIATE a single-stream session over TCP or a udp-dgram session over UDP (`auto` races those two carriers). Python never muxes and uses those same non-mux carriers, with a warning for `on`/`auto`, so one file serves either client |
+| `mux` | `auto` | Go client: `on` and `auto` = mux trunks (TCP and UDP carriers, no network-selected fallback — against a `SPECTER_MUX=off` server this cannot connect at all; use `off` there); `off` = single-stream / udp-stream for CONNECT, and for UDP ASSOCIATE a single-stream session over TCP or a udp-dgram session over UDP (`auto` races those two carriers). Python never muxes and uses those same non-mux carriers, with a warning for `on`/`auto`, so one file serves either client |
 | `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
-| `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides. Python accepts it but always runs legacy AIMD |
+| `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd` (retained mechanisms per the UDP-section matrix); `SPECTER_UDP_CC` env overrides. Python accepts it but always runs AIMD window behavior |
 | `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s, 1–10000 (see semantics warning above) |
 | `early_reply` | `false` | Optimistic SOCKS success before dial result (see below) |
 | `socks_listen` | `127.0.0.1:10867` | SOCKS5 listen address |
@@ -2607,7 +2745,7 @@ egress ceiling and the Go client's pacing ceiling at once,
 in the same exact JSON number spelling on both sides
 (`400`, `4e2`, `400.0`; not `+400`, `0400`, or `400.`);
 `SPECTER_UDP_CC` and `SPECTER_LOG` set both sides (the
-Python client still runs legacy AIMD, and the log defaults
+Python client still runs AIMD window behavior, and the log defaults
 differ); a padded enum value on a shared name
 (`SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_UDP_CC`,
 `SPECTER_LOG`) is fatal to the server and to the Go client
@@ -2667,7 +2805,13 @@ underscore and concatenated spellings, separator-led
 config and credentials names (`specter-config`,
 `foo-config`, `aws-credentials`, suffix copies included),
 preshared and shared keys (`preshared-key`, `shared-key`,
-and separator-led `*-key` names generally), seed and
+and separator-led `*-key` names generally), extensionless
+secret-bearing compound names (`config-backup`,
+`ticket-cache`, `keyfile`, `passphrase`, and `masterkey`,
+with their `-`/`_`/space separator and concatenated
+spellings and suffix copies, while source under those stems
+such as `keyfile.go` and `passphrase_test.go` stays
+trackable), seed and
 mnemonic files (`seed.txt`, `mnemonic.txt`, `seed-phrase`,
 `recovery-phrase`, `backup-codes`), vault and wallet files
 (`vault`, `wallet`), histories (`history`, `.bash_history`,

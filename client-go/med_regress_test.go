@@ -209,7 +209,8 @@ func TestDummyServerIsUnset(t *testing.T) {
 	if configMissing("192.0.2.1", "", realPSK) {
 		t.Fatal("real server and PSK considered missing")
 	}
-	if !configMissing("192.0.2.1", "", "REPLACE_WITH_64_HEX") {
+	if !configMissing("192.0.2.1", "",
+		"REPLACE_WITH_64_HEX_CHARS") {
 		t.Fatal("placeholder PSK considered complete")
 	}
 	// Editing only the PSK leaves the server missing,
@@ -219,7 +220,7 @@ func TestDummyServerIsUnset(t *testing.T) {
 		t.Fatalf("edited PSK parts = %v/%v, want true/false", s, p)
 	}
 	if s, p := configMissingParts("192.0.2.1", "",
-		"REPLACE_WITH_64_HEX"); s || !p {
+		"REPLACE_WITH_64_HEX_CHARS"); s || !p {
 		t.Fatalf("edited server parts = %v/%v, want false/true", s, p)
 	}
 }
