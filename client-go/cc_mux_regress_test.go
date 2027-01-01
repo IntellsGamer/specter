@@ -6,40 +6,57 @@ import (
 	"time"
 )
 
-// Drain pacing (0.9x estimate) makes delivery sender-limited; the
-// estimate must not decay toward that delivery rate and spiral.
+// Drain-phase pacing (0.75x in PROBE_BW, 1/2.89 in DRAIN)
+// makes delivery sender-limited; the ten-round max filter
+// must not decay toward that delivery rate and spiral.
 func TestCCEstimateNoDrainSpiral(t *testing.T) {
+	udpCCDelayCached.Store(true)
 	now := time.Now()
 	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20, ceiling: 400e6 / 8,
-		minRTT: time.Millisecond, minRTTAt: now, srtt: 60 * time.Millisecond,
-		bwEst: 17.5e6, bwEstAt: now}
-	// 20 samples over 100ms, each delivering 0.9x the estimate
-	// (pacing-limited), as in mux upload with inflated srtt.
-	for i := 1; i <= 20; i++ {
-		u.ccSampleLocked(60*time.Millisecond, int(17.5e6*0.9*0.005),
-			now.Add(time.Duration(i)*5*time.Millisecond))
+		minRTT: 60 * time.Millisecond, minRTTAt: now,
+		srtt: 60 * time.Millisecond, backlogByt: 1 << 20,
+		lastRTTAt: now}
+	// Seed at 17.5MB/s, then deliver at 0.75x for several
+	// rounds, as in a PROBE_BW drain phase.
+	u.ccSampleLocked(60*time.Millisecond, int(17.5e6*0.06), now)
+	u.ccSampleLocked(60*time.Millisecond, int(17.5e6*0.06),
+		now.Add(60*time.Millisecond))
+	if u.bwEst < 17e6 {
+		t.Fatalf("seed bwEst = %v, want near 17.5e6", u.bwEst)
+	}
+	for i := 2; i <= 8; i++ {
+		u.ccSampleLocked(60*time.Millisecond,
+			int(17.5e6*0.75*0.06),
+			now.Add(time.Duration(i)*60*time.Millisecond))
 	}
 	if u.bwEst < 17e6 {
-		t.Fatalf("bwEst spiraled down under drain pacing: %v", u.bwEst)
+		t.Fatalf("bwEst spiraled down under drain pacing: %v",
+			u.bwEst)
 	}
 }
 
-// While queueing with host-inflated srtt, the inflight cap must not
-// throttle throughput far below the estimated bottleneck rate.
+// The inflight cap is twice the BDP at the minRTT baseline
+// regardless of queue-inflated srtt, and pacing probes
+// above the estimate so the ACK clock can sustain it.
 func TestCCQueueingCapAckClockFloor(t *testing.T) {
+	udpCCDelayCached.Store(true)
 	now := time.Now()
 	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20, ceiling: 400e6 / 8,
 		minRTT: time.Millisecond, minRTTAt: now, srtt: 68 * time.Millisecond,
 		bwEst: 17.5e6, bwEstAt: now}
 	cap := u.ccInflightCapLocked()
-	if got := float64(cap) / u.srtt.Seconds(); got < u.bwEst*0.85 {
-		t.Fatalf("cap/srtt = %v, want >= 0.85*bwEst (%v)", got, u.bwEst*0.85)
+	if want := int(2 * 17.5e6 * 0.001); cap != want {
+		t.Fatalf("cap = %d, want 2*BDP %d", cap, want)
 	}
-	// Slow link: cap still bounds queue near BDP + target.
+	if r := u.paceRateLocked(); r < u.bwEst*1.2 {
+		t.Fatalf("pace rate = %v, want probing above estimate", r)
+	}
+	// Slow link: cap bounds inflight at twice the BDP, so
+	// standing queue is at most one BDP.
 	u.minRTT, u.srtt, u.bwEst = 150*time.Millisecond, 200*time.Millisecond, 50000
 	cap = u.ccInflightCapLocked()
-	if want := int(50000*0.175) + 2*(udpMaxChunk+udpDataPrefix); cap > want {
-		t.Fatalf("slow-link cap = %d, want <= %d", cap, want)
+	if want := int(2 * 50000 * 0.15); cap != want {
+		t.Fatalf("slow-link cap = %d, want 2*BDP %d", cap, want)
 	}
 }
 

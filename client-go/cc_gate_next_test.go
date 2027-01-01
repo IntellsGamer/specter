@@ -175,9 +175,8 @@ func TestAckCompetingEssentialRetxAndFalseContention(t *testing.T) {
 	v.kill(errors.New("test done"))
 }
 
-// A seed completing near the aged bound seeds from the
-// retained span and clears the bound, bulk backlog
-// included: retention applies only below half the bound.
+// Bulk backlogged delivery seeds from its first sampled
+// batch and clears any aged state left by the other mode.
 func TestSeedNearAgedBoundSeedsWithBulkHeld(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()

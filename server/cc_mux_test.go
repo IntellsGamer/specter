@@ -90,27 +90,22 @@ func TestCCInflightCap(t *testing.T) {
 	if got := ccInflightCap(50_000, 0, 0); got != 32<<10 {
 		t.Fatalf("zero minRTT cap = %d", got)
 	}
-	// 400 kb/s line, 300ms baseline: cap = BDP + 1-packet floor.
-	// Queue above BDP is one packet, not the 16KiB floor that
-	// stood as 320ms of queue.
+	// 400 kb/s line, 300ms baseline: cap is twice the wire BDP
+	// scaled to payload accounting (inflight counts payload,
+	// the estimate is wire rate).
 	got := ccInflightCap(50_000, 300*time.Millisecond, 600*time.Millisecond)
-	want := int(50_000*0.300) + udpDataMax
+	want := int(2 * 50_000 * 0.300 * udpDataMax / udpMaxDatagram)
 	if got != want {
 		t.Fatalf("slow-link cap = %d want %d", got, want)
 	}
-	// Fast path, 1ms baseline: the queue-target term keeps the cap
-	// far above estRate*minRTT, so it cannot bind below the delivery
-	// rate ACKs actually clock (srtt > minRTT on loopback).
-	got = ccInflightCap(7_300_000, time.Millisecond, 10*time.Millisecond)
-	want = int(7_300_000*0.026) + (16 << 10)
-	if got != want {
-		t.Fatalf("fast-link cap = %d want %d", got, want)
+	// srtt is not an input: queue-inflated srtt must not raise
+	// the cap and stand more queue.
+	if got2 := ccInflightCap(50_000, 300*time.Millisecond, 3*time.Second); got2 != got {
+		t.Fatalf("srtt moved cap: %d -> %d", got, got2)
 	}
-	// ACK-clock floor: host-delay srtt inflation must not cap
-	// delivery below ~90% of the estimate (spiral guard).
-	got = ccInflightCap(7_300_000, time.Millisecond, 68*time.Millisecond)
-	if float64(got) < 7_300_000*0.068*0.9 {
-		t.Fatalf("ack-clock floor cap = %d, throttles below estimate", got)
+	// Tiny BDP floors at the minimum window.
+	if got := ccInflightCap(1000, 10*time.Millisecond, 10*time.Millisecond); got != ccMinInflight {
+		t.Fatalf("tiny BDP cap = %d want floor %d", got, ccMinInflight)
 	}
 	// Huge estimate clamps in float space (32-bit int safety).
 	if got := ccInflightCap(1e18, time.Second, time.Second); got != 2<<20 {
@@ -122,28 +117,33 @@ func TestCCInflightCap(t *testing.T) {
 	}
 }
 
-func TestCCDelayFactor(t *testing.T) {
-	min := 300 * time.Millisecond
-	if f := ccDelayFactor(min+20*time.Millisecond, min); f != 1 {
-		t.Fatalf("within target factor = %v", f)
+// Pacing gains by mode: STARTUP probes at 2.89, DRAIN at its
+// reciprocal, PROBE_BW cycles 1.25/0.75/1..., PROBE_RTT at the
+// estimate. RTT inflation alone changes no gain and cuts
+// nothing; the queue bound is pacing at the measured rate.
+func TestBBRPacingGains(t *testing.T) {
+	s := &udpSession{}
+	cases := []struct {
+		mode bbrMode
+		gain float64
+	}{
+		{bbrStartup, 2.89},
+		{bbrDrain, 1.0 / 2.89},
+		{bbrProbeRTT, 1},
 	}
-	// Threshold is max(25ms, minRTT/10) = 30ms here.
-	if f := ccDelayFactor(min+30*time.Millisecond, min); f != 1 {
-		t.Fatalf("at threshold factor = %v", f)
+	for _, c := range cases {
+		s.bbr.mode = c.mode
+		if gain := s.bbrPacingGain(); gain != c.gain {
+			t.Fatalf("mode %v gain = %v want %v", c.mode, gain, c.gain)
+		}
 	}
-	f := ccDelayFactor(600*time.Millisecond, min)
-	want := float64(min+ccQueueTarget) / float64(600*time.Millisecond)
-	if f != want {
-		t.Fatalf("inflated factor = %v want %v", f, want)
-	}
-	if f := ccDelayFactor(10*time.Second, min); f != 0.5 {
-		t.Fatalf("extreme factor = %v want clamp 0.5", f)
-	}
-	if f := ccDelayFactor(0, min); f != 1 {
-		t.Fatalf("zero srtt factor = %v", f)
-	}
-	if f := ccDelayFactor(min, 0); f != 1 {
-		t.Fatalf("zero minRTT factor = %v", f)
+	s.bbr.mode = bbrProbeBW
+	want := [8]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
+	for i, w := range want {
+		s.bbr.cycleIdx = i
+		if gain := s.bbrPacingGain(); gain != w {
+			t.Fatalf("probe phase %d gain = %v want %v", i, gain, w)
+		}
 	}
 }
 
@@ -186,22 +186,27 @@ func TestCCMinRTTUpdate(t *testing.T) {
 	}
 }
 
-func TestCCEstRateUpdate(t *testing.T) {
-	if got := ccEstRateUpdate(0, 50_000, 0); got != 50_000 {
-		t.Fatalf("initial = %v", got)
+// The bandwidth estimate attacks immediately on a higher
+// sample and holds a peak for the 10-round filter window:
+// brief sender-starved stalls must not collapse it, and a
+// route downgrade expires it within 10 rounds of lower
+// delivery. Covered end to end in TestBBRBWFilter; here the
+// sample arithmetic itself: delivered delta over the longer
+// of ACK-clock interval and send span, wire bytes.
+func TestBBRDeliverySample(t *testing.T) {
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+	s := bbrTestSession()
+	// 10 maximum packets acked one baseline after sending,
+	// nothing behind them: proven volume seeds at wire rate.
+	bbrAckChunk(s, 12000, 0)
+	want := float64(10*udpMaxDatagram) / 0.1
+	if s.bbr.bw < want*0.95 || s.bbr.bw > want*1.05 {
+		t.Fatalf("bw = %v want ~%v", s.bbr.bw, want)
 	}
-	// Max-filter upward: a delivered rate is proven capacity.
-	if got := ccEstRateUpdate(50_000, 100_000, 0); got != 100_000 {
-		t.Fatalf("attack = %v want 100000", got)
-	}
-	// Fresh peak: lower samples do not decay the estimate (brief
-	// sender-starved stalls must not collapse it).
-	if got := ccEstRateUpdate(50_000, 0, time.Second); got != 50_000 {
-		t.Fatalf("fresh peak decayed to %v", got)
-	}
-	// Stale peak: decay toward the sample.
-	if got := ccEstRateUpdate(50_000, 0, 3*time.Second); got != 42_500 {
-		t.Fatalf("stale decay = %v want 42500", got)
+	if s.lastSample != s.bbr.bw {
+		t.Fatalf("lastSample %v != bw %v", s.lastSample, s.bbr.bw)
 	}
 }
 
@@ -241,67 +246,76 @@ func TestIsUDPHelloModes(t *testing.T) {
 	}
 }
 
+// Delay mode does not react to loss at all: no cwnd halving,
+// no estimate trim, fast-retransmit or RTO. The loss
+// bookkeeping still bounds one recovery episode per window.
+// AIMD mode keeps the legacy halving exactly.
 func TestCCLossKeepsEstRate(t *testing.T) {
 	old := cfg.udpCCDelay
 	cfg.udpCCDelay = true
 	defer func() { cfg.udpCCDelay = old }()
 	s := &udpSession{cwnd: 64 << 10, ssthresh: 2 << 20, estRate: 50_000, nextSeq: 10, lastAckNext: 5}
-	// Fast-retransmit loss: cwnd halves, estRate untouched.
+	s.bbr.bw = 50_000
 	s.onLoss(false)
-	if s.estRate != 50_000 {
-		t.Fatalf("fast-retx loss decayed estRate to %v", s.estRate)
+	if s.estRate != 50_000 || s.bbr.bw != 50_000 {
+		t.Fatalf("fast-retx loss moved estimate: estRate %v bw %v",
+			s.estRate, s.bbr.bw)
 	}
-	if s.cwnd != 32<<10 {
-		t.Fatalf("cwnd = %v want halved", s.cwnd)
+	if s.cwnd != 64<<10 {
+		t.Fatalf("delay-mode loss halved cwnd to %v", s.cwnd)
 	}
-	if s.lastLossAt.IsZero() {
-		t.Fatalf("lastLossAt not recorded")
+	if s.lastLossAt.IsZero() || s.lossMark != 10 {
+		t.Fatalf("loss bookkeeping missing: lastLossAt %v lossMark %d",
+			s.lastLossAt, s.lossMark)
 	}
-	// RTO loss: mild trim only.
+	// RTO loss: same, no trim.
 	s.lastAckNext = 20
 	s.nextSeq = 30
 	s.onLoss(true)
-	if s.estRate != 50_000*0.85 {
-		t.Fatalf("RTO estRate = %v want 42500", s.estRate)
+	if s.estRate != 50_000 || s.cwnd != 64<<10 {
+		t.Fatalf("RTO loss moved state: estRate %v cwnd %v", s.estRate, s.cwnd)
+	}
+	// AIMD: halving and ssthresh exactly as legacy.
+	cfg.udpCCDelay = false
+	a := &udpSession{cwnd: 64 << 10, ssthresh: 2 << 20, nextSeq: 10, lastAckNext: 5}
+	a.onLoss(false)
+	if a.cwnd != 32<<10 || a.ssthresh != 32<<10 {
+		t.Fatalf("AIMD loss: cwnd %v ssthresh %v, want halved", a.cwnd, a.ssthresh)
+	}
+	a.lastAckNext = 20
+	a.nextSeq = 30
+	a.onLoss(true)
+	if a.cwnd != 16<<10 {
+		t.Fatalf("AIMD RTO cwnd = %v want 16KiB", a.cwnd)
 	}
 }
 
-// Regression: at a low estimated rate the pacer serializes to one
-// packet in flight; its ACK zeroes inflight and the window holds
-// fewer bytes than ccMinInflight. That sample must still update the
-// estimate when the send buffer is backlogged, or pacing and the
-// inflight cap freeze the session at the low rate permanently.
+// At a low estimated rate the pacer serializes to one packet
+// in flight; its ACK zeroes inflight. That sample must still
+// update the estimate when the send buffer is backlogged, or
+// pacing and the inflight cap freeze the session at the low
+// rate permanently. The same small batch with nothing behind
+// it is app-limited and must not seed a diluted estimate.
 func TestCCBackloggedSampleNotAppLimited(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay = true
 	cfg.udpMbps = 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
-	s := &udpSession{
-		cwnd: 2 << 20, ssthresh: 2 << 20, estRate: 109_030,
-		minRTT: time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
-		inflight:    udpDataMax,
-		sendBuf:     make([]byte, 2<<20),
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, udpDataMax), sentAt: time.Now()}},
-		ackWinStart: time.Now().Add(-10 * time.Millisecond),
-	}
-	s.onAck(2, 0, 2<<20, 0)
-	// 1200 bytes over ~10ms samples ~120KB/s, above the frozen
-	// estimate, so the max filter must raise it.
-	if s.estRate <= 109_030 {
+	s := bbrTestSession()
+	s.estRate = 10_000
+	s.bbr.bw = 10_000
+	s.bbr.bwFilter[0] = 10_000
+	// One packet acked over the 100ms baseline samples
+	// 1280/0.1 = 12.8k wire rate, above the frozen estimate.
+	bbrAckChunk(s, 1200, 2<<20)
+	if s.estRate <= 10_000 {
 		t.Fatalf("estRate frozen at %v despite backlogged sample", s.estRate)
 	}
-	// A window spanning an idle gap with few bytes must not seed a
-	// diluted estimate.
-	s2 := &udpSession{
-		cwnd: 16 << 10, ssthresh: 2 << 20,
-		minRTT: time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
-		inflight:    18,
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 18), sentAt: time.Now()}},
-		ackWinStart: time.Now().Add(-200 * time.Millisecond),
-	}
-	s2.onAck(2, 0, 2<<20, 0)
+	// App-limited tiny batch seeds nothing.
+	s2 := bbrTestSession()
+	bbrAckChunk(s2, 18, 0)
 	if s2.estRate != 0 {
-		t.Fatalf("idle-spanning window seeded estRate %v", s2.estRate)
+		t.Fatalf("app-limited tiny batch seeded estRate %v", s2.estRate)
 	}
 }
 
@@ -323,7 +337,7 @@ func TestCCPaceWakeTimer(t *testing.T) {
 	select {
 	case <-s.paceTimer.C:
 		if d := time.Since(start); d > 8*time.Millisecond {
-			t.Fatalf("pace wake after %v, want ~3.7ms at 330KB/s", d)
+			t.Fatalf("pace wake after %v, want ~1.4ms at startup gain", d)
 		}
 	case <-time.After(50 * time.Millisecond):
 		t.Fatalf("pace wake never fired")
@@ -353,44 +367,38 @@ func TestCCPacerUrgentDebt(t *testing.T) {
 	}
 }
 
-// Regression (slow link, reused session): a control frame acked on an
-// idle session seeded estRate at a few hundred bytes/s; pacing then
-// serialized bulk to one packet per second-plus, and each resulting
-// long ack window was discarded as an idle span, freezing the
-// estimate forever. Tiny windows must not seed, backlogged long
-// windows must sample, and pacing has a floor.
+// A control frame acked on an idle session must not seed a
+// few-hundred-bytes/s estimate that serializes bulk behind
+// it, and a collapsed estimate with a backlogged send buffer
+// must climb from the delivery it clocks: tiny app-limited
+// batches do not seed, backlogged batches sample at their
+// spacing, and pacing has a one-datagram floor.
 func TestCCCollapsedEstimateRecovers(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay = true
 	cfg.udpMbps = 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
-	// Tiny first window does not seed.
-	s := &udpSession{
-		cwnd: 16 << 10, ssthresh: 2 << 20, minRTT: 150 * time.Millisecond,
-		nextSeq: 2, maxSentSeq: 1, lastAckNext: 1, inflight: 11,
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 11), sentAt: time.Now()}},
-		ackWinStart: time.Now().Add(-36 * time.Millisecond),
-	}
-	s.onAck(2, 0, 2<<20, 0)
+	// Tiny first batch does not seed.
+	s := bbrTestSession()
+	bbrAckChunk(s, 11, 0)
 	if s.estRate != 0 {
-		t.Fatalf("tiny window seeded estRate %v", s.estRate)
+		t.Fatalf("tiny batch seeded estRate %v", s.estRate)
 	}
-	// Collapsed estimate with backlogged send buffer: a long window
-	// acking one packet must raise the estimate toward the pacing
-	// rate that produced it, not be discarded as an idle span.
-	s2 := &udpSession{
-		cwnd: 16 << 10, ssthresh: 2 << 20, estRate: 306,
-		minRTT: 150 * time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
-		inflight: udpDataMax, sendBuf: make([]byte, 1<<20),
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, udpDataMax), sentAt: time.Now()}},
-		ackWinStart: time.Now().Add(-1360 * time.Millisecond),
-	}
-	s2.onAck(2, 0, 2<<20, 0)
+	// Collapsed estimate, backlogged: one packet acked over
+	// the baseline samples far above the collapsed rate and
+	// the max filter attacks to it.
+	s2 := bbrTestSession()
+	s2.estRate = 306
+	s2.bbr.bw = 306
+	s2.bbr.bwFilter[0] = 306
+	bbrAckChunk(s2, 1200, 1<<20)
 	if s2.estRate <= 306 {
-		t.Fatalf("backlogged long window did not raise estRate: %v", s2.estRate)
+		t.Fatalf("backlogged batch did not raise estRate: %v", s2.estRate)
 	}
-	// Pacing floor.
+	// Pacing floor: one datagram per second at a collapsed
+	// estimate in the lowest-gain mode.
 	s3 := &udpSession{estRate: 306, minRTT: 150 * time.Millisecond, srtt: 150 * time.Millisecond}
+	s3.bbr.mode = bbrDrain
 	if r := s3.pacerRate(); r < udpMaxDatagram {
 		t.Fatalf("pacerRate %v below one-datagram floor", r)
 	}

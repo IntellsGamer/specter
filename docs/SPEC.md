@@ -1366,17 +1366,21 @@ to one trunk for its lifetime; streams never migrate between trunks.
 ### 7.3 Flow control
 
 Flow control is credit-based from byte zero. The initial window is
-at most 1 MiB in each direction: the server's is carried in SYNACK
-and the client's is carried in the SYN trailer when it is below
-1 MiB. A SYN with no trailer means a 1 MiB client window; the
-server clamps an advertised value to the range from the 64 KiB
-minimum to 1 MiB and seeds its sending credit with the result, so
-a client can promise less than the fixed window but never more.
-Under aggregate pressure the reference
+at most 4 MiB in each direction, sized to the trunk's proven
+bandwidth-delay product where one is measured: the server's is
+carried in SYNACK and the client's is carried in the SYN trailer
+when it is below 4 MiB. A SYN with no trailer means a 4 MiB client
+window; the server clamps an advertised value to the range from
+the 64 KiB minimum to 4 MiB and seeds its sending credit with the
+result, so a client can promise less than the fixed window but
+never more. Under aggregate pressure the reference
 server admits a smaller initial window (minimum 64 KiB, or SYNFAIL
 when even that does not fit its outstanding-window budget), so a
 client must use the SYNACK value, clamped to the 32 MiB credit cap,
-rather than assuming 1 MiB. Before SYNACK the client's credit for
+rather than assuming 4 MiB. Initial grants reserve against the
+promised-window budgets, including future-minimum headroom, before
+they are advertised, so a large first window cannot starve later
+streams' minimums. Before SYNACK the client's credit for
 the stream is the 64 KiB minimum initial window and no more
 (Section 7.2). A sender must not send more DATA bytes than its
 current credit for the stream; partial sends are permitted. Data
@@ -1396,15 +1400,19 @@ cap is the current window plus 16 KiB of slack, so a sender that
 obeys credit is never reset for inbound queue overflow; the
 queued-bytes caps (below) can still reset a stream under
 aggregate pressure from many streams. The target window autotunes
-upward from the initial window, at most doubling per growth step,
-when the receiver has drained at least half the current
-target window since the last growth and (server side) global queued
-bytes are below half the global cap. The reference client ceiling is
+upward from the initial window toward twice the measured
+bandwidth-delay product (measured rate times RTT), at most
+doubling per growth step, when the receiver has drained at least
+half the current target window since the last growth and (server
+side) global queued bytes are below half the global cap. WIN
+credit returns on consumption with a quantum scaled to the
+window, so credit return does not add a batching RTT cycle on
+long paths. The reference client ceiling is
 16 MiB; the reference server additionally reserves growth against
 outstanding-window budgets (16 MiB inbound / 2 MiB outbound per trunk,
 16 MiB / 8 MiB per per-address key (Section 13), 48 MiB / 16 MiB global), so a server
 window can stop well below 16 MiB when many streams share a trunk, an
-address, or the server. Initial windows are the minimum of the 1 MiB
+address, or the server. Initial windows are the minimum of the 4 MiB
 initial window and fair shares of those budgets across trunk, address,
 and global demand (divisor floors 16 / 16 / 48 inbound, 8 / 32 / 64
 outbound), and autotune growth is capped at the current fair share, so
@@ -1485,14 +1493,14 @@ The client applies the same resume rule. This admission
 accounting is server-side. The client's receive window is
 admitted against the same kind of budget on its trunk queue
 cap (the cap less a headroom reserve): a new stream's initial
-window is at most 1 MiB and at most the fair share at the live
+window is at most 4 MiB and at most the fair share at the live
 count, reduced further so the promised sum of live windows
 plus the 64 KiB minimum for every free stream slot stays
 inside the budget, and floored at that minimum so admission
 stays open to the stream cap. A fair share from the current
-count alone would let early streams promise 1 MiB each until
+count alone would let early streams promise 4 MiB each until
 the promised sum passed the budget. The initial window below
-1 MiB is advertised in the SYN trailer above; growth and
+4 MiB is advertised in the SYN trailer above; growth and
 decay then move the window toward the fair share. Its grants
 follow the same decay and fair-share discipline against its
 trunk queue cap: growth is capped at a fair share of that cap (the cap
@@ -1649,7 +1657,7 @@ the coupled pair oscillates or collapses toward the floor.
 Sizing the read request by the effective buffer instead makes
 the window cap the measured rate below the rate that sized it,
 so the level collapses in closed loop. Both are clamped to
-[16 KiB, 1 MiB] requested; both reference endpoints
+[16 KiB, 4 MiB] requested; both reference endpoints
 apply the BDP term where a minimum RTT is available — platform
 TCP info at either end, and at the client its trunk PING/PONG
 samples where the platform reports none — and fall back to a
@@ -2708,11 +2716,11 @@ Sender rules:
   `max(cwnd / 2, 16 KiB)` and `cwnd` becomes `ssthresh` (fast
   retransmit) or 16 KiB (RTO loss), at most once per window of data.
   The send window is the minimum of congestion window, peer `rwnd`,
-  the unacknowledged cap, and (in delay mode, below) the inflight
+  the unacknowledged cap, and (in BBR mode, below) the inflight
   cap. Sending is paced by a token bucket checked before each write,
   at a rate no greater than the configured ceiling. Reference-server
   burst: about 5 ms of rate clamped to [2 datagrams, 256 KiB] in
-  delay mode; about 10 ms clamped to [1280 B, 64 KiB] in AIMD mode.
+  BBR mode; about 10 ms clamped to [1280 B, 64 KiB] in AIMD mode.
 - Congestion control beyond the rules above is
   implementation-defined: it is not negotiated on the wire, peers
   must interoperate regardless of each other's algorithm, and no
@@ -2720,45 +2728,43 @@ Sender rules:
   invariants every implementation must keep are the caps in this
   section (unacknowledged bytes/datagrams, pacing ceiling, global
   egress), retransmission correctness, and the amplification cap.
-  The reference algorithm, delay-based by default
+  The reference algorithm, BBR by default
   (`SPECTER_UDP_CC=delay`; client config `udp_cc`, overridden by the
-  same env var), is a BBR-lite/Vegas hybrid per session:
-  - Baseline: windowed minimum RTT over 10 s (1 ms floor; a stale
-    baseline rises gradually toward fresh samples after the window
-    so route changes re-baseline).
-  - Rate estimate: bottleneck delivery rate from ACK clocking —
-    newly acknowledged bytes over windows clamped to [5 ms, 50 ms],
-    app-limited and idle-spanning windows skipped, max-filtered
-    upward (a delivered rate is proven capacity; lower samples do
-    not decay a peak younger than 2 s, then decay toward the sample
-    at ×0.85 per window), clamped to the pacing ceiling. Fast
-    retransmit loss does not decay the estimate; RTO loss trims it
-    ×0.85.
-  - Inflight cap (reference server): `estimatedRate * (minRTT +
-    queue)` plus a floor, where `queue` is 25 ms on
-    short-baseline paths and 0 when minRTT exceeds 25 ms, the
-    floor is 10 ms of estimated rate clamped to [1–2 datagrams,
-    16 KiB], the cap never goes below 4 datagrams (4800 bytes)
-    and never above the 2 MiB unacknowledged cap. Before any
-    estimate exists the cap is 32 KiB, bounding slow start's
-    first flight. The reference client computes its cap
-    differently: before any estimate exists it applies no
-    inflight cap; while queueing, the cap is
-    `estimatedRate * (minRTT + 25 ms)` (with a floor of 90% of
-    `estimatedRate * srtt` when minRTT is at most 25 ms) plus
-    two maximum chunks with prefixes (2448 bytes); while not
-    queueing, it is `estimatedRate * max(srtt, minRTT) * 1.25`
-    plus 4096 bytes; either form is clamped to 64 MiB before
-    the added floor. Congestion control is implementation-defined
-    on the wire, so the two formulas need not match.
-  - Pacing: estimated rate times a gain — server 2.89 while no
-    queueing is observed (startup probing), 1.25 normally, 1.0 while
-    queueing stands; client 1.25 probing, 0.9 while queueing — so
-    the bottleneck queue drains, ceiling-capped, with a
-    one-datagram-per-second floor so a collapsed estimate can still
-    clock ACKs without a fixed-rate floor flooding a slow link.
-    Burst is about 5 ms of rate (server) or 10 ms (client), clamped
-    to [2 datagrams, 256 KiB]. The first rate-estimate seed is bounded
+  same env var; the value keeps its historical name), follows
+  draft-ietf-ccwg-bbr per session:
+  - Model: bottleneck bandwidth is the maximum delivery rate over a
+    10-round window (a round ends when delivery passes the marker
+    taken at its start); propagation delay is the minimum RTT over
+    10 s. Delivery samples are per-packet: each packet snapshots
+    total delivered wire bytes and time at first send, and an ACK
+    sample divides bytes delivered since the snapshot by the longer
+    of the ACK interval and the send interval, so ACK aggregation
+    cannot inflate the estimate. Rates and windows are wire bytes,
+    padding included, so small packets are priced at their true
+    cost. App-limited samples (little inflight or backlog behind
+    them) never raise the bandwidth filter. The first ACK batch
+    seeds the estimate; STARTUP gain finds the bottleneck from
+    there. Loss does not cut the window or the estimate in BBR
+    mode.
+  - State machine: STARTUP paces at gain 2.89 with cwnd gain 2
+    until bandwidth growth stays under 25% for three rounds;
+    DRAIN paces at 1/2.89 until inflight falls to one BDP;
+    PROBE_BW cycles pacing gains [1.25, 0.75, 1, 1, 1, 1, 1, 1],
+    one round each; PROBE_RTT, entered when the minimum-RTT sample
+    is 10 s old, caps inflight at four datagrams for 200 ms.
+  - Inflight cap: twice the bandwidth-delay product plus a bounded
+    extra-acked allowance for ACK aggregation, never below four
+    datagrams; PROBE_RTT caps at four datagrams. Before any
+    estimate exists the initial window bounds the first flight.
+  - Pacing: pacing gain times the bandwidth estimate, ceiling-
+    capped, with a one-datagram-per-second floor so a collapsed
+    estimate can still clock ACKs without a fixed-rate floor
+    flooding a slow link. Burst is about 5 ms of rate (server) or
+    10 ms (client), clamped to [2 datagrams, 256 KiB]. Standalone
+    ACKs are never starved by pacing: the exempt-bucket refill is
+    floored by the ACK rate the receive stream needs, so an
+    upload-only flow keeps its ACK clock. The first
+    rate-estimate seed is bounded
     against ACK compression at both reference endpoints (at most
     twice the current window per effective RTT floored at 10 ms,
     and at most 2 MiB/s), then grows
@@ -3006,25 +3012,23 @@ Sender rules:
     return always progresses and a collapsed rate estimate
     cannot silence ACKs. A charge that leaves every waiting
     gate affordable is not contention and sends at once.
-  - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
-    and inflight exceeds the estimated BDP, `cwnd` and the rate
-    estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
-    0.95)`, at most once per max(srtt, 20 ms), never in the srtt
-    after a loss event, with a 4-datagram cwnd floor; slow start
-    exits (`ssthresh = cwnd`) on that signal. Loss handling is
-    otherwise unchanged.
+  - Queue control is by the model, not by delay cuts: pacing at
+    the estimated bottleneck rate with inflight near one BDP
+    leaves no standing queue in steady state, the 0.75 PROBE_BW
+    phase drains what the 1.25 phase queued, and DRAIN empties
+    the STARTUP queue. No RTT-inflation cut applies in BBR mode.
   - Aggregation: all of this is per session. A pool of N udp-mux
     trunks runs N independent controllers, so aggregate inflight,
     pacing, and standing queue scale with trunk count; the
     per-session pacing ceiling likewise applies per trunk, bounded
     server-side only by the global egress ceiling. Operators on
     very slow links should use few trunks.
-  With `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) the delay
-  estimates, inflight cap and delay cut are disabled and pacing is
+  With `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) the BBR model
+  and inflight cap are disabled and pacing is
   bounded by `cwnd / srtt` with burst about 10 ms of rate clamped
   to [1280 B, 64 KiB] on the reference server: the legacy
   loss-only behavior. Each endpoint
-  selects its own mode for what it sends. Delay mode applies to
+  selects its own mode for what it sends. BBR mode applies to
   every reliable-UDP session (udp-stream, udp-mux, and the datagram
   carrier's reliable side where present).
 

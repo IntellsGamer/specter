@@ -117,6 +117,13 @@ const (
 	handshakeTimeout = 10 * time.Second
 	idleTimeout      = 180 * time.Second
 	muxInitWindow    = 1 << 20
+	// muxInitWindowMax caps the initial inbound grant
+	// on a trunk whose measured rate and propagation
+	// delay prove a bandwidth-delay product that large.
+	// An unproven trunk keeps the muxInitWindow scale;
+	// either way the grant is reserved against the
+	// promised-cap budgets before it is advertised.
+	muxInitWindowMax = 4 << 20
 	muxMaxWindow     = 16 << 20
 	muxMaxCredit     = 32 << 20
 	muxMaxStreams    = 256
@@ -3567,8 +3574,8 @@ const (
 	minOutReserve     = 8 << 10
 	// admissionReserveSlots is future-minimum headroom that
 	// initial top-ups and autotune may not consume. Without it
-	// the first sixteen 1MiB windows filled the trunk budget
-	// and the seventeenth SYN failed although its 64KiB
+	// the first large initial windows filled the trunk budget
+	// and a later SYN failed although its 64KiB
 	// minimum is the admission unit the budget was sized for.
 	admissionReserveSlots = 32
 )
@@ -6190,7 +6197,7 @@ func tuneTrunkTCP(c net.Conn) {
 // trunkWindowClamp is the advertised-window ceiling for
 // a read level: the usable window, five quarters of the
 // request, under the doubled effective buffer. The
-// ceiling level admits about 1.25MiB of window.
+// ceiling level admits 5MiB of window.
 func trunkWindowClamp(level int) int {
 	return level + level/4
 }
@@ -6260,7 +6267,15 @@ func trunkBufWant(rate float64) int {
 // small: 50KB/s at 185ms is a 9KiB BDP, under the floor.
 const (
 	trunkBufMin = 16 << 10
-	trunkBufMax = 1 << 20
+	// trunkBufMax is the per-direction request ceiling.
+	// It is reached only on a proven rate whose sizing
+	// want reaches it, and it bounds per-trunk kernel
+	// buffer memory: two directions at the ceiling are
+	// 8MiB of request, 16MiB of doubled effective
+	// buffer, with a 5MiB advertised-window clamp on
+	// the read side. Idle decay and shrink return a
+	// level the path no longer proves.
+	trunkBufMax = 4 << 20
 	// trunkUsableRatio is the usable window per unit
 	// of request level: the advertised-window clamp
 	// is five quarters of the read level, under the
@@ -6279,7 +6294,8 @@ var trunkBufLevels = []int{
 	48 << 10, 64 << 10, 80 << 10, 96 << 10, 128 << 10,
 	160 << 10, 192 << 10, 256 << 10, 320 << 10,
 	384 << 10, 512 << 10, 640 << 10, 768 << 10,
-	1 << 20,
+	1 << 20, 1280 << 10, 1536 << 10, 2 << 20,
+	2560 << 10, 3 << 20, 4 << 20,
 }
 
 func trunkBufWantRTT(rate float64, minRTT time.Duration) int {
@@ -6816,6 +6832,30 @@ func (b *trunkBufTuner) minRTTFor() time.Duration {
 		return write.minRTT
 	}
 	return read.minRTT
+}
+
+// grantEvidence reports the proven inbound rate and the
+// propagation baseline for grant sizing. The rate is the
+// read direction's last proven window rate, and only
+// while it is fresh: a rate proven before a long idle
+// gap describes a path that may be gone, so stale
+// evidence reports no rate and sizing falls back to the
+// unproven initial window plus autotune on live demand.
+func (b *trunkBufTuner) grantEvidence(now time.Time) (float64, time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rate := 0.0
+	if b.read.rate > 0 && !b.read.last.IsZero() &&
+		now.Sub(b.read.last) <= idleReclaimAfter {
+		rate = b.read.rate
+	}
+	read, write := &b.read, &b.write
+	rtt := read.minRTT
+	if rtt == 0 || (write.minRTT != 0 &&
+		write.last.After(read.last)) {
+		rtt = write.minRTT
+	}
+	return rate, rtt
 }
 
 // trunkBufStat records a tuner counter under its
@@ -8991,6 +9031,27 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		rate <= dir.probeSuppressRate*2 &&
 		(dir.level <= dir.probeSuppressLevel ||
 			rate <= dir.probeSuppressRate*1.25)
+	// levelClockedRate is a rate that fell with the
+	// level a suppressed shrink just cut: the rate is
+	// clocked by the window, not demand-limited, and
+	// lows counting under suppression would shrink the
+	// level again at the lower rate, collapsing it
+	// toward the floor at constant demand. A
+	// demand-limited rate stands at the recorded rate
+	// across the shrink; a level-clocked rate scales
+	// toward the level ratio. Past the midpoint
+	// between the two, shrink holds below while
+	// suppression itself stands, so no probe cycle
+	// re-arms on the evidence.
+	levelClockedRate := false
+	if probeSuppressed && deepSaturated &&
+		dir.probeSuppressLevel > dir.level &&
+		dir.probeSuppressRate > 0 {
+		clocked := dir.probeSuppressRate *
+			(0.5 + 0.5*float64(dir.level)/
+				float64(dir.probeSuppressLevel))
+		levelClockedRate = rate <= clocked
+	}
 	deepRequired := 10
 	switch {
 	case deepRatio <= 0.48:
@@ -9391,9 +9452,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// to 256KiB, whose usable window clocks ~1.7MB/s
 	// at that RTT. A 400kbit/s link measures 50KB/s,
 	// a ratio of three against the floor, and never
-	// jumps. The ceiling is a 1MiB request, so the
+	// jumps. The ceiling is a 4MiB request, so the
 	// socket buffer stops being the cap once the
-	// tuner has grown it there.
+	// tuner has grown it there on a proven rate.
 	if saturated && !probeSuppressed && !routeActive &&
 		!routeRaised && !routeShrinkRaised &&
 		!queueStandingSample &&
@@ -9695,7 +9756,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// level at the excursion with its queue
 		// standing.
 	} else if want < dir.level && deepSaturated &&
-		!probeSuppressed && !routeShrinkRaised &&
+		(!probeSuppressed || levelClockedRate) &&
+		!routeShrinkRaised &&
 		!ambiguousExcess &&
 		(!probePending || rate > dir.probeRate*1.05 ||
 			deepOwnQueue) &&
@@ -9709,7 +9771,12 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// back before the tier's evidence can
 		// accumulate. Under suppression the
 		// probe already answered, so lows count
-		// and the level settles; under an
+		// and the level settles, unless the rate
+		// fell with the shrink itself
+		// (levelClockedRate), where settling
+		// never arrives and each shrink lowers
+		// the rate the next want is sized from;
+		// under an
 		// ambiguous excess the standing queue
 		// already proves the level overshot, and
 		// holding the shrink for deep evidence
@@ -13789,6 +13856,11 @@ type muxTrunk struct {
 	// slice of the rate instead of queueing a fixed large batch
 	// ahead of interactive streams on a slow link.
 	rateHint atomic.Int64
+	// rttHint is the session's propagation-delay
+	// baseline in nanoseconds, published with the rate
+	// hint so grant sizing on a UDP trunk, which has no
+	// socket tuner samples, can still size by BDP.
+	rttHint  atomic.Int64
 	bufTuner trunkBufTuner
 	queued   atomic.Int64 // this trunk's share of globalQueued
 	// grantedWin is this trunk's inbound admission reservation:
@@ -14443,9 +14515,10 @@ func (s *muxStream) maybeGrant(force bool) {
 		s.mu.Unlock()
 		return
 	}
-	if !force && s.grantPending < 64<<10 {
+	if !force && s.grantPending < winGrantQuantum(s.targetWin) {
 		if s.grantTimer == nil {
-			s.grantTimer = time.AfterFunc(5*time.Millisecond, func() {
+			_, rtt := s.trunk.grantRateRTT()
+			s.grantTimer = time.AfterFunc(winGrantDelay(rtt), func() {
 				s.mu.Lock()
 				s.grantTimer = nil
 				s.mu.Unlock()
@@ -14742,9 +14815,11 @@ func (s *muxStream) maybeGrant(force bool) {
 	// under admission pressure instead. A window still above
 	// its decay target never grows: regrowth between
 	// withholding grants would undo the monotonic shrink.
-	if elapsed := time.Since(s.lastAutotune); elapsed >= 100*time.Millisecond &&
+	autotuneElapsed := time.Since(s.lastAutotune)
+	if autotuneElapsed >= 20*time.Millisecond &&
 		s.receivedSince > 0 {
-		s.recvRate = float64(s.receivedSince) / elapsed.Seconds()
+		s.recvRate = float64(s.receivedSince) /
+			autotuneElapsed.Seconds()
 	}
 	// Growth does not require a perfectly empty queue:
 	// on a long path the sender refills the queue as
@@ -14761,39 +14836,95 @@ func (s *muxStream) maybeGrant(force bool) {
 	if growthProof > receivedProof {
 		receivedProof = growthProof
 	}
+	// The proof itself is the clock when a propagation
+	// baseline is known: half a window received with the
+	// queue drained cannot recur until the sender has
+	// clocked another half window through the path, so a
+	// fixed interval gate on top of it only stretched
+	// the ramp past the RTTs the proof already spans.
+	// Without a baseline the interval gate stands, since
+	// elapsed time is then the only rate evidence.
+	grantRate, grantRTT := s.trunk.grantRateRTT()
 	if s.decayTarget == 0 && inQueued <= s.targetWin/4 &&
 		receivedProof >= s.targetWin/2 &&
-		(growthDue ||
-			time.Since(s.lastAutotune) > 100*time.Millisecond) &&
+		(growthDue || grantRTT > 0 ||
+			autotuneElapsed > 100*time.Millisecond) &&
 		s.targetWin < muxMaxWindow {
 		// Fair-share ceiling: while other streams are pending
 		// or live on this trunk, address, or globally, one
 		// stream may not autotune into the whole budget and
 		// starve sequential admissions. Alone it may still
-		// grow to the full window. A rate ceiling applies
-		// beside it: a window far above a few BDPs of the
-		// measured received rate only promises credit the
-		// sender cannot clock, and decay then withholds
-		// grants to take it back. A window-limited sender
-		// receives at targetWin/RTT, so four BDPs of its
-		// rate sits above the doubling step and never
-		// binds real growth. The ceiling is floored at
-		// the minimum window so a small BDP still caps
-		// growth instead of leaving the fair share as
-		// the only ceiling for decay to halve back from.
+		// grow to the full window.
 		capWin := s.trunk.fairWindowCap(0)
-		if rtt := s.trunk.bufTuner.minRTTFor(); rtt > 0 &&
-			s.recvRate > 0 {
-			rateCap := int64(4 * s.recvRate *
-				rtt.Seconds())
-			if rateCap < minInitialWin {
-				rateCap = minInitialWin
+		if capWin > muxMaxWindow {
+			capWin = muxMaxWindow
+		}
+		// The growth target is twice the measured BDP:
+		// the stream's received rate, or the trunk's
+		// proven rate shared across live demand where
+		// that is larger, since a window-limited stream
+		// rate understates the path the trunk already
+		// proved. A sender saturating its window
+		// receives near targetWin/RTT, so twice its BDP
+		// is the doubling step; a trunk rate proving
+		// more jumps straight toward that target,
+		// bounded to four times the window per proof so
+		// one burst cannot promise the whole budget.
+		// A measured BDP under half the window is a
+		// demand-limited sender, not a window-limited
+		// one, and grows nothing: the window already
+		// stands above twice its BDP, and decay, not
+		// growth, is the correction. Without a baseline
+		// the doubling step stands on the proof alone.
+		target := 2 * s.targetWin
+		if grantRTT > 0 {
+			rate := s.recvRate
+			if trunkRate := grantRate; trunkRate > 0 {
+				demand, _, _ := s.trunk.admissionDemand(0)
+				if demand < 1 {
+					demand = 1
+				}
+				if shared := trunkRate / float64(demand); shared > rate {
+					rate = shared
+				}
 			}
-			if rateCap < capWin {
-				capWin = rateCap
+			if bdpTarget := bdpGrantTarget(rate,
+				grantRTT, muxMaxWindow); bdpTarget > 0 {
+				switch {
+				case bdpTarget < s.targetWin:
+					target = s.targetWin
+				default:
+					// Probe a quarter past the
+					// BDP target, bounded by the
+					// doubling step below and
+					// four times the window
+					// above: a rate the window
+					// itself caps understates
+					// the path, but an unbounded
+					// doubling past a measured
+					// target promises credit
+					// the path never proved.
+					target = bdpTarget + bdpTarget/4
+					if target < 2*s.targetWin &&
+						bdpTarget >= 2*s.targetWin {
+						target = 2 * s.targetWin
+					}
+					if target > 4*s.targetWin {
+						target = 4 * s.targetWin
+					}
+				}
+			} else if target > muxInitWindowMax {
+				// A baseline without a measured rate
+				// ramps on proof alone only to the
+				// initial ceiling; past it, growth
+				// needs a BDP target a rate proved.
+				target = muxInitWindowMax
+				if target < s.targetWin {
+					target = s.targetWin
+				}
 			}
 		}
-		growth := s.targetWin
+		growth := target - s.targetWin
 		if s.targetWin+growth > capWin {
 			growth = capWin - s.targetWin
 		}
@@ -15401,16 +15532,111 @@ func (t *muxTrunk) reclaimAdmissionPressure() {
 	}
 }
 
+// bdpGrantTarget is the inbound window a measured rate
+// and propagation delay justify: twice the
+// bandwidth-delay product, so a sender clocked by
+// credit returns still fills the path while the next
+// grant is in flight, capped at capWin. Zero when
+// either input is unmeasured.
+func bdpGrantTarget(rate float64, rtt time.Duration,
+	capWin int64) int64 {
+	if rate <= 0 || rtt <= 0 || capWin <= 0 {
+		return 0
+	}
+	target := int64(2 * rate * rtt.Seconds())
+	if target > capWin {
+		target = capWin
+	}
+	return target
+}
+
+// grantRateRTT is the trunk's proven rate and
+// propagation baseline for grant sizing: the socket
+// tuner's fresh inbound rate on a TCP trunk, the
+// session bandwidth estimate on a UDP trunk where no
+// tuner samples exist, and the fresher baseline of the
+// two carriers.
+func (t *muxTrunk) grantRateRTT() (float64, time.Duration) {
+	rate, rtt := t.bufTuner.grantEvidence(time.Now())
+	if rate <= 0 {
+		if hint := t.rateHint.Load(); hint > 0 {
+			rate = float64(hint)
+		}
+	}
+	if rtt <= 0 {
+		rtt = time.Duration(t.rttHint.Load())
+	}
+	return rate, rtt
+}
+
+// initialGrantTarget is the BDP-sized initial window a
+// proven trunk justifies, up to muxInitWindowMax, or
+// zero on an unproven trunk.
+func (t *muxTrunk) initialGrantTarget() int64 {
+	rate, rtt := t.grantRateRTT()
+	return bdpGrantTarget(rate, rtt, muxInitWindowMax)
+}
+
+// winGrantQuantum is the consumed-credit amount that
+// flushes a WIN immediately instead of waiting for the
+// grant timer: a thirty-second of the window, so the
+// credit-return delay it adds is about a
+// thirty-second of an RTT at the window-clocked rate,
+// floored so small windows still coalesce frame-size
+// consumptions and capped so a large window returns
+// credit in bounded steps.
+func winGrantQuantum(win int64) int64 {
+	q := win / 32
+	if q < 16<<10 {
+		q = 16 << 10
+	}
+	if q > 128<<10 {
+		q = 128 << 10
+	}
+	return q
+}
+
+// winGrantDelay bounds how long sub-quantum consumed
+// credit waits before the timer flushes it: a fiftieth
+// of the propagation delay, between one and five
+// milliseconds, so batching never adds a meaningful
+// fraction of an RTT to credit return.
+func winGrantDelay(rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		return 2 * time.Millisecond
+	}
+	d := rtt / 50
+	if d < time.Millisecond {
+		d = time.Millisecond
+	}
+	if d > 5*time.Millisecond {
+		d = 5 * time.Millisecond
+	}
+	return d
+}
+
 // fairShareWindows returns the initial inbound window and
 // outbound reservation for a new stream given live demand at
-// trunk, address, and global scope. Divisor floors keep the
-// first streams from taking the whole budget: at most a
-// sixteenth of any inbound budget and an eighth of the trunk
-// outbound budget per stream initially, shrinking as
-// sequential streams, same-address trunks, or global demand
-// grow. Autotune growth is capped by the same fair shares
-// (fairWindowCap). Minimums fit every slot: 256 x 64KiB
-// inbound and 256 x 8KiB outbound equal the trunk budgets.
+// trunk, address, and global scope. On an unproven trunk
+// divisor floors keep the first streams from taking the
+// whole budget: at most a sixteenth of any inbound budget
+// and an eighth of the trunk outbound budget per stream
+// initially, shrinking as sequential streams, same-address
+// trunks, or global demand grow. On a trunk whose measured
+// rate and propagation delay prove a larger BDP, the
+// initial window is that BDP target, up to
+// muxInitWindowMax, divided instead by actual demand at
+// each scope: the divisor floor exists to bound an
+// unproven guess, and applying it to a proven target
+// capped a lone stream near a sixteenth of the budget
+// however large the path BDP was. Either way shares divide
+// the growth-usable budget, so an initial top-up never
+// consumes the future-minimum headroom, and the top-up
+// reservation itself shrinks the ask when promised credit
+// already stands against the budgets. Autotune growth is
+// capped by the same fair shares (fairWindowCap).
+// Minimums fit every slot: 256 x 64KiB inbound and
+// 256 x 8KiB outbound equal the trunk budgets.
 func (t *muxTrunk) fairShareWindows() (win, out int64) {
 	trunk, ip, global := t.admissionDemand(0)
 	// Shares divide the growth-usable budget: future-minimum
@@ -15431,6 +15657,27 @@ func (t *muxTrunk) fairShareWindows() (win, out int64) {
 		}
 		if share := c.budget / div; share < win {
 			win = share
+		}
+	}
+	if target := t.initialGrantTarget(); target > win {
+		proven := target
+		for _, c := range []struct {
+			budget, demand int64
+		}{
+			{autotuneWinBudget - hWinTrunk, trunk},
+			{ipWinBudget - hWin, ip},
+			{globalWinBudget - hWin, global},
+		} {
+			div := c.demand
+			if div < 1 {
+				div = 1
+			}
+			if share := c.budget / div; share < proven {
+				proven = share
+			}
+		}
+		if proven > win {
+			win = proven
 		}
 	}
 	if win < minInitialWin {
@@ -16912,8 +17159,16 @@ type udpPkt struct {
 	sentAt    time.Time // zero until the packet reaches the wire
 	sendTs    uint32    // timestamp stamped in the data prefix
 	firstSent time.Time
-	retries   int
-	early     bool
+	// Delivery-rate snapshot stamped at first transmission
+	// (markSent): the session delivered count and its last
+	// advance time at that moment, and the first-send time.
+	// An ACK for this packet turns the snapshot into a
+	// delivery-rate sample. bbrFirstSent zero means unstamped.
+	bbrDelivered   int64
+	bbrDeliveredAt time.Time
+	bbrFirstSent   time.Time
+	retries        int
+	early          bool
 	// urgent marks a udpMuxCtrl packet: exempt from pacing and
 	// the inflight window (bounded debt), dispatched out of band
 	// by the receiver.
@@ -16946,16 +17201,6 @@ type udpPkt struct {
 type deliverItem struct {
 	data []byte
 	fin  bool
-}
-
-// ackChunk is one counted acked chunk in the seed interval.
-// backlogged reports whether at least half a minimum window
-// was still in flight or queued behind the chunk when it was
-// acked, so delivery after it was demand-backed.
-type ackChunk struct {
-	at         time.Time
-	bytes      int
-	backlogged bool
 }
 
 type dialResult struct {
@@ -17106,62 +17351,40 @@ type udpSession struct {
 	srtt         time.Duration
 	rttvar       time.Duration
 	rto          time.Duration
-	// Delay-based congestion control state (SPECTER_UDP_CC=delay).
+	// Congestion control state (SPECTER_UDP_CC=delay runs BBR,
+	// see bbr.go). estRate mirrors the BBR bandwidth estimate
+	// in wire bytes/s for the writer hint and rate floors;
+	// minRTT is the propagation-delay baseline and minRTTAt
+	// when it was last measured.
+	bbr          bbrState
 	minRTT       time.Duration
 	minRTTAt     time.Time
-	estRate      float64 // bottleneck delivery-rate estimate, bytes/s
+	estRate      float64
 	estPeakAt    time.Time
-	lastSample   float64 // most recent delivery-rate sample, bytes/s
+	lastSample   float64 // most recent delivery-rate sample, wire bytes/s
 	lastSampleAt time.Time
 	lastRTTAt    time.Time
-	// Delivery-rate accumulation: ackWinBytes counts acked
-	// bytes after the chunk that started the interval
-	// (ackWinStart, ackWinStartBytes uncounted), so an idle
-	// or app-limited wait before that chunk does not dilute
-	// the sample. ackWinChunks holds the counted chunks
-	// while seeding, oldest first; the interval slides over
-	// the most recent minimum window of counted bytes.
-	// ackWinPausedAt is the last valid sample time when a
-	// Karn-ambiguous chunk paused the seed interval.
-	// ackWinKarnBound is the earliest effective seed anchor
-	// after a pause: the pre-pause anchor shifted by the
-	// ambiguous span, so sliding the counted window to the
-	// resume chunk cannot compress bytes accumulated over
-	// the pre-pause span into a near-zero interval. It
-	// stands until a minimum window of proven post-pause
-	// bytes (ackWinPostKarnBytes) has been counted on its
-	// own spacing.
-	ackWinBytes         int
-	ackWinStart         time.Time
-	ackWinStartBytes    int
-	ackWinLastAt        time.Time
-	ackWinChunks        []ackChunk
-	ackWinPausedAt      time.Time
-	ackWinKarnBound     time.Time
-	ackWinPostKarnBytes int
-	// ackWinStartBacklogged and ackWinAppBytes record
-	// whether the interval anchor and the counted chunks
-	// were demand-backed when acked. An interval anchored
-	// or filled by unbacklogged delivery can span a demand
-	// wait, which must not seed the estimate.
-	ackWinStartBacklogged bool
-	ackWinAppBytes        int
-	lastDelayCut          time.Time
-	lastLossAt            time.Time
-	dupAcks               int
-	lastAckNext           uint64
-	lossMark              uint64
-	peerRwnd              uint32
-	pacerTokens           float64
-	pacerLast             time.Time
-	paceTimer             *time.Timer // actor-owned pacing wakeup
-	fastRetxSeq           uint64
-	fastRetxAt            time.Time
-	persistProbe          bool
-	lastPersist           time.Time
-	lastCtrlSeq           map[byte]uint64
-	dupAckLast            time.Time
-	statusRepLast         time.Time
+	// recvRate is the EWMA wire rate of accepted inbound
+	// datagrams; it floors the exempt refill so the ACK stream
+	// for an upload-only flow clocks without a download
+	// estimate. recvLast is the last accepted datagram time.
+	recvRate      float64
+	recvLast      time.Time
+	lastLossAt    time.Time
+	dupAcks       int
+	lastAckNext   uint64
+	lossMark      uint64
+	peerRwnd      uint32
+	pacerTokens   float64
+	pacerLast     time.Time
+	paceTimer     *time.Timer // actor-owned pacing wakeup
+	fastRetxSeq   uint64
+	fastRetxAt    time.Time
+	persistProbe  bool
+	lastPersist   time.Time
+	lastCtrlSeq   map[byte]uint64
+	dupAckLast    time.Time
+	statusRepLast time.Time
 
 	// receiver state (actor-owned)
 	expect       uint64
@@ -17720,9 +17943,17 @@ func (s *udpSession) dataPrefix() ([]byte, uint32) {
 	return p, sendTs
 }
 
-// markSent records a packet's first wire transmission.
+// markSent records a packet's wire transmission. The first
+// transmission also stamps the delivery-rate snapshot the ACK
+// sample is computed from; retransmissions keep the original
+// snapshot, so their sample spans the full delivery interval.
 func (s *udpSession) markSent(pkt *udpPkt, now time.Time) {
 	pkt.sentAt = now
+	if pkt.bbrFirstSent.IsZero() {
+		pkt.bbrFirstSent = now
+		pkt.bbrDelivered = s.bbr.delivered
+		pkt.bbrDeliveredAt = s.bbr.deliveredAt
+	}
 	if pkt.seq > s.maxSentSeq {
 		s.maxSentSeq = pkt.seq
 	}
@@ -19630,124 +19861,30 @@ func (s *udpSession) drainParked() {
 	}
 }
 
-// ---- delay-based congestion control ----
+// ---- congestion control ----
 //
-// Loss-based AIMD alone fills a slow link's modem buffer: RTT inflates
-// to seconds, throughput oscillates, and interactive traffic sharing
-// the link stalls. The delay mode keeps three estimates instead:
-//   - minRTT: windowed minimum RTT, the propagation baseline.
-//   - estRate: bottleneck delivery rate from ACK clocking (bytes acked
-//     per window, max-filtered upward), a BBR-lite estimate.
-//   - inflight cap: estRate*(minRTT+queueTarget) plus a small floor,
-//     so queued bytes stay bounded even while cwnd probes upward. The
-//     queueTarget term matters on fast paths: ACKs return on srtt,
-//     not minRTT (delayed ACKs, scheduling, ms timestamp granularity),
-//     so a cap of estRate*minRTT alone binds below the delivery rate
-//     and the estimate can never discover more capacity.
-// On top of that, RTT inflation past minRTT + max(25ms, minRTT/10)
-// cuts cwnd and estRate multiplicatively (at most once per srtt, and
-// not in the srtt after a loss event, whose inflated samples are
-// retransmit artifacts, not queue) and exits slow start, before loss
-// occurs. Cutting estRate is what drains an established queue: pacing
-// runs at estRate*ccPaceGain, so a cwnd-only cut leaves the pacer
-// injecting above line rate and the queue standing. The pacing
-// probe gain must exceed wire-overhead plus ACK-window dilution
-// (mux ACK clocking gaps eat several percent per window), or the
-// delivery sample never exceeds the estimate and it cannot grow;
-// 1.25 is the usual BBR probing gain. The delay cut removes the
-// queue it creates. Loss halves cwnd as in AIMD mode but does not
-// decay estRate (random loss says nothing about bottleneck rate);
-// only an RTO trims it mildly. Retransmits bypass the pacer on token
-// debt so recovery is never starved by a collapsed estimate.
-// SPECTER_UDP_CC=aimd restores the legacy behavior exactly.
+// SPECTER_UDP_CC=delay (the default) runs BBR: pacing at a
+// mode-dependent gain times the max-filtered delivery rate, and
+// an inflight cap of twice the estimated BDP. The controller
+// lives in bbr.go. Loss-based AIMD alone fills a slow link's
+// modem buffer (RTT inflates to seconds and interactive traffic
+// sharing the link stalls); pacing at the measured bottleneck
+// rate keeps the queue bounded without reacting to loss or RTT
+// inflation after the fact. SPECTER_UDP_CC=aimd restores the
+// legacy loss-based behavior exactly: cwnd halving on loss,
+// slow-start/AIMD growth, pacing at cwnd/srtt. Retransmits
+// bypass the pacer on token debt in delay mode so recovery is
+// never starved by a collapsed estimate.
 
 const (
-	ccPaceGain     = 1.25
-	ccStartupGain  = 2.89
-	ccQueueTarget  = 25 * time.Millisecond
-	ccMinRTTWindow = 10 * time.Second
-	// ccMinInflight is the smallest usable window: enough packets in
-	// flight to clock ACKs and trigger fast retransmit, small enough
-	// not to stand as queue on a slow link (16KiB is 320ms of queue
-	// at 400 kb/s).
+	ccMinRTTWindow = bbrMinRTTWindow
+	// ccMinInflight is the smallest usable window in payload
+	// bytes: enough packets in flight to clock ACKs and trigger
+	// fast retransmit, small enough not to stand as queue on a
+	// slow link (16KiB is 320ms of queue at 400 kb/s). It is
+	// also the payload scale of the 4-MSS PROBE_RTT cap.
 	ccMinInflight = 4 * udpDataMax
 )
-
-// ccInflightCap bounds bytes in flight to the estimated BDP plus one
-// queue-target worth of bytes and a floor scaled to the rate, so slow
-// links keep a usable window without a standing queue and fast links
-// are not capped below what cwnd/rwnd allow.
-func ccInflightCap(estRate float64, minRTT, srtt time.Duration) int {
-	if estRate <= 0 || minRTT <= 0 {
-		// No estimate yet: bound slow start so the first bulk
-		// transfer cannot flood a slow link's queue before the
-		// first delivery sample lands.
-		return 32 << 10
-	}
-	floor := estRate * 0.010
-	queue := ccQueueTarget
-	if minRTT > ccQueueTarget {
-		// Long-baseline path: srtt inflation is real bottleneck
-		// queue, and the estimate is a max-filtered peak that
-		// already overstates the sustainable rate, so allow
-		// only a small queue slice above BDP.
-		queue = 0
-		if floor < udpDataMax {
-			floor = udpDataMax
-		}
-	} else if floor < 2*udpDataMax {
-		floor = 2 * udpDataMax
-	}
-	if floor > 16<<10 {
-		floor = 16 << 10
-	}
-	capF := estRate*(minRTT+queue).Seconds() + floor
-	// ACK-clock floor on host-delay-dominated paths: when minRTT is
-	// tiny, srtt inflation is scheduling/delayed-ACK delay, not
-	// bottleneck queue, and a cap below estRate*srtt throttles
-	// delivery below the estimate, which then decays toward the
-	// throttled rate in a spiral. The cap must let ACKs clock at
-	// ~90% of the estimated rate. Long-baseline paths keep the
-	// strict BDP bound: there srtt inflation is real queue.
-	if minRTT <= ccQueueTarget && srtt > minRTT {
-		if ackClock := estRate * srtt.Seconds() * 0.9; ackClock > capF {
-			capF = ackClock
-		}
-	}
-	// Clamp in float space: converting an unbounded estimate to int
-	// overflows on 32-bit builds before any int clamp can run.
-	if capF > 2<<20 {
-		return 2 << 20
-	}
-	cap := int(capF)
-	if cap < ccMinInflight {
-		cap = ccMinInflight
-	}
-	return cap
-}
-
-// ccDelayFactor returns the multiplicative cwnd cut for the observed
-// RTT inflation, or 1 when queueing delay is within target.
-func ccDelayFactor(srtt, minRTT time.Duration) float64 {
-	if minRTT <= 0 || srtt <= 0 {
-		return 1
-	}
-	thresh := ccQueueTarget
-	if t := minRTT / 10; t > thresh {
-		thresh = t
-	}
-	if srtt <= minRTT+thresh {
-		return 1
-	}
-	f := float64(minRTT+ccQueueTarget) / float64(srtt)
-	if f < 0.5 {
-		f = 0.5
-	}
-	if f > 0.95 {
-		f = 0.95
-	}
-	return f
-}
 
 // ccPaceBurst bounds pacing burst to ~5ms of rate, clamped. The floor
 // is two datagrams: an 8KiB burst is 160ms of queue dumped instantly
@@ -19785,393 +19922,12 @@ func ccMinRTTUpdate(cur, sample time.Duration, age time.Duration) time.Duration 
 	return cur
 }
 
-// ccEstRateWindow is how long a peak delivery-rate sample stays
-// authoritative before the estimate decays toward fresh samples.
-const ccEstRateWindow = 2 * time.Second
-
-// ccEstRateUpdate folds one delivery-rate sample into the estimate
-// as a max filter over ccEstRateWindow, BBR-style: a window that
-// delivered at a rate proves the path carries it, and lower samples
-// do not decay the estimate while the peak is fresh. Per-sample
-// decay collapses the estimate during brief sender-starved stalls
-// (mux credit/writer cadence), after which pacing and the inflight
-// cap pin delivery near the collapsed rate and ACK-window dilution
-// prevents re-climbing. A stale peak (route downgrade) decays
-// toward the sample; queue formation from an overstated estimate
-// is corrected sooner by the delay cut, which multiplies the
-// estimate directly. peakAge is the time since the peak sample.
-func ccEstRateUpdate(cur, sample float64, peakAge time.Duration) float64 {
-	if cur <= 0 || sample >= cur {
-		return sample
-	}
-	if peakAge > ccEstRateWindow {
-		if v := cur * 0.85; v > sample {
-			return v
-		}
-		return sample
-	}
-	return cur
-}
-
-// resetAckWin clears the delivery-rate accumulation. The
-// next acked chunk starts a fresh interval uncounted.
-func (s *udpSession) resetAckWin() {
-	s.ackWinBytes = 0
-	s.ackWinStart = time.Time{}
-	s.ackWinStartBytes = 0
-	s.ackWinLastAt = time.Time{}
-	s.ackWinChunks = nil
-	s.ackWinPausedAt = time.Time{}
-	s.ackWinKarnBound = time.Time{}
-	s.ackWinPostKarnBytes = 0
-	s.ackWinStartBacklogged = false
-	s.ackWinAppBytes = 0
-}
-
-// ccSeedCap bounds the first delivery-rate estimate:
-// sustained delivery cannot exceed roughly the window
-// clocked by the RTT, so a compressed first ACK burst must
-// not seed the estimate far above cwnd/RTT (with headroom
-// for slow-start growth during the interval), nor above an
-// absolute cap when the RTT is tiny. The doubling bound on
-// later samples then lets a genuinely fast link raise the
-// estimate within a few intervals.
-func (s *udpSession) ccSeedCap(rtt time.Duration) float64 {
-	effRTT := s.srtt
-	if rtt > effRTT {
-		effRTT = rtt
-	}
-	if effRTT <= 0 {
-		effRTT = s.minRTT
-	}
-	if effRTT <= 0 {
-		effRTT = 100 * time.Millisecond
-	}
-	window := s.cwnd
-	if window < ccMinInflight {
-		window = ccMinInflight
-	}
-	seedCap := 2 * window / rateSRTT(effRTT).Seconds()
-	if seedCap > 2<<20 {
-		seedCap = 2 << 20
-	}
-	return seedCap
-}
-
-// ccDeliverySample folds ackedBytes into the delivery-rate
-// estimate. rtt is the valid RTT sample this ACK carried,
-// or zero when Karn's rule or a stalled ackNext suppressed
-// it. Actor goroutine only.
-//
-// Only proven delivery may seed the first estimate: at
-// least a minimum window of counted bytes acked with valid
-// RTT samples, completed by a sample that is not
-// app-limited. An acked chunk below a minimum window with
-// little inflight or backlogged behind it is app-limited:
-// it measures demand, not capacity, so it cannot by itself
-// prove delivery, whatever its exact size. App-limited
-// bytes still count toward the accumulation, so mixed
-// app-limited and backlogged delivery seeds on its
-// backlogged completion; pure app-limited trickle cannot
-// complete a seed, because the completing sample is
-// app-limited. Chunks from a backlogged sender are ACK
-// clocking on a slow link and accumulate across ACK gaps
-// of any size, and a full minimum window acked at once is
-// proven volume on its own. Karn-ambiguous chunks neither
-// count bytes nor stretch the seed interval: accumulation
-// from valid samples is retained and the ambiguous span is
-// excluded when the next valid chunk lands, but the
-// shifted pre-pause anchor bounds the interval from
-// below until a minimum window of proven post-pause bytes
-// has been counted, so sliding the counted window to the
-// resume chunk cannot compress pre-pause accumulation
-// into the resume spacing. App-limited bytes do not
-// clear that bound. The interval slides over the most
-// recent minimum window of counted bytes, so older
-// accumulation does not dilute a later bulk seed, and the
-// chunk that started the interval is not counted, so the
-// wait before it does not dilute the sample either. A
-// completing chunk after a long gap does not seed from an
-// interval anchored or filled by unbacklogged delivery, or
-// from an interval the gap dominates: that span is a
-// demand wait, and seeding from it collapses pacing to
-// the idle rate. The chunk starts a fresh interval
-// instead, whatever backlog stands behind it now, so the
-// next proven window seeds at its own spacing. The seed
-// numerator is capped at one minimum window: a single
-// bunched chunk larger than the window proves no spacing
-// for the excess, however it arrives. Once
-// an estimate exists, SACK/Karn delivery still updates
-// it; the guards below keep app-limited and
-// stall-spanning samples from decaying it.
-func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Duration) {
-	seeding := s.estRate == 0
-	behind := s.inflight + len(s.sendBuf)
-	appLimited := ackedBytes < ccMinInflight && behind < ccMinInflight/2
-	provenSeed := rtt > 0 && !appLimited
-	var gap time.Duration
-	if !s.ackWinLastAt.IsZero() {
-		gap = now.Sub(s.ackWinLastAt)
-	}
-	startInterval := func() {
-		s.ackWinBytes = 0
-		s.ackWinStart = now
-		s.ackWinStartBytes = ackedBytes
-		s.ackWinLastAt = now
-		s.ackWinChunks = nil
-		s.ackWinPausedAt = time.Time{}
-		s.ackWinKarnBound = time.Time{}
-		s.ackWinPostKarnBytes = 0
-		s.ackWinStartBacklogged = behind >= ccMinInflight/2
-		s.ackWinAppBytes = 0
-	}
-	// Span accumulated before this chunk's gap, from the
-	// effective anchor. A long gap that dominates it, or
-	// that follows unbacklogged delivery, is a demand
-	// wait rather than delivery spacing. The one
-	// exception is spacing between backlogged minimum
-	// windows, where the gap itself is the measurement.
-	spanBeforeGap := time.Duration(0)
-	if !s.ackWinLastAt.IsZero() && !s.ackWinStart.IsZero() {
-		anchor := s.ackWinStart
-		if seeding && !s.ackWinKarnBound.IsZero() &&
-			s.ackWinKarnBound.Before(anchor) {
-			anchor = s.ackWinKarnBound
-		}
-		spanBeforeGap = s.ackWinLastAt.Sub(anchor)
-	}
-	idleCompletion := seeding && provenSeed &&
-		s.ackWinPausedAt.IsZero() &&
-		gap > max(4*s.srtt, 500*time.Millisecond) &&
-		s.ackWinBytes+ackedBytes >= ccMinInflight &&
-		!(s.ackWinBytes == 0 && s.ackWinStartBacklogged &&
-			s.ackWinStartBytes >= ccMinInflight) &&
-		(!s.ackWinStartBacklogged || s.ackWinAppBytes > 0 ||
-			gap > spanBeforeGap)
-	switch {
-	case seeding && rtt == 0:
-		// Karn-ambiguous bytes stay out of the seed
-		// interval and pause its clock. With no
-		// accumulation the interval restarts at this
-		// chunk.
-		if s.ackWinBytes == 0 {
-			startInterval()
-		} else if s.ackWinPausedAt.IsZero() {
-			s.ackWinPausedAt = s.ackWinLastAt
-		}
-	case s.ackWinStart.IsZero():
-		// These bytes were delivered over an unknown
-		// prior interval and must not be counted.
-		startInterval()
-	case seeding && appLimited && s.ackWinPausedAt.IsZero() &&
-		gap > max(4*s.srtt, 500*time.Millisecond):
-		// An app-limited chunk after a long gap spans a
-		// demand wait, not delivery spacing: retaining
-		// the accumulation across it seeds from the wait
-		// and collapses the estimate when backlogged
-		// delivery later completes it. The chunk starts
-		// a fresh interval; prompt app-limited chunks
-		// still accumulate toward a mixed seed.
-		startInterval()
-	case idleCompletion:
-		// A completing chunk after a long gap, on an
-		// interval anchored or filled by unbacklogged
-		// delivery or dominated by the gap, spans an
-		// idle span rather than delivery spacing:
-		// seeding from it collapses the estimate to
-		// the idle rate, and a Karn bound aged by the
-		// wait clears on the collapsed seed. Backlog
-		// behind the completing chunk and the size of
-		// the prior accumulation do not change that:
-		// neither proves demand stood behind the
-		// interval while the gap elapsed. The chunk
-		// starts a fresh interval instead, so the
-		// next proven window seeds at its spacing
-		// rate. Proven accumulation whose span the
-		// gap does not dominate is retained and seeds
-		// across the gap, as slow backlogged delivery
-		// requires.
-		startInterval()
-	default:
-		if seeding && !s.ackWinPausedAt.IsZero() {
-			shift := now.Sub(s.ackWinPausedAt)
-			// Bound the shifted anchor: excluding the
-			// ambiguous span must not let the sliding
-			// window move the anchor to the resume
-			// chunk and compress counted bytes that
-			// accumulated over the pre-pause span into
-			// a near-zero interval. The effective
-			// anchor stays at the shifted original
-			// anchor, so the seed interval keeps at
-			// least that pre-pause span until a
-			// minimum window of proven post-pause
-			// bytes has been counted on its own
-			// spacing.
-			anchor := s.ackWinStart
-			if !s.ackWinKarnBound.IsZero() &&
-				s.ackWinKarnBound.Before(anchor) {
-				anchor = s.ackWinKarnBound
-			}
-			s.ackWinKarnBound = anchor.Add(shift)
-			s.ackWinPostKarnBytes = 0
-			s.ackWinStart = s.ackWinStart.Add(shift)
-			for i := range s.ackWinChunks {
-				s.ackWinChunks[i].at =
-					s.ackWinChunks[i].at.Add(shift)
-			}
-			s.ackWinPausedAt = time.Time{}
-		} else if seeding && !s.ackWinKarnBound.IsZero() &&
-			!appLimited {
-			// Only proven delivery clears the bound:
-			// app-limited bytes measure demand, and
-			// letting them clear it would let a
-			// demand burst compress the interval the
-			// bound protects.
-			s.ackWinPostKarnBytes += ackedBytes
-			if s.ackWinPostKarnBytes >= ccMinInflight {
-				s.ackWinKarnBound = time.Time{}
-				s.ackWinPostKarnBytes = 0
-			}
-		}
-		s.ackWinBytes += ackedBytes
-		if seeding {
-			backloggedChunk := behind >= ccMinInflight/2
-			if !backloggedChunk {
-				s.ackWinAppBytes += ackedBytes
-			}
-			s.ackWinChunks = append(s.ackWinChunks,
-				ackChunk{at: now, bytes: ackedBytes,
-					backlogged: backloggedChunk})
-			for len(s.ackWinChunks) > 1 &&
-				s.ackWinBytes-s.ackWinChunks[0].bytes >= ccMinInflight {
-				s.ackWinBytes -= s.ackWinChunks[0].bytes
-				if !s.ackWinChunks[0].backlogged {
-					s.ackWinAppBytes -= s.ackWinChunks[0].bytes
-				}
-				s.ackWinStart = s.ackWinChunks[0].at
-				s.ackWinStartBacklogged =
-					s.ackWinChunks[0].backlogged
-				s.ackWinChunks = s.ackWinChunks[1:]
-			}
-		}
-		s.ackWinLastAt = now
-	}
-	// Sample over a window clamped to [5ms, 50ms]: a full
-	// baseline RTT on a slow path delays the estimate by
-	// that RTT, and a longer window on a fast path averages
-	// the ramp and understates the rate. A tiny accumulation
-	// must not seed the first estimate; keep accumulating
-	// until the interval holds a minimum window of counted
-	// bytes proven as above.
-	win := s.minRTT
-	if win < 5*time.Millisecond {
-		win = 5 * time.Millisecond
-	}
-	if win > 50*time.Millisecond {
-		win = 50 * time.Millisecond
-	}
-	// The seed interval runs from the sliding anchor,
-	// bounded below by the Karn anchor bound while one
-	// stands.
-	effectiveStart := s.ackWinStart
-	if seeding && !s.ackWinKarnBound.IsZero() &&
-		s.ackWinKarnBound.Before(effectiveStart) {
-		effectiveStart = s.ackWinKarnBound
-	}
-	iv := now.Sub(effectiveStart)
-	if iv < win || s.ackWinBytes == 0 ||
-		(seeding && !(provenSeed && s.ackWinBytes >= ccMinInflight)) {
-		return
-	}
-	counted := s.ackWinBytes
-	numerator := counted
-	if seeding && numerator > ccMinInflight {
-		// One bunched chunk larger than the minimum
-		// window proves no spacing for the excess:
-		// counting it whole scales the seed with the
-		// chunk size, so a large resume chunk seeds
-		// far above the delivered rate.
-		numerator = ccMinInflight
-	}
-	sample := float64(numerator) / iv.Seconds()
-	// The completing chunk starts the next interval
-	// uncounted, like the first chunk of this one.
-	s.ackWinBytes = 0
-	s.ackWinStart = now
-	s.ackWinStartBytes = ackedBytes
-	s.ackWinLastAt = now
-	s.ackWinChunks = nil
-	s.ackWinPausedAt = time.Time{}
-	s.ackWinKarnBound = time.Time{}
-	s.ackWinPostKarnBytes = 0
-	s.ackWinStartBacklogged = behind >= ccMinInflight/2
-	s.ackWinAppBytes = 0
-	if ceiling := cfg.udpMbps * 1e6 / 8; sample > ceiling {
-		sample = ceiling
-	}
-	// ACK-compression sanity: a bunched ACK burst measures
-	// the burst, not the bottleneck. Growth is at most 2x
-	// per window, and the seed is capped so one compressed
-	// first window cannot pace at the ceiling.
-	if s.estRate > 0 && sample > 2*s.estRate {
-		sample = 2 * s.estRate
-	}
-	if seeding {
-		if seedCap := s.ccSeedCap(rtt); sample > seedCap {
-			sample = seedCap
-		}
-	}
-	backlogged := len(s.sendBuf) > 0 || behind >= ccMinInflight/2
-	switch {
-	case !seeding && iv > 4*s.srtt && iv > 500*time.Millisecond &&
-		!backlogged:
-		// The interval spans a stall or idle gap with
-		// nothing queued behind it: it measures neither
-		// capacity nor its absence. With a backlogged
-		// send buffer the long duration is the pacer
-		// serializing at a collapsed estimate, and the
-		// sample is exactly what lets the estimate
-		// climb back; discarding it freezes pacing at
-		// the collapsed rate forever. The first seed is
-		// exempt either way: steady slow delivery takes
-		// this long to accumulate a minimum window.
-		return
-	case !seeding && sample < s.estRate && counted < ccMinInflight &&
-		behind < ccMinInflight:
-		// App-limited: too little was in flight for
-		// delivery to say anything about capacity.
-		// Decaying here punishes interactive use and
-		// the next bulk burst starts from a collapsed
-		// estimate.
-		return
-	}
-	s.lastSample = sample
-	s.lastSampleAt = now
-	if nv := ccEstRateUpdate(s.estRate, sample, now.Sub(s.estPeakAt)); nv != s.estRate {
-		// Only a new peak refreshes the peak timestamp;
-		// refreshing on decay would keep a stale estimate
-		// authoritative forever, one decay step per window.
-		if nv > s.estRate {
-			s.estPeakAt = now
-		}
-		s.estRate = nv
-	}
-}
-
-// ccGrowCwnd grows the congestion window for acked bytes.
-// Fast regrow to the proven BDP: a delay cut pins ssthresh
-// at the cut cwnd, and AIMD growth from there (one datagram
-// per RTT) traps the session far below a rate delivery
-// already proved. While no queueing is observed and cwnd
-// is below the estimated BDP, grow at slow-start pace; the
-// inflight cap still bounds what actually goes on the wire.
+// ccGrowCwnd grows the congestion window for acked bytes in
+// AIMD mode, and in delay mode only until the first BBR sample
+// sizes the window from the model instead: slow start below
+// ssthresh, one datagram per RTT above it.
 func (s *udpSession) ccGrowCwnd(ackedBytes int) {
-	provenBDP := 0.0
-	if cfg.udpCCDelay && s.estRate > 0 && s.minRTT > 0 &&
-		ccDelayFactor(s.srtt, s.minRTT) >= 1 {
-		provenBDP = s.estRate * (s.minRTT + ccQueueTarget).Seconds()
-	}
-	if s.cwnd < s.ssthresh || s.cwnd < provenBDP {
+	if s.cwnd < s.ssthresh {
 		s.cwnd += float64(ackedBytes)
 	} else {
 		s.cwnd += float64(udpDataMax) * float64(ackedBytes) / s.cwnd
@@ -20179,6 +19935,22 @@ func (s *udpSession) ccGrowCwnd(ackedBytes int) {
 	if s.cwnd > 4<<20 {
 		s.cwnd = 4 << 20
 	}
+}
+
+// ccOnAcked folds one ACK batch into congestion control. Delay
+// mode runs the BBR update, which sets cwnd from the model once
+// an estimate exists; before the first sample the window grows
+// as in AIMD so the first flight can clock a sample. AIMD mode
+// is exactly the legacy growth.
+func (s *udpSession) ccOnAcked(now time.Time, ackedPkts []*udpPkt, ackedBytes, ackedWire int) {
+	if cfg.udpCCDelay {
+		s.bbrOnAck(now, ackedPkts, ackedWire)
+		if s.bbr.bw <= 0 {
+			s.ccGrowCwnd(ackedBytes)
+		}
+		return
+	}
+	s.ccGrowCwnd(ackedBytes)
 }
 
 func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
@@ -20216,6 +19988,8 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	}
 	now := time.Now()
 	ackedBytes := 0
+	ackedWire := 0
+	var ackedPkts []*udpPkt
 	ackedRetransmitted := false
 	var echoPkt *udpPkt
 	var deliveredEssential []essentialInFlightKey
@@ -20237,6 +20011,8 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 				}
 			}
 			ackedBytes += len(pkt.data)
+			ackedWire += bbrWireLen(pkt)
+			ackedPkts = append(ackedPkts, pkt)
 			if pkt.urgent {
 				s.urgentPkts--
 				s.urgentByt -= pkt.urgentWire
@@ -20279,14 +20055,13 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 	if advanced || ackedBytes > 0 || rwnd > s.peerRwnd {
 		s.peerRwnd = rwnd
 	}
-	var rttSample time.Duration
 	if advanced {
 		s.lastAckNext = contigAck
 		s.dupAcks = 0
 		// The echo must tie to a packet actually sent and acked by
 		// this ACK, and the sample is that packet's local age. A
 		// free-floating echoTs let the peer fabricate near-zero or
-		// inflated RTTs and steer minRTT, pacing, and delay cuts.
+		// inflated RTTs and steer minRTT and pacing.
 		// Karn's rule: no sample when any acked packet was
 		// retransmitted, since the echo may belong to the original.
 		if echoPkt != nil && !ackedRetransmitted {
@@ -20296,15 +20071,15 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 				}
 				if cfg.udpCCDelay && !s.lastRTTAt.IsZero() &&
 					now.Sub(s.lastRTTAt) > ccMinRTTWindow {
-					// Idle resume: baseline and estimate describe
-					// a path from before the gap. Age both so the
-					// first fresh samples re-baseline instead of
-					// fighting stale state.
+					// Idle resume: the baseline describes a path
+					// from before the gap. Expire it; the sample
+					// path enters PROBE_RTT, capping inflight at
+					// 4 MSS until a packet sent into the capped
+					// window re-baselines, while pacing keeps
+					// the retained bandwidth estimate. trySend
+					// normally arms the probe before the burst.
 					s.minRTTAt = now.Add(-ccMinRTTWindow - time.Second)
-					s.estPeakAt = now.Add(-ccEstRateWindow - time.Second)
-					s.resetAckWin()
 				}
-				rttSample = sample
 				s.lastRTTAt = now
 				if s.srtt == 0 {
 					s.srtt = sample
@@ -20332,85 +20107,22 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 					s.rto = 3 * time.Second
 				}
 				if cfg.udpCCDelay {
-					age := now.Sub(s.minRTTAt)
-					if nv := ccMinRTTUpdate(s.minRTT, sample, age); nv != s.minRTT {
-						rising := nv > s.minRTT && s.minRTT > 0
-						s.minRTT = nv
-						if !rising {
-							s.minRTTAt = now
-						}
-						// Rising toward a longer path: keep the
-						// stale timestamp so the next sample rises
-						// again. Resetting it here made convergence
-						// one quarter-step per 10s window.
-					}
-					// Delay cut: queueing past target shrinks cwnd
-					// and estRate and exits slow start before loss.
-					// Spaced by srtt (once per minRTT fires every
-					// few ms on a fast path and pins cwnd at the
-					// floor), skipped in the srtt after a loss
-					// event (its samples are retransmit artifacts),
-					// and only while inflight exceeds the estimated
-					// BDP, i.e. the queue is actually ours.
-					spacing := s.srtt
-					if spacing < 20*time.Millisecond {
-						spacing = 20 * time.Millisecond
-					}
-					// Delivery proof exemption: on a
-					// host-delay-dominated path (tiny minRTT) a
-					// fresh delivery sample at the estimated rate
-					// proves the srtt inflation is not drainable
-					// bottleneck queue. Cutting estRate there
-					// spirals: lower estimate, lower pacing/cap,
-					// lower delivery, repeat. Long-baseline paths
-					// get no exemption; their inflation is queue.
-					proven := s.minRTT <= ccQueueTarget &&
-						s.lastSample >= s.estRate*0.9 && s.estRate > 0 &&
-						now.Sub(s.lastSampleAt) < 2*s.srtt+100*time.Millisecond
-					if f := ccDelayFactor(s.srtt, s.minRTT); f < 1 && !proven &&
-						s.estRate > 0 &&
-						float64(s.inflight) > s.estRate*s.minRTT.Seconds() &&
-						now.Sub(s.lastDelayCut) >= spacing &&
-						now.Sub(s.lastLossAt) >= s.srtt {
-						s.lastDelayCut = now
-						s.cwnd *= f
-						if s.cwnd < ccMinInflight {
-							s.cwnd = ccMinInflight
-						}
-						if s.ssthresh > s.cwnd {
-							s.ssthresh = s.cwnd
-						}
-						s.estRate *= f
-						// No estPeakAt refresh: a cut is not a
-						// peak, and refreshing it would pin the
-						// reduced estimate against decay.
-						statInc("udp_cc_delay_cut")
-					}
+					s.bbrOnRTTSample(now, sample, echoPkt)
 				}
 			}
 		}
-		if ackedBytes > 0 {
-			if cfg.udpCCDelay {
-				s.ccDeliverySample(now, ackedBytes, rttSample)
-			}
-			s.ccGrowCwnd(ackedBytes)
+		if ackedWire > 0 {
+			s.ccOnAcked(now, ackedPkts, ackedBytes, ackedWire)
 		}
 	}
-	if !advanced {
+	if !advanced && ackedWire > 0 {
 		// Acked bytes count toward the delivery-rate
 		// estimate and cwnd growth even when ackNext is
 		// stalled behind a hole (SACK) or Karn suppresses
 		// the RTT sample; discarding them during loss
 		// recovery collapses the estimate exactly when it
-		// is needed. Seeding still requires valid-RTT
-		// proven delivery, so these chunks only update an
-		// existing estimate.
-		if ackedBytes > 0 {
-			if cfg.udpCCDelay {
-				s.ccDeliverySample(now, ackedBytes, 0)
-			}
-			s.ccGrowCwnd(ackedBytes)
-		}
+		// is needed.
+		s.ccOnAcked(now, ackedPkts, ackedBytes, ackedWire)
 	}
 	if !advanced && ackNext == s.lastAckNext && s.unacked[ackNext] != nil && sack != 0 {
 		s.dupAcks++
@@ -20442,6 +20154,16 @@ func (s *udpSession) onLoss(rtoLoss bool) {
 	}
 	s.lossMark = s.nextSeq
 	s.lastLossAt = time.Now()
+	if cfg.udpCCDelay {
+		// BBR does not react to loss: random loss says nothing
+		// about bottleneck rate, and the pacing rate and
+		// inflight cap already bound the queue loss would
+		// signal. Halving cwnd here would only be overwritten
+		// by the model target on the next ACK, after a round
+		// of underfilled pipe. The loss bookkeeping above
+		// still bounds one recovery episode per window.
+		return
+	}
 	s.ssthresh = s.cwnd / 2
 	if s.ssthresh < 16<<10 {
 		s.ssthresh = 16 << 10
@@ -20450,14 +20172,6 @@ func (s *udpSession) onLoss(rtoLoss bool) {
 		s.cwnd = 16 << 10
 	} else {
 		s.cwnd = s.ssthresh
-	}
-	// Random loss says nothing about bottleneck rate, so fast-retransmit
-	// loss leaves estRate alone; decaying it per loss event compounds
-	// with the cwnd halving and the inflight cap until recovery stalls.
-	// An RTO means the ACK clock stopped, which does trim the estimate,
-	// mildly.
-	if cfg.udpCCDelay && s.estRate > 0 && rtoLoss {
-		s.estRate *= 0.85
 	}
 }
 
@@ -21007,25 +20721,14 @@ func (s *udpSession) retransmit(pkt *udpPkt) bool {
 
 func (s *udpSession) pacerRate() float64 {
 	ceiling := cfg.udpMbps * 1e6 / 8
-	if cfg.udpCCDelay && s.estRate > 0 {
-		// Pace at the measured bottleneck rate (plus probe gain),
-		// never at cwnd/srtt with a queue-poisoned srtt. While no
-		// queueing is observed, probe harder (startup gain): ACK
-		// window dilution from sender feed gaps otherwise eats the
-		// probe gain and the estimate climbs too slowly from a
-		// diluted first sample. The inflight cap still bounds
-		// queued bytes, and queue formation drops the gain back
-		// and triggers the delay cut.
-		gain := ccPaceGain
-		if s.minRTT > 0 && s.srtt <= s.minRTT+ccQueueTarget {
-			gain = ccStartupGain
-		} else if s.minRTT > 0 && s.srtt > s.minRTT+ccQueueTarget {
-			// Queue already standing: pace below the estimate
-			// so the bottleneck queue drains instead of
-			// standing ahead of interactive packets.
-			gain = 1.0
-		}
-		rate := s.estRate * gain
+	if cfg.udpCCDelay {
+		s.bbrAdopt()
+	}
+	if cfg.udpCCDelay && s.bbr.bw > 0 {
+		// Pace at the BBR mode gain times the measured
+		// bottleneck rate (wire bytes/s), never at cwnd/srtt
+		// with a queue-poisoned srtt.
+		rate := s.bbr.bw * s.bbrPacingGain()
 		if rate < udpMaxDatagram {
 			// Floor of one datagram per second so a
 			// collapsed estimate can always clock enough
@@ -21055,6 +20758,11 @@ func (s *udpSession) pacerRate() float64 {
 func (s *udpSession) publishRateHint() {
 	if s.mux != nil {
 		s.mux.rateHint.Store(int64(s.estRate))
+		rtt := s.minRTT
+		if rtt <= 0 {
+			rtt = s.srtt
+		}
+		s.mux.rttHint.Store(int64(rtt))
 	}
 }
 
@@ -21084,25 +20792,27 @@ func (s *udpSession) ageCCOnIdle(now time.Time) {
 		s.srtt = 100 * time.Millisecond
 	}
 	s.rttvar = 0
-	if s.estRate > 512<<10 {
-		// Discount the estimate to a probe rate in
-		// both modes: it also sizes the writer batch
-		// and the retransmit budget, so a stale
-		// estimate bursts there even when AIMD pacing
-		// itself runs off cwnd and srtt.
+	if cfg.udpCCDelay {
+		s.bbrAdopt()
+		if s.bbr.bw > 0 {
+			// The bandwidth estimate is retained for pacing,
+			// but the propagation baseline is expired and
+			// inflight is capped at 4 MSS until a fresh
+			// sample re-measures it: pacing from the retained
+			// rate with a stale BDP cap is the post-idle
+			// burst into a possibly slower path, while the
+			// probe cap bounds the first flight to a minimum
+			// window however fast pacing runs.
+			s.minRTTAt = now.Add(-ccMinRTTWindow - time.Second)
+			s.lastSample = 0
+			s.bbrEnterProbeRTT(now, true)
+		}
+	} else if s.estRate > 512<<10 {
+		// Discount the estimate to a probe rate: it also
+		// sizes the writer batch and the retransmit budget,
+		// so a stale estimate bursts there even when AIMD
+		// pacing itself runs off cwnd and srtt.
 		s.estRate = 512 << 10
-	}
-	if cfg.udpCCDelay && s.estRate > 0 {
-		// Clear the propagation baseline so startup gain
-		// cannot multiply the discounted estimate before a
-		// fresh sample re-proves the path: pacing at a
-		// stale 1MiB/s into a slow link is the post-idle
-		// burst.
-		s.minRTT = 0
-		s.minRTTAt = time.Time{}
-		s.estPeakAt = now.Add(-ccEstRateWindow - time.Second)
-		s.lastSample = 0
-		s.resetAckWin()
 	}
 	if cap := s.urgentTokenCap(); s.urgentTokens > cap {
 		s.urgentTokens = cap
@@ -21396,7 +21106,8 @@ func (s *udpSession) trySend() {
 				window = int(s.peerRwnd)
 			}
 			if cfg.udpCCDelay {
-				if cap := ccInflightCap(s.estRate, s.minRTT, s.srtt); cap < window {
+				s.bbrMaybeProbeRTT(now)
+				if cap := s.bbrInflightCap(); cap < window {
 					window = cap
 				}
 			}
@@ -21775,10 +21486,19 @@ const ccExemptShare = 2.0 / 3.0
 // at the same share of one maximum datagram per second
 // so recovery and credit return always progress on a
 // collapsed estimate without a fixed control lane above
-// a slow link's rate.
+// a slow link's rate. It is also floored by the ACK need
+// of the current receive rate: an upload-only flow owes
+// an ACK per two data packets received, and gating those
+// ACKs on a download estimate the upload never raises
+// starves the ACK clock that paces the upload itself.
+// The receive-rate floor decays with silence, so it does
+// not hold the exempt lanes open after the upload ends.
 func (s *udpSession) urgentRefillRate() float64 {
 	rate := s.effectiveRate() * ccExemptShare
 	if floor := udpMaxDatagram * ccExemptShare; rate < floor {
+		rate = floor
+	}
+	if floor := s.ackRefillFloor(time.Now()); rate < floor {
 		rate = floor
 	}
 	return rate
@@ -24055,9 +23775,11 @@ func (s *udpSession) handleDatagram(ev udpEvent) {
 	// so it fails without proving anything.
 	fsDatagram := !early
 	credit := func() {
-		s.lastSeen = time.Now()
-		s.lastActivity.Store(time.Now().UnixNano())
+		now := time.Now()
+		s.lastSeen = now
+		s.lastActivity.Store(now.UnixNano())
 		s.bytesRecv.Add(int64(len(pkt)))
+		s.noteRecvWire(len(pkt), now)
 	}
 	if early {
 		// Early acceptance is DATA-only, only when the hello was
@@ -24854,8 +24576,8 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 			// or above the probe rate resets to the
 			// probe, so a fast path cannot burst into
 			// a slower one either. Fresh delivery
-			// samples grow a carried-over estimate at
-			// the usual bounded rate.
+			// samples replace a carried-over estimate
+			// as the new path proves itself.
 			measuredRate := 0.0
 			if s.estRate > 0 || s.srtt > 0 {
 				measuredRate = s.effectiveRate()
@@ -24876,8 +24598,12 @@ func (s *udpSession) handleMigration(ev udpEvent, typ byte, seq uint64, ct []byt
 				s.estRate = 0
 				s.estPeakAt = time.Time{}
 			}
-			s.resetAckWin()
-			s.lastDelayCut = time.Time{}
+			// The BBR state resets with the path; a carried-over
+			// rate seeds the new path's STARTUP as its initial
+			// bandwidth ceiling until fresh samples replace it.
+			s.bbrReset(s.estRate)
+			s.recvRate = 0
+			s.recvLast = time.Time{}
 			// The exempt balance carries over: seeding
 			// it to the ACK need minted the deficit on
 			// every migration. The migration ACK below

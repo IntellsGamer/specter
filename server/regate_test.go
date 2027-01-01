@@ -178,33 +178,31 @@ func TestUrgentOverflowShedsDroppable(t *testing.T) {
 	}
 }
 
-// MED: estimate growth bounded per window; seed capped.
+// The estimate is bounded by what delivery proved: a batch
+// seeds at its delivered wire bytes over its delivery
+// interval and never above the configured ceiling, however
+// bunched the ACKs arrive. A peer can only ack bytes that
+// were sent, so the sample cannot outrun the flight.
 func TestEstRateGrowthBounded(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
-	// Seed: 256KiB acked in a 5ms window must not seed at ceiling.
-	s := &udpSession{
-		cwnd: 1 << 20, ssthresh: 2 << 20, minRTT: time.Millisecond,
-		nextSeq: 2, maxSentSeq: 1, lastAckNext: 1, inflight: 256 << 10,
-		sendBuf:     make([]byte, 1<<20),
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 256<<10), sentAt: time.Now()}},
-		ackWinStart: time.Now().Add(-5 * time.Millisecond),
+	s := bbrTestSession()
+	// A minimum window acked one baseline after sending
+	// seeds at window/RTT, not at ceiling.
+	bbrAckChunk(s, ccMinInflight, 1<<20)
+	if s.estRate > 60_000 {
+		t.Fatalf("seed estimate %v above delivered rate", s.estRate)
 	}
-	s.onAck(2, 0, 2<<20, 0)
-	if s.estRate > 8<<20 {
-		t.Fatalf("seed estimate %v above cap", s.estRate)
+	// Bunched ACKs of a larger flight sample the flight over
+	// its interval, still bounded by the ceiling.
+	bbrAckChunk(s, 256<<10, 1<<20)
+	if ceiling := cfg.udpMbps * 1e6 / 8; s.estRate > ceiling {
+		t.Fatalf("estimate %v above ceiling %v", s.estRate, ceiling)
 	}
-	// Growth: at most 2x per window.
-	s.estRate = 1_000_000
-	s.nextSeq, s.maxSentSeq, s.lastAckNext = 3, 2, 2
-	s.inflight = 256 << 10
-	s.unacked[2] = &udpPkt{seq: 2, data: make([]byte, 256<<10), sentAt: time.Now()}
-	s.ackWinStart = time.Now().Add(-5 * time.Millisecond)
-	s.ackWinBytes = 0
-	s.onAck(3, 0, 2<<20, 0)
-	if s.estRate > 2_000_000 {
-		t.Fatalf("estimate grew past 2x in one window: %v", s.estRate)
+	want := float64(256<<10) * udpMaxDatagram / udpDataMax / 0.1
+	if s.estRate > want*1.1 {
+		t.Fatalf("estimate %v above delivered bound %v", s.estRate, want)
 	}
 }
 
@@ -242,7 +240,10 @@ func TestTrunkBufTunerShrink(t *testing.T) {
 	}
 }
 
-// MED: post-idle CC state is discounted before the next burst.
+// Post-idle, delay mode retains the bandwidth estimate for
+// pacing but expires the baseline and probe-caps inflight
+// until a fresh sample; AIMD discounts the estimate and
+// clamps the window as before.
 func TestPostIdleCCAging(t *testing.T) {
 	oldDelay := cfg.udpCCDelay
 	cfg.udpCCDelay = true
@@ -250,13 +251,30 @@ func TestPostIdleCCAging(t *testing.T) {
 	s := &udpSession{
 		estRate: 40_000_000, minRTT: time.Millisecond,
 		minRTTAt: time.Now(), lastRTTAt: time.Now().Add(-time.Minute),
+		cwnd: 4 << 20, ssthresh: 4 << 20,
 	}
 	s.ageCCOnIdle(time.Now())
-	if s.estRate > 1<<20 {
-		t.Fatalf("stale estimate not discounted: %v", s.estRate)
+	if s.estRate != 40_000_000 {
+		t.Fatalf("retained estimate moved: %v", s.estRate)
 	}
 	if time.Since(s.minRTTAt) <= ccMinRTTWindow {
 		t.Fatal("stale minRTT baseline not aged")
+	}
+	if cap := s.bbrInflightCap(); cap != ccMinInflight {
+		t.Fatalf("post-idle cap = %d, want probe cap %d", cap, ccMinInflight)
+	}
+	if s.cwnd > 64<<10 {
+		t.Fatalf("post-idle cwnd not clamped: %v", s.cwnd)
+	}
+	// AIMD aging unchanged: estimate discounted to probe rate.
+	cfg.udpCCDelay = false
+	a := &udpSession{
+		estRate: 40_000_000, minRTT: time.Millisecond,
+		minRTTAt: time.Now(), lastRTTAt: time.Now().Add(-time.Minute),
+	}
+	a.ageCCOnIdle(time.Now())
+	if a.estRate > 512<<10 {
+		t.Fatalf("AIMD stale estimate not discounted: %v", a.estRate)
 	}
 }
 

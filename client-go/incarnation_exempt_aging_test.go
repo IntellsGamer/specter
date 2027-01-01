@@ -301,11 +301,13 @@ func TestMassLossRetxAggregateBounded(t *testing.T) {
 	}
 }
 
-// The post-idle probe scales to the aged estimate: a slow
-// pre-idle rate yields a slow probe window and pacing rate,
-// token balances are clamped, and a tiny first RTT sample
-// does not unbound pacing before delivery re-seeds.
+// Post-idle state scales to the retained estimate: the
+// bandwidth estimate is kept, the window is bounded by
+// its BDP cap, token balances are clamped, minRTT expires
+// with a probe armed, and a tiny first RTT sample does
+// not unbound pacing.
 func TestPostIdleProbeScalesToAgedEstimate(t *testing.T) {
+	udpCCDelayCached.Store(true)
 	now := time.Now()
 	slow := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20, ceiling: 400e6 / 8,
 		srtt: 100 * time.Millisecond, rttvar: 10 * time.Millisecond,
@@ -313,61 +315,63 @@ func TestPostIdleProbeScalesToAgedEstimate(t *testing.T) {
 		bwEst: 50000, bwEstAt: now, lastRTTAt: now,
 		tokens: 256 << 10, exemptTokens: 256 << 10}
 	slow.ageCCLocked(now.Add(11 * time.Second))
-	if slow.agedBw <= 0 || slow.agedBw > 50000 {
-		t.Fatalf("aged estimate %v, want in (0, 50000]", slow.agedBw)
+	if slow.bwEst != 50000 {
+		t.Fatalf("retained estimate %v, want 50000", slow.bwEst)
 	}
-	if slow.cwnd > ccMinWindow || slow.ssthresh > ccMinWindow {
-		t.Fatalf("slow probe window kept: cwnd=%v ssthresh=%v",
+	if slow.cwnd > 10000 || slow.ssthresh > 10000 {
+		t.Fatalf("slow window not bounded by cap: cwnd=%v ssthresh=%v",
 			slow.cwnd, slow.ssthresh)
 	}
-	if rate := slow.paceRateLocked(); rate > 50000 {
-		t.Fatalf("slow post-idle pacing %v above aged estimate", rate)
+	if !slow.bbr.probeRTTPending {
+		t.Fatal("post-idle minRTT probe not armed")
+	}
+	if got := slow.ccMinRTTAtLocked(now.Add(11 * time.Second)); got != 0 {
+		t.Fatalf("minRTT not expired post-idle: %v", got)
 	}
 	if slow.tokens > paceBurst(slow.paceRateLocked()) ||
 		slow.exemptTokens > ccExemptBurst(slow.paceRateLocked(), slow.cwnd) {
 		t.Fatalf("stale token balances kept: tokens=%v exempt=%v",
 			slow.tokens, slow.exemptTokens)
 	}
-	// First fresh sample has a tiny RTT; pacing stays aged
-	// until delivery re-seeds the estimate.
+	// First fresh sample has a tiny RTT; pacing stays
+	// gain times the retained estimate.
+	pace := slow.paceRateLocked()
 	slow.ccSampleLocked(5*time.Millisecond, 0, now.Add(11*time.Second))
-	if rate := slow.paceRateLocked(); rate > 50000 {
-		t.Fatalf("tiny first RTT unbound pacing: %v", rate)
+	if rate := slow.paceRateLocked(); rate != pace {
+		t.Fatalf("tiny first RTT unbound pacing: %v -> %v", pace, rate)
 	}
-	// A loss during the probe does not re-expand the window
-	// to fixed floors above the aged scale.
+	// A loss during the probe neither cuts nor re-expands
+	// the window.
+	cwnd, ssthresh := slow.cwnd, slow.ssthresh
 	slow.ackNextRemote, slow.recoverySeq, slow.nextSeq = 10, 0, 11
 	slow.lossEventLocked()
-	if slow.ssthresh > float64(ccMinWindow)*1.5 || slow.cwnd > float64(ccMinWindow) {
-		t.Fatalf("loss floors re-expanded probe: cwnd=%v ssthresh=%v",
+	if slow.cwnd != cwnd || slow.ssthresh != ssthresh {
+		t.Fatalf("loss moved probe window: cwnd=%v ssthresh=%v",
 			slow.cwnd, slow.ssthresh)
 	}
 
-	// Longer idle discounts further.
+	// Longer idle retains the same estimate and bound.
 	long := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20, ceiling: 400e6 / 8,
 		srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond,
 		minRTTAt: now, bwEst: 50000, bwEstAt: now, lastRTTAt: now}
 	long.ageCCLocked(now.Add(60 * time.Second))
-	if long.agedBw > 50000/16 {
-		t.Fatalf("long idle aged estimate %v not discounted", long.agedBw)
-	}
-	if rate := long.paceRateLocked(); rate > long.agedBw*1.01 &&
-		rate > float64(udpMaxChunk+udpDataPrefix) {
-		t.Fatalf("long idle pacing %v above aged %v", rate, long.agedBw)
+	if long.bwEst != 50000 || long.cwnd > 10000 {
+		t.Fatalf("long idle state: bwEst=%v cwnd=%v",
+			long.bwEst, long.cwnd)
 	}
 
-	// A fast pre-idle rate still probes at the bounded cap,
-	// not at the stale rate.
+	// A fast pre-idle rate bounds the window by its BDP
+	// cap instead of keeping the stale window.
 	fast := &udpSession{cwnd: 4 << 20, ssthresh: 8 << 20, ceiling: 400e6 / 8,
 		srtt: 5 * time.Millisecond, minRTT: 5 * time.Millisecond,
 		minRTTAt: now, bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
 	fast.ageCCLocked(now.Add(11 * time.Second))
-	if fast.cwnd > ccProbeWindow || fast.ssthresh > ccProbeWindow {
-		t.Fatalf("fast probe window kept: cwnd=%v ssthresh=%v",
-			fast.cwnd, fast.ssthresh)
+	if fast.bwEst != 5e6 || fast.cwnd > 50000 || fast.ssthresh > 50000 {
+		t.Fatalf("fast post-idle state: bwEst=%v cwnd=%v ssthresh=%v",
+			fast.bwEst, fast.cwnd, fast.ssthresh)
 	}
-	if rate := fast.paceRateLocked(); rate > float64(ccProbeWindow)/0.1*1.01 {
-		t.Fatalf("fast post-idle pacing at stale rate: %v", rate)
+	if !fast.bbr.probeRTTPending {
+		t.Fatal("fast post-idle minRTT probe not armed")
 	}
 
 	// AIMD mode derives the aged rate from cwnd/srtt.

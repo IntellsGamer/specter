@@ -6,28 +6,28 @@ import (
 	"time"
 )
 
-// The Karn anchor bound is retained through the chunk that
-// completes the seed window. App-limited accumulation before
-// and after a Karn pause, completed by a backlogged crossing
-// chunk, is measured over the accumulation span instead of
-// the compressed post-pause spacing: at startup it seeds
-// near that rate, and while an aged bound stands a rate far
-// below half the bound retains the bound and the interval.
+// App-limited accumulation before and after a Karn pause
+// seeds nothing and moves no retained estimate; the
+// backlogged crossing chunk then samples over its own
+// interval since the previous batch, at startup and with
+// a retained estimate alike.
 func TestCCKarnBoundRetainedThroughCrossingChunk(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
 
-	// Aged bound standing: 4000 app-limited bytes over 9s, a
-	// Karn pause, more app-limited accumulation, then a
-	// 1000-byte backlogged crossing chunk 50ms after the
-	// previous chunk. Counted bytes total 6000 over the
-	// 9.2s accumulation span.
+	// Retained estimate standing: app-limited chunks over
+	// 15s including a Karn pause, then a backlogged
+	// crossing chunk 50ms after the previous chunk. The
+	// low crossing sample is held off by the max filter.
 	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
 		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
 		minRTT: 50 * time.Millisecond, minRTTAt: now,
-		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+		lastRTTAt: now, backlogByt: 1 << 20}
+	u.ccSampleLocked(50*time.Millisecond, 250000, now)
+	u.ccSampleLocked(50*time.Millisecond, 250000,
+		now.Add(50*time.Millisecond))
 	u.ageCCLocked(now.Add(11 * time.Second))
-	u.srtt = 50 * time.Millisecond
+	u.backlogByt = 0
 	for _, at := range []time.Duration{11, 14, 17, 20} {
 		u.ccSampleLocked(50*time.Millisecond, 1000,
 			now.Add(at*time.Second))
@@ -36,62 +36,48 @@ func TestCCKarnBoundRetainedThroughCrossingChunk(t *testing.T) {
 	u.ccSampleLocked(50*time.Millisecond, 1000, now.Add(26*time.Second))
 	u.ccSampleLocked(50*time.Millisecond, 1000,
 		now.Add(26*time.Second+50*time.Millisecond))
-	u.ccSampleLocked(50*time.Millisecond, 1000,
-		now.Add(26*time.Second+100*time.Millisecond))
-	u.ccSampleLocked(50*time.Millisecond, 2000,
-		now.Add(26*time.Second+150*time.Millisecond))
-	if u.bwEst != 0 || !u.agedEpisode {
-		t.Fatalf("app-limited accumulation seeded: bwEst=%v episode=%v",
-			u.bwEst, u.agedEpisode)
+	if u.bwEst != 5e6 {
+		t.Fatalf("app-limited accumulation moved estimate: %v",
+			u.bwEst)
 	}
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, 1000,
-		now.Add(26*time.Second+200*time.Millisecond))
-	if u.bwEst != 0 || !u.agedEpisode || u.agedBw <= 0 {
-		t.Fatalf("crossing chunk below half the aged bound seeded or cleared it: bwEst=%v aged=%v episode=%v",
-			u.bwEst, u.agedBw, u.agedEpisode)
-	}
-	if u.rateBytes < ccMinWindow {
-		t.Fatalf("counted interval not kept through crossing chunk: rateBytes=%d",
-			u.rateBytes)
+		now.Add(26*time.Second+100*time.Millisecond))
+	if u.bwEst != 5e6 {
+		t.Fatalf("low crossing chunk collapsed estimate: %v",
+			u.bwEst)
 	}
 
-	// Startup, no aged episode: the same accumulation
-	// completed by a 12288-byte backlogged resume chunk
-	// 100ms after the previous chunk seeds near the
-	// accumulation rate, not at the resume spacing rate.
+	// Startup: the same app-limited accumulation seeds
+	// nothing, and a backlogged resume chunk samples over
+	// its own 100ms interval.
 	s := &udpSession{cwnd: 64 << 10, ssthresh: 2 << 20,
 		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
-		minRTT: 50 * time.Millisecond, minRTTAt: now}
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		lastRTTAt: now}
 	for _, at := range []time.Duration{0, 3, 6, 9} {
 		s.ccSampleLocked(50*time.Millisecond, 1000,
 			now.Add(at*time.Second))
 	}
 	s.ccSampleLocked(0, 1000, now.Add(12*time.Second))
 	s.ccSampleLocked(50*time.Millisecond, 1000, now.Add(15*time.Second))
-	s.ccSampleLocked(50*time.Millisecond, 1000,
-		now.Add(15*time.Second+50*time.Millisecond))
-	s.ccSampleLocked(50*time.Millisecond, 1000,
-		now.Add(15*time.Second+100*time.Millisecond))
-	s.ccSampleLocked(50*time.Millisecond, 2000,
-		now.Add(15*time.Second+150*time.Millisecond))
 	if s.bwEst != 0 {
 		t.Fatalf("app-limited accumulation seeded at startup: %v", s.bwEst)
 	}
 	s.backlogByt = 1 << 20
 	s.ccSampleLocked(50*time.Millisecond, 12288,
-		now.Add(15*time.Second+250*time.Millisecond))
-	if want := float64(ccMinWindow) / 9.25; s.bwEst < want*0.8 || s.bwEst > want*1.25 {
+		now.Add(15*time.Second+100*time.Millisecond))
+	if want := 12288 / 0.1; s.bwEst < want*0.9 || s.bwEst > want*1.1 {
 		t.Fatalf("startup resume seed = %v, want near %v", s.bwEst, want)
 	}
 }
 
-// App-limited bytes alone never seed or clear an aged bound:
-// a 1-byte app-limited completing chunk over a minimum
-// window of counted accumulation leaves the bound and pacing
-// standing in both modes, and a backlogged completion far
-// below half the bound retains it too. Sustained delivery
-// near the bound seeds in delay mode and lifts in AIMD mode.
+// App-limited bytes alone never seed or move an estimate:
+// a 1-byte app-limited chunk leaves estimate and pacing
+// standing in delay mode, a low backlogged chunk is held
+// off by the max filter, and sustained faster delivery
+// raises the estimate. In AIMD mode the aged bound is
+// retained and then lifted by sustained delivery.
 func TestCCAppLimitedChunkDoesNotSeedOrClearAged(t *testing.T) {
 	now := time.Now()
 	pkt := udpMaxChunk + udpDataPrefix
@@ -105,35 +91,45 @@ func TestCCAppLimitedChunkDoesNotSeedOrClearAged(t *testing.T) {
 
 	udpCCDelayCached.Store(true)
 	u := mk()
-	for i := 0; i < 5; i++ {
+	u.backlogByt = 1 << 20
+	for i := 0; i < 2; i++ {
 		u.ccSampleLocked(50*time.Millisecond, pkt,
-			now.Add(time.Duration(i)*time.Second))
+			now.Add(time.Duration(i)*100*time.Millisecond))
 	}
-	u.backlogByt = ccSeedChunk - 1
-	u.ccSampleLocked(50*time.Millisecond, 1, now.Add(5*time.Second))
-	if u.bwEst != 0 || u.agedBw != 11600 || !u.agedEpisode {
-		t.Fatalf("1-byte app-limited chunk seeded or cleared aged bound: bwEst=%v aged=%v episode=%v",
-			u.bwEst, u.agedBw, u.agedEpisode)
+	seed := u.bwEst
+	if seed <= 0 || u.agedEpisode {
+		t.Fatalf("bulk delivery did not seed and clear aged state: bwEst=%v episode=%v",
+			seed, u.agedEpisode)
 	}
-	if rate := u.paceRateLocked(); rate < 11600*0.99 || rate > 11600*1.01 {
-		t.Fatalf("pacing after app-limited chunk = %v, want aged bound 11600",
-			rate)
+	pace := u.paceRateLocked()
+	u.backlogByt = 0
+	u.ccSampleLocked(50*time.Millisecond, pkt,
+		now.Add(time.Second))
+	u.backlogByt = ccSeedChunk - 2
+	u.ccSampleLocked(50*time.Millisecond, 1, now.Add(2*time.Second))
+	if u.bwEst != seed {
+		t.Fatalf("app-limited chunks moved estimate: %v -> %v",
+			seed, u.bwEst)
+	}
+	if rate := u.paceRateLocked(); rate != pace {
+		t.Fatalf("pacing after app-limited chunk = %v, want %v",
+			rate, pace)
 	}
 	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, pkt,
-		now.Add(5*time.Second+100*time.Millisecond))
-	if u.bwEst != 0 || !u.agedEpisode {
-		t.Fatalf("backlogged completion below half the aged bound seeded or cleared it: bwEst=%v episode=%v",
-			u.bwEst, u.agedEpisode)
+		now.Add(2*time.Second+100*time.Millisecond))
+	if u.bwEst != seed {
+		t.Fatalf("low backlogged chunk collapsed estimate: %v",
+			u.bwEst)
 	}
-	for i := 1; i <= 5 && u.bwEst == 0; i++ {
+	for i := 1; i <= 5; i++ {
 		u.ccSampleLocked(50*time.Millisecond, pkt,
-			now.Add(5*time.Second+100*time.Millisecond+
+			now.Add(2*time.Second+100*time.Millisecond+
 				time.Duration(i)*10*time.Millisecond))
 	}
-	if u.bwEst <= 0 || u.agedEpisode || u.agedBw != 0 {
-		t.Fatalf("sustained delivery near the bound did not seed and clear: bwEst=%v aged=%v episode=%v",
-			u.bwEst, u.agedBw, u.agedEpisode)
+	if u.bwEst <= seed {
+		t.Fatalf("sustained faster delivery did not raise estimate: %v -> %v",
+			seed, u.bwEst)
 	}
 
 	udpCCDelayCached.Store(false)

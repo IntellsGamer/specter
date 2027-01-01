@@ -7,63 +7,38 @@ import (
 )
 
 // seedAckSession is a session with a 100ms baseline and no
-// rate estimate, for delivery-seed accumulation tests.
+// bandwidth estimate, for BBR delivery-sample tests.
 func seedAckSession() *udpSession {
-	return &udpSession{
-		cwnd: 16 << 10, ssthresh: 2 << 20,
-		minRTT: 100 * time.Millisecond, srtt: 100 * time.Millisecond,
-		nextSeq: 1, lastAckNext: 1,
-		unacked: map[uint64]*udpPkt{},
-	}
+	return bbrTestSession()
 }
 
-// ackSeedChunk acks one chunk of n bytes. valid carries a
-// 100ms RTT sample; behind is the send-buffer backlog left
-// after the ACK, which decides app-limited classification.
+// ackSeedChunk sends n payload bytes one baseline RTT ago
+// and acks them now. valid carries the RTT echo; without it
+// the ACK is Karn-ambiguous for RTT but still delivery.
+// behind is the send-buffer backlog left after the ACK,
+// which decides app-limited classification.
 func ackSeedChunk(s *udpSession, n int, valid bool, behind int) {
-	seq := s.nextSeq
-	s.nextSeq++
-	s.maxSentSeq = seq
-	s.unacked[seq] = &udpPkt{
-		seq: seq, data: make([]byte, n),
-		sentAt: time.Now().Add(-100 * time.Millisecond),
-		sendTs: uint32(seq),
-	}
-	s.inflight += n
+	last := bbrSend(s, n, time.Now().Add(-100*time.Millisecond))
 	s.sendBuf = make([]byte, behind)
 	var echo uint32
 	if valid {
-		echo = uint32(seq)
+		echo = uint32(last)
 	}
-	s.onAck(seq+1, 0, 2<<20, echo)
+	s.onAck(last+1, 0, 2<<20, echo)
 }
 
-// shiftAckWin backdates the accumulation interval to
-// simulate ACK spacing without sleeping.
+// shiftAckWin backdates the delivery clock to simulate ACK
+// spacing or an idle gap without sleeping.
 func shiftAckWin(s *udpSession, d time.Duration) {
-	if !s.ackWinStart.IsZero() {
-		s.ackWinStart = s.ackWinStart.Add(-d)
-	}
-	if !s.ackWinLastAt.IsZero() {
-		s.ackWinLastAt = s.ackWinLastAt.Add(-d)
-	}
-	if !s.ackWinPausedAt.IsZero() {
-		s.ackWinPausedAt = s.ackWinPausedAt.Add(-d)
-	}
-	if !s.ackWinKarnBound.IsZero() {
-		s.ackWinKarnBound = s.ackWinKarnBound.Add(-d)
-	}
-	for i := range s.ackWinChunks {
-		s.ackWinChunks[i].at = s.ackWinChunks[i].at.Add(-d)
-	}
+	bbrShift(s, d)
 }
 
-// Demand-shaped delivery must not seed the first estimate:
-// a tiny chunk and a near-minimum-window chunk spaced far
-// apart, with nothing behind either, measure the wait
-// between them, not the path. Pure app-limited trickle
-// never completes a seed; backlogged completion seeds from
-// the sliding interval at the delivered rate.
+// Demand-shaped delivery must not seed the bandwidth
+// estimate: a tiny chunk and a near-minimum-window chunk
+// spaced far apart, with nothing behind either, measure the
+// wait between them, not the path. Pure app-limited trickle
+// never seeds; the first backlogged batch seeds at its own
+// delivered wire rate, undiluted by the demand wait.
 func TestSeedDemandDoesNotCollapse(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -80,47 +55,44 @@ func TestSeedDemandDoesNotCollapse(t *testing.T) {
 	if s.estRate != 0 {
 		t.Fatalf("app-limited trickle seeded estRate %v", s.estRate)
 	}
-	// Backlogged completion: the counted interval slides
-	// past the demand chunk and seeds at the spacing rate
-	// of the recent delivery, not the diluted demand rate.
-	ackSeedChunk(s, 1200, true, 100<<10)
-	shiftAckWin(s, 100*time.Millisecond)
+	// Backlogged batch: 3600 payload = 3840 wire over the
+	// 100ms baseline.
 	ackSeedChunk(s, 3600, true, 100<<10)
-	if s.estRate < 40_000 || s.estRate > 55_000 {
-		t.Fatalf("backlogged completion seeded %v, want ~48k", s.estRate)
+	if s.estRate < 35_000 || s.estRate > 42_000 {
+		t.Fatalf("backlogged batch seeded %v, want ~38.4k", s.estRate)
 	}
 }
 
-// Karn-ambiguous delivery neither counts toward the seed
-// nor stretches its interval: the ambiguous span is
-// excluded, so valid delivery either side of it seeds at
-// its own spacing rate.
+// Karn ambiguity suppresses the RTT sample, not delivery:
+// acked bytes are delivered however the echo reads, so a
+// Karn-ambiguous batch still samples the delivery rate and
+// seeds from the first batch. A long gap before a later
+// batch dilutes that batch's sample instead of stretching
+// an accumulation interval, and the max filter holds the
+// proven rate through it.
 func TestSeedKarnSpanExcluded(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 
 	s := seedAckSession()
-	ackSeedChunk(s, 1200, true, 100<<10)
-	shiftAckWin(s, 100*time.Millisecond)
-	ackSeedChunk(s, 1200, true, 100<<10)
-	// A large Karn-ambiguous chunk: no valid sample, so it
-	// must not complete the seed by itself.
 	ackSeedChunk(s, 3600, false, 100<<10)
-	if s.estRate != 0 {
-		t.Fatalf("Karn chunk seeded estRate %v", s.estRate)
+	if s.estRate < 35_000 || s.estRate > 42_000 {
+		t.Fatalf("Karn batch seeded %v, want ~38.4k delivery rate", s.estRate)
 	}
+	// A batch after a 10s gap with backlog behind it samples
+	// the diluted spacing; the filter keeps the proven peak.
 	shiftAckWin(s, 10*time.Second)
 	ackSeedChunk(s, 3600, true, 100<<10)
-	if s.estRate < 40_000 || s.estRate > 55_000 {
-		t.Fatalf("seed after Karn span = %v, want ~48k", s.estRate)
+	if s.estRate < 35_000 || s.estRate > 42_000 {
+		t.Fatalf("estimate after gap batch = %v, want peak held ~38.4k", s.estRate)
 	}
 }
 
 // Bulk delivery after app-limited trickle seeds from its
-// own span: the interval slides over the most recent
-// minimum window, so trickle accumulation does not dilute
-// the seed and recovery is not slowed by the demand rate.
+// own span: trickle samples are excluded from the filter,
+// so they neither seed nor dilute the first backlogged
+// batch, and recovery is not slowed by the demand rate.
 func TestSeedSlidesPastTrickle(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -135,18 +107,18 @@ func TestSeedSlidesPastTrickle(t *testing.T) {
 	if s.estRate != 0 {
 		t.Fatalf("app trickle seeded estRate %v", s.estRate)
 	}
-	shiftAckWin(s, 100*time.Millisecond)
 	ackSeedChunk(s, ccMinInflight, true, 100<<10)
-	if s.estRate < 40_000 || s.estRate > 55_000 {
-		t.Fatalf("bulk seed after trickle = %v, want ~48k", s.estRate)
+	if s.estRate < 48_000 || s.estRate > 54_000 {
+		t.Fatalf("bulk seed after trickle = %v, want ~51.2k", s.estRate)
 	}
 }
 
 // A lone minimum window after a long gap with nothing
-// behind it starts a fresh interval instead of seeding at
+// behind it is diluted by the wait and does not seed at
 // the idle rate; a repeated minimum window then seeds at
 // its spacing rate. Steady slow backlogged delivery seeds
-// at its slow rate.
+// at its slow rate, and the filter tracks it down as the
+// faster first round expires.
 func TestSeedLoneWindowAndSlowDelivery(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -159,20 +131,22 @@ func TestSeedLoneWindowAndSlowDelivery(t *testing.T) {
 	if s.estRate != 0 {
 		t.Fatalf("lone window after gap seeded estRate %v", s.estRate)
 	}
-	shiftAckWin(s, 100*time.Millisecond)
 	ackSeedChunk(s, ccMinInflight, true, 0)
-	if s.estRate < 40_000 || s.estRate > 55_000 {
-		t.Fatalf("repeated window seeded %v, want ~48k", s.estRate)
+	if s.estRate < 48_000 || s.estRate > 54_000 {
+		t.Fatalf("repeated window seeded %v, want ~51.2k", s.estRate)
 	}
 
+	// Slow steady delivery: one packet per 250ms spacing is
+	// 1280 wire / 0.25s. The first batch samples the baseline
+	// spacing; ten slow rounds expire it from the filter.
 	slow := seedAckSession()
 	ackSeedChunk(slow, 1200, true, 100<<10)
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 10; i++ {
 		shiftAckWin(slow, 250*time.Millisecond)
 		ackSeedChunk(slow, 1200, true, 100<<10)
 	}
-	if slow.estRate < 4_000 || slow.estRate > 5_500 {
-		t.Fatalf("slow backlogged seed = %v, want ~4.8k", slow.estRate)
+	if slow.estRate < 4_500 || slow.estRate > 5_800 {
+		t.Fatalf("slow backlogged estimate = %v, want ~5.12k", slow.estRate)
 	}
 }
 
@@ -191,17 +165,20 @@ func TestSackDeliveryUpdatesEstimate(t *testing.T) {
 	s.unacked[1] = &udpPkt{seq: 1, data: make([]byte, 1200),
 		sentAt: time.Now()}
 	s.unacked[2] = &udpPkt{seq: 2, data: make([]byte, 1200),
-		sentAt: time.Now()}
-	s.ackWinStart = time.Now().Add(-100 * time.Millisecond)
-	s.ackWinStartBytes = 1200
-	s.ackWinLastAt = s.ackWinStart
-	cwnd := s.cwnd
+		sentAt: time.Now().Add(-100 * time.Millisecond),
+		wire:   make([]byte, udpMaxDatagram)}
+	s.sendBuf = make([]byte, 100<<10)
 	s.onAck(1, 1, 2<<20, 0) // SACK seq 2, hole at seq 1
 	if s.estRate <= 10_000 {
 		t.Fatalf("SACK delivery did not update estRate: %v", s.estRate)
 	}
-	if s.cwnd <= cwnd {
-		t.Fatalf("SACK delivery did not grow cwnd: %v -> %v", cwnd, s.cwnd)
+	if s.bbr.delivered != udpMaxDatagram {
+		t.Fatalf("SACK delivery not counted: delivered %d", s.bbr.delivered)
+	}
+	// cwnd is set from the model target: twice the BDP at the
+	// sampled rate, floored at the minimum window.
+	if s.cwnd != ccMinInflight {
+		t.Fatalf("cwnd = %v, want model target floor %d", s.cwnd, ccMinInflight)
 	}
 }
 

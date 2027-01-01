@@ -452,12 +452,14 @@ func TestQueueEarlyDataRemainderBacklog(t *testing.T) {
 		t.Fatalf("early datagrams %d, want %d",
 			len(dgs), earlyPkts)
 	}
-	if u.backlogByt != 5000 ||
-		u.inflightByt != earlyMaxBytes+
-			earlyPkts*udpDataPrefix {
+	// Inflight counts sealed wire bytes.
+	wire := 0
+	for _, dg := range dgs {
+		wire += len(dg)
+	}
+	if u.backlogByt != 5000 || u.inflightByt != wire {
 		t.Fatalf("backlog %d inflight %d, want 5000/%d",
-			u.backlogByt, u.inflightByt,
-			earlyMaxBytes+earlyPkts*udpDataPrefix)
+			u.backlogByt, u.inflightByt, wire)
 	}
 	var queued []byte
 	earlyBytes := 0

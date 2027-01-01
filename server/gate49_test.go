@@ -219,19 +219,23 @@ func TestEssentialGatherWinShare(t *testing.T) {
 	}
 }
 
-// Pacing/urgent floors scale to a slow estimate, and post-idle
-// aging discounts the estimate and ssthresh to probe levels.
+// Pacing/urgent floors scale to a slow estimate, and
+// post-idle aging retains the estimate for pacing while
+// probe-capping inflight and clamping the window.
 func TestSlowLinkFloorsAndPostIdle(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 	s := &udpSession{
 		estRate: 8192, minRTT: 100 * time.Millisecond,
-		srtt: 150 * time.Millisecond, cwnd: 4 << 20,
+		minRTTAt: time.Now(),
+		srtt:     150 * time.Millisecond, cwnd: 4 << 20,
 		ssthresh: 4 << 20, lastRTTAt: time.Now().Add(-time.Minute),
 	}
-	if r := s.pacerRate(); r < udpMaxDatagram || r > 16<<10 {
-		t.Fatalf("slow pacerRate=%v", r)
+	// STARTUP pacing is the startup gain times the estimate,
+	// still scaled to the slow link, not a fixed fast lane.
+	if r := s.pacerRate(); r != 8192*bbrStartupGain {
+		t.Fatalf("slow pacerRate=%v want gain*estimate", r)
 	}
 	if cap := s.urgentTokenCap(); cap > 8<<10 {
 		t.Fatalf("slow urgent cap=%v", cap)
@@ -243,11 +247,14 @@ func TestSlowLinkFloorsAndPostIdle(t *testing.T) {
 	if s.ssthresh > 64<<10 || s.cwnd > 64<<10 {
 		t.Fatalf("post-idle window kept: cwnd=%v ssthresh=%v", s.cwnd, s.ssthresh)
 	}
-	if s.estRate > 512<<10 {
-		t.Fatalf("post-idle estimate kept: %v", s.estRate)
+	if s.estRate != 8192 {
+		t.Fatalf("post-idle estimate not retained: %v", s.estRate)
 	}
-	if s.minRTT != 0 {
-		t.Fatal("post-idle minRTT kept for startup gain")
+	if cap := s.bbrInflightCap(); cap != ccMinInflight {
+		t.Fatalf("post-idle cap=%d want probe cap %d", cap, ccMinInflight)
+	}
+	if time.Since(s.minRTTAt) <= ccMinRTTWindow {
+		t.Fatal("post-idle baseline not expired")
 	}
 }
 

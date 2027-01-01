@@ -180,15 +180,16 @@ func TestTunerIdleDecayLevelAndBatch(t *testing.T) {
 	tn.last = now
 	tn.observeAt(nil, 100, now.Add(95*time.Second),
 		trunkInfoSample{minRTT: 185 * time.Millisecond})
-	if tn.level != 128<<10 {
-		t.Fatalf("idle-decayed level=%d, want 128KiB",
+	// Three idle halvings from the 4MiB ceiling.
+	if tn.level != 512<<10 {
+		t.Fatalf("idle-decayed level=%d, want 512KiB",
 			tn.level)
 	}
 	tr := &muxTrunk{writeLastAt: time.Now().
 		Add(-95 * time.Second)}
 	tr.writeBufLevel.Store(trunkBufMax)
-	if got := tr.batchCap(); got != 32<<10 {
-		t.Fatalf("idle-decayed batch=%d, want 32KiB", got)
+	if got := tr.batchCap(); got != 64<<10 {
+		t.Fatalf("idle-decayed batch=%d, want 64KiB", got)
 	}
 }
 

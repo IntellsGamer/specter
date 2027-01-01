@@ -432,13 +432,13 @@ data, FIN/RST half-close, dial status, and UDP-associate datagrams.
 
 Mux frames ride one per record: `sid u32 | type u8 | flags u8 | dlen u16 |
 data`, with SYN/SYNACK/SYNFAIL/DATA/FIN/RST/WIN/PING/PONG/UDPDG types.
-Flow control is credit-based from byte zero (at most 1 MiB initial
+Flow control is credit-based from byte zero (at most 4 MiB initial
 window per stream per direction — the server may admit a smaller
 one under aggregate pressure, advertised in SYNACK, and the client
 advertises a smaller one in a SYN trailer when its trunk's
 promised windows leave less than the full window for a new stream,
 with no trailer meaning the full window and the server clamping
-the advertised value to the 64 KiB minimum and 1 MiB maximum —
+the advertised value to the 64 KiB minimum and 4 MiB maximum —
 exact-byte grants, and autotuning: up to 16 MiB client-side,
 fair-share budget-limited on both sides, server-side across trunk,
 client address, and global demand and client-side against the
@@ -511,7 +511,7 @@ the read request by the effective buffer instead would make
 the window cap the measured rate below the rate that sized it
 and collapse the level in closed loop (rate × minimum RTT from
 platform TCP info; the Go client also falls back to its trunk
-PING/PONG samples), to at most 1 MiB requested. A
+PING/PONG samples), to at most 4 MiB requested. A
 buffer-limited direction may jump, and a long path may probe
 at most one doubling past the standing level, only with
 saturation evidence: a measured BDP past 92% of the usable
@@ -1140,61 +1140,32 @@ so a replay of an already-recorded hello never re-dials (SPEC
 Section 5.3 states the exact bound). A dead session kills its streams;
 the pool replaces it lazily.
 
-Congestion control on reliable-UDP sessions is delay-based by default
+Congestion control on reliable-UDP sessions is BBR by default
 (`SPECTER_UDP_CC=delay` on the server, `udp_cc` in the client config,
-overridable by the same env var). Loss-based AIMD alone fills a slow
-link's modem buffer until RTT inflates to seconds and throughput
-oscillates; delay mode instead tracks a windowed minimum RTT (10 s) as
-the propagation baseline, estimates bottleneck rate from ACK delivery
-rate (max-filtered), caps inflight near estimated BDP plus a small
-queue allowance (25 ms on short paths, none on long ones; floor of a
-few datagrams, never the old flat 16 KiB that alone was 320 ms of
-queue at 400 kb/s), paces at the estimated rate (probing gain while no
-queue stands, at or below the estimate while one does, so the queue
-drains), and cuts window and estimate when RTT inflates past the
-baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
-slow start on that signal. Loss still halves the window. The first
-rate seed is bounded against ACK compression (at most twice the
-window per effective RTT and at most 2 MiB/s), its numerator is
-one proven minimum window however large the completing chunk —
-`min(rateBytes, 4896)` over the interval on the client,
-`min(counted, 4800)` over the interval on the server — and it
-needs that minimum window of proven delivery, four datagrams
-either way, acked with
-valid RTT samples and completed by a non-app-limited sample;
-tiny or app-trickle chunks accumulate toward that minimum
-without resetting the estimate or the post-idle discount,
-but app-limited bytes alone never seed or clear the aged
-bound, mixed app-limited and backlogged delivery accumulates
-as one proven stream, and Karn-ambiguous spans count
-neither bytes nor interval time, with the seed interval
-anchor bounded and retained through the crossing chunk so
-excluding the span cannot compress counted bytes into the
-post-pause spacing. On the server, an app-limited chunk or a
-completing chunk after an idle gap over max(4×srtt, 500 ms)
-whose interval was unbacklogged or is dominated by the gap
-restarts the interval instead of seeding at the collapsed idle
-rate. On the client, a seed completing below half the aged
-bound does not seed, however much is still held behind it:
-the aged bound and the counted interval are retained, pacing
-stays at the bound, and the idle discount keeps deepening
-until a completion near the discounted bound seeds from the
-retained span. The AIMD aged-bound lift retains the bound
-the same way instead of doubling it, restarting its
-accumulation so the next proven window is measured from its
-own span. Post-idle congestion state ages to a
-small probe window with fresh
-RTT baselines in either CC mode, the AIMD aged bound doubles
-per proven minimum window with spacing measured from the last
-proven lift rather than from a discount step, and
-retransmit/urgent budgets scale with the pacing rate down to
-their shares of one datagram per second, so fixed floors never
-flood a slow link. Server admission reserves
-future-minimum headroom that initial top-ups and autotune cannot
-consume, so early streams cannot starve later minimum windows, and
-trickle/idle autotuned windows decay. This is all
-per session: N udp-mux trunks run N independent controllers, so on a
-very slow link use few trunks (`mux_trunks: 1` or `2`).
+overridable by the same env var; the value keeps its historical name).
+Loss-based AIMD alone fills a slow link's modem buffer until RTT
+inflates to seconds and throughput oscillates; BBR instead models the
+path directly, following draft-ietf-ccwg-bbr: bottleneck bandwidth is
+the maximum delivery rate (wire bytes, padding included) over a
+10-round window, propagation delay is the minimum RTT over 10 s, and
+the sender paces at a gain times the bandwidth estimate while capping
+inflight near twice the bandwidth-delay product. STARTUP probes at
+gain 2.89 until bandwidth growth stalls for three rounds, DRAIN paces
+at 1/2.89 until inflight falls to one BDP, PROBE_BW cycles pacing
+gains [1.25, 0.75, 1, 1, 1, 1, 1, 1] one round each, and PROBE_RTT
+caps inflight at four datagrams for 200 ms when the minimum-RTT
+sample is 10 s old. Delivery samples use per-packet snapshots, so
+ACK aggregation does not inflate the estimate, an extra-acked
+allowance compensates aggregation in the window, and app-limited
+samples never raise the bandwidth filter. Loss does not cut the
+window in BBR mode; retransmission still recovers the bytes.
+Standalone ACKs are never starved by the pacing budget: the exempt
+bucket refill is floored by the ACK rate the receive stream needs, so
+an upload-only flow keeps its ACK clock. Post-idle state ages to a
+small probe in either CC mode, and retransmit/urgent budgets scale
+with the pacing rate so fixed floors never flood a slow link. This
+is all per session: N udp-mux trunks run N independent controllers,
+so on a very slow link use few trunks (`mux_trunks: 1` or `2`).
 `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
 loss-only congestion behavior (the out-of-band control lane and other
 correctness fixes stay). The Python client accepts `udp_cc` for
@@ -1511,7 +1482,7 @@ export SPECTER_TRANSPORT=both                  # tcp | udp | both
 | `SPECTER_BLOCK_PRIVATE` | `block_private` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
 | `SPECTER_LOG` | `log` | `warn` | `error` \| `warn` \| `info` \| `debug` |
 | `SPECTER_STATS_SEC` | `stats_sec` | `300` | Counters summary interval, seconds (5–86400) |
-| `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (legacy loss-only) |
+| `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (BBR) or `aimd` (legacy loss-only) |
 | `SPECTER_UDP_MBPS` | `udp_mbps` | `400` | Per-session UDP pacing ceiling, true Mbit/s (1–10000) |
 | `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s (0–100000; `0` disables the global ceiling) |
 
@@ -1730,7 +1701,7 @@ clients: `"on"` and `"auto"` select mux in the Go client and
 single-stream (with a warning) in the Python client, `"off"`
 selects single-stream in both, so one file serves either client.
 Mux writer batches, trunk-buffer tuning, WIN rotation, grant
-decay, and delay-based congestion control are Go-implementation
+decay, and BBR congestion control are Go-implementation
 behavior and do not apply to it — it always runs legacy AIMD.
 Config, ticket, path-safety, and wire-format rules are
 shared in intent, with the differences stated where they

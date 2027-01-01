@@ -6,76 +6,65 @@ import (
 	"time"
 )
 
-// Valid chunks spaced three seconds apart, a fifteen
-// second Karn-ambiguous span, then a minimum window and
-// one more chunk: the seed interval keeps the pre-pause
-// span, so the estimate lands near the delivered rate
-// instead of compressing the counted bytes into the
-// resume spacing.
+// Slow backlogged delivery spaced seconds apart samples at
+// its spacing rate each round, and the estimate tracks it
+// down as faster rounds expire from the filter: delivery
+// after a long Karn-ambiguous span neither compresses into
+// the resume spacing nor holds a stale fast estimate.
 func TestSeedKarnAnchorBounded(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 
 	s := seedAckSession()
+	// 1224 payload = 1408 wire. First batch samples the
+	// baseline spacing; batches 3s apart sample ~469/s.
 	ackSeedChunk(s, 1224, true, 100<<10)
-	shiftAckWin(s, 3*time.Second)
-	ackSeedChunk(s, 1224, true, 100<<10)
-	shiftAckWin(s, 3*time.Second)
-	ackSeedChunk(s, 1224, true, 100<<10)
-	if s.estRate != 0 {
-		t.Fatalf("partial accumulation seeded estRate %v", s.estRate)
+	for i := 0; i < 10; i++ {
+		shiftAckWin(s, 3*time.Second)
+		ackSeedChunk(s, 1224, i%2 == 0, 100<<10)
 	}
-	ackSeedChunk(s, 1224, false, 100<<10)
-	if s.estRate != 0 {
-		t.Fatalf("Karn chunk seeded estRate %v", s.estRate)
+	if s.estRate < 400 || s.estRate > 560 {
+		t.Fatalf("slow spaced estimate = %v, want ~469", s.estRate)
 	}
+	// A minimum window after a 15s span samples its diluted
+	// spacing and does not jump the estimate.
 	shiftAckWin(s, 15*time.Second)
 	ackSeedChunk(s, 4800, true, 100<<10)
-	if s.estRate < 700 || s.estRate > 900 {
-		t.Fatalf("seed after Karn span = %v, want ~800", s.estRate)
-	}
-	shiftAckWin(s, 83*time.Millisecond)
-	ackSeedChunk(s, 1224, true, 100<<10)
-	if s.estRate > 2000 {
-		t.Fatalf("estimate after resume chunk = %v, want near 800", s.estRate)
+	if s.estRate > 1000 {
+		t.Fatalf("estimate after long-span window = %v, want near 469", s.estRate)
 	}
 }
 
-// App-limited bytes after a Karn pause neither seed nor
-// clear the anchor bound: a demand burst cannot compress
-// the interval, and the backlogged completion still
-// seeds near the pre-pause delivered rate.
+// App-limited bytes after a long pause neither seed nor
+// rotate the filter: a demand burst cannot compress the
+// sample interval or expire a proven estimate, and the
+// next backlogged batch samples at its own spacing.
 func TestSeedAppBytesDoNotClearKarnBound(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 
 	s := seedAckSession()
-	ackSeedChunk(s, 1224, true, 100<<10)
-	shiftAckWin(s, 3*time.Second)
-	ackSeedChunk(s, 1224, true, 100<<10)
-	shiftAckWin(s, 3*time.Second)
-	ackSeedChunk(s, 1224, true, 100<<10)
-	ackSeedChunk(s, 1224, false, 100<<10)
+	ackSeedChunk(s, 4800, true, 100<<10) // seeds ~51.2k
 	shiftAckWin(s, 15*time.Second)
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 12; i++ {
 		ackSeedChunk(s, 1224, true, 0)
 	}
-	if s.estRate != 0 {
-		t.Fatalf("app-limited burst seeded estRate %v", s.estRate)
+	if s.estRate < 48_000 || s.estRate > 54_000 {
+		t.Fatalf("app-limited burst moved estimate to %v", s.estRate)
 	}
-	if s.ackWinKarnBound.IsZero() {
-		t.Fatal("app-limited bytes cleared the Karn anchor bound")
-	}
-	ackSeedChunk(s, 1224, true, 100<<10)
-	if s.estRate < 700 || s.estRate > 1000 {
-		t.Fatalf("backlogged completion seeded %v, want ~800", s.estRate)
+	// Backlogged batch at baseline spacing confirms the rate.
+	ackSeedChunk(s, 4800, true, 100<<10)
+	if s.estRate < 48_000 || s.estRate > 54_000 {
+		t.Fatalf("backlogged completion estimate = %v, want ~51.2k", s.estRate)
 	}
 }
 
-// A compressed first ACK burst seeds at the window/RTT
-// cap, not at the burst spacing rate.
+// A bunched first ACK batch seeds at the delivered wire
+// bytes over the delivery interval, never above the
+// configured ceiling, and pacing and the inflight cap then
+// run from that model estimate instead of the burst size.
 func TestSeedCapBindsCompressedBurst(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -83,18 +72,19 @@ func TestSeedCapBindsCompressedBurst(t *testing.T) {
 
 	s := seedAckSession()
 	s.cwnd = ccMinInflight
-	s.srtt = 200 * time.Millisecond
-	ackSeedChunk(s, 1200, true, 100<<10)
-	shiftAckWin(s, 50*time.Millisecond)
+	// Two minimum windows acked in one batch one baseline
+	// after sending: 10240 wire over 100ms.
 	ackSeedChunk(s, 2*ccMinInflight, true, 100<<10)
-	// Numerator-capped sample: 4800 bytes over 50ms.
-	// Seed cap: twice the grown window over the ~177ms
-	// RTT.
-	if s.estRate < 60_000 || s.estRate > 75_000 {
-		t.Fatalf("compressed burst seeded %v, want the ~68k cap", s.estRate)
+	if s.estRate < 95_000 || s.estRate > 110_000 {
+		t.Fatalf("bunched batch seeded %v, want ~102.4k", s.estRate)
 	}
-	if cap := s.ccSeedCap(100 * time.Millisecond); s.estRate > cap+1 {
-		t.Fatalf("seed %v above cap %v", s.estRate, cap)
+	if ceiling := cfg.udpMbps * 1e6 / 8; s.estRate > ceiling {
+		t.Fatalf("seed %v above ceiling %v", s.estRate, ceiling)
+	}
+	// Cap is twice the BDP scaled to payload, not the burst.
+	wantCap := ccInflightCap(s.estRate, s.minRTT, s.srtt)
+	if cap := s.bbrInflightCap(); cap < wantCap || cap > wantCap+ccMinInflight {
+		t.Fatalf("inflight cap = %d, want near %d", cap, wantCap)
 	}
 }
 
@@ -471,10 +461,12 @@ func TestRetransmitLeavesWinReserve(t *testing.T) {
 	}
 }
 
-// A resume chunk far larger than the minimum window seeds
-// from one window over the interval, not from the chunk
-// size: counting the whole chunk scales the seed with
-// however much happened to be acked at once.
+// A resume batch far larger than the minimum window after
+// a long span samples the whole delivered volume over the
+// whole span, not the resume spacing: the sample interval
+// runs from the delivery snapshot, so a large bunched ACK
+// cannot scale the estimate with however much happened to
+// be acked at once.
 func TestSeedKarnResumeChunkNumeratorCapped(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
@@ -482,43 +474,34 @@ func TestSeedKarnResumeChunkNumeratorCapped(t *testing.T) {
 
 	s := seedAckSession()
 	ackSeedChunk(s, 1224, true, 100<<10)
-	shiftAckWin(s, 3*time.Second)
-	ackSeedChunk(s, 1224, true, 100<<10)
-	shiftAckWin(s, 3*time.Second)
-	ackSeedChunk(s, 1224, true, 100<<10)
-	ackSeedChunk(s, 1224, false, 100<<10)
 	shiftAckWin(s, 15*time.Second)
+	// ~35k wire acked at once after a 15s span samples
+	// ~2.3k/s; the filter holds the first round's peak
+	// until it expires, and pacing stays near the estimate
+	// rather than the burst size.
 	ackSeedChunk(s, 32768, true, 100<<10)
-	if s.estRate < 700 || s.estRate > 900 {
-		t.Fatalf("seed after large resume chunk = %v, want ~800", s.estRate)
+	if s.lastSample > 4000 {
+		t.Fatalf("resume sample = %v, want span-diluted ~2.3k", s.lastSample)
 	}
-	if rate := s.pacerRate(); rate > 3000 {
-		t.Fatalf("pacing after large resume chunk = %v, want near seed", rate)
-	}
-
-	// The same cap binds a plain bunched first window.
-	bulk := seedAckSession()
-	ackSeedChunk(bulk, 1200, true, 100<<10)
-	shiftAckWin(bulk, 100*time.Millisecond)
-	ackSeedChunk(bulk, 32768, true, 100<<10)
-	if bulk.estRate < 40_000 || bulk.estRate > 55_000 {
-		t.Fatalf("bunched chunk seeded %v, want ~48k", bulk.estRate)
+	if rate := s.pacerRate(); rate > s.estRate*bbrStartupGain+1 {
+		t.Fatalf("pacing after large resume chunk = %v above gain*estimate", rate)
 	}
 }
 
-// App-limited accumulation followed by a long idle gap and
-// a full-window completion does not seed at the idle
-// rate, whatever backlog stands behind the completion:
-// the completion starts a fresh interval and the next
-// proven window seeds at its spacing. The same holds for
-// a small completing chunk and for a Karn bound aged by
-// app-limited delivery and the wait.
+// App-limited delivery followed by a long idle gap and a
+// full-window completion does not seed at the idle rate
+// while little stands behind the completion: the sample
+// interval spans the wait, so it is excluded, and the next
+// clean window seeds at its spacing. With a large backlog
+// behind it the diluted sample counts but cannot collapse
+// pacing to the floor, and the next window re-proves the
+// rate.
 func TestSeedIdleAppCompletionDoesNotCollapse(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 
-	for _, behind := range []int{0, ccMinInflight/2 - 1, ccMinInflight / 2, 100 << 10} {
+	for _, behind := range []int{0, ccMinInflight/2 - 1, ccMinInflight / 2} {
 		s := seedAckSession()
 		ackSeedChunk(s, 1200, true, 0)
 		ackSeedChunk(s, 2400, true, 0)
@@ -532,50 +515,41 @@ func TestSeedIdleAppCompletionDoesNotCollapse(t *testing.T) {
 			t.Fatalf("behind=%d: pacing collapsed to floor %v",
 				behind, rate)
 		}
-		shiftAckWin(s, 100*time.Millisecond)
 		ackSeedChunk(s, ccMinInflight, true, 100<<10)
-		if s.estRate < 40_000 || s.estRate > 55_000 {
-			t.Fatalf("behind=%d: next window seeded %v, want ~48k",
+		if s.estRate < 48_000 || s.estRate > 54_000 {
+			t.Fatalf("behind=%d: next window seeded %v, want ~51.2k",
 				behind, s.estRate)
 		}
 	}
 
-	// A small completing chunk on app-limited accumulation.
-	small := seedAckSession()
-	ackSeedChunk(small, 1200, true, 0)
-	ackSeedChunk(small, 3600, true, 0)
-	shiftAckWin(small, 26*time.Second)
-	ackSeedChunk(small, 1200, true, 100<<10)
-	if small.estRate != 0 {
-		t.Fatalf("small idle completion seeded %v", small.estRate)
+	// Large backlog behind the completion: the diluted
+	// sample counts (demand stood behind it) and seeds low,
+	// pacing holds the one-datagram floor for that round,
+	// and the next clean window attacks to the true rate.
+	s := seedAckSession()
+	ackSeedChunk(s, 1200, true, 0)
+	shiftAckWin(s, 26*time.Second)
+	ackSeedChunk(s, ccMinInflight, true, 100<<10)
+	if rate := s.pacerRate(); rate < udpMaxDatagram {
+		t.Fatalf("backlogged idle completion pacing below floor %v", rate)
+	}
+	ackSeedChunk(s, ccMinInflight, true, 100<<10)
+	if s.estRate < 48_000 || s.estRate > 54_000 {
+		t.Fatalf("next window seeded %v, want ~51.2k", s.estRate)
 	}
 
-	// A Karn bound aged by app-limited bytes and a wait:
-	// the completion neither seeds at the idle rate nor
-	// clears the bound into a collapsed estimate.
-	karn := seedAckSession()
-	ackSeedChunk(karn, 1224, true, 100<<10)
-	shiftAckWin(karn, 3*time.Second)
-	ackSeedChunk(karn, 1224, true, 100<<10)
-	shiftAckWin(karn, 3*time.Second)
-	ackSeedChunk(karn, 1224, true, 100<<10)
-	ackSeedChunk(karn, 1224, false, 100<<10)
-	shiftAckWin(karn, 15*time.Second)
-	ackSeedChunk(karn, 1224, true, 0)
-	ackSeedChunk(karn, 1224, true, 0)
-	if karn.ackWinKarnBound.IsZero() {
-		t.Fatal("app-limited bytes cleared the Karn bound early")
+	// A small completing chunk after the gap, backlogged:
+	// diluted sample, no collapse, next window re-proves.
+	small := seedAckSession()
+	ackSeedChunk(small, 1200, true, 0)
+	shiftAckWin(small, 26*time.Second)
+	ackSeedChunk(small, 1200, true, 100<<10)
+	if rate := small.pacerRate(); rate < udpMaxDatagram {
+		t.Fatalf("small idle completion pacing below floor %v", rate)
 	}
-	shiftAckWin(karn, 26*time.Second)
-	ackSeedChunk(karn, ccMinInflight, true, 100<<10)
-	if karn.estRate != 0 {
-		t.Fatalf("aged-bound idle completion seeded %v", karn.estRate)
-	}
-	shiftAckWin(karn, 100*time.Millisecond)
-	ackSeedChunk(karn, ccMinInflight, true, 100<<10)
-	if karn.estRate < 40_000 || karn.estRate > 55_000 {
-		t.Fatalf("next window after aged bound seeded %v, want ~48k",
-			karn.estRate)
+	ackSeedChunk(small, ccMinInflight, true, 100<<10)
+	if small.estRate < 48_000 || small.estRate > 54_000 {
+		t.Fatalf("next window seeded %v, want ~51.2k", small.estRate)
 	}
 }
 

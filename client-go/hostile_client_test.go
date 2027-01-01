@@ -46,7 +46,7 @@ func TestBacklogCapCountsUnsentOnly(t *testing.T) {
 }
 
 // H3: feedback loop on a host-delay path. Delivery is capped by
-// cwnd/srtt; repeated delay cuts must not spiral cwnd or bwEst.
+// cwnd/srtt; queue-inflated srtt must not spiral cwnd or bwEst.
 func TestCCDelayCutFeedbackLoop(t *testing.T) {
 	now := time.Now()
 	u := &udpSession{cwnd: 2 << 20, ssthresh: 4 << 20, ceiling: 400e6 / 8,
@@ -121,7 +121,8 @@ func TestTrunkBufTuner(t *testing.T) {
 	// Each level then proves the next until the cap.
 	tn := trunkBufTuner{write: true, level: trunkBufMin}
 	tn.observe(nil, 0)
-	for _, rate := range []int64{110_000, 220_000, 440_000, 880_000, 1_760_000} {
+	for _, rate := range []int64{110_000, 220_000, 440_000, 880_000,
+		1_760_000, 3_520_000, 7_040_000, 14_080_000} {
 		tn.start = time.Now().Add(-600 * time.Millisecond)
 		tn.bytes = rate * 6 / 10
 		tn.observe(nil, 0)
@@ -196,33 +197,35 @@ func TestTrunkBufTuner(t *testing.T) {
 func TestMinRTTAging(t *testing.T) {
 	now := time.Now()
 	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20, ceiling: 1e6,
-		minRTT: 200 * time.Millisecond, minRTTPrev: 50 * time.Millisecond,
-		minRTTAt: now, srtt: 200 * time.Millisecond}
-	if got := u.ccMinRTTAtLocked(now.Add(5 * time.Second)); got != 50*time.Millisecond {
+		minRTT:   200 * time.Millisecond,
+		minRTTAt: now, srtt: 200 * time.Millisecond,
+		lastRTTAt: now}
+	if got := u.ccMinRTTAtLocked(now.Add(5 * time.Second)); got != 200*time.Millisecond {
 		t.Fatalf("within window: %v", got)
 	}
-	if got := u.ccMinRTTAtLocked(now.Add(11 * time.Second)); got != 200*time.Millisecond {
-		t.Fatalf("previous window did not expire: %v", got)
-	}
-	if got := u.ccMinRTTAtLocked(now.Add(25 * time.Second)); got != 0 {
-		t.Fatalf("stale baseline not dropped: %v", got)
+	if got := u.ccMinRTTAtLocked(now.Add(11 * time.Second)); got != 0 {
+		t.Fatalf("expired baseline not dropped: %v", got)
 	}
 	u.ccSampleLocked(80*time.Millisecond, 1200, now.Add(25*time.Second))
-	if u.minRTT != 80*time.Millisecond || u.minRTTPrev != 0 {
-		t.Fatalf("idle re-seed wrong: min=%v prev=%v", u.minRTT, u.minRTTPrev)
+	if u.minRTT != 80*time.Millisecond {
+		t.Fatalf("idle re-seed wrong: min=%v", u.minRTT)
+	}
+	if got := u.ccMinRTTAtLocked(now.Add(25 * time.Second)); got != 80*time.Millisecond {
+		t.Fatalf("reseeded baseline: %v", got)
 	}
 }
 
-// M2: loss keeps ssthresh headroom; SACK-only samples (no fresh
-// RTT) never delay-cut on stale srtt.
+// M2: loss does not cut cwnd or ssthresh in delay mode;
+// SACK-only samples (no fresh RTT) never cut on stale srtt.
 func TestSsthreshAndStaleSack(t *testing.T) {
 	now := time.Now()
 	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20, ceiling: 1e7,
 		minRTT: 50 * time.Millisecond, minRTTAt: now, srtt: 50 * time.Millisecond,
-		bwEst: 1e6, bwEstAt: now}
+		bwEst: 1e6, bwEstAt: now, lastRTTAt: now}
 	u.lossEventLocked()
-	if u.ssthresh <= u.cwnd {
-		t.Fatalf("ssthresh %v traps at/below cwnd %v", u.ssthresh, u.cwnd)
+	if u.cwnd != 1<<20 || u.ssthresh != 2<<20 {
+		t.Fatalf("loss cut window: cwnd=%v ssthresh=%v",
+			u.cwnd, u.ssthresh)
 	}
 	u.srtt = 500 * time.Millisecond // queueing by stale srtt
 	cwnd := u.cwnd

@@ -90,56 +90,66 @@ func TestKillSessionNoDeadlock(t *testing.T) {
 	}
 }
 
-// H3: delay cut must not compound when delivery proves the rate on a
-// host-delay path; without proof it still cuts.
+// RTT inflation alone cuts nothing: with a 1ms baseline and
+// 68ms srtt, an ACK leaves the bandwidth estimate standing
+// (the max filter, not a delay cut, is what revises it as
+// lower delivery rounds accumulate), and pacing keeps
+// running at the mode gain times the estimate.
 func TestDelayCutDeliveryProof(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 	echo := uint32(time.Now().Add(-68 * time.Millisecond).UnixMilli())
-	mk := func(proven bool) *udpSession {
-		s := &udpSession{
-			cwnd: 1 << 20, ssthresh: 2 << 20, estRate: 7_300_000,
-			minRTT: time.Millisecond, minRTTAt: time.Now(), srtt: 68 * time.Millisecond,
-			rttvar: 10 * time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
-			inflight: 500_000,
-			unacked: map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200),
-				sendTs: echo, sentAt: time.Now().Add(-68 * time.Millisecond)}},
-		}
-		if proven {
-			s.lastSample = s.estRate
-			s.lastSampleAt = time.Now()
-		}
-		return s
+	s := &udpSession{
+		cwnd: 1 << 20, ssthresh: 2 << 20, estRate: 7_300_000,
+		minRTT: time.Millisecond, minRTTAt: time.Now(), srtt: 68 * time.Millisecond,
+		rttvar: 10 * time.Millisecond, nextSeq: 2, maxSentSeq: 1, lastAckNext: 1,
+		inflight: 500_000,
+		unacked: map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200),
+			sendTs: echo, sentAt: time.Now().Add(-68 * time.Millisecond)}},
 	}
-	s := mk(true)
 	s.onAck(2, 0, 2<<20, echo)
 	if s.estRate != 7_300_000 {
-		t.Fatalf("proven rate cut anyway: estRate=%v", s.estRate)
-	}
-	s2 := mk(false)
-	s2.onAck(2, 0, 2<<20, echo)
-	if s2.estRate >= 7_300_000 {
-		t.Fatalf("unproven inflation not cut: estRate=%v srtt=%v minRTT=%v inflight=%d factor=%v lastSample=%v",
-			s2.estRate, s2.srtt, s2.minRTT, s2.inflight, ccDelayFactor(s2.srtt, s2.minRTT), s2.lastSample)
+		t.Fatalf("RTT inflation cut estimate: estRate=%v", s.estRate)
 	}
 }
 
-// H3 feedback-loop simulation: cap -> delivery -> estimate must not
-// spiral down on a host-delay path.
+// Closed-loop simulation: pacing and cap feed delivery,
+// delivery samples feed the estimate. Against a fixed
+// bottleneck the estimate must converge to it from a small
+// seed, leave STARTUP, and hold through PROBE_BW cycles
+// without spiralling down or standing unbounded queue.
 func TestCCNoSpiralSimulation(t *testing.T) {
-	est := 7_300_000.0
-	minRTT, srtt := time.Millisecond, 68*time.Millisecond
-	for i := 0; i < 200; i++ {
-		cap := ccInflightCap(est, minRTT, srtt)
-		delivery := float64(cap) / srtt.Seconds()
-		if delivery > est*1.25 {
-			delivery = est * 1.25 // pacing probe ceiling
+	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
+	cfg.udpCCDelay, cfg.udpMbps = true, 400
+	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
+	const bottleneck = 512_000.0 // wire bytes/s
+	s := bbrTestSession()
+	bbrAckChunk(s, 4800, 1<<20) // seed ~51.2k
+	for round := 0; round < 60; round++ {
+		pacing := s.pacerRate()
+		capWire := float64(s.bbrInflightCap()) * udpMaxDatagram / udpDataMax
+		delivery := pacing * s.minRTT.Seconds()
+		if capWire < delivery {
+			delivery = capWire
 		}
-		est = ccEstRateUpdate(est, delivery, 0)
+		if maxDelivery := bottleneck * s.minRTT.Seconds(); delivery > maxDelivery {
+			delivery = maxDelivery
+		}
+		chunk := int(delivery * udpDataMax / udpMaxDatagram)
+		if chunk < udpDataMax {
+			chunk = udpDataMax
+		}
+		bbrAckChunk(s, chunk, 1<<20)
+		if round > 20 && s.bbr.bw < bottleneck*0.5 {
+			t.Fatalf("round %d: bw spiralled to %v", round, s.bbr.bw)
+		}
 	}
-	if est < 7_300_000*0.9 {
-		t.Fatalf("estimate spiralled to %v", est)
+	if s.bbr.bw < bottleneck*0.85 || s.bbr.bw > bottleneck*1.15 {
+		t.Fatalf("bw did not converge to bottleneck: %v", s.bbr.bw)
+	}
+	if s.bbr.mode == bbrStartup {
+		t.Fatal("still in STARTUP after convergence")
 	}
 }
 
@@ -209,44 +219,46 @@ func TestMinRTTConvergence(t *testing.T) {
 	}
 }
 
-// M1: decay must not refresh the peak timestamp.
+// A stale peak expires from the max filter after 10 rounds
+// of lower delivery, and neither the lower rounds nor the
+// expiry refresh the peak timestamp.
 func TestEstPeakNotRefreshedByDecay(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
 	peakAt := time.Now().Add(-10 * time.Second)
-	s := &udpSession{
-		cwnd: 1 << 20, ssthresh: 2 << 20, estRate: 1_000_000,
-		estPeakAt: peakAt, minRTT: 10 * time.Millisecond,
-		nextSeq: 2, maxSentSeq: 1, lastAckNext: 1, inflight: 1200,
-		sendBuf:     make([]byte, 1<<20),
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200), sentAt: time.Now()}},
-		ackWinStart: time.Now().Add(-50 * time.Millisecond),
+	s := bbrTestSession()
+	s.estRate = 1_000_000
+	s.estPeakAt = peakAt
+	s.bbrAdopt()
+	for i := 0; i < 11; i++ {
+		bbrAckChunk(s, 4800, 1<<20) // ~51.2k rounds
 	}
-	s.onAck(2, 0, 2<<20, 0)
 	if s.estRate >= 1_000_000 {
-		t.Fatalf("stale estimate did not decay: %v", s.estRate)
+		t.Fatalf("stale estimate did not expire: %v", s.estRate)
 	}
 	if !s.estPeakAt.Equal(peakAt) {
-		t.Fatal("decay refreshed estPeakAt")
+		t.Fatal("expiry refreshed estPeakAt")
 	}
 }
 
-// M2: cwnd regrows fast toward proven BDP despite ssthresh trap.
+// cwnd is set from the model target on ACK, so a small
+// ssthresh cannot trap it below the proven BDP.
 func TestSsthreshTrapRegrow(t *testing.T) {
 	oldDelay, oldMbps := cfg.udpCCDelay, cfg.udpMbps
 	cfg.udpCCDelay, cfg.udpMbps = true, 400
 	defer func() { cfg.udpCCDelay, cfg.udpMbps = oldDelay, oldMbps }()
-	s := &udpSession{
-		cwnd: 16 << 10, ssthresh: 16 << 10, estRate: 10_000_000,
-		minRTT: 10 * time.Millisecond, srtt: 10 * time.Millisecond,
-		nextSeq: 2, maxSentSeq: 1, lastAckNext: 1, inflight: 1200,
-		unacked:     map[uint64]*udpPkt{1: {seq: 1, data: make([]byte, 1200), sentAt: time.Now()}},
-		ackWinStart: time.Now(),
-	}
-	s.onAck(2, 0, 2<<20, 0)
-	if s.cwnd < (16<<10)+1200 {
-		t.Fatalf("cwnd trapped at %v, want slow-start regrow", s.cwnd)
+	s := bbrTestSession()
+	s.cwnd = 16 << 10
+	s.ssthresh = 16 << 10
+	s.estRate = 10_000_000
+	s.minRTT = 10 * time.Millisecond
+	s.srtt = 10 * time.Millisecond
+	bbrAckChunk(s, 1200, 1<<20)
+	// Target: twice the 100k BDP scaled to payload.
+	want := wireToPayload(2 * 10_000_000 * 0.010)
+	if s.cwnd < want*0.9 {
+		t.Fatalf("cwnd trapped at %v, want model target ~%v", s.cwnd, want)
 	}
 }
 

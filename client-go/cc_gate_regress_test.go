@@ -74,12 +74,10 @@ func TestAIMDProvenWindowEachIdleWindowLifts(t *testing.T) {
 	}
 }
 
-// Excluding a Karn span from the seed interval must not
-// compress counted bytes into a near-zero interval when the
-// sliding window drops the pre-pause chunks: the effective
-// anchor is bounded at the shifted original anchor, so a
-// completion far below half the aged bound retains the
-// bound instead of jumping to the seed cap.
+// A Karn span must not compress the delivery interval:
+// chunks before and after a long ambiguous gap sample over
+// their real spacing, and the estimate follows the slow
+// spacing rate instead of jumping at the resume chunk.
 func TestCCKarnPauseAnchorBounded(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
@@ -87,62 +85,39 @@ func TestCCKarnPauseAnchorBounded(t *testing.T) {
 	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
 		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
 		minRTT: 50 * time.Millisecond, minRTTAt: now,
-		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
-	u.ageCCLocked(now.Add(11 * time.Second))
-	u.srtt = 50 * time.Millisecond
-	u.backlogByt = 1 << 20
-	// Steady proven spacing of one packet per 3s, below a
-	// proven window in total.
-	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(11*time.Second))
-	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(14*time.Second))
-	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(17*time.Second))
-	if u.bwEst != 0 {
-		t.Fatalf("seeded below a proven window: %v", u.bwEst)
+		lastRTTAt: now, backlogByt: 1 << 20}
+	// Steady spacing of one packet per 3s.
+	u.ccSampleLocked(50*time.Millisecond, pkt, now)
+	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(3*time.Second))
+	u.ccSampleLocked(50*time.Millisecond, pkt, now.Add(6*time.Second))
+	want := float64(pkt) / 3
+	if u.bwEst < want*0.9 || u.bwEst > want*1.1 {
+		t.Fatalf("slow spacing seed = %v, want near %v",
+			u.bwEst, want)
 	}
-	// A Karn chunk, then a full window valid chunk after a
-	// long ambiguous span. Sliding drops the pre-pause
-	// chunks; the bounded anchor keeps the interval at the
-	// pre-pause span.
-	u.ccSampleLocked(0, pkt, now.Add(26*time.Second))
+	// A Karn chunk after a long ambiguous span, then a
+	// full window 900ms later: the window samples over
+	// its 900ms interval, not compressed against the
+	// pre-pause chunks and not diluted by the whole gap.
+	u.ccSampleLocked(0, pkt, now.Add(15*time.Second))
+	if u.bwEst > want*1.1 {
+		t.Fatalf("Karn gap chunk inflated estimate: %v", u.bwEst)
+	}
 	u.ccSampleLocked(50*time.Millisecond, ccMinWindow,
-		now.Add(26*time.Second+900*time.Millisecond))
-	if u.bwEst != 0 || !u.agedEpisode {
-		t.Fatalf("completion after Karn pause seeded or cleared aged bound: bwEst=%v episode=%v",
-			u.bwEst, u.agedEpisode)
-	}
-	// The next chunk must not reveal a compressed interval
-	// either.
-	u.ccSampleLocked(50*time.Millisecond, pkt,
-		now.Add(26*time.Second+930*time.Millisecond))
-	if u.bwEst != 0 || !u.agedEpisode {
-		t.Fatalf("estimate inflated after Karn pause: bwEst=%v episode=%v",
-			u.bwEst, u.agedEpisode)
-	}
-
-	// A repeated full window from a backlogged sender at a
-	// rate far below half the aged bound retains it too.
-	pure := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
-		ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
-		minRTT: 50 * time.Millisecond, minRTTAt: now,
-		bwEst: 5e6, bwEstAt: now, lastRTTAt: now,
-		backlogByt: 1 << 20}
-	pure.ageCCLocked(now.Add(11 * time.Second))
-	pure.srtt = 50 * time.Millisecond
-	pure.ccSampleLocked(50*time.Millisecond, ccMinWindow,
-		now.Add(11*time.Second))
-	pure.ccSampleLocked(50*time.Millisecond, ccMinWindow,
-		now.Add(20*time.Second))
-	if pure.bwEst != 0 || !pure.agedEpisode {
-		t.Fatalf("repeated full window below half the aged bound seeded or cleared it: bwEst=%v episode=%v",
-			pure.bwEst, pure.agedEpisode)
+		now.Add(15*time.Second+900*time.Millisecond))
+	want = float64(ccMinWindow) / 0.9
+	if u.bwEst < want*0.9 || u.bwEst > want*1.1 {
+		t.Fatalf("resume window sample = %v, want near %v",
+			u.bwEst, want)
 	}
 }
 
-// Demand-spaced accumulation seeds nothing on either side
-// of the app-limited backlog threshold, and a following
-// backlogged chunk at a rate far below half the aged bound
-// retains it on both sides instead of collapsing to the
-// demand rate. The AIMD lift follows the same rule.
+// Demand-spaced chunks move nothing on either side of
+// the app-limited backlog threshold: with a retained
+// estimate standing, app-limited chunks are excluded and
+// a following low backlogged chunk is held off by the
+// max filter instead of collapsing the estimate to the
+// demand rate. The AIMD lift follows its own rule.
 func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	now := time.Now()
 	pkt := udpMaxChunk + udpDataPrefix
@@ -151,11 +126,13 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 		u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20,
 			ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
 			minRTT: 50 * time.Millisecond, minRTTAt: now,
-			bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
+			lastRTTAt: now, backlogByt: 1 << 20}
+		u.ccSampleLocked(50*time.Millisecond, 250000, now)
+		u.ccSampleLocked(50*time.Millisecond, 250000,
+			now.Add(50*time.Millisecond))
 		u.ageCCLocked(now.Add(11 * time.Second))
-		u.srtt = 50 * time.Millisecond
-		// App-limited accumulation: nothing behind the
-		// chunks, so they cannot complete a seed alone.
+		u.backlogByt = 0
+		// App-limited chunks: nothing behind them.
 		for _, at := range []time.Duration{11, 14, 17, 20} {
 			u.ccSampleLocked(50*time.Millisecond, pkt,
 				now.Add(at*time.Second))
@@ -167,32 +144,27 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	at.backlogByt = ccSeedChunk
 	at.ccSampleLocked(50*time.Millisecond, pkt,
 		now.Add(20*time.Second+900*time.Millisecond))
-	if at.bwEst != 0 || !at.agedEpisode {
-		t.Fatalf("demand completion at backlog threshold seeded or cleared aged bound: bwEst=%v episode=%v",
-			at.bwEst, at.agedEpisode)
+	if at.bwEst != 5e6 {
+		t.Fatalf("demand chunk at backlog threshold moved estimate: %v",
+			at.bwEst)
 	}
 
 	below := mk()
 	below.backlogByt = ccSeedChunk - 1
 	below.ccSampleLocked(50*time.Millisecond, pkt,
 		now.Add(20*time.Second+900*time.Millisecond))
-	if below.bwEst != 0 || !below.agedEpisode {
-		t.Fatalf("app-limited completing chunk seeded: bwEst=%v episode=%v",
-			below.bwEst, below.agedEpisode)
+	if below.bwEst != 5e6 {
+		t.Fatalf("app-limited chunk moved estimate: %v", below.bwEst)
 	}
-	// The accumulation survives on both sides, and a
-	// backlogged chunk far below half the aged bound
-	// retains it either way.
+	// A low backlogged chunk is held off by the max
+	// filter on both sides.
 	for _, u := range []*udpSession{at, below} {
 		u.backlogByt = 1 << 20
 		u.ccSampleLocked(50*time.Millisecond, 100,
 			now.Add(21*time.Second))
-		if u.bwEst != 0 || !u.agedEpisode {
-			t.Fatalf("backlogged chunk after demand completion seeded or cleared aged bound: bwEst=%v episode=%v",
-				u.bwEst, u.agedEpisode)
-		}
-		if u.rateBytes < ccMinWindow {
-			t.Fatalf("counted interval not kept: rateBytes=%d", u.rateBytes)
+		if u.bwEst != 5e6 {
+			t.Fatalf("low backlogged chunk collapsed estimate: %v",
+				u.bwEst)
 		}
 	}
 
@@ -201,9 +173,8 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 		now.Add(20*time.Second+900*time.Millisecond))
 	none.ccSampleLocked(50*time.Millisecond, pkt,
 		now.Add(21*time.Second))
-	if none.bwEst != 0 || !none.agedEpisode {
-		t.Fatalf("pure app trickle seeded: bwEst=%v episode=%v",
-			none.bwEst, none.agedEpisode)
+	if none.bwEst != 5e6 {
+		t.Fatalf("pure app trickle moved estimate: %v", none.bwEst)
 	}
 
 	// The AIMD lift follows the same boundary.
@@ -259,29 +230,40 @@ func TestCCAppLimitedBoundarySmooth(t *testing.T) {
 	}
 }
 
-// A lone full window after an idle gap seeds at the same
-// spacing rate on either side of the backlog boundary: at
-// the threshold it completes the interval, below it it
-// anchors a fresh interval that the repeated window seeds.
+// The app-limited boundary is half the window held or
+// acked: a lone chunk that reaches it samples at its
+// spacing rate, and one byte below it is app-limited and
+// seeds nothing however often it repeats.
 func TestCCLoneFullWindowBacklogBoundary(t *testing.T) {
 	udpCCDelayCached.Store(true)
 	now := time.Now()
-	for _, backlog := range []int{ccSeedChunk, ccSeedChunk - 1} {
-		u := &udpSession{cwnd: 64 << 10, ssthresh: 2 << 20,
+	pkt := udpMaxChunk + udpDataPrefix
+	// cwnd 9600, half is 4800; one acked packet is 1224.
+	for _, tc := range []struct {
+		backlog int
+		seeded  bool
+	}{
+		{4800 - pkt, true},
+		{4800 - pkt - 1, false},
+	} {
+		u := &udpSession{cwnd: 9600, ssthresh: 9600,
 			ceiling: 400e6 / 8, srtt: 50 * time.Millisecond,
 			minRTT: 50 * time.Millisecond, minRTTAt: now,
-			backlogByt: backlog}
-		u.ccSampleLocked(50*time.Millisecond, 100, now)
-		u.ccSampleLocked(50*time.Millisecond, ccMinWindow,
+			lastRTTAt: now, backlogByt: tc.backlog}
+		u.ccSampleLocked(50*time.Millisecond, pkt, now)
+		u.ccSampleLocked(50*time.Millisecond, pkt,
 			now.Add(9*time.Second))
-		if u.bwEst == 0 {
-			u.ccSampleLocked(50*time.Millisecond, ccMinWindow,
-				now.Add(18*time.Second))
-		}
-		if want := float64(ccMinWindow) / 9; u.bwEst < want*0.9 ||
-			u.bwEst > want*1.1 {
-			t.Fatalf("backlog %d lone full window seed = %v, want near %v",
-				backlog, u.bwEst, want)
+		u.ccSampleLocked(50*time.Millisecond, pkt,
+			now.Add(18*time.Second))
+		if tc.seeded {
+			want := float64(pkt) / 9
+			if u.bwEst < want*0.9 || u.bwEst > want*1.1 {
+				t.Fatalf("backlog %d seed = %v, want near %v",
+					tc.backlog, u.bwEst, want)
+			}
+		} else if u.bwEst != 0 {
+			t.Fatalf("backlog %d app-limited chunk seeded: %v",
+				tc.backlog, u.bwEst)
 		}
 	}
 }

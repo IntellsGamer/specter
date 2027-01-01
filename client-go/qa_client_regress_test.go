@@ -86,8 +86,13 @@ func TestColdHelloPresentedTicketGate(t *testing.T) {
 
 	v := testUDPSession(t, modeUDPStream)
 	dgs := queueEarlyData(v, data, true)
+	// Inflight counts sealed wire bytes.
+	wire := 0
+	for _, dg := range dgs {
+		wire += len(dg)
+	}
 	if len(dgs) != 2 || v.backlogPkts != 0 ||
-		v.inflightByt != len(data)+2*udpDataPrefix {
+		v.inflightByt != wire {
 		t.Fatalf("warm queue: datagrams %d backlog %d "+
 			"inflight %d", len(dgs), v.backlogPkts,
 			v.inflightByt)

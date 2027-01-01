@@ -122,45 +122,53 @@ func TestWriteUrgentPartialQueuedCount(t *testing.T) {
 	}
 }
 
-// A minimum window accumulated over a long idle span must not seed
-// a collapsed estimate; a prompt window still seeds.
+// App-limited chunks over a long idle span seed nothing;
+// prompt backlogged delivery seeds at its spacing rate.
 func TestCCSeedCollapseGuard(t *testing.T) {
+	udpCCDelayCached.Store(true)
 	now := time.Now()
 	u := &udpSession{cwnd: 1 << 20, ssthresh: 2 << 20, ceiling: 1e7,
-		minRTT: 50 * time.Millisecond, minRTTAt: now, srtt: 50 * time.Millisecond}
-	u.ccSampleLocked(50*time.Millisecond, 100, now) // seed interval
+		minRTT: 50 * time.Millisecond, minRTTAt: now,
+		srtt: 50 * time.Millisecond, lastRTTAt: now}
+	u.ccSampleLocked(50*time.Millisecond, 100, now)
 	u.ccSampleLocked(50*time.Millisecond, ccMinWindow, now.Add(10*time.Second))
 	if u.bwEst != 0 {
-		t.Fatalf("idle trickle seeded collapsed estimate: %v", u.bwEst)
+		t.Fatalf("idle trickle seeded estimate: %v", u.bwEst)
 	}
 	// Prompt bulk delivery seeds normally.
+	u.backlogByt = 1 << 20
 	u.ccSampleLocked(50*time.Millisecond, ccMinWindow, now.Add(10*time.Second+50*time.Millisecond))
 	if u.bwEst <= 0 {
 		t.Fatal("prompt delivery did not seed estimate")
 	}
 }
 
-// Post-idle: stale estimate and window age out instead of pacing
-// a burst at the old rate into a possibly changed path.
+// Post-idle: the estimate is retained, minRTT expires with
+// a probe armed, and the window is bounded by the retained
+// BDP cap instead of bursting at the stale window.
 func TestCCPostIdleAging(t *testing.T) {
+	udpCCDelayCached.Store(true)
 	now := time.Now()
 	u := &udpSession{cwnd: 2 << 20, ssthresh: 4 << 20, ceiling: 1e7,
 		minRTT: 50 * time.Millisecond, minRTTAt: now, srtt: 50 * time.Millisecond,
 		bwEst: 5e6, bwEstAt: now, lastRTTAt: now}
 	u.ageCCLocked(now.Add(5 * time.Second))
-	if u.bwEst != 5e6 {
+	if u.bwEst != 5e6 || u.cwnd != 2<<20 {
 		t.Fatal("aged within window")
 	}
 	u.ageCCLocked(now.Add(30 * time.Second))
-	if u.bwEst != 0 {
-		t.Fatalf("stale bwEst kept: %v", u.bwEst)
+	if u.bwEst != 5e6 {
+		t.Fatalf("retained bwEst dropped: %v", u.bwEst)
 	}
-	if u.cwnd > 64<<10 {
+	// Cap is 2 * 5e6 * 50ms = 500000.
+	if u.cwnd > 500000 {
 		t.Fatalf("stale cwnd kept: %v", u.cwnd)
 	}
-	u.minRTTAt = time.Now().Add(-30 * time.Second) // baseline aged too
-	if rate := u.paceRateLocked(); rate > float64(64<<10)/0.1*1.01 {
-		t.Fatalf("post-idle pacing at stale rate: %v", rate)
+	if !u.bbr.probeRTTPending {
+		t.Fatal("post-idle minRTT probe not armed")
+	}
+	if got := u.ccMinRTTAtLocked(now.Add(30 * time.Second)); got != 0 {
+		t.Fatalf("minRTT not expired: %v", got)
 	}
 }
 
