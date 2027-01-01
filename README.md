@@ -440,8 +440,12 @@ fair-share budget-limited on both sides, server-side across trunk,
 client address, and global demand and client-side against the
 trunk queue budget with a minimum window reserved for every free
 stream slot, so a first stream cannot take the whole budget while
-others are pending; reclaim under pressure takes only ungranted
-credit, never credit already promised to a sender).
+others are pending, while growth may still spend that reserve
+down to half the fair share inside the budget and admission
+sweeps idle windows into decay, so maxed idle incumbents cannot
+pin a new bulk stream at the minimum; reclaim under pressure
+takes only ungranted credit, never credit already promised to
+a sender).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -527,7 +531,12 @@ of idle, buffer, window clamp, and writer batch together, so
 the first resumed burst does not queue behind a level proven
 before the gap. Shrink otherwise requires four consecutive
 proven low windows (two for a probe the next windows do not
-prove) and shrinks to the want, at most halving per shrink.
+prove) and shrinks to the want, at most halving per shrink;
+a level proven within the last few seconds requires far
+longer, so bulk alternating with a trickle on a two-second
+square wave does not shrink and regrow the level every
+cycle, while a durable demand drop still shrinks once the
+proof is stale.
 A level proven by its raw want, by a rate well past the
 probe's, or by the quantized want standing at the level with
 an allowance sample persisting clears a pending probe
@@ -535,7 +544,13 @@ return, so a later shrink is ordinary and no pending return
 stands forever against the want. A raw want barely past the
 level does not grow into standing excess, where rate jitter
 crossing a quantization boundary would open queue the route
-probe then drains in a cycle. Resizes are
+probe then drains in a cycle, unless the standing window
+itself caps the rate inside the queue allowance or
+saturation persistence proves it: a route lengthened by
+less than the allowance leaves the raw want barely past
+the level at every level, and capping growth there would
+pin the path under its link rate with no probe able to
+fire. Resizes are
 verified by reading the effective buffer back, so a kernel
 clamp on growth is recorded as a ceiling instead of being
 believed as the requested level; the ceiling expires and is
@@ -604,41 +619,76 @@ queue verdict was invalidated below, down where the want
 already reaches the level or does not reach three quarters
 of it —
 and reads the response over about two route RTTs of mature
-windows: queue delay moves with the window, route delay
-stands still while the rate moves past jitter or demand is
-met, and a sample drifting in the queue direction inside
-the flat tolerance waits to settle instead of expiring the
-baseline to the lagging value. A flat sample inside the
-queue allowance past the baseline does not expire it up. A
-down step whose sample falls with the window at a held rate
-and still proves queue past the sizing allowance, a
-baseline the sample now sits under, or the baseline itself
-at a saturated want drains further instead of gating, until
-the window cap bites or the sample settles: a route
-shortened under its standing queue is indistinguishable
-from that queue while the window stands full, and only the
-drain learns it; a drained sample far under the baseline
-that cannot drain further expires the baseline down to it.
+windows, judging the verdict windows' average sample and
+rate so one jittered window does not decide it: queue
+delay moves with the window, route delay stands still
+while the rate moves past jitter or demand is met, and a
+sample drifting in the queue direction inside the flat
+tolerance waits to settle instead of expiring the
+baseline to the lagging value. Rate movement alone is not
+a route verdict — the sample must also stand still, since
+other traffic draining across the step moves the rate and
+collapses the sample together — and upward expiry needs a
+step whose expected queue movement is sensitive to the
+excess it judges, since a small step beside a large queue
+other traffic holds stands still under either. A flat
+sample inside the queue allowance past the baseline does
+not expire it up. A down step whose sample falls with the
+window at a held rate drains further only while queue
+stands past the sizing allowance beyond the want, the
+sample sits under the baseline, or regrowth to the want
+would stand in excess far past the allowance: a sample
+inside the allowance at the want is the want standing as
+sized, and draining it to the floor would gate a clean
+path under its link rate, while a route shortened under
+its standing queue is indistinguishable from that queue
+while the window stands full, and only the drain learns
+it; the drain step likewise stops at the raw sizing want
+unless the baseline is proven stale-high. A drained
+sample far under the baseline that cannot drain further
+expires the baseline down to it.
 A route verdict expires the baseline, down as well as up,
 and recovery is BDP-want growth, gated at the sizing want
 and its allowance sample so the allowance excess does not
 re-arm the probe in a cycle. A queue verdict gates expiry
-and re-probing near the rate, level, and sample it was
-reached at — five minutes, or thirty seconds where the
-level stands above the floor near its route sizing, with
-probe suppression to ten minutes — and holds the want at
-the level it landed on while it explains the window, so
-sizing by a stale-high baseline does not regrow the queue
-the verdict drained. A rate collapsed far under the verdict
-rate or a sample jumped far past the verdict sample is new
-evidence the verdict does not explain: the shrink holds,
-the probe re-arms up, and a route that lengthened behind
-the gate is learned within seconds instead of collapsing
-the level for the gate's span. A verdict whose queue was
-never separated from a shortened route schedules one drain
-step at its expiry when the window still stands full,
-instead of regrowing into the queue and re-probing the same
-step. Outside the band, a recent sample over
+and re-probing near the level and sample it was reached
+at, with its rate and the queue part of its sample scaled
+to the standing level — five minutes, or thirty seconds
+where regrowth to the sizing want would stand in excess
+past the allowance and its quantization, with probe
+suppression to ten minutes. Explained is keyed to level
+and sample, with no upper rate bound, so regrowth to the
+want raising the rate past the verdict rate does not
+dissolve the verdict and re-arm the probe against the
+level it just judged; while it explains the window the
+want does not regrow past the level it landed on, except
+where the window itself caps the rate there, where the
+cap never holds the want under the sizing want. Jump and
+saturation growth do not excursion past the sizing want
+while a verdict stands, so a rate swing other traffic
+causes does not jump the level multiples past its want
+into the queue the verdict measured. Neither suspect
+persistence nor the ordinary expiry clock expires the
+baseline through a standing gate at its level, however far
+other traffic pushes the sample product. A mature rate
+collapse under the scaled verdict rate with excess
+standing is new evidence the verdict does not explain —
+a young wire anchor understating a steady rate is not —
+and a severe collapse, or a sample far past any route the
+baseline could expire to, persists about six seconds of
+mature windows first, so other traffic swinging across
+the bottleneck does not re-probe on every swing; inside
+the gate's level keying only that invalid evidence
+re-arms the probe. The shrink holds, the probe re-arms
+up, and a route that lengthened behind the gate is
+learned within seconds instead of collapsing the level
+for the gate's span. A verdict whose queue was never
+separated from a shortened route schedules one drain
+step at its expiry when the window still stands full with
+excess past the allowance, instead of regrowing into the
+queue and re-probing the same step; a sample inside the
+allowance is the want standing as sized and does not
+drain. Outside the band, a recent sample over
 50 ms above the baseline past its confirmation band is a
 lengthened route and expires the baseline within a few
 windows once the excess stands still — a sample still rising
@@ -2426,11 +2476,17 @@ the server unresolved and resolved there.)
   the udp-mux carrier the client's routing entry is held
   against expiry while the packet carrying its datagram is
   unacknowledged, so a backlog delay cannot free the
-  destination for another association ahead of the server. The client's routing table
-  matches the server cap at 64 destinations: a new destination
-  at the cap is refused locally while the standing entries are
-  live (only an expired entry frees a slot), since evicting a
-  live entry would let another association claim that
+  destination for another association ahead of the server;
+  that hold is generation-bound, so a packet still
+  unacknowledged across a tombstone re-admission releases
+  only its own stale hold at the ack and the entry then
+  ages out normally, and each admission settles exactly
+  once so a success closes its custody chain. The client's
+  routing table matches the server cap at 64 destinations:
+  a new destination at the cap is refused locally while the
+  standing entries are live (only an expired entry frees a
+  slot), since evicting a live entry would let another
+  association claim that
   destination into the still-live server NAT entry and take
   the first association's replies.
 - **Auth and bind.** With `socks_user` set, only username/password auth is

@@ -1062,3 +1062,73 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 [pP][yY][pP][iI][rR][cC][._0-9 :-]*
 .[pP][yY][pP][iI][rR][cC]
 .[pP][yY][pP][iI][rR][cC][._0-9 :-]*
+
+# Virtual-machine, key-store, database, and package
+# containers, plus credential directories and 8.3
+# aliases, with suffix copies on the same terms.
+*.[vV][mM][dD][kK]
+*.[vV][mM][dD][kK][._0-9 :-]*
+*.[qQ][cC][oO][wW]2
+*.[qQ][cC][oO][wW]2[._0-9 :-]*
+*.[vV][hH][dD]
+*.[vV][hH][dD][._0-9 :-]*
+*.[vV][hH][dD][xX]
+*.[vV][hH][dD][xX][._0-9 :-]*
+*.[oO][vV][aA]
+*.[oO][vV][aA][._0-9 :-]*
+*.[oO][vV][fF]
+*.[oO][vV][fF][._0-9 :-]*
+*.[iI][mM][gG]
+*.[iI][mM][gG][._0-9 :-]*
+*.[kK][dD][bB]
+*.[kK][dD][bB][._0-9 :-]*
+*.[kK][dD][bB][xX]
+*.[kK][dD][bB][xX][._0-9 :-]*
+*.[kK][eE][yY][tT][aA][bB]
+*.[kK][eE][yY][tT][aA][bB][._0-9 :-]*
+*.[jJ][cC][eE][kK][sS]
+*.[jJ][cC][eE][kK][sS][._0-9 :-]*
+*.[pP][kK][cC][sS]12
+*.[pP][kK][cC][sS]12[._0-9 :-]*
+*.[aA][gG][eE]
+*.[aA][gG][eE][._0-9 :-]*
+*.[kK][eE][yY][cC][hH][aA][iI][nN]
+*.[kK][eE][yY][cC][hH][aA][iI][nN][._0-9 :-]*
+*.[mM][oO][bB][iI][lL][eE][pP][rR][oO][vV][iI][sS][iI][oO][nN]
+*.[mM][oO][bB][iI][lL][eE][pP][rR][oO][vV][iI][sS][iI][oO][nN][._0-9 :-]*
+*.[mM][dD][bB]
+*.[mM][dD][bB][._0-9 :-]*
+*.[aA][cC][cC][dD][bB]
+*.[aA][cC][cC][dD][bB][._0-9 :-]*
+*.[lL][dD][bB]
+*.[lL][dD][bB][._0-9 :-]*
+*.[wW][aA][lL]
+*.[wW][aA][lL][._0-9 :-]*
+*.[jJ][oO][uU][rR][nN][aA][lL]
+*.[jJ][oO][uU][rR][nN][aA][lL][._0-9 :-]*
+*.[eE][aA][rR]
+*.[eE][aA][rR][._0-9 :-]*
+*.[nN][uU][pP][kK][gG]
+*.[nN][uU][pP][kK][gG][._0-9 :-]*
+*.[wW][hH][lL]
+*.[wW][hH][lL][._0-9 :-]*
+*.[gG][eE][mM]
+*.[gG][eE][mM][._0-9 :-]*
+*.[mM][sS][iI][xX]
+*.[mM][sS][iI][xX][._0-9 :-]*
+*.[aA][pP][pP][xX]
+*.[aA][pP][pP][xX][._0-9 :-]*
+.[sS][sS][hH]/
+[sS][sS][hH]/
+.[gG][nN][uU][pP][gG]/
+[gG][nN][uU][pP][gG]/
+.[aA][wW][sS]/
+[aA][wW][sS]/
+.[kK][uU][bB][eE]/
+[kK][uU][bB][eE]/
+[eE][nN][vV]~1*
+[cC][rR][eE][dD][eE][nN]~1*
+[sS][pP][eE][cC][tT][eE]~1*
+[cC][oO][nN][fF][iI][gG]~1*
+[sS][eE][cC][rR][eE][tT]~1*
+[tT][iI][cC][kK][eE][tT]~1*

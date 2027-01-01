@@ -41,7 +41,10 @@ func TestGitignoreMatrix(t *testing.T) {
 		dll so dylib test o a obj lib pdb out prof pprof
 		pyc log pcap pcapng cap har trace etl dmp mdmp
 		hprof core json env db sqlite sqlite3 plist ppk
-		cnf tfstate tfvars dat bin dump hcl reg`)
+		cnf tfstate tfvars dat bin dump hcl reg vmdk
+		qcow2 vhd vhdx ova ovf img kdb keytab jceks
+		pkcs12 age keychain mobileprovision mdb accdb
+		ldb wal journal ear nupkg whl gem msix appx`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -171,7 +174,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		"Copy of ticket.log_test.go",
 		"ticket-deadbeef.log_test.go",
 		"CONFIG", "TICKET", "Specter-AMD64",
-		"Ticket Copy")
+		"Ticket Copy", ".ssh/id_ed25519", ".gnupg/x",
+		".aws/credentials", ".kube/config", "ssh/id",
+		"ENV~1", "CREDEN~1", "SPECTE~1", "CONFIG~1")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
