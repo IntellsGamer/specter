@@ -6,25 +6,6 @@ This document specifies the wire format and protocol rules for
 implementations of Specter 4.x. All multi-byte integers are big-endian
 unless stated otherwise. `||` denotes concatenation. Sizes are in bytes.
 
-The Go server and Go client are the reference implementations. The
-shipped Python client reports version 4.1.0 and implements the
-current 4.1.0 handshake, so it interoperates with a 4.1.0 server
-in its non-mux modes; it is frozen from this release onward and
-will not be updated for later protocol changes, so a later wire
-change can leave it unable to interoperate. Where this document
-mentions it, the mention describes its frozen behavior as a
-difference from the reference implementations, never a normative
-requirement or a reference to copy. The reference server is
-Linux-only: only Linux server builds are provided and supported,
-and its config/PSK trust checks assume Linux filesystem and ACL
-semantics; the reference client is provided for Linux, macOS,
-and Windows. Configuration file and
-environment schemas are not wire rules and are specified with the
-implementations instead: the server keys and environment variables in
-`server/env.example` and the README's server section, the client keys,
-defaults, and environment variables in `client/config.example.json`
-and the README's client configuration section.
-
 ## 1. Overview
 
 Specter is a relay protocol between a client and a server. The client
@@ -40,11 +21,7 @@ PSK, without early exit, and derives the session from the matched PSK.
 A client is configured with a single PSK. Where an implementation
 reads a JSON config file, duplicate keys in that file are fatal in
 every implementation, never resolved last-wins, and the file is
-left byte-identical. In the reference server, JSON nesting deeper
-than 10000 levels is likewise fatal as a document-shape error,
-including nesting inside a value an environment override masks:
-an override cannot make a deeply nested value inert or eligible
-for verbatim preservation during migration. A string value that decodes lossily —
+left byte-identical. A string value that decodes lossily —
 invalid UTF-8 bytes, or a lone surrogate escape — is an
 invalid value, never a silently repaired one, since a lenient
 decoder would replace the lossy part with U+FFFD and the value
@@ -106,27 +83,6 @@ still work, so UDP ASSOCIATE remains available over single mode
 (empty target, Section 6.2) and udp-dgram mode (Section 12) with
 mux off.
 
-That refusal is not discoverable by the client and there is no
-fallback: in the reference client `mux:"auto"` is a shared-file
-alias for `mux:"on"`, not a network-selected downgrade, so a
-default client (`mux:"auto"`) or a `mux:"on"` client cannot
-connect to a mux-off server at all, on either transport, and the
-failure presents as a handshake timeout. The working
-combinations are:
-
-| Server mux | Client `mux` | TCP | UDP | Client `transport:"auto"` |
-|---|---|---|---|---|
-| on (default) | `auto`/`on` (default `auto`) | mux | udp-mux | races mux vs udp-mux |
-| on (default) | `off` | single | udp-stream / udp-dgram | races single vs udp-stream |
-| off | `auto`/`on` | refused | refused | both legs refused |
-| off | `off` | single | udp-stream / udp-dgram | races single vs udp-stream |
-
-A mux-off server therefore requires `mux:"off"` in every Go
-client configuration; the Python client never muxes and is
-unaffected. The server's transport setting (`tcp`/`udp`/`both`)
-further limits which legs can establish and does not change
-this rule.
-
 Target addresses are encoded as `atyp(1) || addr || port(u16)`:
 
 | atyp | addr form |
@@ -156,17 +112,8 @@ shape is derived from the PSK: a per-PSK range or ratio is narrow
 enough that a few dozen samples estimate its endpoints, mean, or
 ratio and link the same deployment across client addresses, while
 a common distribution converges to the common mean and carries
-no PSK identity. "Uniform" is uniform over a conditional range,
-never one fixed interval for every handshake: the UDP hello
-total's lower bound rises with the hello padding draw (`need`
-below), the RETRY total is truncated at the triggering hello's
-length, and the UDP reply padding draw is truncated by the
-amplification cap of Section 3.2. Acceptance ranges are wider
-than draw ranges (the 1024-byte hello framing cap, UDP hello
-totals of 576–1280, the waived UDP reply-pad minimum), so an
-accepted size outside a draw range carries no PSK identity
-either. Each value below is drawn uniformly from its
-inclusive conditional range, independently of the PSK in use:
+no PSK identity. Each value below is drawn uniformly from its
+inclusive range, independently of the PSK in use:
 
 | Field | Draw range |
 |-------|------------|
@@ -176,35 +123,8 @@ inclusive conditional range, independently of the PSK in use:
 | RETRY datagram total | 576–1214, truncated at the hello length (Section 3.5) |
 | padding one-bit ratio target | 400–600 permille, drawn per packet (per connection for the hello and reply pads) |
 
-The handshake is authenticated, not encrypted. Every field
-below travels in plaintext, in addition to packet sizes, timing,
-and endpoint addresses:
-
-- Client hello: `ver`, `transport`, `mode`, `padLenMasked`,
-  `random`, `nonce`, `ephC`, `ticket`, shaped padding, and the
-  hello tag; on UDP also `sid`, the datagram type and sequence
-  fields, and in the cookie-retry form the plaintext `expiry`
-  and `cookie` after the ciphertext (Section 9.3). The hello
-  target and early data are inside AEAD ciphertext.
-- Server reply: `ver`, `ephS`, `ticket'`, `earlyAccepted`,
-  `padLenMasked`, the reply tag, and shaped padding; on UDP the
-  `sid` prefix as well (Section 3.2).
-- RETRY: `sid`, type, sequence, `expiry`, `cookie`, and shaped
-  padding (Section 3.5).
-
-Residual linkability follows from the ticket fields: a reply
-carries a fresh `ticket'` in plaintext, the client presents that
-same value as `ticket` in its next hello while it stays fresh
-(Section 3.4), and `earlyAccepted` confirms in plaintext
-whether a valid ticket was presented. A passive observer of
-both handshakes therefore chains consecutive sessions of the
-same client deterministically — across a change of client
-address or port, since the chain is the ticket value, not the
-address it was issued to — for as long as each session mints
-the ticket the next presents. The common distributions remove
-PSK identity from sampled sizes and padding ratios only; they
-do not provide unlinkability between successive sessions
-against an observer of the handshake path.
+The fixed first bytes (ver/transport/mode) and the ticket at its
+fixed offset remain visible; the padding does not hide those.
 Stream data is chunked at the 1200-byte cap of Section 9.1; no
 handshake value alters DATA chunking.
 
@@ -314,7 +234,7 @@ rewriter can watermark it, which the length check bounds but
 does not eliminate. On UDP the
 client additionally binds the reply to the server address it sent
 the hello to: datagrams from any other source address or port are
-ignored before tag verification (both clients use a
+ignored before tag verification (the reference clients use a
 connected UDP socket, so the kernel enforces this), and the pinned
 server address never moves for the life of the session (Section
 9.7). A reply that verifies but arrives from an unpinned source is
@@ -346,7 +266,7 @@ but it does not fail the session the reply establishes. A zero
 `earlyAccepted` 1 remains a contradictory reply and is rejected,
 as is `earlyAccepted` 1 in reply to a cold hello that presented
 the zero ticket: early acceptance requires a presented ticket,
-so no correct server sends it and both clients reject
+so no correct server sends it and both reference clients reject
 the reply rather than act on it.
 Because the ticket MAC covers the mode and the PSK
 fingerprint, the cache is keyed by the effective server endpoint,
@@ -364,7 +284,7 @@ equivalent spellings of one endpoint share an entry there: DNS
 names compare case-insensitively with one trailing root dot
 stripped, IP literals take their canonical text form, and an
 IPv4-mapped IPv6 address is equivalent to the IPv4 address.
-The frozen Python client keys by the host spelling as
+The Python reference client keys by the host spelling as
 written, so equivalent spellings split into separate entries
 there, and the two clients share an entry only when the
 configured spelling already is the Go client's canonical
@@ -373,7 +293,7 @@ zone suffix on the configured server address remains part of
 the endpoint identity as written and is not stripped in
 either; the
 pinned address (`server_ip`) accepts no zone suffix in
-either client.
+either reference client.
 Canonicalization is cache-key equivalence only; it does not make
 the ticket MAC bind a hostname, and the ticket still binds the
 exact client address and mode (Section 3.4).
@@ -441,16 +361,12 @@ sequence-1 cookie form without the PSK, because that form is
 re-sealed under the hello key at a different sequence with a
 shorter plaintext. Only a fresh hello from a PSK holder presenting
 a valid ticket can early-dial in general; a valid cookie
-never early-dials in any mode (Section 5.3).
+early-dials in udp-stream mode only (Section 5.3).
 
 **A ticket is a plaintext bearer token.** It travels unencrypted in
 the client hello and in the server reply, so any observer of either
-handshake learns it. What capture buys, precisely: it lets the
-observer chain this session to the next session that presents
-the minted ticket, and onward while the chain continues
-(Section 3.1) — that linkability needs no PSK. For access, a
-ticket alone authenticates nothing and gains nothing without
-the PSK, because
+handshake learns it. What capture buys, precisely: a ticket alone
+authenticates nothing and gains nothing without the PSK, because
 early acceptance also requires a hello tag and early-data AEAD under
 keys derived from the PSK (Sections 3.1, 5.3). A captor who also
 holds the PSK (for example another holder of a shared PSK, or anyone
@@ -465,7 +381,7 @@ another NAT-mate who holds the PSK. Tickets are not single-use; the
 same ticket may be presented in many hellos until it expires, each
 still requiring a fresh nonce for early acceptance. Treat a ticket
 as a short-lived routability hint, never as a credential.
-A client that persists tickets to disk (both clients
+A client that persists tickets to disk (both reference clients
 keep `.specter-tickets.json` beside the config, in the same
 key form, with the host canonicalization split above) treats the cache
 file as credential-adjacent: it is created restricted to the
@@ -473,7 +389,7 @@ owner, with the restriction verified before ticket bytes are
 written, merged under a lock so concurrent client processes
 cannot lose each other's entries, and a cache that cannot be
 read for the merge is left untouched rather than overwritten,
-with one exception in both clients: a corrupt,
+with one exception in both reference clients: a corrupt,
 oversized, or `null` cache that is a regular file owned by the
 current user with a single link has unrecoverable entries, so
 the save discards them and replaces it by rename over the
@@ -516,7 +432,7 @@ reference client, past the last instant the evicted ticket
 could still be fresh (issued at most 5 seconds in the future,
 fresh for 120 seconds, both judged in whole seconds, so that
 instant can fall just under 126 seconds after the eviction),
-and after 125 seconds in the frozen Python client, which
+and after 125 seconds in the Python reference client, which
 can therefore prune it up to about a second before that last
 fresh instant at the boundary. Either way, a fresh ticket another process saved for
 the same key is not blocked or merged away indefinitely, and
@@ -537,13 +453,13 @@ Its failed
 persists also retry against the dirty work's deadline,
 timed to land while the tickets are still fresh, with one
 persist call bounded so a steady stream of saves cannot
-keep its goroutine writing without limit. The frozen
-Python client's merge is not issued-at aware — its
+keep its goroutine writing without limit. The Python
+reference client's merge is not issued-at aware — its
 snapshot overwrites the stored entry and its tombstone
 deletes the key whatever the stored entry's issued-at,
 until the tombstone expires — and it retries a failed
 persist on a fixed 2-second interval until its tickets and
-tombstones expire. Neither client runs a periodic
+tombstones expire. Neither reference client runs a periodic
 prune timer: expired entries are pruned when a save or a retry
 writes, not on a schedule of their own, and in the Go
 reference client a load that finds expired, malformed,
@@ -562,8 +478,8 @@ succeeds — the memory entries are already pruned, so a retry
 that only re-snapshotted memory would find nothing and clear
 dirty with the residue still on disk — and retries of a
 prune-only remainder continue at a doubling interval (2 seconds
-to a one-minute cap) until that write lands. The frozen
-Python client has no pending-prune state: a persist whose
+to a one-minute cap) until that write lands. The Python
+reference client has no pending-prune state: a persist whose
 snapshot and tombstones have all expired writes nothing, so
 expired residue stays in the file until a later save with fresh
 entries or a live tombstone writes and prunes it in the merge.
@@ -593,11 +509,9 @@ RETRY datagram. The server allocates no session state and
 dials no target in response to such a hello. It does record the
 hello nonce in the nonce cache (Section 5.3) as issued to the
 presenting IP address: the cookie retry is fresh only from that
-same IP, and a cookie never authorizes an early dial in any
-case, so a captured hello replayed from another IP cannot
+same IP, so a captured hello replayed from another IP cannot
 combine with a cookie issued to the replaying IP to dial
-early, including after nonce expiry or a server restart. The
-issuance record binds the IP only; the cookie itself
+early. The issuance record binds the IP only; the cookie itself
 binds the port as well (below).
 
 The RETRY datagram is plaintext (no session keys exist yet):
@@ -633,7 +547,7 @@ differs: the Python client also ignores an all-zero cookie,
 which no server issues, while the Go client accepts it into
 the bounded acceptance below and lets the server's cookie
 check refuse it.
-Acceptance is bounded in both clients, since RETRY is
+Acceptance is bounded in both reference clients, since RETRY is
 unauthenticated: at most 16 cookies are accepted during one
 handshake, and a different cookie replaces the current one only
 after the current cookie has had at least two cookie-hello writes
@@ -673,12 +587,8 @@ an invalid cookie is ignored and state is allocated on the
 ticket path instead, with the peer unvalidated (Section 5.2).
 A valid cookie proves return
 routability for the purposes of Sections 5.3 and 11; it does not
-by itself prove hello freshness and never authorizes an early
-dial, early server-to-client data, or early DATA delivery.
-Early dialing requires a fresh nonce and a valid ticket
-(Section 5.3); a cookie-only session dials after FS proof.
-Freshness of the cookie presentation itself still matters for
-consumption and the amplification lift: the nonce must either be
+by itself prove hello freshness, so early dialing on a cookie still
+requires a fresh nonce (Section 5.3): the nonce must either be
 unseen, or have been recorded only as a RETRY issuance to the same
 IP that now presents the cookie. A cookie presented from any
 other IP or port does not verify and, without a valid ticket,
@@ -707,9 +617,9 @@ consumed filter is at its add cap and the consumption
 cannot be recorded, the presentation establishes
 unvalidated, so a repeat presentation reading unknown
 again lifts no amplification cap. A cookie never
-authorizes an early dial, early server-to-client data,
-delivery of the client's early DATA, or pre-FS-proof
-udp-mux SYN dialing in any mode. The cookie is
+authorizes delivery of the client's early DATA or pre-FS-proof
+udp-mux SYN dialing; its early-dial and early
+server-to-client-data effect exists in udp-stream mode only. The cookie is
 bound to the client port as well as the IP: if a NAT rebinds the
 source port between the first hello and the retry hello, the cookie
 does not verify and the retry hello is silently rejected, with no
@@ -719,9 +629,8 @@ discards the cookie, and re-sends the same sequence-0 hello — the
 same nonce, ephemeral, and session id, not a fresh hello — which
 draws a new RETRY bound to the new port, and then presents that
 cookie in the sequence-1 form. A port-only rebind from the same IP
-therefore keeps the nonce fresh under the issuance record for
-consumption and amplification purposes, but the new cookie still
-authorizes no early dial. If the IP changed as well, the
+therefore keeps the nonce fresh under the issuance record and can
+still early-dial on the new cookie. If the IP changed as well, the
 new cookie still proves return routability and the session is
 established, but the nonce is not fresh, so there is no early dial
 and dialing waits for FS proof. No session state is held while a
@@ -873,17 +782,12 @@ for other records.
 ### 5.3 Early acceptance
 
 Early data is data sent under early or hello keys before FS keys are
-proven. The server acts on an early target (dials it), accepts early
-client data, and sends early server-to-client data only when both
-conditions hold:
+proven. The server acts on an early target (dials it) and sends early
+server-to-client data only when both conditions hold:
 
 1. the hello nonce is fresh: it has not been seen before; and
-2. the client presents a valid ticket.
-
-A RETRY cookie never substitutes for the ticket here: on its single
-consumption it only establishes the session and lifts the
-amplification cap (Section 3.5). It never authorizes an early dial,
-early acceptance of client data, or early server-to-client data.
+2. the client presents a valid ticket, or (UDP only) a valid RETRY
+   cookie.
 
 `earlyAccepted` in the server reply has one global definition, in
 every mode and on both transports: it is 1 exactly when the hello
@@ -900,13 +804,12 @@ the mode:
 | udp-mux | acting on SYN frames received before FS proof; there is no early data in mux modes |
 | udp-dgram | nothing; no early data exists, flag is informational only |
 
-A valid cookie (UDP only) proves return routability, establishes
-the session, and lifts the amplification cap on its single
-consumption, but does not set `earlyAccepted` and never authorizes
-an early dial, early server-to-client data, or delivery of the
-client's early DATA in any mode; the client re-sends its early
-DATA under FS keys and dialing waits for FS proof. Only
-`earlyAccepted`=1 or FS proof authorizes dialing. When neither condition set holds, the early target and
+A valid cookie (UDP only) permits early dialing and early
+server-to-client data in udp-stream mode but does not set
+`earlyAccepted` and does not authorize delivery of the client's early
+DATA; the client re-sends its early DATA under FS keys. In udp-mux
+mode a cookie does not authorize pre-FS-proof SYN dialing either;
+only `earlyAccepted`=1 or FS proof does. When neither condition set holds, the early target and
 early data are not acted on; the session is still established, and
 the client sends the target and data again under FS keys after the
 reply. On UDP, dialing then waits for the client's FS-sealed STATUS
@@ -1012,21 +915,7 @@ are capped at the exact-cache size, bounding saturation:
 past the cap a presentation leaves no tombstone and reads
 unknown, the verdict a full cache gave without tombstones,
 rather than the filter filling toward all bits set and
-reading every later nonce as seen. Saturation never
-launders a nonce into freshness: a nonce refused as
-unknown because the exact cache or a tombstone generation
-was saturated does not become fresh when the cache later
-drains within the ticket and cookie validity window — a
-repeat presentation inside that window still reads not
-fresh, with no early acceptance, no early dial, no minted
-ticket and no cookie lift earned from the drain alone. The
-saturation epoch mark (reference: 130 s from the refused
-recording) survives Bloom rotation and a still-full exact
-cache alike: a presentation whose tombstone records only
-after rotation freed room, or whose exact record lands only
-after space freed, still reads unknown-saturated and earns
-no cookie lift while the mark stands, since it may be the
-nonce whose recording saturation refused. A tombstone is
+reading every later nonce as seen. A tombstone is
 probabilistic evidence, not an exact record, and a false
 positive never grants freshness, early acceptance, or an
 early dial; it can only withhold early acceptance or, for a
@@ -1094,14 +983,14 @@ mux) as well as UDP, and the early record alone does not count as
 FS proof.
 
 What a cold client sends early is a sender choice within
-those bounds, and both clients make the same one.
+those bounds, and the reference clients make the same one.
 Both send the target in the hello itself, and on TCP single
 mode both send the early target record with no ticket
 presented. On UDP, neither seals early DATA on a cold hello:
 application DATA is queued unsealed — in the Go client's
 unacked backlog, in the Python client's output buffer — and
 transmitted under FS keys once the reply arrives, since a
-cookie authorizes neither dialing nor DATA delivery, and exposing the
+cookie permits dialing, not DATA delivery, and exposing the
 first bytes under the early keys would buy nothing. Only a
 presented ticket unlocks bounded early DATA in either
 client — a locally fresh, non-zero ticket latched at hello
@@ -1109,9 +998,10 @@ time, whose server-side validity the client cannot know, so
 a presented ticket the server rejects (address changed,
 cache full) still exposes that early DATA to the
 drop-and-resend path. Presenting a RETRY cookie does not
-unlock early DATA in either client: a cookie never permits an
-early dial, early server-to-client data, delivery of the
-client's early DATA, or pre-proof SYN dialing in any mode. A standalone ACK is
+unlock early DATA in either client: a cookie permits the
+early dial and early server-to-client data in udp-stream
+mode only, never delivery of the client's early DATA, and
+never pre-proof SYN dialing in udp-mux. A standalone ACK is
 never early in either client: it is sealed under FS keys
 only, sent immediately after the reply as proof, and an
 ACK arriving under early keys is dropped and proves
@@ -1123,22 +1013,16 @@ coalesces rather than drawing FS-sealed traffic to an unproven
 peer, and a malformed, duplicate, or replayed FS datagram
 neither proves FS nor retires the early keys.
 Retransmission of an early datagram is byte-identical and
-is not new early data, but the window still governs it at
-every sender: the frozen Python client re-sends an
+is not new early data, but the window still governs it in
+the reference clients: the Python client re-sends an
 unacknowledged early datagram only inside the hello+3 s
 bound and re-seals it under FS keys after the reply, the
 Go client sends its early datagrams once during the
 handshake and re-seals the unacknowledged ones under FS
-keys after the reply, and the server retransmits an early
-server-to-client datagram byte-identically only while its
-early window is still open — before the earlier of hello+3 s
-and reply+2 s, while early sending remains permitted for
-that session, and only until FS proof retires the early
-keys. Past that gate the server does not retransmit under
-early keys at all; the packet is re-sealed under FS keys
-after proof and recovered by the ordinary retransmission
-timer, and a receiver drops any early copy that arrives
-after its own window closes.
+keys after the reply, and the server may retransmit an
+early server-to-client datagram byte-identically until FS
+proof retires the early keys, with the receiver dropping
+any copy that arrives after its window closes.
 
 The server counts an FS-sealed datagram or record as FS proof
 only when it is accepted as a message of its type: the AEAD
@@ -1568,33 +1452,20 @@ the reservation only shrinks while it runs; renewed activity does
 not disarm it or regrow the window past the target, and regrowth
 after decay completes needs fresh sustained demand rather than
 activity accumulated while shrinking. Decay and reclaim
-shrink the window by its unused part, never below
+shrink the charged window by its unused part, never below
 queued bytes, while an acceptance ceiling of queued bytes
 plus credit already granted and unused keeps accepting data
-sent against that credit. The budget charges the larger of
-the window and the promised window (credit already granted
-less withholding and decay-clock retirement), and the
-charge returns only as the promise retires: withholding
-earned-but-ungranted credit and a decay clock (reference:
-the excess over its target halves every ten seconds,
-applied on grants and on reclaim sweeps, anchored when an
-idle stream went quiet, never below queued bytes or the
-window) lower both the ceiling and the promised window
-toward the window, so a trickle or idle sender's unused
-credit expires in tens of seconds instead of standing at
-its granted size until consumption withholds it, and its
-budget share is re-spent only once the promise it backed
-has retired. Growth claims only the excess over the
-standing promise. Data parked against a promised window
-is bounded by that promise and the promised sum stays
-inside the queue cap, so streams bursting credit they
-were granted park instead of resetting each other; credit
-granted before a promise retired on the decay clock is
-expired credit, as with any unused-credit expiry.
+sent against that credit; withholding earned-but-ungranted
+credit and a decay clock (reference: the ceiling's excess
+over its target halves every ten seconds, applied on grants
+and on reclaim sweeps, anchored when an idle stream went
+quiet, never below queued bytes or the charged window) lower
+the ceiling toward the charged window, so a trickle or idle
+sender's unused credit expires in tens of seconds instead of
+standing at its granted size until consumption withholds it.
 Idle reclaim (reference:
-after 10 s quiet) shrinks the window immediately toward the
-minimum/queued floor — the reservation follows the
-promised window down as it retires — but records the fair share, not the
+after 10 s quiet) shrinks the reservation immediately toward the
+minimum/queued floor, but records the fair share, not the
 minimum, as the decay target that persists through renewed
 activity, so a stream that wakes is withheld toward its fair
 share rather than punished down to the minimum in usable
@@ -1640,14 +1511,12 @@ it against the budget alone lets the promised sum plus
 those future minimums pass the cap, and the admissions
 that follow then promise past it. Admission also runs
 a rate-limited idle sweep (reference: after 10 s quiet
-in both directions) that shrinks an idle window
+in both directions) that shrinks an idle charged window
 immediately by its unused part toward the minimum and
 records the fair share as a stale decay target, with
-the same acceptance ceiling and promised-window charge
-as the server, so the idle share returns as its promise
-retires instead of holding incumbency until a grant it
-never makes, and is never re-spent while the old promise
-still parks. A
+the same acceptance ceiling as the server, so the idle
+share returns at once instead of holding incumbency
+until a grant it never makes. A
 growth anchor from before an idle or trickle stretch
 re-anchors on the first grant after bulk resumes instead
 of diluting the measured rate over the stretch. A window
@@ -1732,79 +1601,7 @@ most one quantum (reference: at most half a batch while bulk
 waits, rotating through the small set, in both writers), so
 interactive traffic does not wait one oversize bulk frame per
 rate-sized batch behind every bulk stream on a slow link while
-bulk still progresses. Every backlogged stream accrues an
-equal share of the batch's data budget on every gather,
-served or not, capped at about one quantum past a share:
-a stream a gather's control, WIN or priority shares leave
-unserved keeps its accrued deficit into the next gather
-rather than restarting behind the streams that were
-served, no stream banks credit gather after gather to
-dump full batches ahead of bulk at several times its fair
-share. The fairness figure is a long-horizon bound, not a
-per-gather or short-window one: for streams continuously
-backlogged with comparable demand, over a horizon long enough
-that one quantum and one batch are small against each
-stream's accrued share (many gathers, not a handful),
-cumulative DRR service holds each such stream within about a
-fifth (reference: ±20%) of its fair share of the data budget.
-No such bound holds over a single gather or a short run:
-control, WIN, and priority shares, frame-size quantization,
-streams joining, leaving, or going idle, and the priority
-lane can each move a stream well past a fifth of fair share
-over short horizons. The accrued deficit, not the ±20%
-figure, guarantees bulk progress across gathers even when one
-gather's priority share leaves it unserved. Accrual rounds repeat within a gather while
-the batch still has room a backlogged frame or a
-room-sized slice of one can fill, large bulk queues
-accruing in the rounds too, later
-rounds accruing a share of the room left, so a share
-below one frame beside many streams delays a frame by
-rounds, not by gathers, and the batch fills instead of
-truncating to a guaranteed frame. In the reference
-server writer a DATA head too large for the batch room
-left slices to that room at its credit standing (slice
-floor 128 payload bytes), so a maximum frame on a
-rate-sized batch fills the batch instead of moving
-only a guarantee slice per gather. Frame charges are
-carrier-aware at both reference ends: TCP charges worst-case
-sealed-record padding, UDP charges the length-prefixed frame
-scaled by the datagram wire ratio, matching carrier
-coalescing. The fair-share window denominator counts active
-and pending demand, not idle incumbents. Grant assessment
-judges demand as it stands when the grant is assessed:
-streams actively sending or pending admission count toward
-the fair share a window is decayed or grown toward, while
-idle incumbents neither dilute an active stream's share nor
-earn growth, and a stream that resumes is judged on its
-sustained resumed rate rather than on demand recorded
-before its idle gap. Priority-lane service
-is charged to the stream's accrued credit. In the reference
-server writer, priority-lane DATA slices to the credit
-standing and to a per-stream share of twice the batch's
-fair share (reference: 2 × batchCap / backlogged streams,
-floored at 16 bytes) counted across the lane and DRR
-service together while bulk waits, the remainder requeueing
-at the head; a non-large stream's DRR service slices to
-the same share, queued-large streams are exempt from the
-share cap in DRR service, a SYNACK head is exempt from the
-credit slice so setup is never queued behind debt (beside
-bulk it serves only through the lane), and with no bulk
-waiting the lane is work-conserving. The bulk guarantee
-slice is one fair share of the batch among the bulk
-queues it rotates over (reference: batchCap over the
-large bulk queues, or over all bulk queues when none is
-large, floored at 64 bytes, capped at 1 KiB and at a
-quarter of the batch beside a large bulk queue), and the
-priority and DRR shares leave that slice's room open
-while a large bulk queue waits: counting every
-backlogged stream in the slice denominator let fresh
-streams churning through the lane shrink it to its floor
-while filling the batch, collapsing bulk share for as
-long as the churn lasted. Debt from a guarantee
-frame stands, guarantee frames included, and is repaid by
-accrual while the guarantee rotates, instead of being
-forgiven when priority shares filled the batch. The Python
-client has no mux writer and
+bulk still progresses each batch. The Python client has no mux writer and
 none of these batch numbers apply to it.
 TCP trunk socket buffers start at 16 KiB requested in each
 direction and adapt per direction over 200 ms windows. On
@@ -1841,45 +1638,18 @@ rather than on the path. A counter estimate
 that dips when a burst queues neither bounds the window nor
 rebases the anchor. The proven rate sizes both the write
 level and the read level so the usable window holds about
-the bandwidth-delay product plus a queue allowance over
-the usable-window ratio
+the bandwidth-delay product plus 50 ms of queue:
+rate × (minimum RTT + 50 ms) over the usable-window ratio
 (reference: five quarters, 1.25, where the kernel doubles
 the request and the advertised window is clamped to five
-quarters of the read level, one where it does not). The
-reference endpoints size differently: the server keeps
-rate × (minimum RTT + 50 ms) rounded up to the next level,
-while the client sizes at rate × (minimum RTT + 35 ms) to
-the nearest level, never under the floor by sizing alone,
-since rounding up through the finer steps stood far more
-queue than the allowance meant to hold. Nearest sizing is
-the client's settled want only where it does not undershoot
-the window the rate clocks: where the raw want sits under
-the level (or the sample stands at the baseline at a level
-of at least 512 KiB) and the shape is a sample minimum
-confirming the baseline, excess past 50 ms plus the
-confirmation band, a full window (product past 75%) with
-excess past the band and past half the baseline, or a full
-window inside the band whose raw want reaches 85% of the
-level — and no queue verdict with its cap standing over
-unconfirmed excess — the client rounds up at the wider
-50 ms allowance instead, so the level a rate admits sizes
-a want at or above itself; a raw want reaching the level
-under excess past 50 ms plus the band likewise rounds up
-unless a queue verdict stands over that excess. Shrink has
-the matching hysteresis on the client: inside the
-confirmation band, a level past the floor whose raw 50 ms
-want fits inside it (past the next level down, at most the
-level) stands instead of shrinking to the nearest level
-and probing back at an unchanged rate. A write
+quarters of the read level, one where it does not). A write
 level sized by the effective-to-requested factor instead
 admits a rate whose next want quantizes a level down, and
 the coupled pair oscillates or collapses toward the floor.
 Sizing the read request by the effective buffer instead makes
 the window cap the measured rate below the rate that sized it,
-so the level collapses in closed loop. Sizing is clamped to
-[16 KiB, 1 MiB] requested at both ends (the client's
-proven-slow drain below steps under the floor to 6 KiB;
-sizing alone never does); both reference endpoints
+so the level collapses in closed loop. Both are clamped to
+[16 KiB, 1 MiB] requested; both reference endpoints
 apply the BDP term where a minimum RTT is available — platform
 TCP info at either end, and at the client its trunk PING/PONG
 samples where the platform reports none — and fall back to a
@@ -1912,9 +1682,8 @@ jump and probe combined grow the level at most fourfold in any
 one window, however the rules stack, and the next window
 re-proves the rate at the new level before it grows again. A
 shrink suppresses jump and probe for a cooldown (reference:
-30 s, or, when the shrink returns a probe the next
-windows did not prove, ten minutes on the client and five
-minutes on the server), keyed to the level shrunk from as well
+30 s, or five minutes when the shrink returns a probe the next
+windows did not prove), keyed to the level shrunk from as well
 as about the shrink rate, so demand oscillating past the rate
 bypass does not re-probe on every swing and a constant
 demand-limited rate does not cycle the level; only the
@@ -1990,10 +1759,8 @@ A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed, on a mature
 window outside the ambiguous band below — never on a warmup
-window, never near a full window (the near-full band,
-reference: the product below past 60% and at most 190% of
-the usable window — a distinct, wider band than the
-ambiguous-full band below) where the
+window, never near a full window (reference: the product
+below within 60% to 190% of the usable window) where the
 queue sample never confirms it, and never to a stale minimum
 from an earlier transient: a window-full recent sample
 carries queueing delay the buffer itself holds, and expiring
@@ -2004,14 +1771,11 @@ application rate, and only mature wire proof (a counter span
 of an RTT, or the first anchoring reading under the
 persistence rules) advances it: application jitter alone
 otherwise flickers a full window in and out of the band.
-That ambiguous-full band is a window standing full by the
-recent sample (the wire-bounded rate times the sample near
-the usable window, reference: past 80% and at most 115% of
-it). It is narrower than, and must not be conflated with,
-the near-full band above (past 60% and at most 190%), which
-gates ordinary expiry and baseline confirmation, and with
-the ambiguous-excess judgment used for route probing (past
-80% and at most 190%): a slow
+That band is a window standing full by the recent sample
+(the wire-bounded rate times the sample near the usable
+window, reference: past 80% and at most 190% of it, wide
+because jitter and a lagging smoothed sample move the
+product by tens of percent around a full window): a slow
 link whose floor window exceeds its BDP stands in queue the
 window itself holds, and its sample is indistinguishable in
 one window from a lengthened route capped by the same
@@ -2023,16 +1787,7 @@ saturated want (reference: raw want at least 90% of the
 level) is ambiguous too, since on a long baseline the band
 is wider than the queue allowance and a shortened route's
 standing queue sits inside it; a demand-limited want there
-does not probe. There is no dead band between the two
-judgments: an excess reaching roughly the confirmation
-band plus 25 ms arms route judgment on the same
-persistence as a larger excess, and the exemptions that
-let sizing growth past a standing gate overlap that
-arming instead of leaving a gap between them, so a route
-lengthened by an amount the allowance and the band would
-each excuse on their own is still separated from queue
-by a step instead of standing unlearned at either
-threshold. While a saturation probe return is pending
+does not probe. While a saturation probe return is pending
 and the want sits under the level, the return shrink is
 exempt from the excess hold and resolves the excursion;
 where the want reaches the level no shrink can return it,
@@ -2128,140 +1883,7 @@ when the window still stands full at about the verdict rate
 with excess past the allowance, instead of regrowing into
 the queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not drain.
-A queue verdict reached at the floor level gates there on
-the same terms on the server: a slow link whose floor
-window holds its queue cannot drain below the floor to
-prove the verdict, so the gate stands at the floor instead
-of dissolving for want of a lower level, and expiry and
-re-probing wait behind it until its deadline or invalid
-evidence. The client carries finer levels under the floor
-(reference: 6, 8, 10, 12, and 14 KiB) for one proven-slow
-drain: a queue verdict with its cap standing at a level at
-or under the floor and past 6 KiB for at least ten seconds,
-excess past 120 ms but under 700 ms, raw want under 75% of
-the level, full-window product at most 1.10, rate at least
-90% of the scaled verdict rate, sample inside the verdict's
-explained bound, no proven share step standing, and no
-sample swing standing steps in one move to the level the
-rate sizes at a 100 ms allowance, at most one finer level
-down and never under 6 KiB, repeating while the excess
-stands and rekeying the verdict there if the sample falls
-with the window; sizing alone never goes under the floor,
-so a path that speeds up regrows through the ordinary want
-and saturation probe, and a demand-limited fixed point
-whose sample stands in its allowance never drains. A
-verdict whose sample was still moving monotonically
-across a large range when it fell due is inconclusive —
-the probe armed mid-transition and separated nothing —
-so it steps again from the settled sample instead of
-gating on its own collapsed rate and travelling sample,
-bounded so a swinging sample cannot ratchet the level;
-a verdict reached only by waiting out its span likewise
-keys invalid evidence to the pre-step rate and sample
-and gates shorter the larger the excess it leaves
-standing. The verdict floor gates at the smaller of the
-verdict level and the verdict's sizing want or pre-step
-level where the rate held across the step, so a judged
-excursion is not floored back up to its own standing
-queue at full rate, and regrows to the verdict level
-where the shrink dropped the rate in step with the
-level. Under a stable window-capped excess a queue
-verdict already judged, a slow share probe steps one
-level up: a sustained rate rise proves other traffic
-holds the rest of the queue and rekeys the verdict at
-the larger level, while no rise suppresses the next
-share probe for minutes, and a drain verdict's chain is
-never masked by a share step. The share bounds differ by
-endpoint. On the client, stable excess at any depth
-qualifies above the floor up to 64 KiB: excess past 75 ms,
-the sample within 75 ms of its recent minimum, no sample
-minimum confirming the baseline, the raw want under 85% of
-the level but past a depth-scaled floor of it (reference:
-0.55, 0.35 past 250 ms of excess, 0.17 past 500 ms), a
-full-window product past 0.80 and at most 1.15, or 1.25
-past 250 ms of excess, rate at least 90% of the scaled
-verdict rate and at least half the verdict rate, the sample
-inside the verdict's explained bound, and no
-swing standing; cadence is 20 s, 8 s past 250 ms, 5 s past
-500 ms, a step that already bought rate re-earning in 8 s
-or 4 s in deep excess, and a drain verdict's chain waits
-90 s, 8 s, or 5 s by the same depths before share may step.
-On the server the ordinary share bounds stand (excess past
-50 ms and at most 250 ms, raw want under 85% and past 60%
-of the level, product past 0.80 and at most 1.15, rate at
-least 90% of the scaled verdict rate, level above the
-floor, 20 s cadence, 90 s after a drain verdict), and a
-deep tier relaxes them for a collapse past those bounds:
-excess to 2500 ms, raw want past 15% of the level, product
-to 1.35, rate at least 70% of the scaled verdict rate, and
-the floor level allowed, entered when excess passes 250 ms
-or the raw want falls to 45% of the level, with a verdict
-standing at least 60 s where no cap verdict stands, the
-90 s drain-verdict wait standing in the deep tier too; a deep
-step that bought rate (the share verdict's sustained rise)
-chains the next on a 5 s cadence, at most three deep steps
-per episode, the count resetting after ten minutes or when
-the excess clears. A client probe step that bought rate is
-likewise held instead of returned: at least 2% past the
-rate it was tried at for three mature windows with the
-want under the level — or a step past five quarters of its
-level holding at least 98% of that rate with the raw want
-past 62% of the level — records the level as a sizing floor
-at the bought rate while that rate stands (the want floored
-there while the rate holds at least 90% of it), releasing
-on a mature rate under 75% of the bought rate, under 97%
-with excess past 50 ms plus the confirmation band, or a
-sample past 300 ms of excess plus the band; a step that
-buys nothing returns and suppresses as above. At the floor, probe
-suppression holds the route probe while the judged rate
-stands, so a slow link dwells at the floor instead of
-cycling one level up into its own queue; a collapsed
-rate is new evidence and arms as before. The mirror
-case is audited the other way: when the lifetime
-minimum stands far below the baseline, a shortening the
-standing queue may be hiding is not left to the verdict's
-expiry alone — a drain step audits it, so a route that
-shortened under its queue is learned rather than gated at
-the stale-high baseline. That divergence shape — baseline
-far above the lifetime minimum, sample standing at or past
-the baseline at a full window, sizing want under the level —
-drains in bounded steps on a short clock while it stands,
-bypassing spacing an earlier verdict on the long route set,
-because the sample cannot fall under the baseline while the
-window stands and no standing evidence separates the sealed
-queue from the long route. The drain is a probe, not a
-verdict: a genuinely long route's sample stands as the level
-steps down and regrowth restores it, a shortened route's
-sample falls with the window at a held rate and the drain
-continues, and a level whose want reaches it is not drained
-on divergence alone. Two further audits separate shapes
-no standing evidence can. On the client, a level the hold
-rules judge standing, its want reaching it, in stable
-excess past the 35 ms allowance
-plus the confirmation band, full-window product past 0.80
-and at most 1.10, the sample within 10 ms of its minimum,
-and no verdict inside 60 s drains one finer level at most
-every 240 s: quantization queue falls with the window and
-regrowth restores the level promptly, a route lengthened
-by about the allowance stands and the verdict expires the
-baseline to it. On the server, a queue verdict whose share
-steps have bought rate stably for at least 90 s (the
-verdict itself standing at least 20 s, no share step or
-chain in flight) at a moderate excess past 100 ms and at
-most 300 ms with product past 0.80 and at most 1.35 drains
-one finer level at most every ten minutes, so a route that
-lengthened behind the gate is learned instead of share
-steps buying window forever, bounded to moderate excess so
-a deep cross-traffic queue is not expired into the
-baseline. A server sample standing full by its product
-(reference: 90–110% of the usable window) counts as
-window-capped growth evidence out to 75 ms of excess, past
-the 50 ms allowance: at the floor, or past a probe rate by
-a quarter, with the sample past the confirmation band and
-the want at most the level, it probes on saturation terms
-even inside suppression a quarter past its rate.
-Consecutive drain verdicts at an
-unmoved sample expire the
+Consecutive drain verdicts at an unmoved sample expire the
 baseline to that sample on the second verdict instead of
 re-arming the gate at a lower level, and a drain verdict at
 a stable sample past the baseline confirms on a short gate
@@ -2276,27 +1898,7 @@ produced and exempt from resize dwell. The smallest recent
 sample of the last few seconds confirming the baseline
 while the mean sample stands in excess is positive jitter:
 the mean excess alone does not block growth to the sizing
-want, and an expiry that jitter helped earn is
-re-confirmed against the lifetime minimum before it stands
-as the new baseline, so a jitter peak the lifetime minimum
-still contradicts does not become the sizing delay — the
-audit runs against that minimum, not against the sample
-that proposed the expiry. On the client an upward expiry
-must also be product-consistent: the verdict rate times
-the candidate baseline (the smaller of the verdict average
-and the pre-step sample) at most 1.10 times the usable
-window, since a candidate the standing window cannot clock
-at that rate carries queue or jitter the window does not
-hold, however flat the sample stood across the step; and a
-down step whose average rate fell under 95% of the pre-step
-rate but past 1.10 times that rate scaled by the level
-ratio gates as queue instead of expiring, since other
-traffic expanding into the freed queue holds the rate up
-while the smoothed sample lags the queue the step drained,
-where a saturated lengthened route's rate falls with its
-window and a demand-limited one's does not fall at all.
-Route probes dwell after a
-verdict (reference:
+want, and route probes dwell after a verdict (reference:
 20 seconds, a minute under jitter confirmation) so traffic
 swinging across the bottleneck does not resize the level
 on every swing. A deep-tier chain whose rate rose with its
@@ -2531,7 +2133,7 @@ drops a datagram with non-zero padding or padding over 512 bytes
 1280-byte total cap does not widen it, so a short `data` cannot be
 padded out to a near-maximum datagram). Sender bucketing is an
 implementation choice within those bounds: the reference server
-pads to the next 64-byte step, both clients bucket-pad
+pads to the next 64-byte step, the reference clients bucket-pad
 with jitter as in Section 6.1, and a datagram already at the
 1280-byte cap carries no padding. Stream data is chunked at 1200 bytes of payload per
 datagram. The HELLO datagram (Section 9.3), the
@@ -2642,10 +2244,7 @@ cannot pin the sender at that small window, while a window
 update that acknowledges nothing new can still unblock it. An
 ACK that advances cumulative state or acknowledges new bytes
 carries a fresh window reading and may shrink `rwnd`, including
-to 0. `rwnd` is clamped to the receiver buffer cap
-of the endpoint applying it: at most 16 MiB in the
-reference client and at most 64 MiB in the reference
-server. The initial
+to 0. `rwnd` is clamped to at most 2 MiB. The initial
 `ackNext` is 1 (the hello consumed sequence 0). When FIN at sequence
 `f` is delivered, `ackNext` advances to `f + 1`; a buffered FIN
 behind a hole is reported in the sack mask like buffered data.
@@ -2759,12 +2358,8 @@ current retransmission timeout (RTO).
 
 Sender rules:
 
-- Unacknowledged data is capped (reference server: the larger
-  of 2 MiB and 1.5× the estimated bandwidth-delay product, at
-  most 32 MiB, with the datagram count scaled likewise between
-  1024 and 65536, so a fast long path is not capped under its
-  delivery rate by a fixed window); backpressure is applied to
-  the local stream when full.
+- Unacknowledged data is capped at 2 MiB and 1024 datagrams;
+  backpressure is applied to the local stream when full.
 - Retransmissions are byte-identical (Section 5.1). Pacing-exempt
   traffic (retransmissions, out-of-band control, standalone
   ACKs, and server STATUS/RST datagrams) draws from one
@@ -3130,187 +2725,35 @@ Sender rules:
   same env var), is a BBR-lite/Vegas hybrid per session:
   - Baseline: windowed minimum RTT over 10 s (1 ms floor; a stale
     baseline rises gradually toward fresh samples after the window
-    so route changes re-baseline). Rotation and rise defer while
-    queueing stands (reference: queueing within the last window,
-    deferral bounded by a five-minute memory at both ends), so
-    queue-inflated samples do not ratchet the baseline through a
-    standing queue and blind queueing detection, while a
-    lengthened route still re-baselines once the memory passes.
-    Both ends also re-baseline from the trough in seconds, on
-    different terms. Client: a slow-trough excess past
-    max(60 ms, minRTT/3) standing stable (a trough moving past
-    max(25 ms, excess/4) down or max(25 ms, excess/8) up re-arms
-    the suspect) re-baselines to the trough — after a span of
-    4×srtt clamped to [1 s, 4 s], at most every 10 s, when the
-    estimate stands under 85% of its proven peak (the peak
-    expiring after 60 s without a new one), and after a 30 s
-    span, at most every 60 s, with no collapse, so a stable
-    excess other traffic holds buys the new baseline a step at
-    a time; the window regrows to the new BDP and the peak
-    resets to the standing estimate, a peak more than twice it
-    kept 30 s as a recovery reference. Repeated steps form one
-    absorption chain with a bounded total rise from the
-    baseline where the chain began, so a standing cross-traffic
-    queue cannot ratchet the baseline without limit step by
-    step; the chain clears only when the trough falls below
-    that starting baseline, not when a step is absorbed or the
-    rate recovers partway. Server: a trough past
-    the baseline band (below) for at least 2 s, at most once a
-    second, with the estimate under 0.6 of its recent peak
-    (peak memory two minutes) re-baselines toward the trough
-    less the queue the standing inflight explains at the peak
-    rate, that queue estimate capped at three quarters of the
-    excess. A trough that keeps standing stable past the drain
-    escalates on a slower clock instead of waiting only on the
-    five-minute memory: with no collapse it still re-baselines
-    a bounded step at a time, the absorbed queue share capped
-    and the total absorbed delay over the lowest recent
-    baseline bounded on both the re-baseline and the ordinary
-    baseline-rise paths, so cross traffic cannot be absorbed
-    into the baseline without limit either. A trough still
-    rising (a queue building) or falling (a queue draining)
-    re-arms the suspect instead of re-baselining through it,
-    baseline rise is capped at the trough, and
-    the five-minute memory remains the outer bound. Each
-    server re-baseline counts `udp_cc_rebaseline` in the stats
-    summary.
-  - Queueing shape: judged by the trough sample, differently
-    at each end. Client: the trough is the minimum over a slow
-    300 ms window (current and previous, fresh for twice that)
-    and a fast ring of the last 64 samples spanning srtt/8
-    clamped to [30 ms, 75 ms], at least the last eight samples,
-    the fast trough standing while fresh within 2 s; queueing
-    is trough excess past 25 ms plus a jitter allowance of
-    min((srtt − trough)/2, 25 ms), falling back to smoothed-RTT
-    excess past 25 ms plus twice the RTT variance capped at
-    150 ms only with no fresh trough. Positive jitter inflates
-    the smoothed RTT while the trough returns to propagation
-    between delayed samples, and a standing queue holds the
-    trough itself inflated. Server: the trough is the smallest
-    sample of the current and previous epochs (an epoch is
-    srtt clamped to [200 ms, 1 s]); a trough fresh within
-    max(4×srtt, 1 s) and within the baseline band
-    max(25 ms, minRTT/10) of the baseline confirms no standing
-    queue, so neither the delay cut nor the estimate-rise ban
-    applies however far the smoothed RTT sits past the
-    baseline, and baseline rise does not install a sample past
-    the trough while it confirms. Without that confirmation
-    the server shape is smoothed-RTT excess past
-    max(25 ms, minRTT/10) plus twice the RTT variance capped
-    at 150 ms, and the delay cut scales toward baseline plus
-    target plus allowance.
+    so route changes re-baseline).
   - Rate estimate: bottleneck delivery rate from ACK clocking —
     newly acknowledged bytes over windows clamped to [5 ms, 50 ms],
     app-limited and idle-spanning windows skipped, max-filtered
     upward (a delivered rate is proven capacity; lower samples do
     not decay a peak younger than 2 s, then decay toward the sample
-    at ×0.85 per window on the server), clamped to the pacing
-    ceiling. A rise
-    must be proven over an interval of half the smoothed RTT
-    clamped to [5 ms, 250 ms] (shorter rise samples keep
-    accumulating) at both ends, so ACK bunching
-    behind jitter cannot inflate the estimate. The rise bound
-    and its queueing terms differ: the client rises at most a
-    probe gain (×1.25) per window of max(srtt, 50 ms) and
-    queueing does not block the rise, since delivery proving
-    past the estimate under a standing trough is capacity not
-    yet learned and blocking it pinned pacing under a fast
-    path while jitter kept the verdict standing; the server
-    rises at most ×1.25 per window of max(srtt, 100 ms), does
-    not rise while its queueing shape stands (a confirming
-    trough lifts that ban), and rises at most ×2 per window
-    while the estimate stands collapsed under 0.6 of its
-    recent peak with a confirming trough or a re-baseline
-    inside 10 s. On the client a delivery sample under half
-    the estimate with trough excess past 100 ms decays the
-    estimate toward the sample on a max(srtt, 100 ms) time
-    constant, ahead of its max-filter hold, so pacing does not
-    stand at the old rate into a depression queue; otherwise
-    lower samples hold for max(8×srtt, 500 ms) and then decay
-    on a max(5×srtt, 250 ms) time constant. Fast
-    retransmit loss does not decay the estimate at either end;
-    on the server RTO loss trims it ×0.85.
-  - Startup, wire units, and backlog clocking: from the first
-    seed until a queue verdict, loss, or idle period ends
-    startup, the server paces with probe gain 2, doubles the
-    inflight-cap gain (hard cap at most 2.5× the estimated BDP
-    and 32 MiB), and lets the estimate rise at most 2× per
-    smoothed RTT while no queue stands; the client applies a
-    bounded probe boost on long-baseline paths (cap 1.4 to
-    1100 ms baseline, 2.2 above, decaying when trough excess
-    past serialization exceeds 10 ms). Probe-gain floors clear
-    the measured wire/payload ratio — small packets carry the
-    same per-datagram prefix, header, tag, and mean padding as
-    full ones, so a payload-only estimate paced in wire bytes
-    would otherwise spiral — with the server floor at 1.15 and
-    the client floor scaled by its smoothed acked-packet size.
-    The client's ratio is computed for that smoothed size
-    itself, not assumed from full datagrams: the fixed header,
-    prefix, and tag plus the mean bucket padding a datagram of
-    that size draws, over the acked bytes, bounded by the
-    padding and datagram caps and never under one, so a
-    small-packet stream's floor rises with its true wire cost
-    instead of sealing delivery under the estimate. The server
-    applies the matching correction the other way: a bounded
-    wire factor, one for full datagrams and rising as the
-    recent byte-weighted wire/payload ratio grows on small
-    packets, scales its payload-rate budgets (pacing and the
-    pacing-exempt lanes) to the wire bytes they must pay for,
-    bounded so a run of tiny packets cannot inflate budgets
-    without limit and never past the configured ceiling.
-    A long ACK interval is not discarded as idle while inflight
-    plus backlog shows work waiting: at a collapsed pacing
-    rate the ACK spacing is the delivery clock, and discarding
-    it seals the estimate at the pacing floor. The advertised
-    receive window scales with proven BDP at both ends; when
-    the receive rate is fresh but no RTT sample exists or the
-    sample is stale past 5 s (unidirectional transfer earns
-    the receiver no RTT samples of its own), effective RTT is
-    floored (500 ms client, 1 s server) instead of assuming a
-    short path and capping the window near 1 MB/s of BDP.
+    at ×0.85 per window), clamped to the pacing ceiling. Fast
+    retransmit loss does not decay the estimate; RTO loss trims it
+    ×0.85.
   - Inflight cap (reference server): `estimatedRate * (minRTT +
     queue)` plus a floor, where `queue` is 25 ms on
     short-baseline paths and 0 when minRTT exceeds 25 ms, the
     floor is 10 ms of estimated rate clamped to [1–2 datagrams,
     16 KiB], the cap never goes below 4 datagrams (4800 bytes)
-    and never above the unacknowledged hard cap above. Before any
+    and never above the 2 MiB unacknowledged cap. Before any
     estimate exists the cap is 32 KiB, bounding slow start's
-    first flight. A collapsed estimate (under 0.6 of its
-    recent peak) under a confirming trough doubles that cap,
-    still at most the unacknowledged hard cap, and cwnd grows
-    at slow-start pace while it stands, since a cap sized by
-    the collapsed estimate clocked by a longer propagation
-    delay delivers exactly the collapsed rate and no sample
-    can prove more. The reference client computes its cap
+    first flight. The reference client computes its cap
     differently: before any estimate exists it applies no
     inflight cap; while queueing, the cap is
-    `estimatedRate * capTime`, where capTime is srtt less the
-    trough excess past 25 ms, floored at minRTT + 25 ms (with
-    a floor of 90% of `estimatedRate * srtt` when minRTT is at
-    most 25 ms), plus
-    two maximum chunks with prefixes (2448 bytes), so jitter
-    spread the trough does not carry does not throttle
-    delivery under the estimate while a standing queue with
-    no spread sizes to minRTT + 25 ms as before; while not
+    `estimatedRate * (minRTT + 25 ms)` (with a floor of 90% of
+    `estimatedRate * srtt` when minRTT is at most 25 ms) plus
+    two maximum chunks with prefixes (2448 bytes); while not
     queueing, it is `estimatedRate * max(srtt, minRTT) * 1.25`
     plus 4096 bytes; either form is clamped to 64 MiB before
     the added floor. Congestion control is implementation-defined
     on the wire, so the two formulas need not match.
-  - Pacing: estimated rate times a gain — server 2.89 while
-    srtt stands within 25 ms of the baseline (startup
-    probing), 1.25 normally, 1.0 while queueing stands
-    unconfirmed by the trough, and the 2.89 startup gain again
-    while the estimate stands collapsed under 0.6 of its
-    recent peak with a confirming trough or a re-baseline
-    inside 10 s; client gain 1 + 25 ms/minRTT capped at 1.25
-    with no trough excess, falling linearly to 0.9 at 50 ms
-    of trough excess, trimmed up to 0.25 further as jitter
-    spread (srtt − trough) reaches 200 ms and floored at
-    0.85, the full 1.25 probe restored while the estimate
-    stands under 85% of a recovery peak inside 30 s with
-    trough excess at most 25 ms, and pacing capped at 1.25×
-    the delivered rate (an EWMA of proven delivery samples)
-    in trough excess past 250 ms — so
+  - Pacing: estimated rate times a gain — server 2.89 while no
+    queueing is observed (startup probing), 1.25 normally, 1.0 while
+    queueing stands; client 1.25 probing, 0.9 while queueing — so
     the bottleneck queue drains, ceiling-capped, with a
     one-datagram-per-second floor so a collapsed estimate can still
     clock ACKs without a fixed-rate floor flooding a slow link.
@@ -3551,79 +2994,46 @@ Sender rules:
     and share-interval math use the 192-byte worst-case sealed
     length. The deferral bound is the true refill time for the
     actual deficit at the bucket refill rates and at least one
-    ACK datagram per half the exempt refill rate — that share
-    interval is floored (reference: 5 ms) so a high pacing
-    rate does not shrink it toward zero — about 471 ms
-    at the floor rate, 5.625 ms at a 102400 B/s pacing rate,
+    ACK datagram per half the exempt refill rate (about 471 ms
+    at the floor rate, 5.625 ms at a 102400 B/s pacing rate),
     capped at five such share intervals from when the ACK
-    first became due (about 2.35 s at the floor rate). The cap
-    deadline is frozen at the first deferral, so a rate
-    estimate collapsing mid-deferral cannot slide it outward.
-    The ready time inside that cap is recomputed on every
-    attempt, so a bound computed for a
+    first became due (about 2.35 s at the floor rate). The
+    ready time is recomputed on every attempt and anchored at
+    the first-due time plus the cap, so a bound computed for a
     deficit that has since shrunk expires instead of holding
     the ACK, and repeated attempts cannot push the cap
     forward; past the bound the ACK sends anyway, so credit
     return always progresses and a collapsed rate estimate
     cannot silence ACKs. A charge that leaves every waiting
     gate affordable is not contention and sends at once.
-  - Delay cut: on the server, when the queueing shape above
-    stands unconfirmed by the trough and inflight exceeds the
-    estimated BDP, `cwnd` and the rate
-    estimate are multiplied by
-    `clamp((minRTT+25ms+allowance)/srtt, 0.5, 0.95)` with the
-    variance allowance above, at most once per max(srtt, 20 ms),
-    never in the srtt after a loss event, with a 4-datagram
-    cwnd floor. On the client, a trough queueing verdict on a
-    fresh RTT sample cuts `cwnd` toward
-    `estimatedRate * capTime` (the cap time above, with the
-    same 90% ACK-clock floor on short-baseline paths), by at
-    most half in one step and never under a four-chunk minimum
-    window, at most once per minRTT and never compounding a
-    loss cut inside the same srtt; the estimate itself is not
-    cut. Slow start exits (`ssthresh = cwnd`) on either
-    signal. Loss handling is otherwise unchanged.
+  - Delay cut: when `srtt` exceeds `minRTT + max(25 ms, minRTT/10)`
+    and inflight exceeds the estimated BDP, `cwnd` and the rate
+    estimate are multiplied by `clamp((minRTT+25ms)/srtt, 0.5,
+    0.95)`, at most once per max(srtt, 20 ms), never in the srtt
+    after a loss event, with a 4-datagram cwnd floor; slow start
+    exits (`ssthresh = cwnd`) on that signal. Loss handling is
+    otherwise unchanged.
   - Aggregation: all of this is per session. A pool of N udp-mux
     trunks runs N independent controllers, so aggregate inflight,
     pacing, and standing queue scale with trunk count; the
     per-session pacing ceiling likewise applies per trunk, bounded
     server-side only by the global egress ceiling. Operators on
     very slow links should use few trunks.
-  With `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) window
-  growth is loss-based AIMD and the delay cut and delay
-  inflight cap are disabled, with pacing bounded by
-  `cwnd / srtt` and burst about 10 ms of rate clamped to
-  [1280 B, 64 KiB] on the reference server. AIMD is not a
-  clean legacy escape hatch: current pacing, aging, and lane
-  mechanisms remain active, per this matrix (mirrored in the
-  README):
-
-  | Mechanism | `delay` (default) | `aimd` |
-  |---|---|---|
-  | Window growth / cut | Delay verdict plus loss halving | Loss-based AIMD only; no delay cut |
-  | Delivery-rate estimate | Tracked; sizes pacing, inflight cap, writer batch, retransmit budget | Not used for pacing or an inflight cap; on the reference server a discounted estimate still sizes the writer batch and retransmit budget |
-  | Pacing bound | Estimate × gain | `cwnd / srtt` (100 ms assumed RTT before a sample), ceiling-capped |
-  | Aged-rate pacing bound (reference client) | Post-idle pacing held at the aged rate until re-seed | Retained: aged rate caps pacing until proven delivery lifts it (doubling per proven minimum window, at most once per RTT) |
-  | Post-idle aging | Probe window, baselines re-seed | Retained at both reference ends: cwnd/ssthresh and rate estimate discounted after a long idle gap (server also floors srtt) |
-  | Pacing-exempt lanes | Aggregate exempt budget plus droppable share bucket | Retained unchanged in both modes |
-  | Seed / lift proof rules | Proven-delivery minimum, app-limited/Karn spans excluded | Retained for lifting the aged bound on the reference client |
-
-  Each endpoint selects its own mode for what it sends; the
-  two ends need not match. Delay mode applies to every
-  reliable-UDP session (udp-stream, udp-mux, and the datagram
-  carrier's reliable side where present). The Python client
-  accepts `udp_cc` for config compatibility and always runs
-  AIMD window behavior.
+  With `SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) the delay
+  estimates, inflight cap and delay cut are disabled and pacing is
+  bounded by `cwnd / srtt` with burst about 10 ms of rate clamped
+  to [1280 B, 64 KiB] on the reference server: the legacy
+  loss-only behavior. Each endpoint
+  selects its own mode for what it sends. Delay mode applies to
+  every reliable-UDP session (udp-stream, udp-mux, and the datagram
+  carrier's reliable side where present).
 
 Receiver rules:
 
 - Out-of-order datagrams are buffered up to a per-implementation cap;
   excess is dropped and reported via SACK, never answered with RST.
-  Reference caps: server 8192 datagrams / a receive window
-  scaling with proven receive BDP from 512 KiB to 64 MiB,
-  Go client 16384 datagrams / a receive window scaling
-  with proven receive BDP from 2 MiB to 16 MiB, Python
-  client 4096 datagrams / 2 MiB.
+  Reference caps: server 256 datagrams / 512 KiB, Go client
+  2048 datagrams / 2 MiB, Python client 4096 datagrams / 2 MiB.
   Duplicate datagrams and gaps trigger an immediate ACK,
   rate-limited for duplicates. When a FIN-with-hole resolves, its
   hole timer is cleared.
@@ -3640,8 +3050,7 @@ Receiver rules:
   retransmits it); a duplicate is never re-dispatched.
 - Delayed ACK: every second data datagram or after 10 ms (reference
   Python client: 25 ms); immediate ACK on gap, duplicate, or FIN.
-- The delivery queue is capped at 64 MiB in the reference
-  server and 16 MiB in the Go client; overflow resets the session.
+- The delivery queue is capped at 2 MiB; overflow resets the session.
   Received data is never silently dropped mid-stream.
 - DATA after a received FIN is never delivered. FIN is retransmitted
   until acknowledged and half-closes its direction.
@@ -3838,9 +3247,10 @@ capped at 8184 bytes, as on the TCP carrier. The hello target is
 unused (empty); streams are established by SYN frames and dialed
 under the same caps, rate limits and address policy as TCP mux.
 Ticket rules are unchanged from udp-stream; RETRY-cookie rules
-are unchanged: a cookie never permits early dialing, early
-server-to-client data, or pre-proof SYN dialing in any mode —
-only `earlyAccepted`=1
+are unchanged except for the cookie's effect, which does not
+carry over: a cookie permits early dialing and early
+server-to-client data in udp-stream only, and in udp-mux it
+authorizes no pre-proof SYN dialing — only `earlyAccepted`=1
 (a fresh nonce with a valid ticket) or FS proof does
 (Section 5.3).
 
@@ -4136,13 +3546,7 @@ before the chain only when every note rolls back with no
 commit among them. Each note settles exactly once, on its
 commit, acknowledgement release, or rollback, so a
 successful datagram closes its chain and the next
-admission snapshots a fresh base. A note's commit is
-provisional until its carrier reaches the wire or is
-acknowledged: unholding a failed carrier clears that
-provisional commit with the hold, so the admission rolls
-back on the usual terms, and only a wire- or
-acknowledgement-proven commit stands as a refresh of the
-routing entry; a double rollback, a
+admission snapshots a fresh base; a double rollback, a
 rollback after success, and a stale settlement against a
 re-admitted entry settle nothing again and move no other
 note's pending count. On the TCP carrier the entry holds
@@ -4239,17 +3643,11 @@ ceiling clamped to [8 KiB, 64 KiB], charged at wire size including
 address and framing overhead). Only a datagram that reaches
 the wire, forwarded toward the destination or sent as a reply
 toward the client, stays charged: gathering or queueing a
-reply settles neither its charge nor its destination refresh:
-both commit at the first successful wire send, not at
-packetization into the reliable session, so a packet dropped
-pre-wire and queued for retransmit has refreshed nothing,
-and every drop after queueing — age at
+reply settles neither its charge nor its destination refresh,
+both commit at the carrier write or at packetization into the
+reliable session, and every drop after queueing — age at
 emission, a stale or shed frame, a carrier failure — refunds
-the charge exactly once. On a TCP carrier a partial write
-charges by the bytes written: records the write reached
-commit, records past the written prefix refund, and a
-single-record reply commits when any byte of it reached the
-wire. A
+the charge exactly once. A
 datagram dropped for an empty or oversize payload, a blocked or
 unresolvable destination, a destination/pending/write-queue cap,
 or a closed table burns no allowance; a destination refused
@@ -4368,15 +3766,8 @@ global, 128 control frames queued per trunk of which droppable
 frames may fill at most 64, 4096 retained stream generations per
 trunk, RST and SYNFAIL emission at most 100/s per trunk, empty
 DATA flood over 1000/s closes the trunk; UDP unacknowledged
-data capped at the larger of 2 MiB and 1.5× the estimated
-bandwidth-delay product, at most 32 MiB, with the datagram
-count scaled likewise between 1024 and 65536 (Section 9.4),
-delivery queue 64 MiB, out-of-order
-(reorder) cap 8192 datagrams / an advertised receive window
-(`rwnd`) scaling with proven receive BDP from 512 KiB to
-64 MiB at the reference server (the Go client's window
-scales from 2 MiB to 16 MiB),
-unacknowledged MUXCTRL
+2 MiB / 1024 datagrams, delivery queue 2 MiB, out-of-order
+(reorder) cap 256 datagrams / 512 KiB, unacknowledged MUXCTRL
 128 datagrams / 64 KiB, UDPDG duplicate-suppression window 1024
 counter units, aggregate server control datagrams 4 MiB/s with a
 256 KiB burst, plus the configured per-session and global UDP
@@ -4442,25 +3833,9 @@ carrier.
 - Handshake sizes and padding shape are drawn from distributions
   common to every PSK (Section 3.1), so sampled hello, reply, and
   RETRY sizes and padding ratios do not link connections to one
-  PSK or deployment across client addresses. That is the limit
-  of the property: the plaintext handshake fields listed in
-  Section 3.1 remain visible, and the ticket chain — `ticket'`
-  minted in one reply, presented as `ticket` in the next hello,
-  with `earlyAccepted` confirming valid presentation — lets a
-  passive observer of the handshake path deterministically link
-  a client's successive sessions, across address changes, for as
-  long as the chain continues. Traffic volume and timing are
-  not hidden either.
-- Reference-implementation log redaction is at parity across
-  the server and the Go client: a secret-shaped config or PSK
-  path — credential material standing where a path belongs,
-  joined or split by separators or across path components —
-  is refused or reported only as redacted, never echoed, and
-  an unrecognized `SPECTER_*` environment name carrying hex
-  material, joined or separator-split, is omitted from the
-  unknown-variable warning on the same terms at both ends,
-  with values never logged. Configured addresses and paths
-  are likewise never quoted raw in startup or fatal logs.
+  PSK or deployment across client addresses. The fixed hello
+  prefix bytes and ticket offset remain visible, and traffic
+  volume and timing are not hidden.
 - Reference-implementation file handling: the server judges trust
   before opening its config or PSK file for reading — ancestors,
   symlink components, owner, and mode first, an untrusted path
@@ -4529,15 +3904,7 @@ do not interoperate, because the padded hello/reply framing differs;
 both ends must be 4.1.0 or later. That mismatch is silent on the
 wire and in the server log: it presents as a handshake timeout,
 not as a logged version rejection, because the version byte
-matches and only framing or authentication fails. The SYN
-initial-window trailer (Section 7.3) is likewise a same-version
-addition: a peer that predates it parses the target address and
-finds four trailing bytes it does not accept, so it answers that
-stream with RST and dials nothing for it. The reset is
-per-stream — the trunk and its other streams are unaffected, and
-no SYNFAIL is owed — and a SYN with no trailer, the only form such
-a peer accepts, means the fixed 1 MiB initial window there as
-here. The udp-mux mode (0x05) was added in 4.1.0: a
+matches and only framing or authentication fails. The udp-mux mode (0x05) was added in 4.1.0: a
 pre-4.1.0 server treats it as an invalid combination and silently
 drops the hello, and the client must fail that connection honestly
 rather than falling back to another mode on its own.

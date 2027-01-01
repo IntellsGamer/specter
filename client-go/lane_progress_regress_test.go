@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"math"
 	"testing"
 	"time"
 )
@@ -15,12 +14,9 @@ import (
 func fastFloorSession(t *testing.T, now time.Time) *udpSession {
 	t.Helper()
 	u := floorRateSession(t, now)
-	// Pacing rate 12240: at the 900ms baseline the
-	// probe gain floor is 1.10.
-	u.bwEst = 12240 / 1.10
+	u.bwEst = 9792 // pacing rate 12240 with the probe gain
 	rate := u.paceRateLocked()
-	if math.Abs(rate-12240) > 0.001 ||
-		ccExemptBurst(rate, u.cwnd) != 2448 ||
+	if rate != 12240 || ccExemptBurst(rate, u.cwnd) != 2448 ||
 		ccDroppableBurst(rate) != 1280 {
 		t.Fatalf("fast floor buckets: rate=%v burst=%v droppable=%v",
 			rate, ccExemptBurst(rate, u.cwnd), ccDroppableBurst(rate))

@@ -42,21 +42,6 @@ in the server log as well.
   `specter-client-windows-amd64.exe`, `specter-client-windows-arm64.exe`
 - Server: `specter-server-linux-amd64`, `specter-server-linux-arm64`
 
-Verify a downloaded binary against the SHA-256 digest published
-with its release before running it (`sha256sum <file>` on Linux,
-`shasum -a 256 <file>` on macOS, `Get-FileHash <file>` in
-PowerShell); a digest that does not match the release page means
-the file is not the released binary — do not run it.
-
-The server is **Linux-only**: only Linux server builds are
-provided and supported, and the server's config/PSK trust
-checks assume Linux filesystem and ACL semantics. The Go
-client is provided for Linux, macOS, and Windows; the Python
-client is portable where its dependencies run. Windows and
-macOS client behavior beyond compilation and the checks
-stated in this document should not be read as server support
-on those platforms.
-
 Run the client once and it writes a dummy `config.json` at its
 default location — beside the resolved Go client binary, beside
 the real `client.py` for the Python client (a symlinked client
@@ -109,10 +94,7 @@ specter/
 │   ├── client.py
 │   └── config.example.json
 ├── docs/SPEC.md             # full wire protocol specification
-├── primtest/                # primitive test vectors (Go + Python)
 ├── specter-server.service   # hardened systemd unit
-├── .gitignore               # keeps configs/keys/tickets out of git
-├── LICENSE                  # MIT
 └── README.md
 ```
 
@@ -154,34 +136,6 @@ connections, UDP trunks are persistent reliable-UDP sessions carrying the
 same mux frames. In `auto` with mux on, the race is TCP mux against
 UDP mux; with mux off, single against `udp-stream`.
 
-> **Warning — server mux off breaks a default client.** Client
-> `mux:"auto"` is only a shared-file alias for `mux:"on"`; it is
-> not a fallback that discovers a non-mux server. A server with
-> `SPECTER_MUX=off` (or `"mux": false`) refuses both mux
-> carriers (TCP mux and udp-mux) — the server warns at startup
-> that mux is off and mux clients will be refused — so a Go
-> client left at the
-> default `mux:"auto"` — or set to `mux:"on"` — cannot connect at
-> all, on either transport, and the failure looks like a handshake
-> timeout. There is no network-selected downgrade. To use a
-> mux-off server, set `mux:"off"` in every Go client config (the
-> Python client never muxes and is unaffected).
-
-| Server `SPECTER_MUX` | Client `mux` | `transport:"tcp"` | `transport:"udp"` | `transport:"auto"` |
-|---|---|---|---|---|
-| `on` (default) | `auto`/`on` (default `auto`) | TCP mux | udp-mux | races TCP mux vs udp-mux |
-| `on` (default) | `off` | single | udp-stream (CONNECT); udp-dgram (ASSOCIATE) | races single vs udp-stream (CONNECT) |
-| `off` | `auto`/`on` | refused — no connection | refused — no connection | both legs refused — no connection |
-| `off` | `off` | single | udp-stream (CONNECT); udp-dgram (ASSOCIATE) | races single vs udp-stream (CONNECT) |
-
-The server's own `SPECTER_TRANSPORT` (`tcp`/`udp`/`both`) further
-limits which legs can establish at all; it does not change the
-mux rule above. UDP ASSOCIATE with `mux:"off"` uses a
-single-stream session over TCP or a udp-dgram session over UDP
-(in `auto`, those two carriers race), so ASSOCIATE still works
-against a mux-off server only when the client is also mux-off
-(or is the Python client).
-
 ## Wire format (v4)
 
 All integers big-endian. The PSK is a 32-byte long-term key used for
@@ -196,18 +150,7 @@ instead). ChaCha20-Poly1305 everywhere.
 
 Handshake sizes are drawn per connection from distributions common
 to every PSK, so the sizes an observer samples do not depend on the
-PSK and cannot by themselves link a deployment across client
-addresses. "Uniform" here is always uniform over a conditional
-range, never over one fixed interval for every handshake: the
-UDP hello total's lower bound rises with the hello padding draw
-(`need`, below), a RETRY total is truncated at the triggering
-hello's length, and a UDP reply pad draw is truncated by the
-amplification cap (non-binding for a conforming hello, below).
-Acceptance ranges are wider than draw ranges — a receiver frames
-a hello pad up to the 1024-byte cap and accepts UDP hello totals
-from 576 to the 1280-byte datagram cap — so an accepted size
-outside a draw range is not by itself evidence about the sender's
-PSK either. Within those conditions: hello
+PSK and cannot link a deployment across client addresses: hello
 padding and reply padding are each uniform in 16–590 bytes, the UDP
 hello datagram total is uniform in `[max(576, need), 1214]` (where
 `need` is the smallest total that fits the hello, its tag, the
@@ -282,47 +225,6 @@ anything is dialed; on UDP the server validates the client ephemeral
 before issuing any RETRY cookie, so a low-order ephemeral earns no
 cookie and leaves no issuance record.
 
-**Plaintext handshake fields and residual linkability.** The
-handshake is authenticated, not encrypted. Every field below
-travels in plaintext and is visible to any observer of the
-handshake, in addition to the packet sizes, timing, and the
-endpoint addresses themselves:
-
-- Client hello: `ver`, `transport`, `mode`, `padLenMasked`,
-  `random`, `nonce`, `ephC`, `ticket`, the shaped padding, and
-  the 16-byte hello tag. On UDP also `sid`, the datagram type
-  and sequence fields, and — in the cookie-retry form — the
-  plaintext `expiry` and `cookie` appended after the ciphertext.
-  (The hello target and early data ride inside AEAD ciphertext;
-  their lengths are shaped by the padding, not hidden outright.)
-- Server reply: `ver`, `ephS`, `ticket'`, `earlyAccepted`,
-  `padLenMasked`, the 16-byte reply tag, and the shaped padding;
-  on UDP the `sid` prefix as well.
-- RETRY (UDP): `sid`, type, sequence, `expiry`, `cookie`, and
-  the shaped padding.
-
-The ticket fields make consecutive sessions **deterministically
-chainable** by a passive observer, and the common padding
-distributions do not prevent this: the reply to one handshake
-carries a fresh `ticket'` in plaintext, the client caches it and
-presents that same value as `ticket` in its next hello (while it
-stays fresh, up to its 120-second validity), and
-`earlyAccepted` in the next reply confirms in plaintext whether
-a valid ticket was presented. An observer who sees both
-handshakes therefore links them as the same client returning to
-the same server — across a change of client address or port as
-well, since the chain is the ticket value itself, not the
-address it was issued to — and can follow the chain for as long
-as each session mints the ticket the next one presents. What the
-common distributions buy is narrower: sampled sizes and padding
-ratios carry no PSK identity, so they do not link a deployment
-across addresses for an observer who cannot already chain
-tickets (for example one who sees only cold hellos, or only one
-side of each handshake). Specter does not provide unlinkability
-between a client's successive sessions against an observer of
-the handshake path; treat session chaining by ticket as a known
-property, not an anomaly.
-
 ### Keys
 
 ```
@@ -361,11 +263,9 @@ Early keys have no forward secrecy, so they are bounded hard:
 
 - Dialed/sent early only when the hello nonce is **fresh** (never seen)
   **and** the client presents a valid server-issued **ticket**. A
-  **RETRY cookie** is narrower still: it proves return routability,
-  establishes the session, and lifts the amplification cap on its
-  single consumption, but it never authorizes an early dial, early
-  server-to-client data, or delivery of the client's early data in
-  any mode; dialing waits for forward-secret proof. It never authorizes
+  **RETRY cookie** is narrower: with a fresh nonce it allows the
+  early dial and early server-to-client data in **udp-stream only**,
+  without delivery of the client's early data. It never authorizes
   pre-proof SYN dialing in udp-mux — that requires a fresh nonce
   with a valid ticket, or forward-secret proof; on those same
   ticket terms an early SYNACK or SYNFAIL rides the udp-mux byte
@@ -383,11 +283,8 @@ Early keys have no forward secrecy, so they are bounded hard:
   one ticket), valid 120 s, and bound to the exact client address and
   mode. A
   ticket is a **plaintext bearer token**: it travels unencrypted in
-  hello and reply, so an observer learns it — alone it grants no
-  access without the PSK, but it does let that observer chain
-  this session to the next one that presents it (see "Plaintext
-  handshake fields and residual linkability" above), and even
-  with the PSK it only skips the
+  hello and reply, so an observer learns it — but alone it gains
+  nothing without the PSK, and even with the PSK it only skips the
   RETRY round trip, from the same egress IP (NAT-mates share that
   binding), for the same mode, for 120 s. It is not a credential;
   a cookie is bound to the PSK, the client address and port, the
@@ -398,8 +295,9 @@ Early keys have no forward secrecy, so they are bounded hard:
   with the peer unvalidated, so the replay does not lift the
   amplification cap a second time (a live session's duplicate
   hello still gets the reply resend);
-  it never authorizes an early dial, delivery of the
-  client's early data, or pre-proof mux SYN dialing. A replay of a
+  it allows the early dial only
+  with a fresh nonce, and never authorizes delivery of the
+  client's early data or pre-proof mux SYN dialing. A replay of a
   hello whose nonce the server has already recorded never re-dials
   the target and early data is never re-delivered: within the
   nonce-cache window (130 s) the nonce is not fresh, after it the
@@ -433,24 +331,11 @@ Early keys have no forward secrecy, so they are bounded hard:
   presentation leaves no tombstone and reads unknown, as a full
   cache did without tombstones, and a cookie presentation in
   that state establishes unvalidated on every repeat, so the
-  amplification cap holds. Saturation never launders a
-  nonce into freshness: a nonce refused as unknown because
-  the exact cache or a tombstone generation was saturated
-  does not become fresh when the cache later drains within
-  the ticket and cookie validity window — a repeat
-  presentation inside that window still reads not fresh,
-  with no early dial, no minted ticket and no cookie lift
-  earned from the drain alone. A false positive never grants
+  amplification cap holds. A false positive never grants
   freshness or an early dial; it can only withhold early
   acceptance, or make a cookie-only presentation read consumed
   and establish nothing, at a bounded rate (about a tenth of a
-  percent per generation at the add cap). The saturation
-  epoch mark (130 s from the refused recording) survives
-  Bloom rotation and a still-full exact cache: a presentation
-  that records its tombstone only after rotation freed room
-  still reads unknown-saturated and earns no cookie lift,
-  since it may be the nonce whose recording saturation
-  refused. A tombstone is
+  percent per generation at the add cap). A tombstone is
   committed only for a presentation whose response actually
   reaches the wire or is otherwise admitted: a RETRY or reply
   that fails before any byte is sent does not burn the nonce.
@@ -471,9 +356,7 @@ Early keys have no forward secrecy, so they are bounded hard:
   records its nonce as issued to the presenting IP address (the
   cookie itself also binds the port), so a
   captured hello replayed from another IP cannot combine with
-  a cookie issued to the replaying IP to dial early — a cookie
-  never authorizes an early dial at all, including after the
-  nonce record expires or the server restarts; the cookie
+  a cookie issued to the replaying IP to dial early; the cookie
   retry is fresh only from the IP that first presented the
   hello. (If a captured hello reaches the server from the replaying
   IP before the original client's does, that first presentation
@@ -492,12 +375,10 @@ Early keys have no forward secrecy, so they are bounded hard:
   not unlock it, since a cookie never authorizes delivery of
   the client's early data, and an `earlyAccepted` reply to a
   cold hello is rejected as contradictory by both clients.
-  Early retransmission is byte-identical and window-bound at
-  every sender (Python re-sends only inside hello+3 s, Go sends
-  early datagrams once in the handshake, and the server
-  retransmits early data only while its early window is still
-  open and before FS proof; past that gate unacknowledged
-  early data is re-sealed under FS keys instead).
+  Early retransmission is byte-identical and window-bound in
+  the clients (Python re-sends only inside hello+3 s, Go sends
+  early datagrams once in the handshake; both re-seal
+  unacknowledged early data under FS keys after the reply).
   Early acceptance covers data only — early ACK/status/datagram/reset/
   FIN/mux-control frames are not acted on, and neither are the
   piggyback ACK fields or echo timestamp inside an accepted early
@@ -566,33 +447,16 @@ stream slot, so a first stream cannot take the whole budget while
 others are pending, while growth may still spend that reserve
 down to half the fair share within the queue cap's headroom
 after those future minimums, and decay and admission sweeps
-shrink an idle or trickle window toward its fair share by
-its unused part, so maxed incumbents cannot pin a new bulk
-stream at the minimum; the budget charges the larger of
-the window and the credit already promised to the sender,
-and that charge returns only as the promise retires —
-withholding earned credit (the whole grant at trickle
-rates, half at bulk rates, smooth between) and a decay
-clock halving the excess over its target every ten seconds
-lower both the acceptance ceiling and the promised window
-toward the charged window, so a trickle or idle sender's
-unused credit expires in tens of seconds instead of
-standing at its granted size, and its budget share is
-re-spent only once the promise it backed has retired.
-Data parked against a promised window stays bounded by
-that promise and the promised sum stays inside the queue
-cap, so streams bursting credit they were granted park
-instead of resetting each other). The fair-share denominator
-counts active and pending demand, not idle incumbents: one bulk
-stream beside hundreds of idle ones is not divided down to the
-minimum window by streams that are not sending. Grant
-assessment judges demand as it stands when the grant is
-assessed: actively sending or pending streams count toward
-the fair share a window is decayed or grown toward, idle
-incumbents neither dilute an active stream's share nor
-earn growth, and a resumed stream is judged on its
-sustained resumed rate, not on demand recorded before its
-idle gap.
+shrink an idle or trickle window's charged share to its fair
+share immediately by its unused part, so maxed incumbents
+cannot pin a new bulk stream at the minimum; credit already
+granted to a sender stays usable through an acceptance
+ceiling that withholding earned credit — the whole grant at
+trickle rates, half at bulk rates, smooth between — and a
+decay clock halving the ceiling's excess over its target
+every ten seconds lower toward the charged window, so a
+trickle or idle sender's unused credit expires in tens of
+seconds instead of standing at its granted size).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -606,73 +470,15 @@ Control/WIN shares are bounded (server: at most half and a
 quarter of the batch respectively),
 pending WIN credit rotates across stream ids in both writers so a
 share smaller than the pending set cannot re-serve the same streams
-every gather, and stream data is scheduled by deficit round-robin:
-every backlogged stream accrues an equal share of the
-batch's data budget on every gather, served or not, capped
-at about one quantum past a share, so a stream a gather's
-control, WIN or priority shares leave unserved keeps its
-accrued share into the next gather instead of restarting
-behind the streams that were served, no stream banks
-credit gather after gather to dump full batches ahead of
-bulk at several times its fair share. The fairness statement
-is a long-horizon one, not a per-gather or short-window bound:
-for streams that stay continuously backlogged with comparable
-demand, over a horizon long enough that one quantum and one
-batch are small against each stream's accrued share (many
-gathers, not a handful), cumulative DRR service holds each
-such stream within about a fifth (±20%) of its fair share of
-the data budget. No such bound holds over a single gather or
-a short run of gathers — control, WIN, and priority shares,
-frame-size quantization (a share below one frame), streams
-joining, leaving, or going idle, and the priority lane can
-each move a stream well past a fifth of fair share over short
-horizons, and the accrued deficit, not the ±20% figure, is
-what guarantees an unserved backlogged stream its turn over
-successive gathers. Accrual rounds repeat within a gather
-while the batch still has room a backlogged frame or a
-room-sized slice of one can fill, large bulk queues
-accruing in the rounds too, so a share below one frame
-beside many streams delays a frame by rounds, not by
-gathers, and the batch fills instead of truncating. In
-the server writer a DATA head too large for the batch
-room left slices to that room at its credit standing, so
-a maximum frame on a rate-sized batch fills the batch
-instead of moving only a guarantee slice per gather.
-Frame charges are carrier-aware: TCP charges worst-case
-sealed-record padding, while UDP charges the length-prefixed
-frame scaled by the datagram wire ratio, matching carrier
-coalescing — charging UDP gathers at TCP padding left batches
-half empty beside small frames.
-An established stream whose whole queue is at most one
-quantum is served ahead of bulk within a bounded half-batch share in
-both writers, charged to its accrued credit, so interactive
-traffic does not wait a batch per bulk stream on a slow
-link, while the accrued deficit guarantees bulk progress
-across gathers even when one gather's priority share
-leaves it unserved.
+every gather, and stream data is scheduled by deficit round-robin,
+with an established stream whose whole queue is at most one
+quantum served ahead of bulk within a bounded half-batch share in
+both writers, so interactive traffic does not wait a batch per
+bulk stream on a slow link while bulk still progresses.
 An aged oversize UDP-associate frame that waited beside backlogged
 bulk may take one turn past the control share per gather while the
 batch is at most half full; that turn does not consume the WIN
 reserve, and the first pending WIN still rides the same batch.
-In the server writer, priority-lane DATA slices to the credit
-standing and to a per-stream share of twice the batch's fair
-share (batch over backlogged streams, floored at 16 bytes)
-counted across the lane and DRR service together while bulk
-waits, so a queue refilling one small frame per gather cannot
-take that frame whole at several times its share; queued-large
-streams are exempt from that share cap in DRR service, and
-with no bulk waiting the lane is work-conserving. The bulk
-guarantee slice is one fair share of the batch among the
-bulk queues it rotates over, capped at a quarter of the
-batch beside a large bulk queue, and the priority and DRR
-shares leave that slice's room open: counting every
-backlogged stream in the slice denominator let fresh
-streams churning through the lane shrink it to its floor
-while filling the batch, collapsing bulk share for as
-long as the churn lasted. Debt from a
-guarantee frame stands and is repaid by accrual instead of
-being forgiven when priority shares filled the batch, so the
-guarantee rotates instead of re-serving the same queue.
 TCP trunk socket buffers start at 16 KiB requested per direction
 and adapt per direction over 200 ms windows. On Linux the
 advertised receive window clamp (TCP_WINDOW_CLAMP) starts at
@@ -698,33 +504,14 @@ at any RTT, since windows close on a young anchor before one
 closes mature on a long path and the bound understates a
 steady rate by the anchor age over the RTT. The
 write and read levels are both sized so the usable window
-holds about the bandwidth-delay product plus a queue allowance
-over the usable-window ratio (five quarters where the kernel
-doubles the request) — sizing
+holds about the bandwidth-delay product plus 50 ms of queue
+(rate × (minimum RTT + 50 ms) over the usable-window ratio,
+five quarters where the kernel doubles the request) — sizing
 the read request by the effective buffer instead would make
 the window cap the measured rate below the rate that sized it
 and collapse the level in closed loop (rate × minimum RTT from
 platform TCP info; the Go client also falls back to its trunk
-PING/PONG samples), to at most 1 MiB requested. The two
-tuners no longer size alike: the server keeps rate ×
-(minimum RTT + 50 ms) rounded up to the next level, while the
-Go client sizes at rate × (minimum RTT + 35 ms) to the
-nearest level (never under the 16 KiB floor by sizing alone),
-because rounding up through the finer steps stood far more
-queue than the allowance meant to hold. Nearest sizing is
-only the settled want where it does not undershoot the window
-the rate clocks: in the undershoot shapes — a raw want under
-the level with the sample minimum confirming the baseline, or
-excess past the allowance and its band, or a full window
-whose raw want nearly reaches the level — the client instead
-rounds up at the wider 50 ms allowance, so the level a rate
-admits sizes a want at or above itself, and a queue verdict
-standing over the excess keeps the nearest want it judged.
-Shrink has the matching hysteresis: inside the confirmation
-band, a level whose raw 50 ms want fits inside it (past the
-next level down, at most the level) stands instead of
-shrinking to the nearest level and probing back at an
-unchanged rate. A
+PING/PONG samples), to at most 1 MiB requested. A
 buffer-limited direction may jump, and a long path may probe
 at most one doubling past the standing level, only with
 saturation evidence: a measured BDP past 92% of the usable
@@ -745,10 +532,9 @@ one finer level instead of doubling, including just under
 the 100 ms probe floor where only the deep tier may probe.
 Jump
 and probe combined grow the level at most fourfold per
-window. A shrink suppresses re-probing for 30 seconds, or,
-when it returns a probe the next windows did not prove, ten
-minutes on the client and five minutes on the server;
-suppression is keyed to the level shrunk from as
+window. A shrink suppresses re-probing for 30 seconds, or
+five minutes when it returns a probe the next windows did
+not prove; suppression is keyed to the level shrunk from as
 well as about the shrink rate, so demand oscillating past
 the rate bypass does not re-probe on every swing, while
 BDP-want growth is never suppressed, and a resumed rate at
@@ -813,10 +599,7 @@ A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed on a mature
 window outside the ambiguous band below — never on a warmup
-window, never near a full window (a distinct, wider band
-than the ambiguous one: the product below past 60% and at
-most 190% of the usable window, against the ambiguous
-band's past 80% and at most 115%) where the queue sample
+window, never near a full window where the queue sample
 never confirms it, and never to a stale minimum from an
 earlier transient — so a route change to a longer path does
 not pin sizing to the old delay, while queueing delay the
@@ -824,13 +607,12 @@ buffer itself holds does not ratchet the baseline up. Every
 judgment in this paragraph reads the wire-bounded rate,
 never the raw application rate, and only mature wire proof
 advances it: application jitter alone otherwise flickers a
-full window in and out of the band. That ambiguous band is a
-window standing full by the recent sample (the wire-bounded
-rate times the sample past 80% and at most 115% of the
-usable window — not the wider 60–190% near-full band above,
-which gates ordinary expiry and confirmation, while this
-narrower band is where queue and a lengthened route are
-indistinguishable): a slow link whose floor window
+full window in and out of the band. That band is a window
+standing full by the recent sample (the wire-bounded rate
+times the sample between four fifths and about one and a
+sixth of the usable window, wide because jitter and a
+lagging smoothed sample move the product by tens of percent
+around a full window): a slow link whose floor window
 exceeds its BDP stands in queue the window itself holds,
 and its sample is indistinguishable in one window from a
 lengthened route capped by the same window, so expiry and
@@ -840,17 +622,7 @@ window, so the probes never stack on the same evidence. An
 excess inside the confirmation band at a saturated want is
 ambiguous too, since on a long baseline the band is wider
 than the queue allowance and a shortened route's standing
-queue sits inside it. There is no dead band between the
-two judgments: an excess reaching roughly the confirmation
-band plus 25 ms arms route judgment on the same
-persistence as a larger excess, and the exemptions that
-let sizing growth past a standing gate overlap that
-arming instead of leaving a gap between them, so a route
-lengthened by an amount the allowance and the band would
-each excuse on their own is still separated from queue
-by a step instead of standing unlearned at either
-threshold.
-While a saturation probe return is
+queue sits inside it. While a saturation probe return is
 pending and the want sits under the level, the return
 shrink is exempt from the excess hold and resolves the
 excursion; where the want reaches the level no shrink can
@@ -938,113 +710,7 @@ step at its expiry when the window still stands full with
 excess past the allowance, instead of regrowing into the
 queue and re-probing the same step; a sample inside the
 allowance is the want standing as sized and does not
-drain. A queue verdict reached at the floor level gates
-there on the same terms on the server: a slow link whose
-floor window holds its queue cannot drain below the floor
-to prove the verdict, so the gate stands at the floor
-instead of dissolving for want of a lower level, and expiry
-and re-probing wait behind it until its deadline or invalid
-evidence. The client has finer levels under the floor
-(6, 8, 10, 12, and 14 KiB) for one proven-slow drain: a
-queue verdict standing at or under the floor for at least
-ten seconds, excess past 120 ms but under 700 ms, a raw
-want under three quarters of the level, a sample product
-inside the usable window, and no sample swing standing
-steps in one move to the level the rate sizes at a 100 ms
-allowance, at most one finer level down and never under
-6 KiB, repeating while the excess stands; sizing alone
-never goes under the floor, so a path that speeds up
-regrows through the ordinary want. A verdict whose sample was still moving
-monotonically across a large range when it fell due is
-inconclusive — the probe armed mid-transition and
-separated nothing — so it steps again from the settled
-sample instead of gating on its own collapsed rate and
-travelling sample, bounded so a swinging sample cannot
-ratchet the level; a verdict reached only by waiting out
-its span likewise keys invalid evidence to the pre-step
-rate and sample and gates shorter the larger the excess
-it leaves standing. The verdict floor gates at the
-smaller of the verdict level and the verdict's sizing
-want or pre-step level where the rate held across the
-step, so a judged excursion is not floored back up to
-its own standing queue at full rate, and regrows to the
-verdict level where the shrink dropped the rate in step
-with the level. Under a stable window-capped excess a
-queue verdict already judged, a slow share probe steps
-one level up: a sustained rate rise proves other traffic
-holds the rest of the queue and rekeys the verdict at
-the larger level, while no rise suppresses the next
-share probe for minutes, and a drain verdict's chain is
-never masked by a share step. The share bounds differ by
-endpoint. On the client, stable excess at any depth
-qualifies above the floor up to 64 KiB: excess past 75 ms,
-the sample within 75 ms of its recent minimum, the raw
-want under 85% of the level but past a depth-scaled floor
-of it (0.55, 0.35 past 250 ms of excess, 0.17 past
-500 ms), and a full-window product at most 1.15, or 1.25
-in deep excess; cadence is 20 seconds, 8 past 250 ms, 5
-past 500 ms (a step that already bought rate re-earns in
-8 or 4 seconds in deep excess), and a drain verdict's
-chain waits 90, 8, or 5 seconds by the same depths before
-share may step. On the server the ordinary share bounds
-stand (excess at most 250 ms, raw want past 60% of the
-level, product at most 1.15, rate at least 90% of the
-scaled verdict rate, above the floor), and a deep tier
-relaxes them for a collapse past those bounds: excess to
-2500 ms, raw want past 15% of the level, product to 1.35,
-rate at least 70% of the scaled verdict rate, and the
-floor level allowed, entered when excess passes 250 ms or
-the raw want falls to 45% of the level; a deep step that
-bought rate chains the next on a 5-second cadence instead
-of 20, at most three deep steps per episode. A client
-probe step that bought rate is likewise held instead of
-returned: at least 2% past the rate it was tried at for
-three mature windows (or a step past five quarters of its
-level holding 98% of that rate with the raw want past 62%
-of the level) records the level as a sizing floor while
-that rate stands, releasing when the mature rate falls
-under 75% of the bought rate, or a few percent under it
-with excess past the allowance and its band, or the sample
-deepens past 300 ms of excess. At the floor, probe
-suppression holds the route probe while the judged rate
-stands, so a slow link dwells at the floor instead of
-cycling one level up into its own queue; a collapsed
-rate is new evidence and arms as before. The mirror
-case is audited the other way: when
-the lifetime minimum stands far below the baseline, a
-shortening the standing queue may be hiding is not left
-to the verdict's expiry alone — a drain step audits it,
-so a route that shortened under its queue is learned
-rather than gated at the stale-high baseline. That
-divergence shape — baseline far above the lifetime
-minimum, sample standing at or past the baseline at a
-full window, sizing want under the level — drains in
-bounded steps on a short clock while it stands, bypassing
-spacing an earlier verdict on the long route set, because
-the sample cannot fall under the baseline while the
-window stands. The drain is a probe, not a verdict: a
-genuinely long route's sample stands as the level steps
-down and regrowth restores it, a shortened route's sample
-falls with the window at a held rate and the drain
-continues, and a level whose want reaches it is not
-drained on divergence alone. Two further
-audits separate shapes no standing evidence can: on the
-client, a level at its sizing want in stable excess past
-the 35 ms allowance and its band, full-window product
-inside 1.10 and the sample within 10 ms of its minimum,
-drains one level at most every 240 seconds — quantization
-queue falls with the window and regrows, a route
-lengthened by about the allowance stands and expires the
-baseline; on the server, a queue verdict whose share steps
-have bought rate stably for 90 seconds at a moderate
-excess (past 100 ms, at most 300 ms) drains one level at
-most every ten minutes, so a route that lengthened behind
-the gate is learned instead of share steps buying window
-forever. A server sample standing full by its product
-(90–110% of the usable window) counts as window-capped
-growth evidence out to 75 ms of excess, past the 50 ms
-allowance.
-Consecutive drain verdicts at an unmoved sample
+drain. Consecutive drain verdicts at an unmoved sample
 expire the baseline to that sample on the second verdict
 instead of re-arming the gate lower, a drain verdict at a
 stable excess sample confirms on a short gate, and a
@@ -1053,23 +719,7 @@ confirmation band is invalid evidence at a held rate too.
 A baseline moving by more than a factor of two sizes at
 once. A recent sample minimum confirming the baseline
 under a mean excess is positive jitter and does not block
-growth; an expiry that jitter helped earn is re-confirmed
-against the lifetime minimum before it stands as the new
-baseline, so a jitter peak the lifetime minimum still
-contradicts does not become the sizing delay, and the
-audit runs against that minimum rather than against the
-sample that proposed the expiry. On the client an upward
-expiry must also be product-consistent — the verdict rate
-times the candidate baseline at most 1.10 times the usable
-window, since a candidate the standing window cannot clock
-at that rate carries queue or jitter the window does not
-hold — and a down step whose rate fell, but materially
-less than the window ratio (past 1.10 times the scaled
-rate, under 95% of the pre-step rate), gates as queue
-instead of expiring, since other traffic expanding into
-the freed queue holds the rate up while the sample lags.
-Route probes dwell
-after a verdict so swinging
+growth, route probes dwell after a verdict so swinging
 cross-traffic does not resize on every swing, and a
 deep-tier chain whose rate rose attributes its standing
 excess sample to the queue it opened. Outside the band, a recent sample over
@@ -1081,9 +731,8 @@ through a lagging sample, and either restarts the count
 instead of expiring the baseline to a queued value; near a
 full window the excess persists far longer first, scaled to
 mature-window spacing, and the stale-confirmation shortcut
-does not apply there, while near-full windows (the wider
-60–190% band, not only the ambiguous-full 80–115% band)
-decay the count rather than holding it across band flickers — with
+does not apply there, while ambiguous windows decay the
+count rather than holding it across band flickers — with
 low windows held while the excess stands, instead of
 collapsing the level against the stale baseline;
 sustained recent samples below the baseline expire it
@@ -1465,16 +1114,11 @@ use the 192-byte worst case. An ACK whose charge would spend
 a bucket below a waiting lane's own gate (essential
 retransmissions included) or below a debt floor is deferred
 and coalesced, bounded by the true refill time for the actual
-deficit, by one ACK per half the exempt refill rate — that
-share interval is floored (5 ms) so a high pacing rate does
-not shrink it toward zero; about 471 ms at the floor rate —
-and by five such share intervals
+deficit, by one ACK per half the exempt refill rate (about
+471 ms at the floor rate), and by five such share intervals
 from when the ACK first became due (about 2.35 s at the floor
-rate). The cap deadline is frozen at the first deferral, so
-a rate estimate collapsing mid-deferral cannot slide it
-outward; the ready time inside that cap is recomputed on
-every attempt so a stale bound expires instead of holding
-the ACK, and repeated attempts cannot push the cap forward. An ACK stream
+rate), with the ready time recomputed on every attempt so a
+stale bound expires instead of holding the ACK. An ACK stream
 therefore cannot escape the aggregate budget, pin a waiting
 WIN packet, or be silenced by a collapsed rate estimate,
 while a charge that leaves every waiting gate affordable, and
@@ -1501,120 +1145,15 @@ Congestion control on reliable-UDP sessions is delay-based by default
 overridable by the same env var). Loss-based AIMD alone fills a slow
 link's modem buffer until RTT inflates to seconds and throughput
 oscillates; delay mode instead tracks a windowed minimum RTT (10 s) as
-the propagation baseline — rotation and rise defer while a
-queue stands, bounded by a five-minute memory at both ends,
-so queue-inflated samples do not ratchet the baseline blind
-and a lengthened route still re-baselines — and estimates
-bottleneck rate from ACK delivery rate, max-filtered, a
-rise proven over a meaningful fraction of the smoothed RTT
-and at most a probe gain per smoothed RTT so ACK bunching
-behind jitter cannot inflate the estimate. Queueing itself
-is judged by the trough sample, not the smoothed RTT, and
-the two ends judge it differently. On the client the trough
-is the minimum over a slow 300 ms window and a fast ring of
-the last 64 samples spanning srtt/8 clamped to 30–75 ms
-(at least the last eight samples): positive jitter inflates
-the smoothed RTT while the trough returns to propagation
-between delayed samples, and a standing queue holds the
-trough itself inflated, so queueing is trough excess past
-25 ms plus min((srtt − trough)/2, 25 ms) of jitter spread.
-A slow trough standing past max(60 ms, minRTT/3) over the
-baseline that drain pacing does not move is a lengthened
-route: with the estimate collapsed under 85% of its proven
-peak (the peak expiring after 60 s) it re-baselines to the
-trough after a stable span of 4×srtt clamped to 1–4 s, at
-most every 10 s; with no collapse it re-baselines on a
-30 s stable span at most every 60 s, buying the new
-baseline a step at a time. Repeated steps form one
-absorption chain with a bounded total rise from the
-baseline where the chain began, cleared only when the
-trough falls below that starting baseline, so a standing
-cross-traffic queue cannot ratchet the baseline without
-limit step by step. The client's estimate rise is
-not blocked by queueing — delivery proving past the
-estimate under a standing trough is capacity not yet
-learned — bounded by the probe gain over a window floored
-at 50 ms; a delivery sample under half the estimate with
-trough excess past 100 ms decays the estimate on a
-max(srtt, 100 ms) time constant instead of holding the old
-rate into the depression queue. Its inflight cap and delay
-cut size from srtt less the trough excess past 25 ms,
-floored at minRTT + 25 ms, so jitter spread the trough
-does not carry does not throttle delivery under the
-estimate; pacing gain is 1 + 25 ms/minRTT capped at 1.25
-with no queue, falling to 0.9 at 50 ms of trough excess,
-trimmed up to 0.25 further by jitter spread and floored at
-0.85, restored to the full 1.25 probe while recovering
-under a proven peak with no queue standing, and capped at
-1.25× the delivered rate in trough excess past 250 ms.
-On the server the trough is the smallest sample of the
-current and previous epochs (an epoch is srtt clamped to
-200 ms–1 s): a fresh trough within max(25 ms, minRTT/10)
-of the baseline confirms no standing queue, so the delay
-cut and the estimate-rise ban both stand down however far
-the smoothed RTT sits past the baseline, and baseline rise
-is capped at the trough. A trough past that band for at
-least 2 s with the estimate under 0.6 of its recent peak
-re-baselines toward the trough less the queue the standing
-inflight explains at the peak rate, capped at three
-quarters of the excess. A trough that keeps standing
-stable past the drain escalates on a slower clock instead
-of waiting only on the five-minute memory: with no
-collapse it still re-baselines a bounded step at a time,
-the absorbed queue share capped and the total absorbed
-delay over the lowest recent baseline bounded on both the
-re-baseline and the ordinary baseline-rise paths, so cross
-traffic cannot be absorbed into the baseline without
-limit; a trough still rising or falling re-arms the
-suspect instead of re-baselining through a building or
-draining queue, and the five-minute memory is the outer
-bound. A collapsed estimate under a confirming
-trough probes: the inflight cap doubles, cwnd grows at
-slow-start pace, the estimate may rise 2× per window
-instead of a probe gain, and pacing takes the startup
-gain, since a cap sized by the collapsed estimate can
-prove no more than the collapsed rate. Otherwise the
-server caps inflight near estimated BDP plus a small queue
-allowance (25 ms on short paths, none on long ones; floor
-of a few datagrams, never the old flat 16 KiB that alone
-was 320 ms of queue at 400 kb/s), paces at the estimated
-rate (probing gain while no queue stands, at the estimate
-while one does, so the queue drains), and cuts window and
-estimate when smoothed RTT inflates past the baseline by
-more than max(25 ms, minRTT/10) plus a capped jitter
-allowance from the RTT variance, before loss, exiting slow
-start on that signal; the client cuts its window toward
-the cap time above on its trough verdict the same way.
-Loss still halves the window. Startup probing is bounded but
-real: from the first seed until a queue verdict, loss, or idle
-period ends it, the server paces at probe gain 2 with a doubled
-inflight-cap gain and estimate rise up to 2× per smoothed RTT
-while no queue stands, and the client applies a bounded probe
-boost on long-baseline paths, so cold long-RTT paths ramp in
-seconds rather than minutes. Probe-gain floors clear the
-measured wire/payload ratio at both ends — small packets carry
-the same per-datagram overhead as full ones, and a payload-only
-estimate paced in wire bytes would spiral down on small-packet
-traffic. The client's ratio is computed for its smoothed
-acked-packet size itself, not assumed from full datagrams:
-the fixed header, prefix, and tag plus the mean bucket
-padding a datagram of that size draws, over the acked
-bytes, bounded by the padding and datagram caps and never
-under one. The server applies the matching correction the
-other way: a bounded wire factor, one for full datagrams
-and rising as the recent byte-weighted wire/payload ratio
-grows on small packets, scales its payload-rate budgets
-(pacing and the pacing-exempt lanes) to the wire bytes
-they must pay for, bounded so a run of tiny packets cannot
-inflate budgets without limit and never past the
-configured ceiling. A long ACK interval with work still backlogged is the
-delivery clock, not idle time, and is never discarded as such:
-at a collapsed pacing rate that spacing is the only evidence
-that can raise the estimate again. The advertised receive
-window scales with proven BDP; with a fresh receive rate but no
-RTT sample, or one stale past 5 s (unidirectional transfer
-earns the receiver no RTT samples), effective RTT is floored
-(500 ms client, 1 s server) rather than assumed short. The first
+the propagation baseline, estimates bottleneck rate from ACK delivery
+rate (max-filtered), caps inflight near estimated BDP plus a small
+queue allowance (25 ms on short paths, none on long ones; floor of a
+few datagrams, never the old flat 16 KiB that alone was 320 ms of
+queue at 400 kb/s), paces at the estimated rate (probing gain while no
+queue stands, at or below the estimate while one does, so the queue
+drains), and cuts window and estimate when RTT inflates past the
+baseline by more than max(25 ms, minRTT/10) — before loss, and exiting
+slow start on that signal. Loss still halves the window. The first
 rate seed is bounded against ACK compression (at most twice the
 window per effective RTT and at most 2 MiB/s), its numerator is
 one proven minimum window however large the completing chunk —
@@ -1656,25 +1195,10 @@ consume, so early streams cannot starve later minimum windows, and
 trickle/idle autotuned windows decay. This is all
 per session: N udp-mux trunks run N independent controllers, so on a
 very slow link use few trunks (`mux_trunks: 1` or `2`).
-`SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) selects loss-based
-AIMD window growth. It is **not** a clean legacy escape hatch
-that restores an older sender wholesale: several current
-mechanisms stay active in AIMD mode, so AIMD traffic is still
-paced, aged, and lane-bounded as below. Each endpoint selects
-its own mode for what it sends; the two ends need not match.
-
-| Mechanism | `delay` (default) | `aimd` |
-|---|---|---|
-| Window growth / cut | Delay verdict (trough excess) plus loss halving | Loss-based AIMD only; no delay cut |
-| Delivery-rate estimate | Tracked; sizes pacing, inflight cap, writer batch, retransmit budget | Not used for pacing or an inflight cap; on the server a discounted estimate still sizes the writer batch and retransmit budget |
-| Pacing bound | Estimate × gain (probe/drain, jitter-trimmed) | `cwnd / srtt` (100 ms assumed RTT before a sample), still ceiling-capped |
-| Aged-rate pacing bound (client) | Post-idle pacing held at the aged rate until fresh delivery re-seeds the estimate | Retained: the aged rate caps pacing until proven delivery lifts it (doubling per proven minimum window, at most once per RTT) |
-| Post-idle aging | Congestion state ages to a small probe window; RTT baselines re-seed | Retained at both ends: cwnd/ssthresh and the rate estimate are discounted after a long idle gap (server also floors srtt), so resuming traffic does not burst at the stale window |
-| Pacing-exempt lanes | Control, retransmissions, standalone ACKs, server STATUS/RST share the aggregate exempt budget; droppable WIN/PING/PONG also spend the share bucket | Retained unchanged: the out-of-band control lane and the exempt/share budgets stay in both modes |
-| Seed / lift proof rules | Proven-delivery minimum window, app-limited and Karn-ambiguous spans excluded | Retained for lifting the aged bound on the client |
-
-The Python client accepts `udp_cc` for
-config compatibility but always runs AIMD window behavior.
+`SPECTER_UDP_CC=aimd` (or `"udp_cc": "aimd"`) restores the legacy
+loss-only congestion behavior (the out-of-band control lane and other
+correctness fixes stay). The Python client accepts `udp_cc` for
+config compatibility but always runs the legacy AIMD behavior.
 Receivers ACK every second data datagram or
 after 10 ms (Python: 25 ms), whichever comes first. Full constants:
 SPEC Section 9.4.
@@ -1733,21 +1257,7 @@ working directory is
 never searched for a default config, so a stray config there cannot
 silently shadow the operator's configuration. The server never
 creates a config file unasked: with no file present it runs on
-environment variables and defaults alone. The config read is bounded
-at 64 KiB (65536 bytes): a larger file is a startup error, and a
-migration rewrite that would expand the file past that bound is
-refused with a warning, leaving the original byte-identical, rather
-than writing a file the next start would refuse as too large.
-
-The server's flags are `-config path` (above) and `-version`,
-which prints `specter-server <version>` and exits without
-loading a config; `-h` and `-help` print the flag usage and
-exit the same way. The double-hyphen spellings (`--config`,
-`--version`, `--help`) and the `-config=path` form are accepted
-as well. Positional arguments are an error, including beside
-`-version`, and an explicitly empty `-config` value is an error
-even beside `-version`: only a flag-only invocation prints the
-version or the usage.
+environment variables and defaults alone.
 
 A config file writable by group or others — by mode bits or by
 an ACL grant to a named user or group — is refused however it
@@ -1858,51 +1368,7 @@ PSK-access refusal: an auto-discovered config containing a
 PSK must be mode 0600 (no group/world access by mode or ACL),
 and a group/world-accessible PSK file named by one is refused,
 where an explicitly named config or PSK file only draws a
-warning for that readability (below). The placeholder PSK
-is not a PSK for this refusal: it is a publicly known dummy
-value — the all-zero key or an exact placeholder spelling,
-`REPLACE_WITH_64_HEX_CHARS` or
-`REPLACE_WITH_64_HEX_CHARS_FROM_SERVER` (a `REPLACE` prefix on
-any other value, a real key included, is not a placeholder, and
-neither is a padded spelling: surrounding whitespace makes the
-value neither placeholder nor valid key) —
-so a group/world-readable
-auto-discovered config
-whose only PSK value is the placeholder is not refused for
-that readability alone, and draws no readable-PSK warning
-either; a list mixing a placeholder with a real key is not
-placeholder-only and keeps both. Readability is judged on
-every raw config value as written, not only the decoded
-`psk` string: under `psk` itself, any non-placeholder
-secret wrapped in an array or object, split across several
-plain object keys, whitespace-encoded, carried in nested
-or repeated container structure, or spelled as a
-non-string scalar counts as a PSK standing in the file.
-Under a wrong key, a long hex or token value or a
-non-empty container under `listen`, `transport`, or any
-other scalar key counts the same way, and short fragments
-under several keys are summed and judged in aggregate,
-fail-closed once the aggregate is secret-sized — hex,
-token, digit, and whitespace fragments and repeated empty
-containers each total across keys, so splitting material
-across keys does not evade the check merely by keeping
-each fragment under its per-value threshold. That is a
-bound, not a proof that every encoding is caught:
-fragments whose aggregate stays under the bound are not
-by themselves judged material, so the refusal and the
-warning are a guard against a readable secret standing in
-the file, not a guarantee that no split encoding can hide
-in one. Either way the verdict applies even under an
-environment override. The exemption is narrow: an empty
-or null value, an exact placeholder (a short placeholder
-list included), an empty container, a short array of
-exact placeholders, and a single-entry object wrapping a
-placeholder are exempt on the same terms; anything more
-structured under `psk` is judged as material. The placeholder is judged as the
-invalid value below, fatal when effective and inert when
-an environment or credential PSK source overrides it, and
-the readability refusal applies once a real PSK stands in
-the file.
+warning for that readability (below).
 
 Environment variables override config file values, key by key;
 a recognized server variable set to an empty value is fatal
@@ -1910,19 +1376,10 @@ rather than a silent fallback to the file, while the other
 component's variables are ignored. Configuration parsing is
 strict: unknown and duplicate config keys are fatal (a
 duplicate stays fatal even when an environment override masks
-the duplicated key), JSON nesting deeper than 10000 levels is
-fatal as a document-shape error on the same terms — including
-nesting inside a value an environment override masks, so an
-override cannot make a deeply nested value inert or eligible
-for verbatim preservation — and an invalid present value — malformed,
+the duplicated key), and an invalid present value — malformed,
 wrong type, out of range, or
 an empty string for a non-PSK key — is fatal when it is the
-effective value. A number literal outside float64 range
-(`1e999`) is an invalid value for its key on these terms,
-nested inside an invalid value included, not a document
-shape error: masked by an override it is preserved verbatim,
-and effective it is fatal scoped to its key, while an
-unknown key beside it stays fatal either way. A typo can no longer silently enable a
+effective value, so a typo can no longer silently enable a
 transport you meant to disable or resurrect a dangerous
 default. When an environment (or credential) override makes an
 invalid file value inert for that start, the override is logged
@@ -1940,8 +1397,7 @@ directory) leaves the original byte-identical with a warning
 and the defaults in memory, so no defaults were filled in on
 disk either; and an invalid environment override itself is
 fatal before any migration, with no rewrite. Unknown keys,
-duplicate keys (nested duplicates included), nesting deeper
-than 10000 levels, trailing data,
+duplicate keys (nested duplicates included), trailing data,
 and a non-object document are not invalid values eligible
 for override preservation — they stay fatal even when a key
 is overridden. Setting both `psk` and `psk_file` non-empty
@@ -1953,19 +1409,14 @@ invalid value on these terms, not an unset one: effective, it
 is fatal and no migration runs; made inert by an environment
 or credential PSK source, it is preserved verbatim if a
 migration rewrite otherwise runs, and removing that source
-makes it fatal again rather than migrated away; inert in
-an auto-discovered config, it also does not trigger the
-PSK-access readability refusal above, since no secret
-stands in the file to protect. An
+makes it fatal again rather than migrated away. An
 existing config file that is missing keys is auto-migrated
 once, after the whole configuration validates: the missing keys
 are filled with their defaults and the file is rewritten
 atomically as pretty JSON, preserving existing values, the file
 mode — permission bits plus setuid, setgid, and sticky bits,
 with the one exception that a `0000` mode is rewritten as
-`0600` rather than preserved — the owner, and the access ACL.
-Extended attributes other than the access ACL are not carried
-across the rewrite. The migrated file always
+`0600` rather than preserved — the owner, and the access ACL. The migrated file always
 carries both PSK keys, `psk` and `psk_file`, with the unused
 one empty: an empty value means unset, so the pair as migrated
 is not the both-set error below, which takes both keys
@@ -2056,11 +1507,11 @@ export SPECTER_TRANSPORT=both                  # tcp | udp | both
 | `SPECTER_PSK_FILE` | `psk_file` | — | Read PSK(s) from this file instead (see below) |
 | `SPECTER_LISTEN` | `listen` | `:43117` | Listen address, TCP+UDP same port (port 1–65535) |
 | `SPECTER_TRANSPORT` | `transport` | `both` | `tcp`, `udp`, or `both` |
-| `SPECTER_MUX` | `mux` | `on` | `off` refuses mux and udp-mux trunks, so a default (`mux:"auto"`/`"on"`) Go client cannot connect at all — set `mux:"off"` in every Go client too; then single-stream (including ASSOCIATE), udp-stream, and udp-dgram ASSOCIATE still work (matrix under Modes) |
+| `SPECTER_MUX` | `mux` | `on` | `off` refuses mux and udp-mux trunks; single-stream (including ASSOCIATE), udp-stream, and udp-dgram ASSOCIATE still work |
 | `SPECTER_BLOCK_PRIVATE` | `block_private` | `on` | Block non-public target ranges; `off` allows LAN/localhost targets |
 | `SPECTER_LOG` | `log` | `warn` | `error` \| `warn` \| `info` \| `debug` |
 | `SPECTER_STATS_SEC` | `stats_sec` | `300` | Counters summary interval, seconds (5–86400) |
-| `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (loss-based window growth; pacing, post-idle aging, aged-rate bound, and exempt lanes retained — see the per-mode matrix in the UDP section) |
+| `SPECTER_UDP_CC` | `udp_cc` | `delay` | UDP congestion control: `delay` (delay-based) or `aimd` (legacy loss-only) |
 | `SPECTER_UDP_MBPS` | `udp_mbps` | `400` | Per-session UDP pacing ceiling, true Mbit/s (1–10000) |
 | `SPECTER_UDP_GLOBAL_MBPS` | `udp_global_mbps` | `1600` | Total server UDP egress ceiling, Mbit/s (0–100000; `0` disables the global ceiling) |
 
@@ -2110,17 +1561,7 @@ and beside the binary for an auto-discovered config — never
 against the working directory; a relative `SPECTER_PSK_FILE`, by
 contrast, resolves against the working directory, since no config
 file anchors it. A `psk_file` value made inert by an environment
-PSK source is never read for its contents, but the file it
-names is still judged on the effective file's access verdict,
-bound to the opened inode: owner, symlink components,
-ancestors, writable mode or ACL, and an unverifiable
-filesystem refuse it however the config was named, group/world
-readability by mode or ACL refuses an auto-discovered config
-and warns otherwise, and a wrapped, control-char, or otherwise
-unverifiable value (one naming no clean path spelling) is
-refused for an auto-discovered config and warned about
-otherwise rather than silently inert. A named file that does
-not exist holds no secret and is not judged. The effective
+PSK source is not resolved or opened at all. The effective
 listen address is parsed as `host:port` without trimming, in
 its exact spelling: the host is empty (dual-stack wildcard)
 or a canonical IP literal, brackets belonging only to an
@@ -2140,19 +1581,8 @@ about. In the server and the Go client the warning is
 capped: at most 32 names, names over 128 characters not
 echoed, only plain variable-name characters echoed — a name
 that could forge a log line is omitted, never quoted raw —
-a name carrying hex material (a hex suffix, or a long hex
-run inside it, joined or separator-split, as in a
-credential pasted where a name belongs) is omitted the
-same way, and values never logged,
-so a crafted environment cannot inject log lines or a
-misplaced credential through the warning. The same
-redaction terms apply at the Go client, and a
-secret-shaped config or PSK path — credential material
-standing where a path belongs, joined or split by
-separators or across path components — is refused or
-reported only as redacted at both ends, never echoed;
-configured addresses and paths are likewise never quoted
-raw in startup or fatal logs. The Python
+and values never logged, so a crafted environment
+cannot inject log lines through the warning. The Python
 client warns about every plain-named unrecognized variable,
 with no count or length cap, on the same name-only terms.
 Because the recognized names include the client variables, one
@@ -2290,33 +1720,18 @@ cp client/config.example.json client/config.json
 **Go client (fast, use this):** download the `specter-client-*` binary for
 your platform, put it next to `config.json`, run it (double-click works on
 Windows). Or build: `(cd client-go && go build -o ../specter-client .)`.
-It takes at most one config path (`--` separates it from options):
-`specter-client [config.json] [--version | --help]`.
-Version and help print and exit without loading a config: the bare
-words `version` and `help` count only as the sole argument, while the
-flag spellings `-version`, `--version`, `-help`, `--help`, and `-h`
-count alone or beside one config path in either order, so
-`specter-client config.json --version` prints the version instead of
-refusing the flag. A flag after `--` is a literal path, and any other
-option is an error rather than a silently ignored flag.
 
 **Python client (legacy, portable, slower):** `client/client.py` — same
 config file at the same kind of default location (beside the
 script), with one change: it speaks single-stream TCP and UDP modes
 and has **no mux at all** — neither TCP mux nor UDP mux — and no trunk
-pool. The shipped Python client reports version 4.1.0 and
-implements the current 4.1.0 handshake, so it interoperates with
-a 4.1.0 server in its non-mux modes; it is frozen from this
-release onward and will not be updated for later protocol
-changes, so a later wire change can leave it unable to
-interoperate. The `mux` key means the same in the shared file for both
+pool. The `mux` key means the same in the shared file for both
 clients: `"on"` and `"auto"` select mux in the Go client and
 single-stream (with a warning) in the Python client, `"off"`
 selects single-stream in both, so one file serves either client.
 Mux writer batches, trunk-buffer tuning, WIN rotation, grant
 decay, and delay-based congestion control are Go-implementation
-behavior and do not apply to it — it always runs AIMD window
-behavior.
+behavior and do not apply to it — it always runs legacy AIMD.
 Config, ticket, path-safety, and wire-format rules are
 shared in intent, with the differences stated where they
 apply below: the macOS ACL entry and rights modeling, the
@@ -2340,15 +1755,12 @@ are rejected either way — do not use that path on a machine with
 untrusted local users, the ladder timing is a local side channel).
 
 ```bash
-python3 client/client.py [path/to/config.json] [--version | --help]
+python3 client/client.py [path/to/config.json]
 ```
 
 The Python client takes at most one config path (`--` separates
-it from options; version and help act only as the sole
-argument, in the spellings `-version`, `--version`, and
-`version`, and `-h`, `--help`, and `help` respectively — the
-`-help` spelling the Go client accepts is not one of them).
-Its values are validated strictly: the PSK must be
+it from options; `--version`/`--help` act only as the sole
+argument). Its values are validated strictly: the PSK must be
 exactly 64 hex characters, `server` and SOCKS credentials reject
 whitespace and control characters, and `port`/`udp_mbps` accept
 plain decimal only (no underscores, `nan`, or `inf`).
@@ -2840,9 +2252,9 @@ key order in the Python client, map order in the Go client.
 | `port` | `43117` | Server port, 1–65535 |
 | `psk` | — | 64 hex chars, must match one of the server's PSKs |
 | `transport` | `auto` | `tcp`, `udp`, or `auto` (race). **Warning:** `auto` races both legs and both may dial the target, so the target can see two connections with one closed immediately; pick `tcp` or `udp` explicitly if duplicate dials matter |
-| `mux` | `auto` | Go client: `on` and `auto` = mux trunks (TCP and UDP carriers, no network-selected fallback — against a `SPECTER_MUX=off` server this cannot connect at all; use `off` there); `off` = single-stream / udp-stream for CONNECT, and for UDP ASSOCIATE a single-stream session over TCP or a udp-dgram session over UDP (`auto` races those two carriers). Python never muxes and uses those same non-mux carriers, with a warning for `on`/`auto`, so one file serves either client |
+| `mux` | `auto` | Go client: `on` and `auto` = mux trunks (TCP and UDP carriers, no network-selected fallback); `off` = single-stream / udp-stream for CONNECT, and for UDP ASSOCIATE a single-stream session over TCP or a udp-dgram session over UDP (`auto` races those two carriers). Python never muxes and uses those same non-mux carriers, with a warning for `on`/`auto`, so one file serves either client |
 | `mux_trunks` | `4` | Go client trunk pool size per carrier, 1–8 (ignored by Python) |
-| `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd` (retained mechanisms per the UDP-section matrix); `SPECTER_UDP_CC` env overrides. Python accepts it but always runs AIMD window behavior |
+| `udp_cc` | `delay` | UDP congestion control: `delay` or `aimd`; `SPECTER_UDP_CC` env overrides. Python accepts it but always runs legacy AIMD |
 | `udp_mbps` | `400` | Client UDP pacing ceiling, true Mbit/s, 1–10000 (see semantics warning above) |
 | `early_reply` | `false` | Optimistic SOCKS success before dial result (see below) |
 | `socks_listen` | `127.0.0.1:10867` | SOCKS5 listen address |
@@ -2859,15 +2271,6 @@ Env vars override the file: `SPECTER_SERVER`, `SPECTER_PORT`,
 `SPECTER_PSK`, `SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_SOCKS_LISTEN`,
 `SPECTER_SOCKS_USER`, `SPECTER_SOCKS_PASS`, `SPECTER_UDP_MBPS`,
 `SPECTER_UDP_CC`, `SPECTER_LOG` (plus `SPECTER_STRICT_CONFIG=1`, above).
-`SPECTER_PORT` takes the exact plain decimal spelling only — no
-sign, no leading zeros, no padding, no fraction or exponent
-(`43117`, not `+43117`, `043117`, ` 43117`, or `43117.0`) — and the
-value must still land in 1–65535. The SOCKS credentials are taken
-exactly as written in the file and in the environment alike in the
-Go client, so a whitespace-only `socks_user`/`socks_pass` pair is a
-set credential in both; only a truly empty environment value is the
-set-but-empty error for those two names, while every other
-recognized name keeps the whitespace-only spelling as that error.
 An unrecognized `SPECTER_*` variable is warned about by name
 and ignored by the server and both clients, so a typo
 cannot silently leave the intended setting at its default.
@@ -2876,26 +2279,8 @@ not warned about. In the server and the Go client the
 warning is capped: at most 32 names are warned about, a name
 longer than 128 characters is not echoed, only plain
 variable-name characters are echoed at all — a name that
-could forge a log line is omitted, never quoted raw — a
-name carrying hex material (a hex suffix, or a long hex run
-inside it, counted across underscore, dot, and space
-separators so a split credential cannot evade the check, as
-in a credential pasted where a name belongs)
-is omitted the same way at both ends, and values are
-never logged.
-Startup and fatal logs likewise never quote configured
-server, listen, or SOCKS addresses or config/PSK file paths
-raw, since a credential pasted into any of those fields
-would otherwise land in the log; a secret-shaped config
-or PSK path, joined or split by separators or across path
-components, is refused or reported only as redacted on
-the same terms at the server and in the Go client. On
-Windows, environment names are case-insensitive: a
-case variant of a known name (`specter_psk`, `Specter_Port`)
-is honored by lookup in the Go client and is recognized,
-not warned about as ignored, while an unrecognized name is
-warned about in the spelling it was set with. The Python
-client warns about
+could forge a log line is omitted, never quoted raw — and
+values are never logged. The Python client warns about
 every plain-named unrecognized variable, with no count or
 length cap, on the same name-only terms. That recognition
 is what lets one environment serve both components, but the
@@ -2911,7 +2296,7 @@ egress ceiling and the Go client's pacing ceiling at once,
 in the same exact JSON number spelling on both sides
 (`400`, `4e2`, `400.0`; not `+400`, `0400`, or `400.`);
 `SPECTER_UDP_CC` and `SPECTER_LOG` set both sides (the
-Python client still runs AIMD window behavior, and the log defaults
+Python client still runs legacy AIMD, and the log defaults
 differ); a padded enum value on a shared name
 (`SPECTER_TRANSPORT`, `SPECTER_MUX`, `SPECTER_UDP_CC`,
 `SPECTER_LOG`) is fatal to the server and to the Go client
@@ -2957,9 +2342,7 @@ trackable; any file whose name contains
 `api_key`, or `apikey` in any
 letter case, and key files (`*.key`, `*.pem`, `*.p12`,
 `*.pfx`, `*.der`, `*.p8`, `*.asc`, `*.gpg`, `*.pgp`,
-`*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, `*.p7` and
-`*.p7b`/`*.p7c`/`*.p7m`/`*.p7s` and their kin, `*.pkcs8`,
-`*.keyring`, suffix copies
+`*.keystore`, `*.jks`, `*.kdbx`, `*.ovpn`, suffix copies
 included, a plain `key`
 file, `id_rsa*` and friends); the plain-text and bare
 secret-bearing names `secret.txt`, `credentials` and
@@ -2967,30 +2350,7 @@ secret-bearing names `secret.txt`, `credentials` and
 `keys`, `auth`, `private-key.txt`, `private_key.txt`,
 `privatekey` and `privatekey.txt`, the credential-store
 names `.git-credentials`, `git-credentials`, and their
-underscore and concatenated spellings, separator-led
-config and credentials names (`specter-config`,
-`foo-config`, `aws-credentials`, suffix copies included),
-preshared and shared keys (`preshared-key`, `shared-key`,
-and separator-led `*-key` names generally), extensionless
-secret-bearing compound names (`config-backup`,
-`ticket-cache`, `keyfile`, `passphrase`, and `masterkey`,
-with their `-`/`_`/space separator and concatenated
-spellings and suffix copies, while source under those stems
-such as `keyfile.go` and `passphrase_test.go` stays
-trackable), seed and
-mnemonic files (`seed.txt`, `mnemonic.txt`, `seed-phrase`,
-`recovery-phrase`, `backup-codes`), vault and wallet files
-(`vault`, `wallet`), histories (`history`, `.bash_history`,
-the shortened `.hist` form, shell session directories such as
-`.bash_sessions/` and `.zsh_sessions/` and `*.session`
-files, and the other shell and tool history names), bearer, OTP
-and TOTP, JWT, OAuth, htpasswd and passwd, and truststore
-names, and encrypted or key-set extensions (`*.enc`,
-`*.jwk`, `*.encrypted`, `*.cipher`, certificate and
-related containers), with ordinary source under those
-stems (`specter-config.go`, `seed.go`, `vault.go`,
-`history.go`, `secret_test.go`) staying trackable,
-`config.txt`,
+underscore and concatenated spellings, `config.txt`,
 `config.md`, `ticket.txt`, `tickets.txt`, `ticket.md`,
 `tickets.md`, `pass.txt`, and `pass.md`, with their copy
 forms (`pass copy`, `Copy of pass.txt`) and suffix copies
@@ -3001,12 +2361,8 @@ source under those stems (`auth.go`, `private.go`,
 trackable with it;
 secret-bearing containers and credential files (`*.db`,
 `*.sqlite`, `*.sqlite3`, `*.plist`, `*.ppk`, `*.cnf`,
-`*.tfstate`, `*.tfvars`, `*.tfplan`, `*.sst`, `*.dbtmp`,
-`*.leveldb` and the LevelDB directory files `CURRENT`,
-`LOCK`, `MANIFEST-*`, and `LOG`, `*.dat`, `*.bin`, `*.dump`, `*.hcl`,
-`*.reg`, `*.hjson`, `*.props`, `*.settings`, `auth.txt`, and
-bare, dotfile, or underscore `netrc` (`_netrc` included),
-`hgrc` and `.hg/`, `direnv`/`.direnv`, `.envrc`, `pgpass`,
+`*.tfstate`, `*.tfvars`, `*.dat`, `*.bin`, `*.dump`, `*.hcl`,
+`*.reg`, `auth.txt`, and bare or dotfile `netrc`, `pgpass`,
 `npmrc`, `dockercfg`, and `pypirc`, suffix copies included,
 while a longer extension such as `database.md` or
 `registry.go` stays trackable); virtual-machine, key-store,
@@ -3026,7 +2382,7 @@ backups (`.config-*`, `.#*`, `#*#`, `.specter-server.json.tmp-*`,
 `*.swp`, `*.swo`, `*.swx`, `thumbs.db`, `desktop.ini`,
 `.DS_Store`); env files in any letter case (`.env*`, `.ENV*`, `env`,
 `env.*`, `env-*`, `env_*`, a digit suffix such as `env2`,
-`*.env`, `envrc*`, `*.envrc`, and their case variants); crash dumps
+`*.env`, `envrc*`, and their case variants); crash dumps
 (`core`, `core.*`, `*.core`, `vgcore.*`,
 `*.dmp`, `*.mdmp`, `*.hprof`), which can carry key material
 from process memory; and
@@ -3034,20 +2390,7 @@ built binaries including release-style names with hyphen or
 underscore platform suffixes
 (`specter-server`, `specter-client`, `specter-server-*`,
 `specter-client-*`, `specter-server_*`, `specter-client_*`,
-the bare underscore forms `specter_server` and
-`specter_client` with their `-`/`_` separator suffixes
-(`specter_server-*`, `specter_client-*`,
-`specter_server_*`, `specter_client_*`),
-digit and `.copy` copies of any of them, and their
-trailing-dot, trailing-space, alternate-data-stream, and
-log-test spellings (`specter_server.`, `specter_client`
-with a trailing space, `specter_server:stream`,
-`specter_client.log_test.go`), while source under those
-stems (`specter_server.go`, `specter_server_test.go`,
-`specter_client.go`, `specter_client_test.go`) stays
-trackable,
-versioned release names such as
-`specter-v4.1.0-linux-amd64` and `specter_4.1.0_linux_amd64`,
+digit and `.copy` copies of either,
 and the bare platform forms `specter-linux-*`,
 `specter-darwin-*`, `specter-windows-*` and their kin,
 the architecture-only and further-system forms
@@ -3062,12 +2405,7 @@ leaves behind (`specter` at the root, `server/server`,
 `client-go/client-go`, `main`, `a.out`), test binaries and
 build artifacts (`*.test`, `*.o`, `*.a`, `*.obj`, `*.lib`,
 `*.pdb`, `*.dSYM/`, `*.out`, `__pycache__/`, `*.pyc`,
-coverage and profile output, while coverage source and
-documentation — `coverage.go`, `coverage_test.go`, and
-`coverage.md` — stay trackable, as do source and
-documentation under the LevelDB and history stems above
-(`current.go`, `lock.go`, `manifest.md`, `log.go`,
-`hist.go`, `envrc.go`));
+coverage and profile output);
 and archives and installable packages (`*.zip`, `*.tar`,
 `*.tgz`, `*.gz`, `*.bz2`, `*.xz`, `*.zst`, `*.lz4`,
 `*.lzma`, `*.7z`, `*.rar`, `*.cab`, `*.jar`, `*.war`,
@@ -3079,20 +2417,7 @@ included, plus the renamed `*.zipx`, numbered
 split-archive parts such as `config.7z.001`, and suffix
 copies of any of them such as `archive.zip.copy`), since
 an archive of a config
-directory carries the PSK and tickets inside it; systemd
-unit files of every type (`*.service`, `*.socket`,
-`*.timer`, `*.mount`, `*.target`, `*.path`) and their
-drop-in directories (`*.service.d/` and kin, everything
-under them with or without a `.conf` suffix), the checked-in
-`specter-server.service` staying trackable by exact path;
-launcher scripts and desktop entries (`run.sh`, `run.ps1`,
-`run.bat`, `run.cmd`, `start.sh`, `start.ps1`, `start.bat`,
-`start.cmd`, `*.desktop`); and office exports (`*.doc`,
-`*.docx`, `*.docm`, `*.xls`, `*.xlsx`, `*.xlsm`, `*.ppt`,
-`*.pptx`, `*.pptm`, `*.odt`, `*.ods`, `*.odp`, `*.rtf`,
-`*.csv`, `*.pdf`), macro-enabled forms included, while
-ordinary source under those stems (`path.go`, `target.go`,
-`timer.go`, `csv.go`, `pdf.go`) stays trackable. Trailing-dot,
+directory carries the PSK and tickets inside it. Trailing-dot,
 trailing-space, and alternate-data-stream spellings of these
 names stay out as well — `archive.zip` with a trailing space,
 `specter-server` with a trailing dot, and
@@ -3106,9 +2431,8 @@ same terms; the log-test un-ignore is re-asserted against
 every family above, combined suffix copies included, so
 `.env.log_test.go`, `config.json.log_test.go`,
 `archive.zip.log_test.go`, `archive.zip2.log_test.go`,
-`capture.pcap2.log_test.go`, `key:stream.log_test.go`,
-`specter-server.log_test.go`, and
-`specter_server.log_test.go`
+`capture.pcap2.log_test.go`, `key:stream.log_test.go`, and
+`specter-server.log_test.go`
 stay ignored as copies under a source-looking suffix. The
 checked-in examples (`client/config.example.json` and
 `server/env.example`) are explicitly un-ignored by path —
@@ -3193,15 +2517,8 @@ the server unresolved and resolved there.)
   queue drops it, the table closes, or the destination write
   fails, and a reply dropped after queueing — aged past five
   seconds at emission, shed, or lost with its carrier — is
-  refunded exactly once and refreshes no destination. Reply
-  charges commit at the first successful wire send, not at
-  packetization into the reliable session: a packet dropped
-  pre-wire and queued for retransmit has refreshed nothing.
-  On a TCP carrier a partial write charges by the bytes
-  written: records the write reached commit, records past
-  the written prefix refund. The client's own ASSOCIATE pacing
-  bucket follows the same rule: tokens for a datagram then
-  dropped — oversize, a
+  refunded exactly once and refreshes no destination. The client's own ASSOCIATE pacing bucket follows the
+  same rule: tokens for a datagram then dropped — oversize, a
   full droppable queue, no pinned client — are refunded, so
   dropped traffic cannot pace out datagrams that would have
   been forwarded. Empty-payload datagrams are dropped in both
@@ -3255,13 +2572,7 @@ the server unresolved and resolved there.)
   unacknowledged across a tombstone re-admission releases
   only its own stale hold at the ack and the entry then
   ages out normally, and each admission settles exactly
-  once so a success closes its custody chain. A datagram
-  admission's commit is provisional until its carrier
-  reaches the wire or is acknowledged: unholding a failed
-  carrier clears that provisional commit with the hold, so
-  the admission rolls back on the usual terms, and only a
-  wire- or acknowledgement-proven commit stands as a
-  refresh of the routing entry. The client's
+  once so a success closes its custody chain. The client's
   routing table matches the server cap at 64 destinations:
   a new destination at the cap is refused locally while the
   standing entries are live (only an expired entry frees a
@@ -3300,8 +2611,7 @@ console shows access logs; server defaults `warn`). Nothing secret
 (no keys, no PSKs) is ever logged. Startup configuration
 warnings print even at `error` in the server and the Go
 client — a config or PSK file accessible beyond its owner,
-private blocking off, mux off on the server (mux and udp-mux
-clients will be refused), an unknown environment variable, a
+private blocking off, an unknown environment variable, a
 hostname `server` leaking to the local resolver, a migration
 that could not be written, an unauthenticated non-loopback
 SOCKS listener — since each names a state the operator has to
@@ -3310,8 +2620,7 @@ The Python client's warnings follow the level, `error`
 included, so those same states are silent there at `error`.
 
 - `warn`: configuration warnings (world-readable PSK file,
-  private blocking off, server mux off), failed connects,
-  carrier failures. Repeated
+  private blocking off), failed connects, carrier failures. Repeated
   noise is rate-limited with a suppressed count.
 - `info`: startup line, periodic counters summary, and a client
   access log with the full target.
@@ -3331,4 +2640,4 @@ included, so those same states are silent there at `error`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Do what you want, don't blame us.
+MIT — do what you want, don't blame us.

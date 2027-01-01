@@ -100,8 +100,8 @@ func TestColdHelloPresentedTicketGate(t *testing.T) {
 }
 
 // Early server-to-client DATA is accepted only under an
-// early-accepted reply. On a cold handshake it is
-// dropped without charging the budget.
+// early-accepted reply or a presented cookie. On a cold
+// handshake it is dropped without charging the budget.
 func TestEarlyDataReceiveGate(t *testing.T) {
 	payload := append(make([]byte, udpDataPrefix),
 		[]byte("hello")...)
@@ -112,13 +112,19 @@ func TestEarlyDataReceiveGate(t *testing.T) {
 		t.Fatalf("cold early DATA accepted: charged %d "+
 			"pending %d", cold.earlyDgrams, len(cold.pending))
 	}
-	u := testUDPSession(t, modeUDPStream)
-	u.earlyAccepted = true
-	u.handleDatagram(
-		serverDatagram(u, udpData, 1, payload, true))
-	if u.earlyDgrams != 1 {
-		t.Fatalf("accepted early DATA charged %d, want 1",
-			u.earlyDgrams)
+	for _, gate := range []string{"accepted", "cookie"} {
+		u := testUDPSession(t, modeUDPStream)
+		if gate == "accepted" {
+			u.earlyAccepted = true
+		} else {
+			u.cookiePresented = true
+		}
+		u.handleDatagram(
+			serverDatagram(u, udpData, 1, payload, true))
+		if u.earlyDgrams != 1 {
+			t.Fatalf("%s early DATA charged %d, want 1",
+				gate, u.earlyDgrams)
+		}
 	}
 }
 

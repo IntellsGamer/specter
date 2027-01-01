@@ -374,18 +374,16 @@ func TestDataCreditOnlyOnAcceptance(t *testing.T) {
 	s.conn = &captureWriter{}
 	s.validated = true
 	s.fsProven = true
-	// Fill the reorder buffer to its entry cap, so
-	// the replayed sequence past it is never parked.
-	for seq := uint64(2); seq < 2+udpPendingMax; seq++ {
+	for seq := uint64(2); seq < 258; seq++ {
 		s.pending[seq] = []byte{1}
 	}
-	s.pendingBytes = udpPendingMax
+	s.pendingBytes = 256
 	past := time.Now().Add(-time.Hour)
 	s.lastSeen = past
 	s.peerRwnd = 12345
 	data := make([]byte, 24+5)
 	copy(data[24:], "hello")
-	pkt := sealClientDatagram(s, udpDATA, 2+udpPendingMax+100, data)
+	pkt := sealClientDatagram(s, udpDATA, 300, data)
 	for i := 0; i < 3; i++ {
 		s.handleDatagram(udpEvent{pkt: pkt, addr: s.peer})
 	}

@@ -60,14 +60,8 @@ func TestCCInflightCapAndPaceRate(t *testing.T) {
 		t.Fatalf("inflight cap = %d, want ~%d", cap, want)
 	}
 	rate := u.paceRateLocked()
-	// Probe gain scales with the baseline delay so
-	// the queue built per round trip stays near the
-	// target, floored above wire overhead plus
-	// ACK-window dilution: at 300ms the scaled
-	// 1+25/300 sits under the floor, so pacing is
-	// the estimate times the floor gain.
-	if rate < 56000 || rate > 59000 {
-		t.Fatalf("pace rate = %v, want ~57.5k (estimate*probe gain floor)", rate)
+	if rate < 60000 || rate > 65000 {
+		t.Fatalf("pace rate = %v, want ~62.5k (estimate*probe gain)", rate)
 	}
 	if b := paceBurst(rate); b != 2*(udpMaxChunk+udpDataPrefix) {
 		t.Fatalf("slow-link burst = %v, want 2-packet floor", b)
@@ -77,14 +71,7 @@ func TestCCInflightCapAndPaceRate(t *testing.T) {
 	}
 	// Queueing: cap drops to BDP + target queue and pacing drains
 	// below the estimate, bounding queueing delay near the target.
-	// The trough sample carries the queue: srtt alone is jitter
-	// shape until a sample stands in the trough.
 	u.srtt = 1300 * time.Millisecond
-	for i := 0; i < 8; i++ {
-		u.ccSampleLocked(1300*time.Millisecond, 0,
-			now.Add(600*time.Millisecond+
-				time.Duration(i)*10*time.Millisecond))
-	}
 	qcap := u.ccInflightCapLocked()
 	qwant := int(50000*(0.3+ccQueueTarget.Seconds())) + 2*(udpMaxChunk+udpDataPrefix)
 	if qcap < qwant*9/10 || qcap > qwant*11/10 {
@@ -213,17 +200,11 @@ func TestCCBwEstStallAndDecay(t *testing.T) {
 	if u.bwEst < 9e6 {
 		t.Fatalf("bwEst decayed too fast per sample: %v", u.bwEst)
 	}
-	// Upward tracking is bounded: an ACK compression
-	// burst over a short interval measures the burst,
-	// not capacity, and does not raise the estimate;
-	// delivery sustained over a meaningful fraction of
-	// srtt raises it at most a probe gain per srtt.
+	// Upward tracking is fast but bounded per sample: an ACK
+	// compression burst must not multiply the estimate without
+	// limit in one interval.
 	u.ccSampleLocked(0, 200000, now.Add(2*time.Second+10*time.Millisecond))
-	if u.bwEst > 10e6 {
-		t.Fatalf("bwEst rose on a compression burst: %v", u.bwEst)
-	}
-	u.ccSampleLocked(0, 400000, now.Add(2*time.Second+35*time.Millisecond))
-	if u.bwEst < 11e6 || u.bwEst > 13e6 {
+	if u.bwEst < 15e6 || u.bwEst > 21e6 {
 		t.Fatalf("bwEst upward tracking out of bounds: %v", u.bwEst)
 	}
 }

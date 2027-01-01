@@ -646,8 +646,8 @@ func TestClassifyNetUnreach(t *testing.T) {
 func TestOnAckClampsRwnd(t *testing.T) {
 	s := &udpSession{unacked: map[uint64]*udpPkt{}, cwnd: 16 << 10, ssthresh: 2 << 20}
 	s.onAck(0, 0, 64<<20, 0)
-	if s.peerRwnd != 32<<20 {
-		t.Fatalf("peerRwnd %d, want clamped to memory bound", s.peerRwnd)
+	if s.peerRwnd != 2<<20 {
+		t.Fatalf("peerRwnd %d, want clamped to 2MiB", s.peerRwnd)
 	}
 }
 

@@ -133,19 +133,8 @@ func TestClientPromisedRecvAccounting(t *testing.T) {
 	if grant != 0 {
 		t.Fatalf("trickle grant %d, want withheld", grant)
 	}
-	// The promised sum charges the larger of the
-	// window and the promise still parkable: decay
-	// withholding retires part of the promise, and
-	// the rest stays charged until it retires.
-	want := s.recvTgt
-	if s.ceilPromised > want {
-		want = s.ceilPromised
-	}
-	if got := trunk.promisedRecv.Load(); got != want {
-		t.Fatalf("promised %d after decay, want %d", got, want)
-	}
-	if want >= 2*muxInitWin {
-		t.Fatalf("promise %d not retired by withholding", want)
+	if got := trunk.promisedRecv.Load(); got != s.recvTgt {
+		t.Fatalf("promised %d after decay, want %d", got, s.recvTgt)
 	}
 	trunk.killStream(s, false)
 	if got := trunk.promisedRecv.Load(); got != 0 {
@@ -423,8 +412,6 @@ func TestClientTrickleWindowShrinksToFairWithinMinute(t *testing.T) {
 	s.mu.Lock()
 	s.recvTgt = 15 << 20
 	s.recvCeil = s.recvTgt
-	s.ceilPromised = s.recvTgt
-	s.chargedWin = s.recvTgt
 	s.mu.Unlock()
 	var promised int64
 	for _, other := range streams {

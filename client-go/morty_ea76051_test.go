@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -75,8 +74,6 @@ func setupTicketCache(t *testing.T) {
 	oldPending, oldBackoff := ticketPrunePending,
 		ticketPruneBackoff
 	oldRetry := ticketRetryScheduled
-	oldBudget := ticketPersistBudget
-	ticketPersistBudget = 5 * time.Second
 	ticketMem = map[string][]byte{}
 	ticketDeleted = map[string]time.Time{}
 	ticketDeletedBound = map[string]int64{}
@@ -89,7 +86,6 @@ func setupTicketCache(t *testing.T) {
 	ticketMu.Unlock()
 	t.Cleanup(func() {
 		cfg, cfgPath, psk = oldCfg, oldCfgPath, oldPsk
-		ticketPersistBudget = oldBudget
 		ticketMu.Lock()
 		ticketMem, ticketDirty = oldMem, oldDirty
 		ticketDeleted = oldDeleted
@@ -177,12 +173,6 @@ func TestTicketCacheConcurrentSaveLoad(t *testing.T) {
 func TestLoadTicketDoesNotResurrectStale(t *testing.T) {
 	setupTicketCache(t)
 	stale := freshTicket(0x11)
-	// The stale ticket is issued earlier, not in the
-	// same second: same-second ordering is by identity
-	// hash, so a same-second fixture passes or fails
-	// on the hash instead of on freshness.
-	binary.BigEndian.PutUint32(stale[0:4],
-		uint32(time.Now().Add(-10*time.Second).Unix()))
 	fresh := freshTicket(0x22)
 	seed, _ := json.Marshal(map[string]string{
 		ticketKey(1, 2): base64.StdEncoding.EncodeToString(stale),

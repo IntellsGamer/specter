@@ -138,7 +138,7 @@ func TestTrunkBufTunerIdleSemantics(t *testing.T) {
 // fields and echo timestamp are not acted on.
 func TestEarlyDataPiggybackAckIgnored(t *testing.T) {
 	u := testUDPSession(t, modeUDPStream)
-	u.earlyAccepted = true
+	u.cookiePresented = true
 	u.cwnd = 64 << 10
 	u.ssthresh = 2 << 20
 	u.rwndRemote = 12345
@@ -174,24 +174,25 @@ func TestEarlyDataPiggybackAckIgnored(t *testing.T) {
 	}
 }
 
-// A RETRY cookie does not authorize early DATA in
-// any mode; only an early-accepted reply does. A
-// cookie presentation alone leaves early-key DATA
-// refused in udp-stream and udp-mux alike.
+// A RETRY cookie authorizes early DATA in udp-stream
+// mode only; udp-mux requires an early-accepted reply.
 func TestCookieEarlyDataModeGate(t *testing.T) {
 	data := append(make([]byte, udpDataPrefix), []byte("hi")...)
-	for _, mode := range []byte{modeUDPStream, modeUDPMux} {
-		u := testUDPSession(t, mode)
-		dg := serverDatagram(u, udpData, 1, data, true)
-		if _, _, _, _, err := u.open(dg); err == nil {
-			t.Fatalf("mode %d: early DATA accepted "+
-				"without an early-accepted reply", mode)
-		}
-		u.earlyAccepted = true
-		if _, _, _, early, err := u.open(dg); err != nil || !early {
-			t.Fatalf("mode %d: early-accepted DATA "+
-				"refused: %v", mode, err)
-		}
+	mux := testUDPSession(t, modeUDPMux)
+	mux.cookiePresented = true
+	dg := serverDatagram(mux, udpData, 1, data, true)
+	if _, _, _, _, err := mux.open(dg); err == nil {
+		t.Fatal("cookie authorized early DATA in udp-mux mode")
+	}
+	mux.earlyAccepted = true
+	if _, _, _, early, err := mux.open(dg); err != nil || !early {
+		t.Fatalf("early-accepted udp-mux DATA refused: %v", err)
+	}
+	stream := testUDPSession(t, modeUDPStream)
+	stream.cookiePresented = true
+	dg = serverDatagram(stream, udpData, 1, data, true)
+	if _, _, _, early, err := stream.open(dg); err != nil || !early {
+		t.Fatalf("cookie udp-stream early DATA refused: %v", err)
 	}
 }
 

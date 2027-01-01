@@ -42,16 +42,8 @@ func trunkTCPInfo(c net.Conn) trunkInfoSample {
 			}
 			return time.Duration(v) * time.Millisecond
 		}
-		// Rttcur is the current sample, not a
-		// lifetime minimum: reporting it as one
-		// lets a queue-inflated sample expire the
-		// baseline upward. The tuner derives its
-		// baseline from the recent samples and the
-		// ping probe minimum instead.
+		sample.minRTT = ms(info.Rttcur)
 		sample.recentRTT = ms(info.Srtt)
-		if sample.recentRTT == 0 {
-			sample.recentRTT = ms(info.Rttcur)
-		}
 		queued := uint64(info.Snd_sbbytes)
 		if info.Txbytes >= info.Txretransmitbytes+queued {
 			sample.acked = info.Txbytes -

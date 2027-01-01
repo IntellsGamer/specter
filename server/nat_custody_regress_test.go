@@ -125,10 +125,10 @@ func TestNATReplyAgedPendingChunk(t *testing.T) {
 
 // A reply appended to the session send buffer drops
 // aged at packetization splice, refunded with no
-// refresh; a fresh reply commits at its first
-// successful wire send, not at packetization. An
-// already-aged reply drops at actor append instead
-// of entering the buffer.
+// refresh; a fresh reply commits when packetization
+// first consumes its segment. An already-aged reply
+// drops at actor append instead of entering the
+// buffer.
 func TestNATReplySegmentCustody(t *testing.T) {
 	bucket := custodyBucket()
 	before := regressBalance(bucket)
@@ -159,14 +159,9 @@ func TestNATReplySegmentCustody(t *testing.T) {
 		ids:     []essentialIdentity{{}},
 		charges: []*natCharge{charge},
 	})
-	charges := s.consumeSendSegments(5)
-	if committed.Load() || len(charges) != 1 {
-		t.Fatal("packetization settled the charge")
-	}
-	pkt := &udpPkt{charges: charges}
-	s.markSent(pkt, time.Now())
+	s.consumeSendSegments(5)
 	if !committed.Load() {
-		t.Fatal("wire send did not commit the charge")
+		t.Fatal("packetization did not commit the charge")
 	}
 	if got := regressBalance(bucket); !balanceNear(bucket, before-100) {
 		t.Fatalf("committed charge refunded: balance %v",
