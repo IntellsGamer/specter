@@ -905,3 +905,107 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 *.[kK][dD][bB][xX][._0-9-]*
 *.[oO][vV][pP][nN]
 *.[oO][vV][pP][nN][._0-9-]*
+
+# Bare config and ticket names, with no extension: a
+# config passed by explicit path and a ticket file
+# saved by hand carry the same contents under the bare
+# name, its digit, hash and copy suffixes (config2,
+# ticket-deadbeef, config copy, Copy of ticket), its
+# trailing-dot, trailing-space and stream spellings,
+# and the log-test segment. The singular ticket cache
+# name and a .ticket extension carry bearer tickets on
+# the same terms as the plural cache name above. A
+# source name that merely starts with these words
+# (config_test.go, ticket-foo.go) matches none of
+# these: the suffix forms are digit, hash, copy and
+# separator spellings, not a following word. This
+# block stands after the log-test and example
+# negations, so those spellings stay ignored here.
+[cC][oO][nN][fF][iI][gG]
+[cC][oO][nN][fF][iI][gG][0-9]*
+[cC][oO][nN][fF][iI][gG][-_][0-9]*
+[cC][oO][nN][fF][iI][gG][-_.][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*
+[cC][oO][nN][fF][iI][gG].[sS][hH][aA]256*
+[cC][oO][nN][fF][iI][gG].[sS][hH][aA]512*
+[cC][oO][nN][fF][iI][gG].[mM][dD]5*
+[cC][oO][nN][fF][iI][gG].[cC][oO][pP][yY]*
+[cC][oO][nN][fF][iI][gG][ ][cC][oO][pP][yY]*
+[cC][oO][nN][fF][iI][gG][ ]-[ ][cC][oO][pP][yY]*
+[cC][oO][nN][fF][iI][gG][ (][cC][oO][pP][yY][)]*
+[cC][oO][pP][yY][ ][oO][fF][ ][cC][oO][nN][fF][iI][gG]*
+[cC][oO][nN][fF][iI][gG].
+[cC][oO][nN][fF][iI][gG].[ .]*
+[cC][oO][nN][fF][iI][gG][ ]*
+[cC][oO][nN][fF][iI][gG]:*
+[cC][oO][nN][fF][iI][gG].:*
+[cC][oO][nN][fF][iI][gG].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[cC][oO][nN][fF][iI][gG][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[tT][iI][cC][kK][eE][tT]
+[tT][iI][cC][kK][eE][tT][0-9]*
+[tT][iI][cC][kK][eE][tT][-_][0-9]*
+[tT][iI][cC][kK][eE][tT][-_.][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*
+[tT][iI][cC][kK][eE][tT].[sS][hH][aA]256*
+[tT][iI][cC][kK][eE][tT].[sS][hH][aA]512*
+[tT][iI][cC][kK][eE][tT].[mM][dD]5*
+[tT][iI][cC][kK][eE][tT].[tT][xX][tT]*
+[tT][iI][cC][kK][eE][tT].[cC][oO][pP][yY]*
+[tT][iI][cC][kK][eE][tT][ ][cC][oO][pP][yY]*
+[tT][iI][cC][kK][eE][tT][ ]-[ ][cC][oO][pP][yY]*
+[tT][iI][cC][kK][eE][tT][ (][cC][oO][pP][yY][)]*
+[cC][oO][pP][yY][ ][oO][fF][ ][tT][iI][cC][kK][eE][tT]*
+[tT][iI][cC][kK][eE][tT].
+[tT][iI][cC][kK][eE][tT].[ .]*
+[tT][iI][cC][kK][eE][tT][ ]*
+[tT][iI][cC][kK][eE][tT]:*
+[tT][iI][cC][kK][eE][tT].:*
+[tT][iI][cC][kK][eE][tT].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[tT][iI][cC][kK][eE][tT][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[tT][iI][cC][kK][eE][tT][sS]
+[tT][iI][cC][kK][eE][tT][sS][0-9]*
+[tT][iI][cC][kK][eE][tT][sS][-_][0-9]*
+[tT][iI][cC][kK][eE][tT][sS][-_.][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*
+[tT][iI][cC][kK][eE][tT][sS].[sS][hH][aA]256*
+[tT][iI][cC][kK][eE][tT][sS].[sS][hH][aA]512*
+[tT][iI][cC][kK][eE][tT][sS].[mM][dD]5*
+[tT][iI][cC][kK][eE][tT][sS].[cC][oO][pP][yY]*
+[tT][iI][cC][kK][eE][tT][sS][ ][cC][oO][pP][yY]*
+[tT][iI][cC][kK][eE][tT][sS][ ]-[ ][cC][oO][pP][yY]*
+[tT][iI][cC][kK][eE][tT][sS][ (][cC][oO][pP][yY][)]*
+[cC][oO][pP][yY][ ][oO][fF][ ][tT][iI][cC][kK][eE][tT][sS]*
+[tT][iI][cC][kK][eE][tT][sS].
+[tT][iI][cC][kK][eE][tT][sS].[ .]*
+[tT][iI][cC][kK][eE][tT][sS][ ]*
+[tT][iI][cC][kK][eE][tT][sS]:*
+[tT][iI][cC][kK][eE][tT][sS].:*
+[tT][iI][cC][kK][eE][tT][sS].[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+[tT][iI][cC][kK][eE][tT][sS][ .:0-9_-]**.[lL][oO][gG]_[tT][eE][sS][tT].[gG][oO]
+*[sS][pP][eE][cC][tT][eE][rR]-[tT][iI][cC][kK][eE][tT]*
+*.[tT][iI][cC][kK][eE][tT]*
+
+# Release-style binary names carrying only an
+# architecture, or an operating system the patterns
+# above do not name, with either separator: the
+# trailing star covers suffix copies and the log-test
+# segment on the same terms as the named systems.
+[sS][pP][eE][cC][tT][eE][rR][-_][aA][mM][dD]64*
+[sS][pP][eE][cC][tT][eE][rR][-_][aA][rR][mM]*
+[sS][pP][eE][cC][tT][eE][rR][-_][aA][aA][rR][cC][hH]64*
+[sS][pP][eE][cC][tT][eE][rR][-_]386*
+[sS][pP][eE][cC][tT][eE][rR][-_][xX]86_64*
+[sS][pP][eE][cC][tT][eE][rR][-_][xX]64*
+[sS][pP][eE][cC][tT][eE][rR][-_][mM][iI][pP][sS]*
+[sS][pP][eE][cC][tT][eE][rR][-_][pP][pP][cC]64*
+[sS][pP][eE][cC][tT][eE][rR][-_][rR][iI][sS][cC][vV]64*
+[sS][pP][eE][cC][tT][eE][rR][-_][sS]390[xX]*
+[sS][pP][eE][cC][tT][eE][rR][-_][lL][oO][oO][nN][gG]64*
+[sS][pP][eE][cC][tT][eE][rR][-_][wW][aA][sS][mM]*
+[sS][pP][eE][cC][tT][eE][rR]_[fF][rR][eE][eE][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]_[oO][pP][eE][nN][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR]_[nN][eE][tT][bB][sS][dD]*
+[sS][pP][eE][cC][tT][eE][rR][-_][aA][nN][dD][rR][oO][iI][dD]*
+[sS][pP][eE][cC][tT][eE][rR][-_][iI][oO][sS]*
+[sS][pP][eE][cC][tT][eE][rR][-_][pP][lL][aA][nN]9*
+[sS][pP][eE][cC][tT][eE][rR][-_][sS][oO][lL][aA][rR][iI][sS]*
+[sS][pP][eE][cC][tT][eE][rR][-_][iI][lL][lL][uU][mM][oO][sS]*
+[sS][pP][eE][cC][tT][eE][rR][-_][aA][iI][xX]*
+[sS][pP][eE][cC][tT][eE][rR][-_][dD][rR][aA][gG][oO][nN][fF][lL][yY]*

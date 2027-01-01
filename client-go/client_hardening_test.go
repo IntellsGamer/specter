@@ -324,9 +324,7 @@ func TestTicketExpiredAndBroadCacheRefused(t *testing.T) {
 		ticketKey(1, 2): base64.StdEncoding.EncodeToString(fresh),
 		"other":         base64.StdEncoding.EncodeToString(freshTicket(0x23)),
 	})
-	if err := os.WriteFile(ticketFile(), seed, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureExactMode(t, ticketFile(), seed, 0o644)
 	if got := loadTicket(1, 2); !bytes.Equal(got, make([]byte, 24)) {
 		t.Fatalf("ticket from broad cache presented: %x", got)
 	}
@@ -372,9 +370,7 @@ func TestTicketLockSymlinkAndBroad(t *testing.T) {
 	if err := os.Remove(lock); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(lock, nil, 0o666); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureExactMode(t, lock, nil, 0o666)
 	release, ok := acquireFileLock(lock)
 	if !ok {
 		t.Fatal("broad owned lock file refused")

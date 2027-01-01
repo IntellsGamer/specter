@@ -338,9 +338,7 @@ func TestMigrateConfigThroughSymlink(t *testing.T) {
 	old := `{"server":"203.0.113.10","psk":"` +
 		"abababababababababababababababababababababababababababababababab" +
 		`"}`
-	if err := os.WriteFile(target, []byte(old), 0o640); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureExactMode(t, target, []byte(old), 0o640)
 	link := filepath.Join(dir, "config.json")
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)

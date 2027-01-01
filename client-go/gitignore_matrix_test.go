@@ -115,7 +115,46 @@ func TestGitignoreMatrix(t *testing.T) {
 		"key:stream.log_test.go",
 		"specter..log_test.go",
 		"env-backup", "env2", "credentials2", "key2",
-		"specter-server2")
+		"specter-server2",
+		// Bare config and ticket names, their copy,
+		// digit, hash and log-test spellings, the
+		// singular ticket cache name, and binary
+		// names carrying only an architecture or a
+		// further operating system.
+		"config", "ticket", "tickets",
+		"config copy", "ticket copy", "tickets copy",
+		"config - Copy", "Copy of config",
+		"ticket (copy)", "config.copy", "ticket.copy",
+		"config2", "ticket2", "config-1", "ticket_2",
+		"config.", "ticket ", "config:stream",
+		"ticket:stream", "ticket.txt",
+		"specter-ticket", "specter-ticket copy",
+		"ticket-deadbeef", "ticket_deadbeef",
+		"ticket.deadbeef", "tickets-deadbeef.txt",
+		"specter-ticket-deadbeef", "deadbeef.ticket",
+		"ticket-0123456789abcdef",
+		"config-0123456789abcdef",
+		"ticket.sha256", "tickets.sha256",
+		"specter-amd64", "specter-arm64",
+		"specter-x86_64", "specter-x64",
+		"specter_arm", "specter-aarch64",
+		"specter-mips", "specter-riscv64",
+		"specter-ppc64le", "specter-s390x",
+		"specter-loong64", "specter-wasm",
+		"specter-android", "specter-ios",
+		"specter-plan9", "specter-solaris",
+		"specter_freebsd", "specter_openbsd",
+		"specter_netbsd",
+		"ticket.log_test.go", "tickets.log_test.go",
+		"config.log_test.go",
+		"specter-ticket.log_test.go",
+		"specter-amd64.log_test.go",
+		"config copy.log_test.go",
+		"ticket copy.log_test.go",
+		"Copy of ticket.log_test.go",
+		"ticket-deadbeef.log_test.go",
+		"CONFIG", "TICKET", "Specter-AMD64",
+		"Ticket Copy")
 	mustTrack := []string{"README.md",
 		"server/env.example",
 		"client/config.example.json", "foo_test.go",
@@ -125,7 +164,10 @@ func TestGitignoreMatrix(t *testing.T) {
 		"main.init.go", "app.conflict.md", "notes.txt",
 		"client/client.py", "main_test.go",
 		"server/main_test.go", "client-go/main_test.go",
-		"main-foo.go", "specter-foo.go"}
+		"main-foo.go", "specter-foo.go",
+		"config_test.go", "ticket_test.go",
+		"tickets_test.go", "config-foo.go",
+		"ticket-foo.go", "config.go", "ticket.go"}
 
 	check := func(names []string) map[string]bool {
 		var in bytes.Buffer

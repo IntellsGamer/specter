@@ -1,13 +1,34 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
 )
+
+// writeFixtureExactMode writes a fixture file at
+// exactly the given mode. WriteFile's mode is subject
+// to umask, so a fixture meant to be broadly
+// accessible would silently become private under a
+// restrictive umask on a filesystem whose mode bits
+// decide the verdict, and the test would judge a
+// different file than it planted.
+func writeFixtureExactMode(t *testing.T, path string,
+	data []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, data, mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // A malformed mux-control datagram, or one carrying a
 // frame type not legal on that lane, closes the session
@@ -372,5 +393,124 @@ func TestWindowsDummyParentName(t *testing.T) {
 	if _, _, err := winDummyParentName(
 		`C:\dir\...`, `C:\cwd`); err == nil {
 		t.Fatal("dummy name of only dots accepted")
+	}
+}
+
+// A mux ASSOCIATE reply whose address plus payload
+// passes the frame data cap is not a valid frame: it
+// is delivered nowhere and refreshes no destination,
+// however well its address parses. A reply exactly at
+// the cap is delivered on the usual terms.
+func TestMuxDeliverDGPayloadCap(t *testing.T) {
+	a := &recordingDGSink{}
+	trunk := newDGTrunk(t, a)
+	addr := dgIPv4Addr("203.0.113.7", 53)
+	admitted, note := trunk.noteDestCustody(a, addr)
+	if !admitted {
+		t.Fatal("admission refused")
+	}
+	seen := trunk.dgByDest[note.key].seen
+	over := append(append([]byte{}, addr...),
+		make([]byte, muxMaxFrame-muxFrameHdr-len(addr)+1)...)
+	if trunk.deliverDG(over) {
+		t.Fatal("over-cap reply counted as a valid frame")
+	}
+	if len(a.got) != 0 {
+		t.Fatalf("over-cap reply delivered %d datagrams",
+			len(a.got))
+	}
+	if got := trunk.dgByDest[note.key].seen; !got.Equal(seen) {
+		t.Fatalf("over-cap reply refreshed destination: "+
+			"%v, want %v", got, seen)
+	}
+	atCap := append(append([]byte{}, addr...),
+		make([]byte, muxMaxFrame-muxFrameHdr-len(addr))...)
+	if !trunk.deliverDG(atCap) {
+		t.Fatal("at-cap reply not a valid frame")
+	}
+	if len(a.got) != 1 || len(a.got[0]) != len(atCap) {
+		t.Fatalf("at-cap reply delivered %d datagrams",
+			len(a.got))
+	}
+}
+
+// First-flight data past the early byte bound is not
+// truncated away: the bound seals only its share
+// early, and the remainder stays in backlog, in
+// sequence order, for FS transmission. On a cold hello
+// the whole input stays in backlog.
+func TestQueueEarlyDataRemainderBacklog(t *testing.T) {
+	data := make([]byte, earlyMaxBytes+5000)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	u := testUDPSession(t, modeUDPStream)
+	dgs := queueEarlyData(u, data, true)
+	earlyPkts := (earlyMaxBytes + udpMaxChunk - 1) /
+		udpMaxChunk
+	if len(dgs) != earlyPkts {
+		t.Fatalf("early datagrams %d, want %d",
+			len(dgs), earlyPkts)
+	}
+	if u.backlogByt != 5000 ||
+		u.inflightByt != earlyMaxBytes+
+			earlyPkts*udpDataPrefix {
+		t.Fatalf("backlog %d inflight %d, want 5000/%d",
+			u.backlogByt, u.inflightByt,
+			earlyMaxBytes+earlyPkts*udpDataPrefix)
+	}
+	var queued []byte
+	earlyBytes := 0
+	for seq := uint64(1); ; seq++ {
+		p := u.unacked[seq]
+		if p == nil {
+			break
+		}
+		queued = append(queued, p.data...)
+		if p.early {
+			earlyBytes += len(p.data)
+			if len(p.sealed) == 0 {
+				t.Fatalf("early packet %d unsealed", seq)
+			}
+		} else if len(p.sealed) != 0 ||
+			!p.sentAt.IsZero() {
+			t.Fatalf("backlog packet %d sealed early", seq)
+		}
+	}
+	if !bytes.Equal(queued, data) {
+		t.Fatalf("queued %d bytes, want the whole "+
+			"%d-byte input in order", len(queued), len(data))
+	}
+	if earlyBytes != earlyMaxBytes {
+		t.Fatalf("early bytes %d, want %d",
+			earlyBytes, earlyMaxBytes)
+	}
+
+	v := testUDPSession(t, modeUDPStream)
+	if dgs := queueEarlyData(v, data, false); len(dgs) != 0 {
+		t.Fatalf("cold queue produced %d datagrams", len(dgs))
+	}
+	if v.backlogByt != len(data) || v.inflightByt != 0 {
+		t.Fatalf("cold backlog %d inflight %d, want %d/0",
+			v.backlogByt, v.inflightByt, len(data))
+	}
+}
+
+// A fixture planted at a broad mode keeps that mode
+// whatever the umask, so a mode verdict judges the
+// file the test meant to plant.
+func TestWriteFixtureExactMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits are Unix")
+	}
+	path := filepath.Join(t.TempDir(), "fixture")
+	writeFixtureExactMode(t, path, []byte("x"), 0o666)
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o666 {
+		t.Fatalf("fixture mode %o, want 666",
+			fi.Mode().Perm())
 	}
 }

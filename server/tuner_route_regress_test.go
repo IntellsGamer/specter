@@ -209,8 +209,9 @@ func TestTunerProbeSuppressionOscillation(t *testing.T) {
 }
 
 // A probe raised but refused by the wire bound or a
-// resize backoff is not counted; suppression clears
-// across an idle gap so a resumed burst can jump.
+// resize backoff is not counted; suppression stands
+// across an idle gap so bursts cannot ratchet the
+// level by re-probing after every pause.
 func TestTunerProbeCountedOnLanding(t *testing.T) {
 	var tuner trunkBufTuner
 	dir := &tuner.write
@@ -243,8 +244,8 @@ func TestTunerProbeCountedOnLanding(t *testing.T) {
 		trunkInfoSample{
 			minRTT:    700 * time.Millisecond,
 			recentRTT: 700 * time.Millisecond})
-	if !dir.probeSuppressUntil.IsZero() {
-		t.Fatal("suppression survived an idle gap")
+	if dir.probeSuppressUntil.IsZero() {
+		t.Fatal("suppression cleared across an idle gap")
 	}
 }
 

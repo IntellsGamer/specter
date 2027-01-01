@@ -272,10 +272,7 @@ func TestDummyStickySquattingRefused(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	path := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(path, []byte("planted"),
-		0o666); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureExactMode(t, path, []byte("planted"), 0o666)
 	wrote, err := createDummyConfig(path, []byte("{}\n"))
 	if wrote || err == nil {
 		t.Fatalf("createDummyConfig = %v %v, want refusal",

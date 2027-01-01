@@ -53,12 +53,43 @@ func (p parentIdentity) equal(q parentIdentity) bool {
 // access a private-looking mode denies, and the POSIX
 // ACL xattr does not describe it), or the type is not
 // known to map, so a clean mode cannot prove the file
-// is private and the verdict fails closed.
+// is private and the verdict fails closed. The one
+// exception is an overlayfs ancestor directory, judged
+// by overlayAncestorDir below: an ancestor only has to
+// resist replacement of the trusted child entry on the
+// path, while the file itself and its immediate parent
+// on overlayfs still fail closed on the class alone.
 const (
 	fsACLUnverifiable = iota
 	fsACLMapped
 	fsACLModeOnly
 )
+
+// fsTypeOverlay is the Linux statfs type of overlayfs,
+// the usual container root filesystem.
+const fsTypeOverlay = 0x794C7630
+
+// overlayAncestorDir reports whether a directory of the
+// given filesystem type is an overlayfs ancestor: not
+// the immediate parent, where entries can be planted
+// beside the final component, but a directory above it
+// whose only bearing on the file is whether the trusted
+// child entry on the path can be replaced. Such an
+// ancestor is judged on the replacement criteria —
+// owner, mode bits, the sticky bit over a trusted
+// child, and the ACL record the overlay surfaces —
+// instead of failing closed on the filesystem class
+// alone, so a config or ticket file whose parent and
+// file sit on a known local filesystem is not refused
+// for the container root above them. Every other
+// unverifiable type still fails closed in an ancestor,
+// and overlayfs still fails closed for the parent
+// directory and the file, where a grant the upper
+// filesystem does not surface could plant entries
+// beside the file or read and write it.
+func overlayAncestorDir(typ int64, parent bool) bool {
+	return !parent && typ == fsTypeOverlay
+}
 
 func fsACLClass(typ int64) int {
 	switch typ {
@@ -89,7 +120,7 @@ func fsACLClass(typ int64) int {
 		// only the mode they were built with.
 		return fsACLModeOnly
 	case 0x6969, // NFS
-		0x794C7630, // overlayfs: the upper filesystem
+		fsTypeOverlay, // overlayfs: the upper filesystem
 		// decides what grants apply, and an upper whose
 		// ACLs do not map onto the POSIX mask and other
 		// bits is not reliably surfaced through the
@@ -98,6 +129,8 @@ func fsACLClass(typ int64) int {
 		// An explicit config on overlayfs is therefore
 		// broadly accessible (fatal only under strict
 		// mode), and auto-created files there refuse.
+		// An overlayfs ancestor directory alone is the
+		// exception overlayAncestorDir describes.
 		0xFF534D42, // CIFS
 		0xFE534D42, // SMB2
 		0x517B,     // SMB

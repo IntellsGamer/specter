@@ -392,7 +392,9 @@ Early keys have no forward secrecy, so they are bounded hard:
   extends the other, the clocks are local and unsynchronized, and
   early data arriving after the receiver's window closes is dropped
   and recovered under FS keys, not delivered late. Then the sender
-  pauses until forward-secret keys are proven. No FS
+  pauses until forward-secret keys are proven; first-flight
+  data past a bound waits in backlog for FS transmission,
+  in order, rather than being discarded at the bound. No FS
   proof within 5 s of the hello kills the session, so an attacker dropping
   FS packets cannot pin a session on early keys.
 - On the first FS packet, early and hello keys are retired (retained
@@ -426,14 +428,20 @@ data, FIN/RST half-close, dial status, and UDP-associate datagrams.
 
 Mux frames ride one per record: `sid u32 | type u8 | flags u8 | dlen u16 |
 data`, with SYN/SYNACK/SYNFAIL/DATA/FIN/RST/WIN/PING/PONG/UDPDG types.
-Flow control is credit-based from byte zero (1 MiB initial window per
-stream per direction — the server may admit a smaller one under
-aggregate pressure, advertised in SYNACK — exact-byte grants, and
-autotuning: up to 16 MiB client-side, fair-share budget-limited
-server-side across trunk, client address, and global demand, so a
-first stream cannot take the whole budget while others are pending;
-reclaim under pressure takes only ungranted credit, never credit
-already promised to a sender).
+Flow control is credit-based from byte zero (at most 1 MiB initial
+window per stream per direction — the server may admit a smaller
+one under aggregate pressure, advertised in SYNACK, and the client
+advertises a smaller one in a SYN trailer when its trunk's
+promised windows leave less than the full window for a new stream,
+with no trailer meaning the full window and the server clamping
+the advertised value to the 64 KiB minimum and 1 MiB maximum —
+exact-byte grants, and autotuning: up to 16 MiB client-side,
+fair-share budget-limited on both sides, server-side across trunk,
+client address, and global demand and client-side against the
+trunk queue budget with a minimum window reserved for every free
+stream slot, so a first stream cannot take the whole budget while
+others are pending; reclaim under pressure takes only ungranted
+credit, never credit already promised to a sender).
 Writer batches are small and rate-sized: on TCP trunks both the
 server and the Go client size the batch at a quarter of the proven
 write-buffer level, floored at 16 KiB and capped at 64 KiB; on UDP
@@ -506,10 +514,14 @@ five minutes when it returns a probe the next windows did
 not prove; suppression is keyed to the level shrunk from as
 well as about the shrink rate, so demand oscillating past
 the rate bypass does not re-probe on every swing, while
-BDP-want growth is never suppressed. Only its deadline or an
-idle gap clears it; baseline expiry does not. An idle
-gap neither dilutes the next burst nor counts as a low window
-and discards low windows counted before it; a short gap keeps
+BDP-want growth is never suppressed, and a resumed rate at
+twice the suppression rate bypasses it. Only its deadline
+clears it; baseline expiry and an idle gap do not. An idle
+gap neither dilutes the next burst nor counts as a low window,
+and low windows, suppression, and a queue verdict counted
+before it stand after it, so bursts spaced past the restart
+cannot ratchet the level by discarding shrink evidence at
+every pause; a short gap keeps
 the level, while a long one decays it by halving per 30 seconds
 of idle, buffer, window clamp, and writer batch together, so
 the first resumed burst does not queue behind a level proven
@@ -556,22 +568,43 @@ sample near the usable window): a slow link whose floor
 window exceeds its BDP stands in queue the window itself
 holds, and its sample is indistinguishable in one window
 from a lengthened route capped by the same window, so
-expiry and shrink both wait there for a route probe. The
-probe steps the level one finer level — up where the want
-still reaches half the level, down where it does not — and
-reads the response over about one route RTT: queue delay
-moves with the window, route delay stands still while the
-rate moves or demand is met. A route verdict expires the
-baseline and recovery is BDP-want growth; a queue verdict
-gates expiry and re-probing at about that rate and level
-for five minutes. Outside the band, a recent sample over
+expiry and shrink both wait there for a route probe, and
+jump and saturation growth wait with them, so the probes
+never stack on the same evidence; the route probe likewise
+does not arm while a saturation probe return is pending.
+The probe steps the level one finer level — up where the
+want reaches half the level but not the level itself, down
+where the want already reaches the level or does not reach
+half of it — and reads the response over about one route
+RTT: queue delay moves with the window, route delay stands
+still while the rate moves or demand is met. A down step
+whose sample falls with the window at a held rate and still
+proves queue past the sizing allowance, or a baseline the
+sample now sits under, drains one step further instead of
+gating, until the window cap bites or the sample settles:
+a route shortened under its standing queue is
+indistinguishable from that queue while the window stands
+full, and only the drain learns it. A route verdict expires
+the baseline, down as well as up, and recovery is BDP-want
+growth; a queue verdict gates expiry and re-probing at
+about that rate and level for five minutes, or one minute
+where the level stands above the floor at about its want
+holding a large excess, so the drain re-probes periodically
+instead of holding the long route's queue for the whole
+cooldown. Outside the band, a recent sample over
 50 ms above the baseline past its confirmation band is a
 lengthened route and expires the baseline within a few
-windows, with low windows held while the excess stands,
+windows once the excess stands still — a sample still rising
+is a queue building, cross traffic included, and restarts
+the count instead of expiring the baseline to a queued
+value — with low windows held while the excess stands,
 instead of collapsing the level against the stale baseline;
-sustained recent samples far below the baseline expire it
+sustained recent samples below the baseline expire it
 downward to the recent sample, learning a route shortened
-above the lifetime minimum. Server tuner
+above the lifetime minimum, and drift inside the
+confirmation band is learned the same way downward, and
+upward on unloaded low-rate windows where no queue of this
+buffer's making stands. Server tuner
 counters in the stats summary are per direction, with the
 direction last
 (`mux_trunk_buf_grow_read`, `mux_trunk_buf_probe_write`,
@@ -592,9 +625,9 @@ PING/PONG handling follows the SPEC Section 7.1 table — ignored by
 the server where the table says so, not a blanket trunk violation)
 and tracks RTT from the reply. Grant sizing does not lose
 its BDP cap when that PING minimum expires two minutes into
-bulk: it takes the tuner baseline maintained under bulk
-first, then a fresh PING minimum, then the retained minimum
-decayed with age. UDP sessions without a mux layer
+bulk: it takes the freshest direction's tuner baseline
+maintained under bulk first, then a fresh PING minimum,
+then the retained minimum decayed with age. UDP sessions without a mux layer
 keep alive with an ACK datagram on the same idle interval instead.
 
 ### UDP
@@ -1162,7 +1195,16 @@ directory or no group write bit,
 an ancestor on a filesystem whose ACLs do not map onto the
 POSIX mask and other mode bits, or of an unknown type, fails
 the check closed whatever its mode bits show, openable
-or not and sticky or not, and a directory that cannot be opened
+or not and sticky or not — an overlayfs ancestor alone is
+the exception: it is judged on whether the trusted child
+entry on the path can be replaced (its owner, mode bits,
+the sticky bit over that child, and the ACL record the
+overlay surfaces, a present NFSv4 ACL included), instead of
+failing closed on the filesystem class alone, so a file
+whose parent and file sit on a known local filesystem is
+not refused for the container root above them, while an
+overlayfs parent and an overlayfs file still fail closed —
+and a directory that cannot be opened
 or stat'ed fails the check closed), and the file identity is
 re-checked after loading so a symlink swapped mid-read is
 refused. A dangling symlink beside the resolved binary is
@@ -1290,9 +1332,15 @@ container root filesystem) `chmod` and `setfacl` through the
 overlay cannot prove what the upper filesystem grants, so do not
 try to remediate in place, and do not reach into the overlay's
 upper directory directly. Move or bind-mount the config and PSK
-files onto a known local filesystem (APFS/HFS without
+files and their parent directory onto a known local filesystem
+(APFS/HFS without
 ignore-ownership on macOS; a tmpfs mount qualifies, which is why
-the systemd credentials directory is unaffected), or drop the
+the systemd credentials directory is unaffected): in the server
+and the Go client an overlayfs ancestor above that parent, the
+container root included, is judged on whether it can replace
+the trusted child entry on the path and does not by itself
+refuse the file, while the Python client still counts an
+overlayfs ancestor as accessible beyond its owner. Or drop the
 JSON config file and configure by environment variables with the
 PSK supplied as a systemd credential instead. A leftover migration temporary file
 (`.specter-server.json.tmp-*` beside a server config,
@@ -1630,7 +1678,9 @@ synthesized mode, an unknown filesystem type in either client, a
 present NFSv4 ACL the POSIX record does not describe (on a
 filesystem that can carry an NFSv4 ACL, an unsupported NFSv4
 interface proves nothing and only an absent answer clears it,
-and an execute-only directory on overlayfs or such a filesystem,
+and an execute-only directory on such a filesystem — an
+overlayfs immediate parent included, an overlayfs ancestor in
+the Go client excepted as below —
 or the caller's own execute-only directory whose latent ACL
 grants cannot be read, fails closed — with one split: in the Go
 client on Linux a sticky ancestor holding a trusted child is
@@ -1650,7 +1700,8 @@ sticky execute-only ancestor pass on their mode), and
 an ACL that cannot be read or an unsupported ACL interface
 outside a filesystem with no ACL mechanism at all fail
 closed). Overlayfs is
-unverifiable in both clients exactly as at the server: the upper
+unverifiable in both clients exactly as at the server for the
+file and its immediate parent: the upper
 filesystem decides what grants apply and an upper whose ACLs do
 not map onto the POSIX mask and other bits is not reliably
 surfaced through the overlay, so a clean mode and a clean POSIX
@@ -1661,8 +1712,20 @@ accessible beyond its owner (a warning, fatal under
 `SPECTER_STRICT_CONFIG=1`), naming it explicitly does not bypass
 that verdict, and a file the client would auto-create there —
 the dummy config, a migration temp, the ticket cache — is
-refused instead; move the config onto a known local filesystem
-(a tmpfs mount qualifies) or bind-mount one there. A POSIX ACL grant
+refused instead; move the config and its parent directory onto
+a known local filesystem
+(a tmpfs mount qualifies) or bind-mount one there. An overlayfs
+ancestor above that parent is the one exception, in the Go
+client on Linux as at the server: it is judged on whether it
+can replace the trusted child entry on the path — owner, mode
+bits, the sticky bit over that child, and the ACL record the
+overlay surfaces — instead of failing closed on the filesystem
+class alone, so the container root above a bind-mounted config
+directory does not by itself make the config broadly
+accessible. The Python client applies no such exception and
+counts an overlayfs ancestor as accessible beyond its owner,
+as it does an ancestor on any other unverifiable filesystem in
+both clients. A POSIX ACL grant
 tightened only by the ACL mask counts as a grant: the group
 mode bits are the mask, so a later `chmod` of those bits
 unmasks it, and removing the ACL entry, not `chmod` alone, is
@@ -1712,7 +1775,9 @@ Linux it counts on the parent directory, which can plant
 entries beside the final component, but not in a sticky
 ancestor holding a trusted child, whose entry that grant
 cannot replace. An NFSv4 ACL delete-child grant, an
-unverifiable filesystem, and a foreign directory or child
+unverifiable filesystem — an overlayfs ancestor in the Go
+client and at the server excepted, as above — and a foreign
+directory or child
 owner still count under a sticky directory in every
 component (on macOS an
 ancestor's extended ACL is judged on the rights that can
@@ -1748,9 +1813,12 @@ variable set to an empty value is fatal in both clients, never a
 silent fallback to the file. Remediation for a broad-access
 warning is the same as for the server, above: restrict the
 file and its parent directory to the owner, remove ACL grants
-beyond the owner, and move the config off a filesystem whose
+beyond the owner, and move the config and its parent directory
+off a filesystem whose
 ACLs cannot be verified — overlayfs included, where mode and ACL
-edits through the overlay cannot clear the check — rather than
+edits through the overlay cannot clear the check for the file or
+its parent, though an overlayfs ancestor alone needs no move in
+the Go client — rather than
 disabling strict mode.
 
 An existing config file that is missing keys is auto-migrated
@@ -2223,11 +2291,12 @@ the server unresolved and resolved there.)
   server keeps a per-association NAT table (64 destinations max, counted
   against the global target budget, private ranges blocked like TCP
   targets; a blocked address literal or invalid hostname is
-  refused before the dial rate charge, while a name that
-  resolves only to blocked addresses keeps its charge for
-  the resolution work) and rate-limits each association at
-  the UDP ceiling, so
-  datagram floods cannot bypass flow control; only a datagram
+  refused before the dial rate charge, the association
+  pacing charge, and the destination slot, while a name
+  that resolves only to blocked addresses keeps its
+  charge for the resolution work) and rate-limits each
+  association at the UDP ceiling, so datagram floods
+  cannot bypass flow control; only a datagram
   that reaches the wire — forwarded toward the destination or
   sent as a reply toward the client — stays charged to that
   allowance, so empty, oversize, blocked, or over-cap drops burn

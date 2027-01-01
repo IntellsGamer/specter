@@ -78,6 +78,41 @@ func TestFSACLClass(t *testing.T) {
 	}
 }
 
+// An overlayfs ancestor directory is the one
+// unverifiable class judged on the replacement
+// criteria instead of failing closed on the class
+// alone. The same type as the immediate parent, and
+// every other unverifiable type in an ancestor, still
+// fail closed; the class itself stays unverifiable, so
+// the file verdict is unchanged.
+func TestOverlayAncestorDir(t *testing.T) {
+	cases := []struct {
+		name   string
+		typ    int64
+		parent bool
+		want   bool
+	}{
+		{"overlay ancestor", fsTypeOverlay, false, true},
+		{"overlay parent", fsTypeOverlay, true, false},
+		{"NFS ancestor", 0x6969, false, false},
+		{"FUSE ancestor", 0x65735546, false, false},
+		{"unknown ancestor", 0xDEADBEEF, false, false},
+		{"tmpfs ancestor", 0x01021994, false, false},
+	}
+	for _, c := range cases {
+		if got := overlayAncestorDir(c.typ,
+			c.parent); got != c.want {
+			t.Errorf("%s: overlayAncestorDir(%#x, %v) = %v, want %v",
+				c.name, c.typ, c.parent, got, c.want)
+		}
+	}
+	if got := fsACLClass(fsTypeOverlay); got !=
+		fsACLUnverifiable {
+		t.Errorf("overlayfs class %d, want unverifiable",
+			got)
+	}
+}
+
 // An ACL xattr that cannot be read fails closed except
 // where its absence proves there is no grant: an absent
 // ACL on a mapped filesystem, and an absent or

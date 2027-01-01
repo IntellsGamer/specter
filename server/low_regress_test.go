@@ -382,3 +382,85 @@ func TestDefaultConfigExeFailure(t *testing.T) {
 		t.Fatalf("dirs=%v err=%v", dirs, err)
 	}
 }
+
+// A NAT datagram to a destination refused without
+// resolution, a blocked address literal or an invalid
+// hostname, burns no association pacing allowance and
+// takes no destination or global target slot: the
+// refusal lands before any charge, not as a refund
+// after asynchronous setup fails.
+func TestBlockedNATDatagramBurnsNoPacing(t *testing.T) {
+	oldBlock := cfg.blockPrivate
+	cfg.blockPrivate = true
+	defer func() { cfg.blockPrivate = oldBlock }()
+	nt := newNATTable(netip.MustParseAddr("192.0.2.55"),
+		8184, func([]byte, []byte) bool { return true })
+	nt.bucket.rate = 1 // negligible refill during the test
+	tokens := func() float64 {
+		nt.bucket.mu.Lock()
+		defer nt.bucket.mu.Unlock()
+		return nt.bucket.tokens
+	}
+	before := tokens()
+	targets := globalTargets.Load()
+	blocked := []byte{1, 127, 0, 0, 1, 0, 53, 'x'}
+	nt.handle(blocked)
+	invalid := append([]byte{3, 9},
+		[]byte("bad..name")...)
+	invalid = append(invalid, 0, 53, 'x')
+	nt.handle(invalid)
+	if got := tokens(); got != before {
+		t.Fatalf("refused datagrams charged pacing: "+
+			"%v, want %v", got, before)
+	}
+	nt.mu.Lock()
+	dests := len(nt.dests)
+	nt.mu.Unlock()
+	if dests != 0 {
+		t.Fatalf("refused datagrams left %d destinations",
+			dests)
+	}
+	if got := globalTargets.Load(); got != targets {
+		t.Fatalf("refused datagrams took target slots: "+
+			"%d, want %d", got, targets)
+	}
+}
+
+// A single-mode RST counts as activity only in its
+// well-formed shape, empty or one reason-code byte; a
+// FIN counts only empty. A mux RST with a payload
+// earns no activity or FS-proof credit, though it
+// still tears the stream down.
+func TestRSTPayloadShapeActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  byte
+		data []byte
+		want bool
+	}{
+		{"rst empty", recRST, nil, true},
+		{"rst reason", recRST, []byte{2}, true},
+		{"rst oversized", recRST, []byte{2, 3}, false},
+		{"fin empty", recFIN, nil, true},
+		{"fin payload", recFIN, []byte{1}, false},
+	} {
+		if got := singleRecordIsActivity(tc.typ, tc.data,
+			true, false); got != tc.want {
+			t.Errorf("%s: activity=%v, want %v",
+				tc.name, got, tc.want)
+		}
+	}
+	trunk := &muxTrunk{
+		streams: map[uint32]*muxStream{1: {id: 1}},
+		pending: map[uint32]*muxPending{},
+		nat:     &natTable{},
+	}
+	if !trunk.muxFrameIsActivity(
+		muxEncode(1, muxRST, 0, nil)) {
+		t.Error("empty mux RST not activity")
+	}
+	if trunk.muxFrameIsActivity(
+		muxEncode(1, muxRST, 0, []byte{2})) {
+		t.Error("mux RST with payload counted as activity")
+	}
+}

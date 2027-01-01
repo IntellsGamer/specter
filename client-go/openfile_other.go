@@ -154,7 +154,10 @@ func (w *unixWalk) closeExcept(keep *os.File) {
 // passes. In a sticky ancestor holding a trusted child
 // no POSIX grant can replace that child, so only an ACL
 // form the sticky bit does not bound (a delete-child
-// grant, an unverifiable filesystem) counts there.
+// grant, an unverifiable filesystem) counts there, an
+// overlayfs ancestor excepted: it is judged on the
+// replacement criteria alone, as overlayAncestorDir
+// describes, while an overlayfs parent still counts.
 func (w *unixWalk) broadlyAccessible() (bool, error) {
 	for _, check := range w.checks {
 		fi, err := check.dir.Stat()

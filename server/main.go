@@ -984,9 +984,13 @@ func readACLBytesFile(f *os.File) ([]byte, error) {
 // an NFSv4 ACL, which the POSIX ACL xattr does not
 // describe whatever the filesystem type reports. It
 // matters on mapped filesystems that can also carry
-// one, CephFS and Lustre: overlayfs is not mapped, its
-// class is unverifiable, and callers judge that class
-// before this check, so an overlay never reaches it.
+// one, CephFS and Lustre, and on an overlayfs ancestor
+// directory, which is judged on the replacement
+// criteria instead of failing closed on its class
+// alone: a present NFSv4 ACL there still fails closed.
+// For the file itself and its immediate parent,
+// overlayfs is not mapped and its class is judged
+// before this check, so those never reach it.
 // An unreadable answer counts as present, so callers
 // fail closed rather than clearing the file on a
 // synthesized or absent POSIX ACL. An unsupported
@@ -1041,22 +1045,39 @@ const (
 )
 
 func aclVerdictFile(f *os.File, perm uint16) aclVerdict {
-	return aclVerdictFileSticky(f, perm, false)
+	// The file itself is judged as a parent is: the
+	// overlayfs ancestor exception never applies.
+	return aclVerdictFileSticky(f, perm, false, true)
 }
 
+// aclVerdictFileSticky judges one opened file or
+// directory. parent marks the immediate containing
+// directory of the config or PSK file, and the file
+// itself; an overlayfs directory that is neither, an
+// ancestor above the parent, is judged as a mapped
+// filesystem for the replacement verdict, as
+// overlayAncestorDir describes.
 func aclVerdictFileSticky(f *os.File, perm uint16,
-	sticky bool) aclVerdict {
+	sticky, parent bool) aclVerdict {
 	// On a filesystem whose ACLs do not map onto the
 	// POSIX mask and other mode bits, the POSIX ACL
 	// xattr does not describe the grants that apply, so
 	// a clean mode and a clean xattr cannot prove that
 	// group or others lack the permission. Fail closed
-	// for read and write alike, openable or not. An
+	// for read and write alike, openable or not, an
+	// overlayfs ancestor directory excepted. An
 	// unsupported ACL interface proves no grant only
 	// on a filesystem with no ACL mechanism at all; on
 	// a mapped filesystem it was expected to answer.
-	class, ok := fileACLClass(f)
-	if !ok || class == fsACLUnverifiable {
+	typ, err := fileFSType(f)
+	if err != nil {
+		return aclUnverifiableFS
+	}
+	class := fsACLClass(typ)
+	if overlayAncestorDir(typ, parent) {
+		class = fsACLMapped
+	}
+	if class == fsACLUnverifiable {
 		return aclUnverifiableFS
 	}
 	if nfs4ACLPresent(f) {
@@ -1195,12 +1216,43 @@ func pathWritableByOthers(path string, fi os.FileInfo) bool {
 // access a private-looking mode denies, and the POSIX
 // ACL xattr does not describe it), or the type is not
 // known to map, so a clean mode cannot prove the file
-// is private and the verdict fails closed.
+// is private and the verdict fails closed. The one
+// exception is an overlayfs ancestor directory, judged
+// by overlayAncestorDir below: an ancestor only has to
+// resist replacement of the trusted child entry on the
+// path, while the file itself and its immediate parent
+// on overlayfs still fail closed on the class alone.
 const (
 	fsACLUnverifiable = iota
 	fsACLMapped
 	fsACLModeOnly
 )
+
+// fsTypeOverlay is the Linux statfs type of overlayfs,
+// the usual container root filesystem.
+const fsTypeOverlay = 0x794C7630
+
+// overlayAncestorDir reports whether a directory of the
+// given filesystem type is an overlayfs ancestor: not
+// the immediate parent, where entries can be planted
+// beside the final component, but a directory above it
+// whose only bearing on the file is whether the trusted
+// child entry on the path can be replaced. Such an
+// ancestor is judged on the replacement criteria —
+// owner, mode bits, the sticky bit over a trusted
+// child, and the ACL record the overlay surfaces —
+// instead of failing closed on the filesystem class
+// alone, so a config or PSK file whose parent and file
+// sit on a known local filesystem is not refused for
+// the container root above them. Every other
+// unverifiable type still fails closed in an ancestor,
+// and overlayfs still fails closed for the parent
+// directory and the file, where a grant the upper
+// filesystem does not surface could plant entries
+// beside the file or read and write it.
+func overlayAncestorDir(typ int64, parent bool) bool {
+	return !parent && typ == fsTypeOverlay
+}
 
 func fsACLClass(typ int64) int {
 	switch typ {
@@ -1231,12 +1283,14 @@ func fsACLClass(typ int64) int {
 		// only the mode they were built with.
 		return fsACLModeOnly
 	case 0x6969, // NFS
-		0x794C7630, // overlayfs: the upper filesystem
+		fsTypeOverlay, // overlayfs: the upper filesystem
 		// decides what grants apply, and an upper whose
 		// ACLs do not map onto the POSIX mask and other
 		// bits is not reliably surfaced through the
 		// overlay xattrs, so a clean mode and a clean
-		// POSIX record cannot prove the file private
+		// POSIX record cannot prove the file private.
+		// An overlayfs ancestor directory alone is the
+		// exception overlayAncestorDir describes
 		0xFF534D42, // CIFS
 		0xFE534D42, // SMB2
 		0x517B,     // SMB
@@ -1295,14 +1349,6 @@ func fileACLClass(f *os.File) (int, bool) {
 		return fsACLUnverifiable, false
 	}
 	return fsACLClass(typ), true
-}
-
-// fileACLUnmapped reports whether an open file sits on a
-// filesystem whose ACLs mode bits cannot bound. A statfs
-// failure fails closed.
-func fileACLUnmapped(f *os.File) bool {
-	class, ok := fileACLClass(f)
-	return !ok || class == fsACLUnverifiable
 }
 
 // openDirForCheck opens dir for identity, mode, owner,
@@ -1387,7 +1433,11 @@ func openDirForCheck(dir string) (*os.File, os.FileInfo,
 // directory on such a filesystem fails closed whatever
 // its mode bits show, openable or not, sticky or not:
 // neither the mode nor the sticky bit proves that an
-// unmapped ACL grant cannot replace entries. Anything
+// unmapped ACL grant cannot replace entries. The one
+// exception is an overlayfs ancestor directory, judged
+// on the replacement criteria above instead of its
+// class alone, as overlayAncestorDir describes; an
+// overlayfs parent still fails closed. Anything
 // that cannot even be stat'ed fails closed.
 func dirWritableByOthers(dir string) bool {
 	_, writable := checkDir(dir)
@@ -1425,7 +1475,10 @@ func checkDirVerdict(dir string,
 		return nil, aclUnreadable
 	}
 	defer f.Close()
-	if fileACLUnmapped(f) {
+	typ, terr := fileFSType(f)
+	if terr != nil ||
+		(fsACLClass(typ) == fsACLUnverifiable &&
+			!overlayAncestorDir(typ, parent)) {
 		return fi, aclUnverifiableFS
 	}
 	// An NFSv4 ACL is judged before the sticky bit and
@@ -1441,10 +1494,6 @@ func checkDirVerdict(dir string,
 			return fi, aclNFS4Present
 		}
 	} else {
-		typ, err := fileFSType(f)
-		if err != nil {
-			return fi, aclUnreadable
-		}
 		switch typ {
 		case 0x00C36400, 0x0BD00BD0:
 			return fi, aclNFS4Present
@@ -1458,7 +1507,8 @@ func checkDirVerdict(dir string,
 		// Execute-only: the mode bits bound any POSIX
 		// ACL grant's current effect, and an
 		// unverifiable filesystem already failed
-		// closed above. A sticky immediate parent
+		// closed above, an overlayfs ancestor
+		// excepted. A sticky immediate parent
 		// with the group write bit set is the
 		// exception: that bit is the mask, so an
 		// unreadable named write grant there would
@@ -1475,7 +1525,7 @@ func checkDirVerdict(dir string,
 		return fi, aclNoGrant
 	}
 	return fi, aclVerdictFileSticky(f, 0o2,
-		fi.Mode()&os.ModeSticky != 0)
+		fi.Mode()&os.ModeSticky != 0, parent)
 }
 
 // createConfigTemp creates the migration temp file in
@@ -2899,7 +2949,7 @@ func checkTrustedPath(path, what string) (fileIdentity, error) {
 			switch verdict {
 			case aclNoGrant:
 			case aclUnverifiableFS:
-				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s on a filesystem whose ACLs cannot be verified; move it to a filesystem with POSIX ACLs or mode-only semantics", what, path, dir)
+				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s on a filesystem whose ACLs cannot be verified; move the file and its parent directory to a filesystem with POSIX ACLs or mode-only semantics, under ancestors on such a filesystem or on overlayfs", what, path, dir)
 			case aclNFS4Present:
 				return fileIdentity{}, fmt.Errorf("%s %s sits under directory %s carrying an NFSv4 ACL that cannot be verified; remove the NFSv4 ACL or move the file", what, path, dir)
 			case aclUnreadable:
@@ -4635,6 +4685,36 @@ func encodeAddr(ip netip.Addr, port int) []byte {
 	copy(b[1:17], a[:])
 	binary.BigEndian.PutUint16(b[17:19], uint16(port))
 	return b
+}
+
+// parseSYNData parses a SYN payload: a target address
+// and an optional u32 trailer carrying the client's
+// initial receive window. No trailer means the fixed
+// initial window. The advertised value is clamped to
+// the minimum and initial windows, so a peer can ask
+// for less credit than the fixed window but never
+// more, and never below the minimum every stream is
+// admitted with. Any other trailing length is
+// malformed.
+func parseSYNData(data []byte) (string, int, int64, bool) {
+	host, port, consumed, ok := parseAddr(data)
+	if !ok || port < 1 || port > 65535 {
+		return "", 0, 0, false
+	}
+	switch len(data) - consumed {
+	case 0:
+		return host, port, muxInitWindow, true
+	case 4:
+		win := int64(binary.BigEndian.Uint32(data[consumed:]))
+		if win < minInitialWin {
+			win = minInitialWin
+		}
+		if win > muxInitWindow {
+			win = muxInitWindow
+		}
+		return host, port, win, true
+	}
+	return "", 0, 0, false
 }
 
 func validHostname(h string) bool {
@@ -6398,6 +6478,31 @@ type trunkBufDir struct {
 	queueUntil     time.Time
 	queueRate      float64
 	queueLevel     int
+	// suspectMin is the smallest suspect sample in
+	// the standing suspect run, and driftWindows
+	// counts consecutive unloaded low-rate windows
+	// whose recent sample sits above the baseline
+	// inside its confirmation band. A suspect run
+	// whose sample keeps rising is a queue building,
+	// not a route standing still, so it restarts
+	// instead of expiring the baseline to a queued
+	// sample; drift inside the band is learned from
+	// the smallest sample once it persists, since
+	// confirmation alone would refresh the expiry
+	// clock on a baseline the path has moved past.
+	suspectMin   time.Duration
+	driftWindows int
+	// drainPending records a down-step route probe
+	// whose queue verdict left the sample still
+	// proving queue or a stale-high baseline: the
+	// next mature window steps down again while the
+	// rate holds, draining a standing queue a
+	// shortened route hides behind, until the
+	// window cap bites or the sample settles within
+	// the sizing allowance. drainRate is the rate
+	// the verdict held at.
+	drainPending bool
+	drainRate    float64
 	// probeFromLevel and probeRate record a probe
 	// growth and the rate it was tried at. A shrink
 	// back to that level at about that rate is the
@@ -6724,9 +6829,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// First traffic, or the first after an idle gap
 		// in this direction: restart the window here.
 		// Counting the gap would dilute the rate and
-		// read as a low window the path never proved,
-		// and low windows from before the gap say
-		// nothing about the path after it. Decay runs
+		// read as a low window the path never proved.
+		// Decay runs
 		// from the last window that proved the level,
 		// not from the last byte: traffic spaced just
 		// past this restart threshold, a trickle every
@@ -6738,14 +6842,20 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// from ever expiring. The warmup window still
 		// cannot expire the baseline, so a queued
 		// first sample after the gap is safe without
-		// restarting that clock. Probe suppression
-		// does clear here: it records a shrink at a
-		// rate and level from before the gap, and
-		// holding it across the gap blocks the jump a
-		// resumed bulk burst proves on its first
-		// mature window. Saturation and route-change
-		// evidence likewise restart, since the warmup
-		// window proves none of it.
+		// restarting that clock. Low windows, probe
+		// suppression, and a queue verdict stand
+		// across the gap: clearing them let bursts
+		// spaced past the restart threshold ratchet
+		// the level up, each burst too short to
+		// return its probe excursion and the next
+		// re-probing it under a fresh suppression
+		// clock. A resumed rate far past the
+		// suppression rate bypasses it where it
+		// stands, and BDP-want growth is never
+		// suppressed, so a genuine bulk resume still
+		// grows. Saturation and route-change
+		// evidence restart, since the warmup window
+		// proves none of it.
 		if !dir.last.IsZero() && dir.level > trunkBufMin {
 			anchor, anchorLevel := dir.last, dir.level
 			if !dir.provenAt.IsZero() &&
@@ -6770,7 +6880,6 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		}
 		dir.start = now
 		dir.bytes = 0
-		dir.lowWindows = 0
 		dir.warmup = true
 		dir.wireSeen = false
 		dir.rate = 0
@@ -6787,15 +6896,11 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.routeDelta = 0
 		dir.routeWindows = 0
 		dir.routeAt = time.Time{}
+		dir.suspectMin = 0
+		dir.driftWindows = 0
+		dir.drainPending = false
+		dir.drainRate = 0
 		dir.wireDipSince = time.Time{}
-		if !dir.last.IsZero() {
-			dir.probeSuppressUntil = time.Time{}
-			dir.probeSuppressRate = 0
-			dir.probeSuppressLevel = 0
-			dir.queueUntil = time.Time{}
-			dir.queueRate = 0
-			dir.queueLevel = 0
-		}
 	}
 	if dir.level == 0 {
 		// The socket starts at the floor request; the
@@ -6920,10 +7025,17 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		suspectSample-dir.minRTT > 50*time.Millisecond &&
 		suspectSample >
 			dir.minRTT+trunkBaselineBand(dir.minRTT) &&
-		!ambiguousFull
+		!ambiguousFull && !loaded
+	// The downward threshold is half the confirmation
+	// band: queueing only adds delay, so a sustained
+	// sample that far under the baseline proves the
+	// baseline stale-high even inside the band, and
+	// waiting for a sample past the whole band left
+	// within-band shortening unlearned while
+	// confirmation refreshed the expiry clock.
 	downSuspect := dir.minRTT > 0 && sample.recentRTT > 0 &&
 		sample.recentRTT <
-			dir.minRTT-trunkBaselineBand(dir.minRTT)
+			dir.minRTT-trunkBaselineBand(dir.minRTT)/2
 	// A lower minimum sample pulls the baseline down
 	// only when it is evidence about the current
 	// route: either it is below every lifetime minimum
@@ -6964,6 +7076,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	expireBaseline := func(to time.Duration) {
 		dir.minRTT, dir.minRTTAt, dir.recentMin = to, now, 0
 		dir.suspectWindows, dir.downWindows = 0, 0
+		dir.suspectMin, dir.driftWindows = 0, 0
+		dir.drainPending, dir.drainRate = false, 0
 		dir.excessWindows = 0
 		dir.routeFromLevel = 0
 		dir.routeRate = 0
@@ -6984,6 +7098,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	if acceptedLower {
 		// Baseline just seeded from current evidence.
 		dir.suspectWindows, dir.downWindows = 0, 0
+		dir.suspectMin, dir.driftWindows = 0, 0
+		dir.drainPending, dir.drainRate = false, 0
 		dir.excessWindows = 0
 		dir.routeFromLevel = 0
 		dir.routeRate = 0
@@ -6992,14 +7108,34 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.routeWindows = 0
 		dir.routeAt = time.Time{}
 		routeSuspect = false
-	} else if routeSuspect && !dir.warmup {
+	} else if routeSuspect && !dir.warmup &&
+		dir.routeFromLevel == 0 && !dir.drainPending {
+		// A suspect sample still rising past the
+		// run's smallest is a queue building, cross
+		// traffic included, not a route standing
+		// still: restart the run at the new sample
+		// instead of expiring the baseline to a
+		// queued value. A stable excess expires to
+		// the run's smallest sample. While a route
+		// probe or drain stands, the sample is the
+		// probe's response and neither suspect
+		// count may preempt its verdict.
+		if dir.suspectMin == 0 ||
+			suspectSample >
+				dir.suspectMin+trunkBaselineBand(dir.minRTT) {
+			dir.suspectWindows = 0
+			dir.suspectMin = suspectSample
+		} else if suspectSample < dir.suspectMin {
+			dir.suspectMin = suspectSample
+		}
 		dir.suspectWindows++
 		dir.downWindows = 0
 		if dir.suspectWindows >= 3 ||
 			now.Sub(dir.minRTTAt) > 30*time.Second {
-			expireBaseline(suspectSample)
+			expireBaseline(dir.suspectMin)
 		}
-	} else if downSuspect && !dir.warmup {
+	} else if downSuspect && !dir.warmup &&
+		dir.routeFromLevel == 0 && !dir.drainPending {
 		dir.downWindows++
 		dir.suspectWindows = 0
 		if dir.downWindows >= 3 {
@@ -7010,6 +7146,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// both counts; no sample at all holds them.
 		if !routeSuspect {
 			dir.suspectWindows = 0
+			dir.suspectMin = 0
 		}
 		if !downSuspect {
 			dir.downWindows = 0
@@ -7045,7 +7182,33 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// the resumed burst's queue.
 		if sample.recentRTT <=
 			dir.minRTT+trunkBaselineBand(dir.minRTT) {
-			dir.minRTTAt, dir.recentMin = now, 0
+			// A sample above the baseline inside
+			// the band confirms it, but sustained
+			// there on an unloaded low-rate window
+			// it is drift the confirmation clock
+			// would otherwise hide forever: no
+			// queue of this buffer's making stands
+			// at that rate, so persistence learns
+			// the smallest such sample. At bulk
+			// rates the same offset is the sizing
+			// queue allowance and learns nothing.
+			if !dir.warmup && rate < 32<<10 &&
+				!loaded && !ambiguousFull &&
+				sample.recentRTT > dir.minRTT+
+					trunkBaselineBand(dir.minRTT)/2 {
+				if dir.recentMin == 0 ||
+					sample.recentRTT < dir.recentMin {
+					dir.recentMin = sample.recentRTT
+				}
+				dir.driftWindows++
+				dir.minRTTAt = now
+				if dir.driftWindows >= 10 {
+					expireBaseline(dir.recentMin)
+				}
+			} else {
+				dir.driftWindows = 0
+				dir.minRTTAt, dir.recentMin = now, 0
+			}
 		} else {
 			if dir.recentMin == 0 ||
 				sample.recentRTT < dir.recentMin {
@@ -7228,9 +7391,37 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					dir.probeRate = 0
 					if to > dir.minRTT+
 						trunkBaselineBand(
-							dir.minRTT) {
+							dir.minRTT) ||
+						to < dir.minRTT-
+							trunkBaselineBand(
+								dir.minRTT)/2 {
+						// A flat sample far
+						// under the baseline
+						// is the drained
+						// route standing at
+						// its propagation
+						// delay: learn it
+						// down, or sizing
+						// regrows the queue
+						// the drain removed.
 						expireBaseline(to)
 					} else {
+						if dir.routeDelta < 0 {
+							// The drain
+							// proved the
+							// baseline: space
+							// the next drain
+							// probe instead
+							// of re-arming
+							// on the standing
+							// excess at once.
+							dir.queueUntil =
+								now.Add(time.Minute)
+							dir.queueRate =
+								dir.routeRate
+							dir.queueLevel =
+								dir.routeFromLevel
+						}
 						dir.routeFromLevel = 0
 						dir.routeRate = 0
 						dir.routeRecent = 0
@@ -7240,8 +7431,62 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					}
 				case queueMoved && !rateMoved ||
 					dir.routeWindows >= needed+5:
-					dir.queueUntil = now.Add(
-						5 * time.Minute)
+					// A down step whose sample
+					// fell with the window at
+					// a held rate, and still
+					// proves queue past the
+					// sizing allowance or a
+					// baseline the sample now
+					// sits under, drains one
+					// step further instead of
+					// gating at this level: a
+					// shortened route hides
+					// behind its standing
+					// queue exactly here, and
+					// gating held the long
+					// route's level and queue
+					// for the whole cooldown.
+					if queueMoved &&
+						dir.routeDelta < 0 &&
+						dir.level > trunkBufMin &&
+						(sample.recentRTT >
+							dir.minRTT+50*time.Millisecond ||
+							sample.recentRTT <
+								dir.minRTT-trunkBaselineBand(dir.minRTT)/2) {
+						dir.drainPending = true
+						dir.drainRate = rate
+						dir.routeFromLevel = 0
+						dir.routeRate = 0
+						dir.routeRecent = 0
+						dir.routeDelta = 0
+						dir.routeWindows = 0
+						dir.routeAt = time.Time{}
+						break
+					}
+					// A drainable verdict, a
+					// level above the floor
+					// holding a large excess
+					// at about its want,
+					// re-probes on the short
+					// gate: while the window
+					// stands full a shortened
+					// route is indistinguishable
+					// from the standing queue,
+					// and only the periodic
+					// drain step learns it. A
+					// floor queue cannot drain
+					// and keeps the long gate.
+					gate := 5 * time.Minute
+					if dir.level > trunkBufMin &&
+						dir.routeRecent-dir.minRTT >=
+							100*time.Millisecond &&
+						dir.routeRate*(dir.minRTT+
+							50*time.Millisecond).Seconds()/
+							trunkUsableRatio >=
+							float64(dir.level)*0.75 {
+						gate = time.Minute
+					}
+					dir.queueUntil = now.Add(gate)
 					dir.queueRate = dir.routeRate
 					dir.queueLevel =
 						dir.routeFromLevel
@@ -7276,7 +7521,6 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// update, and the next window is ACK- or
 		// arrival-clocked.
 		dir.warmup = false
-		dir.lowWindows = 0
 		b.mu.Unlock()
 		return
 	}
@@ -7401,16 +7645,19 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	probeSaturated := saturated || dir.satWindows >= 3 ||
 		deepQualified
 	probeSuppressed := now.Before(dir.probeSuppressUntil) &&
+		rate <= dir.probeSuppressRate*2 &&
 		(dir.level <= dir.probeSuppressLevel ||
 			rate <= dir.probeSuppressRate*1.25)
 	if !now.Before(dir.probeSuppressUntil) {
-		// Only the deadline or an idle gap clears
-		// suppression. A rate above the recorded
-		// one bypasses it
+		// Only the deadline clears suppression. A
+		// rate above the recorded one bypasses it
 		// for that window only past the recorded
 		// level, where the higher rate and level
-		// are their own proof, but does not cancel
-		// it: when demand falls back, the shrink's
+		// are their own proof, or at twice the
+		// recorded rate at any level, where a
+		// resumed burst is plainly not the demand
+		// the shrink judged; neither cancels it:
+		// when demand falls back, the shrink's
 		// evidence still stands for the rest of
 		// the cooldown.
 		dir.probeSuppressUntil = time.Time{}
@@ -7424,14 +7671,23 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// disarms it until its deadline; a rate or level
 	// past the verdict is new evidence and re-arms.
 	// The step is one finer level up where the want
-	// still reaches half the level, and one finer
-	// level down where it does not or the ceiling
-	// leaves no room up: shrinking an overshot level
-	// is the safe direction either way, and its
-	// response separates queue from route as surely
-	// as growing does. While a route probe stands,
-	// jump and saturation growth wait and shrink
-	// holds, so the response is the step's alone.
+	// reaches half the level but not the level
+	// itself, and one finer level down where the
+	// want already reaches the level, does not reach
+	// half of it, or the ceiling leaves no room up:
+	// a level at its want holding excess queue is
+	// overshot or sized by a stale-high baseline,
+	// and stepping it up only deepens the queue the
+	// probe is meant to judge, while the down step
+	// drains it and its response separates queue
+	// from route as surely as growing does. The
+	// probe does not arm while a saturation probe
+	// return is pending at about its rate, and jump
+	// and saturation growth wait on an ambiguous
+	// excess, so the two probes never stack on the
+	// same evidence. While a route probe stands,
+	// shrink holds, so the response is the step's
+	// alone.
 	ambiguousExcess := minRTT > 0 && suspectSample > 0 &&
 		suspectSample-minRTT > 50*time.Millisecond &&
 		suspectSample > minRTT+trunkBaselineBand(minRTT) &&
@@ -7440,11 +7696,24 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	queueExplained := now.Before(dir.queueUntil) &&
 		dir.level <= trunkBufLevelUp(dir.queueLevel) &&
 		rate <= dir.queueRate*1.25
+	probePending := dir.probeFromLevel > 0 &&
+		dir.level > dir.probeFromLevel &&
+		rate <= dir.probeRate*1.25
 	if !wireYoung && wireProof {
 		if ambiguousExcess && !queueExplained &&
-			dir.routeFromLevel == 0 {
+			dir.routeFromLevel == 0 && !probePending {
 			dir.excessWindows++
-		} else if !ambiguousExcess || queueExplained {
+		} else if queueExplained || probePending ||
+			!ambiguousExcess &&
+				!(suspectSample-minRTT >
+					50*time.Millisecond &&
+					suspectSample > minRTT+
+						trunkBaselineBand(minRTT)) {
+			// An excess sample whose product a
+			// rate measurement mismatch pushed
+			// just past the band holds the count:
+			// the excess stands, only its band
+			// arithmetic flickered.
 			dir.excessWindows = 0
 		}
 	}
@@ -7453,10 +7722,28 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	routeTarget := 0
 	routeRaiseRate := rate
 	routeRaiseRecent := suspectSample
-	if dir.excessWindows >= 3 && !wireYoung &&
+	if dir.drainPending && !wireYoung &&
 		wireProof && dir.routeFromLevel == 0 {
+		// The drain steps again at once while the
+		// rate holds; a rate that fell away took
+		// the queue with it and cancels the drain.
+		dir.drainPending = false
+		if rate >= dir.drainRate*0.93 &&
+			dir.level > trunkBufMin &&
+			sample.recentRTT > 0 {
+			routeTarget = trunkBufLevelDown(
+				dir.level - 1)
+			want = routeTarget
+			routeShrinkRaised = true
+			routeRaiseRecent = sample.recentRTT
+		}
+		dir.drainRate = 0
+	}
+	if dir.excessWindows >= 3 && !wireYoung &&
+		wireProof && dir.routeFromLevel == 0 &&
+		!routeShrinkRaised {
 		dir.excessWindows = 0
-		if want >= dir.level/2 &&
+		if want >= dir.level/2 && want < dir.level &&
 			dir.level < trunkBufMax &&
 			(dir.maxLevel == 0 ||
 				dir.maxLevel > dir.level) {
@@ -7470,6 +7757,17 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				dir.level - 1)
 			want = routeTarget
 			routeShrinkRaised = true
+		} else if dir.level < trunkBufMax &&
+			(dir.maxLevel == 0 ||
+				dir.maxLevel > dir.level) {
+			// At the floor there is no down step:
+			// the up step is the only probe a
+			// slow link's standing queue admits.
+			routeTarget = trunkBufLevelUp(dir.level)
+			if want < routeTarget {
+				want = routeTarget
+			}
+			routeRaised = true
 		}
 	}
 	routeActive := dir.routeFromLevel > 0
@@ -7490,6 +7788,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// tuner has grown it there.
 	if saturated && !probeSuppressed && !routeActive &&
 		!routeRaised && !routeShrinkRaised &&
+		!ambiguousExcess &&
 		rate > 4*float64(dir.level) && want < dir.level*4 {
 		want = dir.level * 4
 	}
@@ -7528,7 +7827,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.satWindows < 3
 	if probeSaturated && !probeSuppressed &&
 		!routeActive && !routeRaised &&
-		!routeShrinkRaised &&
+		!routeShrinkRaised && !ambiguousExcess &&
 		(minRTT >= 100*time.Millisecond ||
 			deepOnlyProbe) &&
 		want < dir.level*2 &&
@@ -7698,7 +7997,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// and a want far under the level shrinks
 		// through the down-step probe instead.
 	} else if want < dir.level && deepSaturated &&
-		!probeSuppressed {
+		!probeSuppressed && !routeShrinkRaised {
 		// The BDP sits past the deep mark of the
 		// usable window while the want quantizes
 		// under the level: that is the depressed
@@ -8100,6 +8399,24 @@ func (nt *natTable) handle(data []byte) {
 	payload := data[consumed:]
 	if len(payload) == 0 || len(data) > nt.maxData {
 		statInc("assoc_oversize_drop")
+		return
+	}
+	// A destination refused without resolution, a
+	// blocked address literal or an invalid hostname,
+	// is refused before the pacing charge, the
+	// destination slot, and the global target charge,
+	// on the same terms as the dial rate charge: no
+	// setup work happens for it, so a burst of such
+	// datagrams cannot pace out or crowd out
+	// datagrams that would have been forwarded while
+	// an asynchronous setup failure refunds them. A
+	// name that resolves only to blocked addresses
+	// keeps its charge until setup fails, since the
+	// resolution work happened under it.
+	if err := preDialErr(host, port); err != nil {
+		if errors.Is(err, errBlocked) {
+			statInc("dial_blocked")
+		}
 		return
 	}
 	// Charged only once the datagram is accepted below: charging
@@ -11559,6 +11876,10 @@ type muxPending struct {
 	state     int // 0 pending, 1 transferred, 2 dropped; guarded by trunk.mu
 	stream    *muxStream
 	winCredit int64 // WIN credit received before publication; trunk.mu
+	// clientWin is the client's advertised initial
+	// receive window, clamped at SYN parse; it seeds
+	// the stream's sending credit at publication.
+	clientWin int64
 	// Admission reservation held from SYN until transfer to
 	// the stream or release on drop. Pre-SYNACK parked data
 	// is bounded by winReserved, so pending streams cannot
@@ -13232,9 +13553,13 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 		t.dropPending(p, false)
 		return
 	}
+	clientWin := p.clientWin
+	if clientWin <= 0 {
+		clientWin = muxInitWindow
+	}
 	s := &muxStream{
 		id: p.id, trunk: t, target: target, inQ: p.inQ,
-		outQ: newOutQueue(), cred: newCredit(muxInitWindow),
+		outQ: newOutQueue(), cred: newCredit(clientWin),
 		dead: make(chan struct{}), targetWin: initWin,
 		outReserved: outRes, reservation: p.reservation,
 		lastAutotune: time.Now(), gen: p.gen,
@@ -13324,8 +13649,8 @@ func (t *muxTrunk) dialPending(p *muxPending, host string, port int) {
 }
 
 func (t *muxTrunk) handleSYN(sid uint32, data []byte) {
-	host, port, consumed, ok := parseAddr(data)
-	if !ok || consumed != len(data) || port < 1 || port > 65535 {
+	host, port, clientWin, ok := parseSYNData(data)
+	if !ok {
 		t.sendRST(sid)
 		return
 	}
@@ -13404,7 +13729,7 @@ func (t *muxTrunk) handleSYN(sid uint32, data []byte) {
 	p := &muxPending{
 		id: sid, inQ: newInboundQueue(minInitialWin), dead: make(chan struct{}),
 		winReserved: minInitialWin, outReserved: outReserved,
-		reservation: reservation,
+		reservation: reservation, clientWin: clientWin,
 	}
 	// Owner captured under trunk.mu: migration holds the same
 	// mutex through its transfer, so this queue either is in
@@ -13527,9 +13852,8 @@ func (t *muxTrunk) muxFrameIsActivity(data []byte) bool {
 		if sid == 0 {
 			return false
 		}
-		_, port, consumed, ok := parseAddr(payload)
-		return ok && consumed == len(payload) &&
-			port >= 1 && port <= 65535
+		_, _, _, ok := parseSYNData(payload)
+		return ok
 	case muxDATA:
 		if sid == 0 || len(payload) > muxFrameMaxData ||
 			(len(payload) == 0 && flags&1 == 0) {
@@ -13549,7 +13873,12 @@ func (t *muxTrunk) muxFrameIsActivity(data []byte) bool {
 		s, p := t.lookup(sid)
 		return s != nil || p != nil
 	case muxRST:
-		if sid == 0 {
+		// A mux RST carries no payload; a non-empty
+		// one still tears the stream or pending dial
+		// down in handleFrame, but it is not
+		// well-formed, so it earns no activity or
+		// FS-proof credit.
+		if sid == 0 || len(payload) != 0 {
 			return false
 		}
 		s, p := t.lookup(sid)
@@ -14082,6 +14411,35 @@ func dialEarlyTarget(clientIP netip.Addr,
 	return earlyDialResult{target: target, status: statusOK}
 }
 
+// singleRecordIsActivity reports whether a single-mode
+// record acts, and so refreshes the idle deadline:
+// empty DATA, a FIN with payload, an RST whose payload
+// is neither empty nor a single reason-code byte, DATA
+// with no target or after a received FIN, and an
+// ASSOCIATE datagram with an invalid destination or
+// empty payload do not. A well-formed RST counts on
+// the same shape terms the client applies to a server
+// RST.
+func singleRecordIsActivity(typ byte, data []byte,
+	hasTarget, clientFIN bool) bool {
+	switch typ {
+	case recData:
+		return len(data) > 0 && hasTarget && !clientFIN
+	case recFIN:
+		return len(data) == 0
+	case recRST:
+		return len(data) <= 1
+	case recUDPDG:
+		if len(data) > 16384 {
+			return false
+		}
+		_, port, consumed, ok := parseAddr(data)
+		return ok && port >= 1 && port <= 65535 &&
+			consumed < len(data)
+	}
+	return false
+}
+
 func (s *singleSession) runRelay(rr *recordReader, targetData []byte, first *pendingRecord, earlyDial chan earlyDialResult) {
 	if earlyDial != nil {
 		r := <-earlyDial
@@ -14146,25 +14504,8 @@ func (s *singleSession) runRelay(rr *recordReader, targetData []byte, first *pen
 			s.closeAll()
 			return
 		}
-		// Only a record that acts counts as activity:
-		// empty DATA, a FIN with payload, DATA with no
-		// target, and an ASSOCIATE datagram with an
-		// invalid destination or empty payload do not
-		// refresh the idle deadline.
-		activity := false
-		switch typ {
-		case recData:
-			activity = len(data) > 0 && s.target != nil &&
-				!s.clientFIN.Load()
-		case recFIN, recRST:
-			activity = len(data) == 0
-		case recUDPDG:
-			if len(data) <= 16384 {
-				_, port, consumed, ok := parseAddr(data)
-				activity = ok && port >= 1 &&
-					port <= 65535 && consumed < len(data)
-			}
-		}
+		activity := singleRecordIsActivity(typ, data,
+			s.target != nil, s.clientFIN.Load())
 		if activity {
 			deadline = time.Now().Add(idleTimeout)
 			s.touch()

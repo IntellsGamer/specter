@@ -18,11 +18,13 @@ func TestTunerPerDirectionIdleReset(t *testing.T) {
 	tuner.write.lowWindows = 3
 	tuner.observeAt(nil, 1000, true, now, 0)
 	// Ten idle seconds, then a small packet: no shrink
-	// pressure from the gap, and the low windows from
-	// before it are cleared.
+	// pressure from the gap itself, and the low
+	// windows from before it stand, so bursts spaced
+	// past the restart cannot ratchet the level by
+	// discarding shrink evidence at every pause.
 	tuner.observeAt(nil, 1000, true, now.Add(10*time.Second), 0)
-	if tuner.write.lowWindows != 0 {
-		t.Fatalf("idle gap kept low windows: %d",
+	if tuner.write.lowWindows != 3 {
+		t.Fatalf("idle gap cleared low windows: %d",
 			tuner.write.lowWindows)
 	}
 	if tuner.write.level != 256<<10 {

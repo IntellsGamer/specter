@@ -342,3 +342,220 @@ func TestGrantBulkPastPingExpiryBounded(t *testing.T) {
 		}
 	}
 }
+
+// A route that shortens under a standing queue is
+// learned by draining: the window-full sample does
+// not move when propagation delay drops, so the
+// level steps down while the rate holds and the
+// sample falls with the window, until the window
+// cap bites and the sample stands at the new
+// propagation delay. The baseline and level settle
+// at the shortened route instead of holding the
+// long route's queue.
+func TestTunerRouteShorteningStandingQueueDrains(
+	t *testing.T) {
+	s := newTunerQueueSim(700*time.Millisecond,
+		200_000, 10_000_000)
+	s.run(60)
+	if s.tuner.minRTT != 700*time.Millisecond {
+		t.Fatalf("long-route baseline %v, want 700ms",
+			s.tuner.minRTT)
+	}
+	s.prop = 185 * time.Millisecond
+	rate := s.run(180)
+	if rate < 190_000 {
+		t.Fatalf("rate %.0f after drain, want link "+
+			"rate", rate)
+	}
+	if s.tuner.minRTT > 260*time.Millisecond {
+		t.Fatalf("baseline %v after shortening, "+
+			"want about 185ms level %d",
+			s.tuner.minRTT, s.tuner.level)
+	}
+	if s.tuner.level > 64<<10 {
+		t.Fatalf("level %d after shortening, want "+
+			"at most 64KiB", s.tuner.level)
+	}
+}
+
+// Bursts separated by idle gaps do not ratchet the
+// level: low windows and probe suppression counted
+// before a gap stand after it, so a probe excursion
+// a burst was too short to return still returns on
+// the next burst and is not re-probed.
+func TestTunerBurstIdleNoRatchet(t *testing.T) {
+	tn := trunkBufTuner{write: true, level: 32 << 10,
+		warm: true, synced: true}
+	now := time.Now()
+	tn.start, tn.last = now, now
+	tn.minRTT, tn.minRTTAt = 185*time.Millisecond, now
+	tn.lifeMinRTT = 185 * time.Millisecond
+	tn.probeFromLevel = trunkBufMin
+	tn.probeRate = 50_000
+	window := func() {
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
+		tn.bytes = 12_500
+		tn.last = now
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    185 * time.Millisecond,
+			recentRTT: 185 * time.Millisecond})
+	}
+	window() // one low window; probe return needs two
+	now = now.Add(3 * time.Second)
+	tn.observeAt(nil, 100, now, trunkInfoSample{
+		minRTT:    185 * time.Millisecond,
+		recentRTT: 185 * time.Millisecond})
+	window() // warmup window after the gap
+	window() // second low window returns the probe
+	if tn.level != trunkBufMin {
+		t.Fatalf("level %d after burst-idle, want "+
+			"probe returned to floor", tn.level)
+	}
+	if tn.probeSuppressUntil.IsZero() {
+		t.Fatal("probe return set no suppression")
+	}
+	now = now.Add(3 * time.Second)
+	tn.observeAt(nil, 100, now, trunkInfoSample{
+		minRTT:    185 * time.Millisecond,
+		recentRTT: 185 * time.Millisecond})
+	if tn.probeSuppressUntil.IsZero() {
+		t.Fatal("suppression cleared across idle gap")
+	}
+}
+
+// Saturation and route probes do not stack: an
+// ambiguous excess sample is judged by the route
+// probe alone, with no saturation doubling on the
+// same evidence, and the route probe does not arm
+// while a saturation probe return is still pending.
+func TestTunerSaturationRouteProbeNoStack(t *testing.T) {
+	tn := trunkBufTuner{write: true, level: 128 << 10,
+		warm: true, synced: true}
+	now := time.Now()
+	tn.start, tn.last = now, now
+	tn.minRTT, tn.minRTTAt = 700*time.Millisecond, now
+	tn.lifeMinRTT = 700 * time.Millisecond
+	tn.satWindows = 2
+	window := func() {
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
+		tn.bytes = 50_000 // 200KB/s, sample window-full
+		tn.last = now
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    700 * time.Millisecond,
+			recentRTT: 800 * time.Millisecond})
+	}
+	window()
+	if tn.level != 128<<10 {
+		t.Fatalf("level %d, saturation probe stacked "+
+			"on ambiguous excess", tn.level)
+	}
+	tn.probeFromLevel = 64 << 10
+	tn.probeRate = 200_000
+	tn.excessWindows = 2
+	window()
+	window()
+	if tn.level != 128<<10 || tn.routeFromLevel != 0 {
+		t.Fatalf("level %d routeFrom %d, route probe "+
+			"armed over pending probe return",
+			tn.level, tn.routeFromLevel)
+	}
+}
+
+// Drift inside the confirmation band is learned: a
+// sustained recent sample below the baseline cannot
+// be queueing and expires it down, and a sustained
+// sample above it on an unloaded low-rate window,
+// where no queue of this buffer's making stands,
+// expires it up to the smallest such sample.
+func TestTunerWithinBandDrift(t *testing.T) {
+	tn := trunkBufTuner{write: true, level: trunkBufMin,
+		warm: true, synced: true}
+	now := time.Now()
+	tn.start, tn.last = now, now
+	tn.minRTT, tn.minRTTAt = 185*time.Millisecond, now
+	tn.lifeMinRTT = 100 * time.Millisecond
+	window := func(recent time.Duration) {
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
+		tn.bytes = 5_000 // 20KB/s
+		tn.last = now
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    100 * time.Millisecond,
+			recentRTT: recent})
+	}
+	for i := 0; i < 12; i++ {
+		window(205 * time.Millisecond)
+	}
+	if tn.minRTT != 205*time.Millisecond {
+		t.Fatalf("baseline %v, want drifted up to "+
+			"205ms", tn.minRTT)
+	}
+	tn.minRTT, tn.minRTTAt = 700*time.Millisecond, now
+	for i := 0; i < 4; i++ {
+		window(640 * time.Millisecond)
+	}
+	if tn.minRTT != 640*time.Millisecond {
+		t.Fatalf("baseline %v, want drifted down to "+
+			"640ms", tn.minRTT)
+	}
+}
+
+// A cross-traffic queue building past the baseline
+// does not expire it while the sample is still
+// rising: a lengthened route stands still, a queue
+// ramp does not, and only a stable excess is
+// learned.
+func TestTunerCrossTrafficQueueRamp(t *testing.T) {
+	tn := trunkBufTuner{write: true, level: 64 << 10,
+		warm: true, synced: true}
+	now := time.Now()
+	tn.start, tn.last = now, now
+	tn.minRTT, tn.minRTTAt = 185*time.Millisecond, now
+	tn.lifeMinRTT = 185 * time.Millisecond
+	for _, recent := range []time.Duration{
+		300 * time.Millisecond, 400 * time.Millisecond,
+		500 * time.Millisecond, 600 * time.Millisecond} {
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
+		tn.bytes = 12_500
+		tn.last = now
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    185 * time.Millisecond,
+			recentRTT: recent})
+		if tn.minRTT != 185*time.Millisecond {
+			t.Fatalf("baseline %v ratcheted on queue "+
+				"ramp sample %v", tn.minRTT, recent)
+		}
+	}
+}
+
+// Grant sizing takes the freshest direction's tuner
+// baseline, not whichever direction is checked
+// first: an idle direction's stale baseline from a
+// route the trunk no longer uses must not size
+// grants against a path that is gone.
+func TestGrantRTTFreshestDirection(t *testing.T) {
+	now := time.Now()
+	trunk := &muxTrunk{}
+	trunk.readBufMinRTT.Store(
+		int64(185 * time.Millisecond))
+	trunk.readBufMinRTTAt.Store(
+		now.Add(-time.Minute).UnixNano())
+	trunk.writeBufMinRTT.Store(
+		int64(700 * time.Millisecond))
+	trunk.writeBufMinRTTAt.Store(now.UnixNano())
+	if got := trunk.grantRTT(now); got !=
+		700*time.Millisecond {
+		t.Fatalf("grant RTT %v, want freshest 700ms",
+			got)
+	}
+	trunk.readBufMinRTTAt.Store(
+		now.Add(time.Second).UnixNano())
+	if got := trunk.grantRTT(now); got !=
+		185*time.Millisecond {
+		t.Fatalf("grant RTT %v, want freshest 185ms",
+			got)
+	}
+}

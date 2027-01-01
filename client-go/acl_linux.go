@@ -38,7 +38,9 @@ func aclXattrOutcome(err error) int {
 // creation, drops a ticket cache, and makes a config
 // broadly accessible (fatal under strict mode).
 func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
-	return aclBeyondOwner(f, perm, true, false)
+	// The file itself is judged as a parent is: the
+	// overlayfs ancestor exception never applies.
+	return aclBeyondOwner(f, perm, true, false, true)
 }
 
 // aclBeyondOwner is aclAccessBeyondOwner with the POSIX
@@ -53,14 +55,22 @@ func aclAccessBeyondOwner(f *os.File, perm uint16) bool {
 // entries that merely mirror the mode write bits are
 // excused there (stickyParent): the same parent with no
 // ACL record passes on its mode, and a present record
-// must not refuse it for that mode alone.
+// must not refuse it for that mode alone. An overlayfs
+// ancestor directory (parent unset, and the type
+// overlayfs) is judged as a mapped filesystem for this
+// replacement verdict, as overlayAncestorDir describes;
+// the parent directory and the file keep the
+// unverifiable class and fail closed.
 func aclBeyondOwner(f *os.File, perm uint16,
-	posixCounts, stickyParent bool) bool {
+	posixCounts, stickyParent, parent bool) bool {
 	var st syscall.Statfs_t
 	if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil {
 		return true
 	}
 	class := fsACLClass(st.Type)
+	if overlayAncestorDir(st.Type, parent) {
+		class = fsACLMapped
+	}
 	if class == fsACLUnverifiable {
 		return true
 	}
@@ -148,19 +158,28 @@ func aclBeyondOwner(f *os.File, perm uint16,
 // cannot be cleared this way either, since the NFSv4
 // presence check needs a readable handle, and neither
 // can a filesystem whose ACLs mode bits cannot bound
-// or whose type is unknown. In a sticky ancestor
-// holding a trusted child, a latent or effective POSIX
-// grant still cannot replace that child, so the
-// unreadable-ACL failure does not apply there; the
-// filesystem-class and NFSv4-carrier failures above
-// still do, since neither is bounded by the sticky bit.
+// or whose type is unknown, an overlayfs ancestor
+// directory excepted as overlayAncestorDir describes:
+// it is judged as a mapped filesystem here too. In a
+// sticky ancestor holding a trusted child, a latent or
+// effective POSIX grant still cannot replace that
+// child, so the unreadable-ACL failure does not apply
+// there; the filesystem-class and NFSv4-carrier
+// failures above still do, since neither is bounded by
+// the sticky bit.
 func dirACLAccessBeyondOwnerHeld(f *os.File,
 	pathOnly, parent bool, perm uint16,
 	stickyProtected, stickyParent bool) bool {
 	if pathOnly {
 		var st syscall.Statfs_t
-		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil ||
-			fsACLClass(st.Type) == fsACLUnverifiable {
+		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil {
+			return true
+		}
+		class := fsACLClass(st.Type)
+		if overlayAncestorDir(st.Type, parent) {
+			class = fsACLMapped
+		}
+		if class == fsACLUnverifiable {
 			return true
 		}
 		switch st.Type {
@@ -168,8 +187,7 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 			0x0BD00BD0: // Lustre
 			return true
 		}
-		if fsACLClass(st.Type) == fsACLMapped &&
-			!stickyProtected {
+		if class == fsACLMapped && !stickyProtected {
 			fi, err := f.Stat()
 			if err != nil {
 				return true
@@ -186,7 +204,7 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 		return false
 	}
 	return aclBeyondOwner(f, perm, !stickyProtected,
-		stickyParent)
+		stickyParent, parent)
 }
 
 // openHeldDirAt opens the directory named by name under

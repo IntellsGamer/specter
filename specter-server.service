@@ -26,9 +26,13 @@ ExecStart=/usr/local/bin/specter-server
 # credentials directory on tmpfs. A config or PSK file that is
 # group/world writable or sits on a filesystem whose ACLs
 # cannot be verified (overlayfs included, where mode or ACL
-# edits cannot clear the check) is refused either way. Move or
-# bind-mount such files onto
-# a known local filesystem, or use environment variables plus the
+# edits cannot clear the check for the file or its parent) is
+# refused either way. Move or
+# bind-mount such files and their parent directory onto
+# a known local filesystem (an overlayfs ancestor above that
+# parent, the container root included, is judged on whether it
+# can replace the trusted child entry on the path and does not
+# by itself refuse the file), or use environment variables plus the
 # credential and no JSON config at all.
 # Environment variables override config file values key by key:
 # the SPECTER_LISTEN and SPECTER_TRANSPORT lines below override

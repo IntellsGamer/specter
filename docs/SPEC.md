@@ -94,11 +94,13 @@ Target addresses are encoded as `atyp(1) || addr || port(u16)`:
 `port` is a u16 in network byte order. Any other `atyp` value is
 invalid. An empty target is encoded as zero bytes where this
 specification says the target is empty. Where an address is the
-whole field (SYN data, hello/early target), trailing bytes after
+whole field (hello/early target), trailing bytes after
 the address are invalid and the request is refused (SYNFAIL/RST or
 STATUS general), never ignored; where an address prefixes a payload
-(UDPDG), everything after the address is payload. Port 0 is invalid
-for a dial target.
+(UDPDG), everything after the address is payload. SYN data is the
+address plus an optional u32 initial-window trailer (Section 7.3);
+any other trailing length is invalid on the same terms. Port 0 is
+invalid for a dial target.
 
 ## 3. Handshake
 
@@ -970,7 +972,10 @@ guarantee delivery. The one exception is the TCP single-mode early
 record (Section 6.3), which is not retransmitted under FS keys on
 the same connection: a late early record closes that connection
 and the client recovers by opening a new session. A sender that
-reaches a bound pauses until FS keys are proven. If
+reaches a bound pauses until FS keys are proven: data past
+the byte or datagram bound waits in backlog for FS
+transmission, in sequence order, and is not discarded at
+the bound. If
 the server receives no FS-sealed message within 5 seconds of the
 hello, it terminates the session; this applies on TCP (single and
 mux) as well as UDP, and the early record alone does not count as
@@ -1140,7 +1145,11 @@ FIN is a half-close: the receiver stops reading from the sender and
 half-closes its side toward the peer; data in the opposite direction
 continues. FIN and STATUS records carry exactly the data defined for
 them (FIN empty, STATUS 1 byte); RST data is empty or a single
-reason-code byte. DATA records may be empty and are then ignored.
+reason-code byte. Only a record in its well-formed shape
+counts as activity for the idle deadline: an empty FIN and
+an empty or single-byte RST do, a FIN with payload and an
+RST with a longer payload do not, on either end. DATA
+records may be empty and are then ignored.
 UDPDG records carry a datagram (Section 12). A record with an
 undefined type closes the connection. RST aborts the session in both
 directions. DATA after a received FIN is never delivered and closes
@@ -1202,7 +1211,7 @@ per the table below.
 
 | Type    | Value | sid    | data |
 |---------|-------|--------|------|
-| SYN     | 1     | stream | target address |
+| SYN     | 1     | stream | target address, optional initial window u32 trailer |
 | DATA    | 2     | stream | stream bytes |
 | FIN     | 3     | stream | empty |
 | RST     | 4     | stream | empty |
@@ -1356,8 +1365,13 @@ to one trunk for its lifetime; streams never migrate between trunks.
 ### 7.3 Flow control
 
 Flow control is credit-based from byte zero. The initial window is
-1 MiB in each direction: the server's is carried in SYNACK and the
-client's is fixed at 1 MiB. Under aggregate pressure the reference
+at most 1 MiB in each direction: the server's is carried in SYNACK
+and the client's is carried in the SYN trailer when it is below
+1 MiB. A SYN with no trailer means a 1 MiB client window; the
+server clamps an advertised value to the range from the 64 KiB
+minimum to 1 MiB and seeds its sending credit with the result, so
+a client can promise less than the fixed window but never more.
+Under aggregate pressure the reference
 server admits a smaller initial window (minimum 64 KiB, or SYNFAIL
 when even that does not fit its outstanding-window budget), so a
 client must use the SYNACK value, clamped to the 32 MiB credit cap,
@@ -1449,10 +1463,20 @@ stale counters from before the gap — the assessment window
 restarts — while a decay already running keeps withholding,
 and idle reclaim bounds the reservation while the stream sits
 quiet. This admission
-accounting is server-side. The client's autotuned receive
-window has no reservation budget, but its grants follow the
-same decay and fair-share discipline against its trunk queue
-cap: growth is capped at a fair share of that cap (the cap
+accounting is server-side. The client's receive window is
+admitted against the same kind of budget on its trunk queue
+cap (the cap less a headroom reserve): a new stream's initial
+window is at most 1 MiB and at most the fair share at the live
+count, reduced further so the promised sum of live windows
+plus the 64 KiB minimum for every free stream slot stays
+inside the budget, and floored at that minimum so admission
+stays open to the stream cap. A fair share from the current
+count alone would let early streams promise 1 MiB each until
+the promised sum passed the budget. The initial window below
+1 MiB is advertised in the SYN trailer above; growth and
+decay then move the window toward the fair share. Its grants
+follow the same decay and fair-share discipline against its
+trunk queue cap: growth is capped at a fair share of that cap (the cap
 less a headroom reserve, divided by the live stream count
 with a floor of four, so the sum of fair windows stays
 inside the cap), and a window above its fair share, or one
@@ -1465,8 +1489,9 @@ target, and promised-credit floor as the server. The
 propagation delay in that floor and in the growth cap does
 not evaporate under bulk: PINGs go out only on an idle
 trunk, so the client's PING minimum expires two minutes
-into a transfer, and the cap takes the tuner baseline
-maintained under bulk first, a fresh PING minimum where no
+into a transfer, and the cap takes the freshest direction's
+tuner baseline maintained under bulk first, a fresh PING
+minimum where no
 tuner baseline exists, and past that the retained PING
 minimum decayed with age (reference: its effective value
 growing a tenth per minute unconfirmed, to at most
@@ -1610,10 +1635,14 @@ windows did not prove), keyed to the level shrunk from as well
 as about the shrink rate, so demand oscillating past the rate
 bypass does not re-probe on every swing and a constant
 demand-limited rate does not cycle the level; only the
-deadline or an idle gap clears it — baseline expiry does
-not — and BDP-want growth is not suppressed. An idle gap resets that
-direction's measurement rather than diluting it and discards
-low windows counted before it; a short gap keeps the level,
+deadline clears it — baseline expiry and an idle gap do
+not — BDP-want growth is not suppressed, and a resumed rate
+at twice the suppression rate bypasses it. An idle gap resets that
+direction's measurement rather than diluting it, while low
+windows, suppression, and a queue verdict counted before it
+stand after it, so bursts spaced past the restart cannot
+ratchet the level by discarding shrink evidence at every
+pause; a short gap keeps the level,
 while a long one decays it by halving per 30 seconds of idle,
 buffer, window clamp, and writer batch together, so the first
 resumed burst does not queue behind a level proven before the
@@ -1670,25 +1699,45 @@ most 104% of it): a slow link whose floor window exceeds
 its BDP stands in queue the window itself holds, and its
 sample is indistinguishable in one window from a lengthened
 route capped by the same window, so expiry and shrink both
-wait there for a route probe. The probe steps the level one
-finer level — up where the want still reaches half the
-level, down where it does not or the ceiling leaves no room
-up — and reads the response over about one route RTT:
-queue delay moves with the window by about the usable
-change over the rate, route delay stands still while the
-rate moves or demand is met. A route verdict expires the
-baseline and recovery is BDP-want growth; a queue verdict
-gates expiry and re-probing at about that rate and level
-for a cooldown (reference: five minutes). Outside the band,
+wait there for a route probe, and jump and saturation
+growth wait with them, so the probes never stack on the
+same evidence; the route probe likewise does not arm while
+a saturation probe return is pending. The probe steps the
+level one finer level — up where the want reaches half the
+level but not the level itself, down where the want already
+reaches the level, does not reach half of it, or the
+ceiling leaves no room up — and reads the response over
+about one route RTT: queue delay moves with the window by
+about the usable change over the rate, route delay stands
+still while the rate moves or demand is met. A down step
+whose sample falls with the window at a held rate and still
+proves queue past the sizing allowance, or a baseline the
+sample now sits under, drains one step further instead of
+gating, until the window cap bites or the sample settles:
+a route shortened under its standing queue is
+indistinguishable from that queue while the window stands
+full, and only the drain learns it. A route verdict expires
+the baseline, down as well as up, and recovery is BDP-want
+growth; a queue verdict gates expiry and re-probing at
+about that rate and level for a cooldown (reference: five
+minutes, or one minute where the level stands above the
+floor at about its want holding a large excess, so the
+drain re-probes periodically instead of holding the long
+route's queue for the whole cooldown). Outside the band,
 a recent sample over 50 ms above the baseline past its
 confirmation band is a lengthened route: the baseline
-expires to it within a few windows (reference: three), low
+expires to it within a few windows (reference: three) once
+the excess stands still — a sample still rising is a queue
+building, cross traffic included, and restarts the count
+instead of expiring the baseline to a queued value — low
 windows do not count while the excess stands, and the level
 does not collapse against the stale baseline. Sustained recent
-samples far below the baseline expire it downward to the
+samples below the baseline expire it downward to the
 recent sample on the same count, learning a route shortened
 above the lifetime minimum, which the reseed rule alone
-refuses. Reference server tuner counters are per direction,
+refuses, and drift inside the confirmation band is learned
+the same way downward, and upward on unloaded low-rate
+windows where no queue of this buffer's making stands. Reference server tuner counters are per direction,
 with the direction last
 (`mux_trunk_buf_grow_read`, `mux_trunk_buf_probe_write`,
 `mux_trunk_buf_level_<bytes>_read`, and likewise shrink,
@@ -1731,7 +1780,8 @@ target address, DATA/FIN/RST/WIN naming an existing stream or
 pending dial (DATA after a received FIN does not count), a
 well-formed PING or PONG, or a UDPDG with a valid destination
 and a non-empty payload. An empty DATA frame (or empty DATA
-record), a malformed frame, a frame naming an unknown stream, a
+record), a malformed frame (a FIN or RST carrying a
+payload included), a frame naming an unknown stream, a
 SYN or UDPDG with an invalid target, and an empty-payload UDPDG
 count as neither activity nor FS proof, so invalid traffic
 cannot keep an idle trunk alive or stand in for proof; a flood
@@ -3382,7 +3432,13 @@ emission, a stale or shed frame, a carrier failure — refunds
 the charge exactly once. A
 datagram dropped for an empty or oversize payload, a blocked or
 unresolvable destination, a destination/pending/write-queue cap,
-or a closed table burns no allowance, and a datagram charged
+or a closed table burns no allowance; a destination refused
+without resolution, a blocked address literal or an invalid
+hostname, is refused before the pacing charge, the
+destination slot, and the global target charge, on the same
+terms as the dial rate charge (Section 8), so a burst of
+such datagrams cannot pace out or crowd out datagrams that
+would have been forwarded. A datagram charged
 while its destination was being set up is refunded when setup
 fails (dial rate or admission, resolution, blocked destination,
 dial error), when a pending or write queue drops it, when the
@@ -3574,7 +3630,17 @@ carrier.
   record, missing the owner, owning-group, or other entry or
   a mask beside a named entry, is malformed and fails closed
   at the server and in the Go client, while the Python
-  client's parser does not require those entries. On a Unix
+  client's parser does not require those entries. An
+  overlayfs ancestor directory is judged at the server and
+  in the Go client on whether it can replace the trusted
+  child entry on the path — owner, mode bits, the sticky
+  bit over that child, and the ACL record the overlay
+  surfaces — instead of failing closed on the filesystem
+  class alone; the file itself and its immediate parent on
+  overlayfs, and an ancestor on any other unverifiable
+  filesystem, still fail closed, and the Python client
+  counts an overlayfs ancestor as accessible beyond its
+  owner. On a Unix
   that is neither Linux nor macOS, neither client can read
   platform ACLs here and the broad-access verdict fails
   closed unconditionally, refusing auto-created files
