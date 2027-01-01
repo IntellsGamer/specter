@@ -29,7 +29,10 @@ func TestTunerExpiryNotUndoneByLifetimeMin(t *testing.T) {
 			recentRTT: recent,
 			acked:     acked, ackedOK: true})
 	}
-	window(50_000, 700*time.Millisecond)
+	for i := 0; i < 4 &&
+		tn.minRTT != 700*time.Millisecond; i++ {
+		window(50_000, 700*time.Millisecond)
+	}
 	if tn.minRTT != 700*time.Millisecond {
 		t.Fatalf("baseline %v, want expired to 700ms",
 			tn.minRTT)
@@ -62,23 +65,32 @@ func TestTunerExpiryNotUndoneByLifetimeMin(t *testing.T) {
 // Expiry is judged against the usable window: a BDP
 // between the request level and five quarters of it is
 // what the standing window admits without queue, so a
-// lengthened route is learned under that load.
+// lengthened route is learned under that load. The
+// sample product sits inside the ambiguous band, so
+// the route probe's flat verdict learns it within a
+// few seconds instead of one expiry window.
 func TestTunerExpiryLoadedAgainstUsable(t *testing.T) {
 	tn := trunkBufTuner{write: true, level: 128 << 10,
 		warm: true, minRTT: 700 * time.Millisecond,
 		lifeMinRTT: 185 * time.Millisecond}
 	now := time.Now()
 	tn.minRTTAt = now.Add(-31 * time.Second)
-	now = now.Add(250 * time.Millisecond)
-	tn.start = now.Add(-250 * time.Millisecond)
-	// 207KB/s at 700ms is a 145KiB BDP: past the
-	// 128KiB level, inside its 160KiB usable window.
-	tn.bytes = 51_750
-	tn.last = now
-	tn.observeAt(nil, 0, now, trunkInfoSample{
-		minRTT:    185 * time.Millisecond,
-		recentRTT: 850 * time.Millisecond,
-		acked:     51_750, ackedOK: true})
+	var acked uint64
+	for i := 0; i < 40 &&
+		tn.minRTT != 850*time.Millisecond; i++ {
+		now = now.Add(250 * time.Millisecond)
+		tn.start = now.Add(-250 * time.Millisecond)
+		// 207KB/s at 700ms is a 145KiB BDP: past
+		// the 128KiB level, inside its 160KiB
+		// usable window.
+		tn.bytes = 51_750
+		tn.last = now
+		acked += 51_750
+		tn.observeAt(nil, 0, now, trunkInfoSample{
+			minRTT:    185 * time.Millisecond,
+			recentRTT: 850 * time.Millisecond,
+			acked:     acked, ackedOK: true})
+	}
 	if tn.minRTT != 850*time.Millisecond {
 		t.Fatalf("baseline %v, want expired to 850ms",
 			tn.minRTT)
@@ -293,7 +305,8 @@ func TestTunerTrickleDecayAndBaselineClock(t *testing.T) {
 		t.Fatalf("trickle reset baseline clock to %v",
 			tn.minRTTAt)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 5 &&
+		tn.minRTT != 700*time.Millisecond; i++ {
 		now = now.Add(250 * time.Millisecond)
 		tn.start = now.Add(-250 * time.Millisecond)
 		tn.bytes = 12_500

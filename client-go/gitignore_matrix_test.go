@@ -64,10 +64,20 @@ func TestGitignoreMatrix(t *testing.T) {
 		"secret.txt", "private-key.txt",
 		"private_key.txt", "config.txt", "tickets.txt",
 		"id_rsa", "id_ed25519"}
+	// The same names with a copy suffix after the
+	// log-test segment, in the opposite order: a
+	// trailing suffix does not turn the secret-bearing
+	// contents back into test source either.
+	trailing := []string{".bak", "2", ".", " ",
+		":stream", ".copy"}
 	for _, base := range exact {
 		for _, suffix := range suffixes {
 			mustIgnore = append(mustIgnore, base+suffix,
 				base+suffix+".log_test.go")
+		}
+		for _, suffix := range trailing {
+			mustIgnore = append(mustIgnore,
+				base+".log_test.go"+suffix)
 		}
 		mustIgnore = append(mustIgnore, base+"....")
 	}
@@ -78,6 +88,10 @@ func TestGitignoreMatrix(t *testing.T) {
 		for _, suffix := range suffixes {
 			mustIgnore = append(mustIgnore, base+suffix,
 				base+suffix+".log_test.go")
+		}
+		for _, suffix := range trailing {
+			mustIgnore = append(mustIgnore,
+				base+".log_test.go"+suffix)
 		}
 	}
 	mustIgnore = append(mustIgnore,

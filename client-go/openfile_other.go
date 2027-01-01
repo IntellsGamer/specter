@@ -368,15 +368,16 @@ func walkUnix(path string, mode int) (*unixWalk, error) {
 		}
 		kind := uint32(st.Mode) & unix.S_IFMT
 		// The directory holding the final component
-		// is the parent, unless that component is a
-		// link being followed: replacing the link
-		// needs delete rights there, while planting
-		// entries beside the target is judged at
-		// the target's own parent.
+		// is the parent, and so is the directory
+		// holding a link being followed: replacing
+		// the link needs delete rights there, and
+		// entries can be planted beside it, so it
+		// is judged as a parent rather than an
+		// ancestor, matching the server.
 		record(current, currentPathOnly,
 			ownerInsecureUID(st.Uid),
-			last && mode != walkDir &&
-				!(kind == unix.S_IFLNK &&
+			(last && mode != walkDir) ||
+				(kind == unix.S_IFLNK &&
 					mode != walkParent))
 		if kind == unix.S_IFLNK &&
 			!(last && mode == walkParent) {

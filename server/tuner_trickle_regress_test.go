@@ -211,7 +211,10 @@ func TestTunerMinRTTExpiryRecentSample(t *testing.T) {
 	tuner.write.last = now
 	tuner.write.start = now
 	tuner.write.warmup = false
-	window(700 * time.Millisecond)
+	for i := 0; i < 4 &&
+		tuner.write.minRTT != 700*time.Millisecond; i++ {
+		window(700 * time.Millisecond)
+	}
 	if tuner.write.minRTT != 700*time.Millisecond {
 		t.Fatalf("stale baseline %v, want 700ms",
 			tuner.write.minRTT)

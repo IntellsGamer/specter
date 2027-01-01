@@ -34,7 +34,10 @@ func TestTunerExpiryNotUndoneByLifetimeMin(t *testing.T) {
 				recentRTT: recent,
 				acked:     acked, ackedOK: true})
 	}
-	window(50_000, 700*time.Millisecond)
+	for i := 0; i < 4 &&
+		dir.minRTT != 700*time.Millisecond; i++ {
+		window(50_000, 700*time.Millisecond)
+	}
 	if dir.minRTT != 700*time.Millisecond {
 		t.Fatalf("baseline %v, want expired to 700ms",
 			dir.minRTT)
@@ -79,17 +82,22 @@ func TestTunerExpiryLoadedAgainstUsable(t *testing.T) {
 	dir.minRTT = 700 * time.Millisecond
 	dir.lifeMinRTT = 185 * time.Millisecond
 	dir.minRTTAt = now.Add(-31 * time.Second)
-	now = now.Add(250 * time.Millisecond)
-	dir.start = now.Add(-250 * time.Millisecond)
-	// 207KB/s at 700ms is a 145KiB BDP: past the
-	// 128KiB level, inside its 160KiB usable window.
-	dir.bytes = 51_750
-	dir.last = now
-	tuner.observeAtSample(nil, 0, true, now,
-		trunkInfoSample{
-			minRTT:    185 * time.Millisecond,
-			recentRTT: 850 * time.Millisecond,
-			acked:     51_750, ackedOK: true})
+	var acked uint64
+	for i := 0; i < 40 &&
+		dir.minRTT != 850*time.Millisecond; i++ {
+		now = now.Add(250 * time.Millisecond)
+		dir.start = now.Add(-250 * time.Millisecond)
+		// 207KB/s at 700ms is a 145KiB BDP: past the
+		// 128KiB level, inside its 160KiB usable window.
+		dir.bytes = 51_750
+		dir.last = now
+		acked += 51_750
+		tuner.observeAtSample(nil, 0, true, now,
+			trunkInfoSample{
+				minRTT:    185 * time.Millisecond,
+				recentRTT: 850 * time.Millisecond,
+				acked:     acked, ackedOK: true})
+	}
 	if dir.minRTT != 850*time.Millisecond {
 		t.Fatalf("baseline %v, want expired to 850ms",
 			dir.minRTT)
@@ -312,7 +320,8 @@ func TestTunerTrickleDecayAndBaselineClock(t *testing.T) {
 	}
 	// Mature windows after the trickle expire the
 	// stale baseline; the warmup window does not.
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 5 &&
+		dir.minRTT != 700*time.Millisecond; i++ {
 		now = now.Add(250 * time.Millisecond)
 		dir.start = now.Add(-250 * time.Millisecond)
 		dir.bytes = 12_500

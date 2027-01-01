@@ -182,3 +182,125 @@ func TestClientInitialFairShareConcurrentOpens(t *testing.T) {
 			got, reserve, muxRecvBudget)
 	}
 }
+
+// Autotune growth claims against the promised budget
+// with the minimum window reserved for every free
+// slot, so streams grown to their fair share cannot
+// leave later opens promising past the queue budget.
+func TestClientGrowthPromisedBudgetThenOpens(t *testing.T) {
+	trunk := initialShareTrunk()
+	defer trunk.kill()
+	target := []byte{1, 127, 0, 0, 1, 0, 80}
+	now := time.Now()
+	var grown []*muxStream
+	for i := 0; i < 4; i++ {
+		s, err := trunk.openStream(target, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grown = append(grown, s)
+	}
+	for round := 0; round < 8; round++ {
+		for _, s := range grown {
+			s.mu.Lock()
+			s.totalRead += s.recvTgt
+			s.growthAt = now.Add(-time.Second)
+			s.consumed = 16 << 10
+			s.grantLocked(now)
+			s.mu.Unlock()
+		}
+		reserve := int64(muxMaxStreams-4) * int64(muxMinWin)
+		if got := trunk.promisedRecv.Load(); got+reserve > muxRecvBudget {
+			t.Fatalf("round %d promised %d plus reserve %d past budget %d",
+				round, got, reserve, muxRecvBudget)
+		}
+	}
+	for i := 4; i < muxMaxStreams; i++ {
+		if _, err := trunk.openStream(target, false); err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+	}
+	if got := trunk.promisedRecv.Load(); got > muxRecvBudget {
+		t.Fatalf("promised %d past budget %d at stream cap",
+			got, muxRecvBudget)
+	}
+}
+
+// Growth racing opens keeps the same bound: every
+// claim and admission is serialized on the promised
+// sum.
+func TestClientGrowthRacingOpensPromisedBudget(t *testing.T) {
+	trunk := initialShareTrunk()
+	defer trunk.kill()
+	target := []byte{1, 127, 0, 0, 1, 0, 80}
+	now := time.Now()
+	var grown []*muxStream
+	for i := 0; i < 4; i++ {
+		s, err := trunk.openStream(target, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grown = append(grown, s)
+	}
+	var wg sync.WaitGroup
+	for _, s := range grown {
+		wg.Add(1)
+		go func(s *muxStream) {
+			defer wg.Done()
+			for round := 0; round < 16; round++ {
+				s.mu.Lock()
+				s.totalRead += s.recvTgt
+				s.growthAt = now.Add(-time.Second)
+				s.consumed = 16 << 10
+				s.grantLocked(now)
+				s.mu.Unlock()
+			}
+		}(s)
+	}
+	for i := 4; i < muxMaxStreams; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = trunk.openStream(target, false)
+		}()
+	}
+	wg.Wait()
+	if got := trunk.promisedRecv.Load(); got > muxRecvBudget {
+		t.Fatalf("promised %d past budget %d after racing growth and opens",
+			got, muxRecvBudget)
+	}
+}
+
+// A growth anchor from before a long idle stretch
+// re-anchors on the first grant after bulk resumes
+// instead of diluting the measured rate over the
+// stretch, so the window grows on the next
+// half-target drained rather than an idle-length
+// wait later.
+func TestClientGrowthReanchorsAfterIdle(t *testing.T) {
+	trunk := initialShareTrunk()
+	defer trunk.kill()
+	s, err := trunk.openStream([]byte{1, 127, 0, 0, 1, 0, 80}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s.mu.Lock()
+	s.growthAt = now.Add(-time.Hour)
+	s.growthRead = 0
+	s.totalRead = s.recvTgt / 2
+	s.consumed = 16 << 10
+	s.grantLocked(now)
+	if s.recvTgt != muxInitWin {
+		t.Fatalf("window %d on re-anchor grant, want %d",
+			s.recvTgt, muxInitWin)
+	}
+	s.totalRead += s.recvTgt / 2
+	s.consumed = 16 << 10
+	s.grantLocked(now.Add(100 * time.Millisecond))
+	s.mu.Unlock()
+	if s.recvTgt != 2*muxInitWin {
+		t.Fatalf("window %d after resumed bulk, want %d",
+			s.recvTgt, 2*muxInitWin)
+	}
+}

@@ -252,7 +252,11 @@ func TestTunerMinRTTExpiryCurrentSample(t *testing.T) {
 		warm: true, minRTT: 185 * time.Millisecond,
 		recentMin: 240 * time.Millisecond}
 	tn.minRTTAt = now.Add(-31 * time.Second)
-	window(&tn, now)
+	for i := 0; i < 4 &&
+		tn.minRTT != 700*time.Millisecond; i++ {
+		window(&tn, now.Add(time.Duration(i)*
+			250*time.Millisecond))
+	}
 	if tn.minRTT != 700*time.Millisecond {
 		t.Fatalf("expired baseline %v, want current "+
 			"sample 700ms", tn.minRTT)

@@ -158,9 +158,14 @@ func aclBeyondOwner(f *os.File, perm uint16,
 // cannot be cleared this way either, since the NFSv4
 // presence check needs a readable handle, and neither
 // can a filesystem whose ACLs mode bits cannot bound
-// or whose type is unknown, an overlayfs ancestor
-// directory excepted as overlayAncestorDir describes:
-// it is judged as a mapped filesystem here too. In a
+// or whose type is unknown. An overlayfs ancestor
+// directory is judged as a mapped filesystem here,
+// as overlayAncestorDir describes, with the same
+// carrier exception: execute-only, its upper may
+// surface a delete-child grant no readable check can
+// clear, so it fails closed sticky or not, while a
+// readable overlayfs ancestor passes the presence
+// check itself. In a
 // sticky ancestor holding a trusted child, a latent or
 // effective POSIX grant still cannot replace that
 // child, so the unreadable-ACL failure does not apply
@@ -182,9 +187,7 @@ func dirACLAccessBeyondOwnerHeld(f *os.File,
 		if class == fsACLUnverifiable {
 			return true
 		}
-		switch st.Type {
-		case 0x00C36400, // CephFS
-			0x0BD00BD0: // Lustre
+		if nfs4CarrierPathOnly(st.Type, parent) {
 			return true
 		}
 		if class == fsACLMapped && !stickyProtected {

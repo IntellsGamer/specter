@@ -91,6 +91,26 @@ func overlayAncestorDir(typ int64, parent bool) bool {
 	return !parent && typ == fsTypeOverlay
 }
 
+// nfs4CarrierPathOnly reports whether an execute-only
+// directory of the given filesystem type can carry an
+// NFSv4 ACL its unreadable handle cannot clear: a
+// mapped carrier (CephFS, Lustre), or an overlayfs
+// ancestor, whose upper filesystem may surface a
+// delete-child grant the sticky bit does not bound
+// and the POSIX record does not describe. A readable
+// overlayfs ancestor is judged by the presence check
+// itself; only the execute-only form, where that
+// check cannot run, fails closed on the carrier
+// alone, sticky or not.
+func nfs4CarrierPathOnly(typ int64, parent bool) bool {
+	switch typ {
+	case 0x00C36400, // CephFS
+		0x0BD00BD0: // Lustre
+		return true
+	}
+	return overlayAncestorDir(typ, parent)
+}
+
 func fsACLClass(typ int64) int {
 	switch typ {
 	case 0xEF53, // ext2/ext3/ext4

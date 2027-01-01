@@ -1479,7 +1479,13 @@ follow the same decay and fair-share discipline against its
 trunk queue cap: growth is capped at a fair share of that cap (the cap
 less a headroom reserve, divided by the live stream count
 with a floor of four, so the sum of fair windows stays
-inside the cap), and a window above its fair share, or one
+inside the cap) and claimed against the same promised
+budget as admission, leaving the 64 KiB minimum for every
+free stream slot, with admission and growth claims
+serialized so the bound holds however they race; a growth
+anchor from before an idle or trickle stretch re-anchors
+on the first grant after bulk resumes instead of diluting
+the measured rate over the stretch. A window above its fair share, or one
 whose sender uses only a small slice of it, decays toward
 the lower of half the window and the fair share by
 withholding earned-but-ungranted credit — in full for a
@@ -1649,8 +1655,15 @@ resumed burst does not queue behind a level proven before the
 gap. Shrink otherwise requires four consecutive proven low
 windows after traffic resumes (reference: two for a probe the
 next windows do not prove) and shrinks to the want, at most
-halving per shrink. A level proven by its raw want clears a
-pending probe return, so a later shrink is ordinary. A resize is
+halving per shrink. A level proven by its raw want, by a rate
+well past the probe's, or by the quantized want standing at
+the level with an allowance sample persisting (reference:
+eight mature windows) clears a pending probe return, so a
+later shrink is ordinary and no pending return stands forever
+against the want. A raw want barely past the level
+(reference: under 110% of it) does not grow into standing
+excess, where rate jitter crossing a quantization boundary
+would open queue the route probe then drains in a cycle. A resize is
 verified by reading the effective buffer back
 (SO_SNDBUF/SO_RCVBUF): a kernel clamp on growth is recorded as
 a ceiling and the tuner believes the honored level, not the
@@ -1688,56 +1701,115 @@ A lifetime-minimum baseline is
 confirmed only by recent samples and expires to the current
 recent sample after 30 seconds unconfirmed, on a mature
 window outside the ambiguous band below — never on a warmup
-window, and never to a stale minimum from an earlier
-transient: a window-full recent sample carries queueing
-delay the buffer itself holds, and expiring on it would
-ratchet the baseline up to the queued RTT, the larger
-baseline sizing a larger queue in turn. That band is a
-window standing full by the recent sample (rate times the
-sample near the usable window, reference: past 92% and at
-most 104% of it): a slow link whose floor window exceeds
-its BDP stands in queue the window itself holds, and its
-sample is indistinguishable in one window from a lengthened
-route capped by the same window, so expiry and shrink both
-wait there for a route probe, and jump and saturation
-growth wait with them, so the probes never stack on the
-same evidence; the route probe likewise does not arm while
-a saturation probe return is pending. The probe steps the
+window, never near a full window (reference: the product
+below within 60% to 160% of the usable window) where the
+queue sample never confirms it, and never to a stale minimum
+from an earlier transient: a window-full recent sample
+carries queueing delay the buffer itself holds, and expiring
+on it would ratchet the baseline up to the queued RTT, the
+larger baseline sizing a larger queue in turn. Every judgment
+in this paragraph reads the wire-bounded rate, never the raw
+application rate, and only mature wire proof (a counter span
+of an RTT, or the first anchoring reading under the
+persistence rules) advances it: application jitter alone
+otherwise flickers a full window in and out of the band.
+That band is a window standing full by the recent sample
+(the wire-bounded rate times the sample near the usable
+window, reference: past 80% and at most 115% of it, wide
+because jitter and a lagging smoothed sample move the
+product by tens of percent around a full window): a slow
+link whose floor window exceeds its BDP stands in queue the
+window itself holds, and its sample is indistinguishable in
+one window from a lengthened route capped by the same
+window, so expiry and shrink both wait there for a route
+probe, and jump and saturation growth wait on any standing
+excess near a full window, so the probes never stack on the
+same evidence. An excess inside the confirmation band at a
+saturated want (reference: raw want at least 90% of the
+level) is ambiguous too, since on a long baseline the band
+is wider than the queue allowance and a shortened route's
+standing queue sits inside it; a demand-limited want there
+does not probe. While a saturation probe return is pending
+and the want sits under the level, the return shrink is
+exempt from the excess hold and resolves the excursion;
+where the want reaches the level no shrink can return it,
+and a far longer ambiguous excess (reference: about three
+seconds of mature windows, eight to fifteen) preempts the
+pending return with the drain step instead of deadlocking
+against it, unless the sample inside the confirmation band
+at the want proves the level is the sizing want standing in
+its allowance and clears the return. The probe steps the
 level one finer level — up where the want reaches half the
-level but not the level itself, down where the want already
-reaches the level, does not reach half of it, or the
-ceiling leaves no room up — and reads the response over
-about one route RTT: queue delay moves with the window by
-about the usable change over the rate, route delay stands
-still while the rate moves or demand is met. A down step
-whose sample falls with the window at a held rate and still
-proves queue past the sizing allowance, or a baseline the
-sample now sits under, drains one step further instead of
-gating, until the window cap bites or the sample settles:
-a route shortened under its standing queue is
+level but not the level itself and the sample stands within
+the allowance (reference: baseline plus 100 ms), or where a
+standing queue verdict was invalidated below, down where
+the want already reaches the level, does not reach half of
+it, or the ceiling leaves no room up — and reads the
+response over about two route RTTs of mature windows:
+queue delay moves with the window by about the usable
+change over the rate (a move past three quarters of it is
+queue proof even if the rate jittered), route delay stands
+still while the rate moves past jitter (reference: 15% up,
+13% down) or demand is met, and a sample drifting in the
+queue direction inside the flat tolerance waits to settle
+instead of expiring the baseline to the lagging value. A
+flat sample inside the queue allowance past the baseline
+does not expire it up. A down step whose sample falls with
+the window at a held rate and still proves queue past the
+sizing allowance, a baseline the sample now sits under, or
+the baseline itself at a saturated want drains further
+(reference: to about three quarters of the level per step)
+instead of gating, until the window cap bites or the sample
+settles: a route shortened under its standing queue is
 indistinguishable from that queue while the window stands
-full, and only the drain learns it. A route verdict expires
-the baseline, down as well as up, and recovery is BDP-want
-growth; a queue verdict gates expiry and re-probing at
-about that rate and level for a cooldown (reference: five
-minutes, or one minute where the level stands above the
-floor at about its want holding a large excess, so the
-drain re-probes periodically instead of holding the long
-route's queue for the whole cooldown). Outside the band,
-a recent sample over 50 ms above the baseline past its
-confirmation band is a lengthened route: the baseline
-expires to it within a few windows (reference: three) once
-the excess stands still — a sample still rising is a queue
-building, cross traffic included, and restarts the count
-instead of expiring the baseline to a queued value — low
-windows do not count while the excess stands, and the level
-does not collapse against the stale baseline. Sustained recent
-samples below the baseline expire it downward to the
-recent sample on the same count, learning a route shortened
-above the lifetime minimum, which the reseed rule alone
-refuses, and drift inside the confirmation band is learned
-the same way downward, and upward on unloaded low-rate
-windows where no queue of this buffer's making stands. Reference server tuner counters are per direction,
+full, and only the drain learns it; a drained sample far
+under the baseline (reference: past the confirmation band
+and 100 ms) that cannot drain further expires the baseline
+down to it. A route verdict expires the baseline, down as
+well as up, and recovery is BDP-want growth, gated at the
+sizing want and its allowance sample so the allowance
+excess does not re-arm the probe in a cycle. A queue verdict
+gates expiry and re-probing near the rate, level, and sample
+it was reached at for a cooldown (reference: five minutes,
+or thirty seconds where the level stands above the floor
+near its route sizing, with probe suppression to ten
+minutes), and holds the want at the level it landed on
+while it explains the window, so sizing by a stale-high
+baseline does not regrow the queue the verdict drained or
+escape the gate's keying; a level at or under the sizing
+want is explained at any gate level. A rate collapsed far
+under the verdict rate (reference: under 75%) or a sample
+jumped far past the verdict sample (reference: past 125%
+plus the confirmation band) is new evidence the verdict
+does not explain: the shrink holds however far under the
+level the stale want sits, the probe re-arms up, and a route
+that lengthened behind the gate is learned within seconds
+instead of collapsing the level for the gate's span. A
+verdict whose queue was never separated from a shortened
+route schedules one drain step at its expiry when the window
+still stands full at about the verdict rate, instead of
+regrowing into the queue and re-probing the same step.
+Outside the band, a recent sample over 50 ms above the
+baseline past its confirmation band is a lengthened route:
+the baseline expires to it within a few windows (reference:
+three) once the excess stands still — a sample still rising
+is a queue building, and one falling far is a queue draining
+through a lagging smoothed sample, and either restarts the
+count instead of expiring the baseline to a queued value;
+near a full window the excess persists far longer first
+(reference: about 2.4 seconds of mature windows, three to
+twelve by spacing), the stale-confirmation shortcut does not
+apply there and elsewhere needs a second suspect window, and
+ambiguous windows decay the count rather than holding it
+across band flickers — low windows do not count while the
+excess stands, and the level does not collapse against the
+stale baseline. Sustained recent samples below the baseline
+expire it downward to the recent sample on the same count,
+longer near a full window, learning a route shortened above
+the lifetime minimum, which the reseed rule alone refuses,
+and drift inside the confirmation band is learned the same
+way downward, and upward on unloaded low-rate windows where
+no queue of this buffer's making stands. Reference server tuner counters are per direction,
 with the direction last
 (`mux_trunk_buf_grow_read`, `mux_trunk_buf_probe_write`,
 `mux_trunk_buf_level_<bytes>_read`, and likewise shrink,
@@ -3636,7 +3708,17 @@ carrier.
   child entry on the path — owner, mode bits, the sticky
   bit over that child, and the ACL record the overlay
   surfaces — instead of failing closed on the filesystem
-  class alone; the file itself and its immediate parent on
+  class alone; an execute-only overlayfs ancestor fails
+  closed sticky or not, since the NFSv4 presence check
+  needs a readable handle and a delete-child grant from
+  the upper filesystem is bounded by neither mode nor
+  sticky bit, while a readable one is judged by that
+  check itself. That readable verdict trusts the ACL
+  record the overlay surfaces: a grant on the upper
+  filesystem the overlay does not surface cannot be seen
+  through it, so where that residual matters the remedy
+  is the same move to a known local filesystem, with no
+  separate opt-out switch. The file itself and its immediate parent on
   overlayfs, and an ancestor on any other unverifiable
   filesystem, still fail closed, and the Python client
   counts an overlayfs ancestor as accessible beyond its

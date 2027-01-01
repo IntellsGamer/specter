@@ -1254,6 +1254,26 @@ func overlayAncestorDir(typ int64, parent bool) bool {
 	return !parent && typ == fsTypeOverlay
 }
 
+// nfs4CarrierPathOnly reports whether an execute-only
+// directory of the given filesystem type can carry an
+// NFSv4 ACL its unreadable handle cannot clear: a
+// mapped carrier (CephFS, Lustre), or an overlayfs
+// ancestor, whose upper filesystem may surface a
+// delete-child grant the sticky bit does not bound
+// and the POSIX record does not describe. A readable
+// overlayfs ancestor is judged by the presence check
+// itself; only the execute-only form, where that
+// check cannot run, fails closed on the carrier
+// alone, sticky or not.
+func nfs4CarrierPathOnly(typ int64, parent bool) bool {
+	switch typ {
+	case 0x00C36400, // CephFS
+		0x0BD00BD0: // Lustre
+		return true
+	}
+	return overlayAncestorDir(typ, parent)
+}
+
 func fsACLClass(typ int64) int {
 	switch typ {
 	case 0xEF53, // ext2/ext3/ext4
@@ -1485,19 +1505,16 @@ func checkDirVerdict(dir string,
 	// the mode bits: a delete-child grant there replaces
 	// entries the sticky bit would otherwise protect,
 	// and the POSIX record does not describe it. On a
-	// mapped filesystem that can carry one — CephFS,
-	// Lustre — an execute-only directory cannot be
-	// cleared either, since the presence check needs a
-	// readable handle.
+	// filesystem that can carry one — CephFS, Lustre,
+	// or an overlayfs ancestor — an execute-only
+	// directory cannot be cleared either, since the
+	// presence check needs a readable handle.
 	if aclReadable {
 		if nfs4ACLPresent(f) {
 			return fi, aclNFS4Present
 		}
-	} else {
-		switch typ {
-		case 0x00C36400, 0x0BD00BD0:
-			return fi, aclNFS4Present
-		}
+	} else if nfs4CarrierPathOnly(typ, parent) {
+		return fi, aclNFS4Present
 	}
 	if fi.Mode().Perm()&0o022 != 0 &&
 		fi.Mode()&os.ModeSticky == 0 {
@@ -6463,11 +6480,23 @@ type trunkBufDir struct {
 	// starting point, routeDelta its signed usable-
 	// window change, and routeWindows the mature
 	// windows since it landed. A queue verdict sets
-	// queueUntil, queueRate, and queueLevel: expiry
-	// and re-probing stay gated at about that rate
-	// and level until the deadline, so a slow link
-	// whose floor window stands in queue does not
-	// ratchet its baseline or cycle the probe.
+	// queueUntil, queueRate, queueLevel, and
+	// queueRecent: expiry and re-probing stay gated
+	// near that rate, at or below that level, and
+	// near that sample until the deadline, and the
+	// want does not regrow past that level while
+	// the verdict still explains the window, so a
+	// slow link whose floor window stands in queue
+	// does not ratchet its baseline or cycle the
+	// probe. A rate far under the verdict rate or
+	// a sample far past the verdict sample is new
+	// evidence the verdict does not explain, and
+	// re-arms the probe. queueDrain records a
+	// verdict whose queue was never separated from
+	// a shortened route hiding behind it: when its
+	// gate expires at a still-full window, one
+	// drain step re-probes instead of regrowing
+	// into the queue first.
 	excessWindows  int
 	routeFromLevel int
 	routeRate      float64
@@ -6478,6 +6507,15 @@ type trunkBufDir struct {
 	queueUntil     time.Time
 	queueRate      float64
 	queueLevel     int
+	queueRecent    time.Duration
+	queueDrain     bool
+	// queueCap records a queue verdict, as opposed
+	// to a flat verdict that proved the baseline:
+	// only a queue verdict holds the want at its
+	// level, since a flat verdict's level can be a
+	// drained floor the sizing want must regrow
+	// past to serve the rate.
+	queueCap bool
 	// suspectMin is the smallest suspect sample in
 	// the standing suspect run, and driftWindows
 	// counts consecutive unloaded low-rate windows
@@ -6515,6 +6553,11 @@ type trunkBufDir struct {
 	// demand.
 	probeFromLevel int
 	probeRate      float64
+	// probeProveWindows counts mature windows at
+	// the quantized want with an allowance sample,
+	// the persistence that proves a probe level
+	// no shrink can return.
+	probeProveWindows int
 	// provenAt and provenLevel anchor idle decay to
 	// the last window that proved the standing level,
 	// not to the last byte: a trickle spaced just
@@ -6817,6 +6860,113 @@ func (b *trunkBufTuner) observeAt(c net.Conn, n int, write bool,
 
 // observeAtSample is observeAt with a full TCP-info
 // sample supplied.
+// wireBound bounds the measured rate by wire
+// movement: bytes the application queued into the
+// socket buffer, or that arrived into it, are not
+// path throughput until acknowledged or received
+// past it. It returns the bounded rate, whether
+// the wire counter proved movement this window,
+// and whether that proof is still young. The
+// first counter reading only anchors, so it proves
+// nothing yet; a young counter under-proves, and
+// a dip or a missing counter proves nothing
+// either way. Ambiguity, expiry, and suspect
+// evidence judge the bounded rate, never the raw
+// application rate: application jitter alone
+// otherwise flickers a full window in and out of
+// the ambiguous band, and the windows outside it
+// expire the baseline to the standing queue.
+func (dir *trunkBufDir) wireBound(sample trunkInfoSample,
+	rate float64, now time.Time, queried bool,
+	write bool) (float64, bool, bool, bool) {
+	// The bound applies on every window, not only
+	// once the anchor spans an RTT: on a path longer
+	// than the 200ms window most windows close with
+	// a young anchor, and leaving those unbounded
+	// counted the kernel fill a growth had just
+	// opened as path rate, growing the buffer again
+	// on fill alone while the wire rate never moved.
+	// A young anchor bounds by its delta over a full
+	// RTT, which understates a steady wire rate
+	// rather than overstating it, and the anchor is
+	// not rebased until it spans an RTT, so the
+	// delta keeps accumulating toward the true rate
+	// instead of restarting the understatement every
+	// window. A counter that moved backwards (an
+	// estimate that subtracts queued bytes dips when
+	// a burst queues) or went missing cannot prove
+	// growth: its wire bound is zero, and leaving
+	// the window unbounded counted kernel fill as
+	// path rate and grew the buffer on fill alone.
+	// Such a window also does not count as low,
+	// since the bound says nothing about demand; the
+	// anchor is kept while the dip is younger than
+	// the baseline RTT, so the recovery window is
+	// bounded by the whole delta over the whole
+	// span, and rebased once a dip outlasts that
+	// RTT: an estimate that stays below its anchor
+	// under a standing queue is the new counter
+	// value, and holding the old anchor froze the
+	// level for as long as the queue stood. Growth
+	// proof is required whenever the sample came
+	// from the socket query or a counter was seen
+	// before; a supplied sizing simulation with
+	// neither keeps the app-rate proof.
+	wire, wireOK := sample.received, sample.receivedOK
+	if write {
+		wire, wireOK = sample.acked, sample.ackedOK
+	}
+	wireAnchored := false
+	wireYoung := false
+	wireProof := true
+	if wireOK {
+		switch {
+		case !dir.wireSeen:
+			dir.wireBase, dir.wireAt, dir.wireSeen =
+				wire, now, true
+			dir.wireDipSince = time.Time{}
+			wireAnchored = true
+			wireYoung = true
+			wireProof = false
+		case wire < dir.wireBase:
+			dir.wireDips++
+			trunkBufStat(write, "mux_trunk_buf_wire_dip")
+			wireProof = false
+			if dir.wireDipSince.IsZero() {
+				dir.wireDipSince = now
+			} else if bound := dir.minRTT; now.Sub(
+				dir.wireDipSince) > bound {
+				dir.wireBase, dir.wireAt = wire, now
+				dir.wireDipSince = time.Time{}
+				wireYoung = true
+			}
+		case now.After(dir.wireAt):
+			dir.wireDipSince = time.Time{}
+			age := now.Sub(dir.wireAt)
+			span := age
+			if dir.minRTT > span {
+				span = dir.minRTT
+			}
+			wireRate := float64(wire-dir.wireBase) /
+				span.Seconds()
+			if wireRate < rate {
+				rate = wireRate
+			}
+			wireYoung = age < dir.minRTT
+			if age >= dir.minRTT {
+				dir.wireBase, dir.wireAt = wire, now
+			}
+		default:
+			wireProof = false
+		}
+	} else if queried || dir.wireSeen {
+		dir.wireMissing++
+		trunkBufStat(write, "mux_trunk_buf_wire_missing")
+		wireProof = false
+	}
+	return rate, wireYoung, wireProof, wireAnchored
+}
+
 func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	write bool, now time.Time, sample trunkInfoSample) {
 	b.mu.Lock()
@@ -6950,6 +7100,20 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		sample = trunkTCPInfo(c)
 		queried = true
 	}
+	// The wire bound runs before every judgment
+	// below, so ambiguity, expiry, and suspect
+	// evidence read the wire-bounded rate, never
+	// the raw application rate.
+	var wireYoung, wireProof, wireAnchored bool
+	rate, wireYoung, wireProof, wireAnchored =
+		dir.wireBound(sample, rate, now, queried, write)
+	// Mature evidence is a wire proof spanning an
+	// RTT, or the first counter reading, which only
+	// anchors and leaves the application rate to
+	// judge under the persistence rules below. A
+	// young, dipped, or missing counter holds
+	// suspect evidence instead of advancing it.
+	mature := wireProof && !wireYoung || wireAnchored
 	// Expiry is gated on the window not standing full
 	// by the recent sample. A slow link whose usable
 	// window exceeds its BDP stands in queue the
@@ -6963,28 +7127,43 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// because a slow rate's BDP fits inside the
 	// floor window while its queue does not. The
 	// ambiguous band is a recent-sample product
-	// near the usable window, a few percent past it
-	// at most for measurement mismatch:
-	// below it the window is not full and no queue
-	// of this buffer's making stands, above it the
-	// sample exceeds what a full window can explain,
-	// and inside it queue and a lengthened route
-	// capped by the same window are indistinguishable
-	// in one window. Inside the band expiry and
-	// shrink both wait for the route probe below,
-	// which steps the level and reads whether the
-	// sample moves with the window. A stale-low
-	// baseline is the safe direction meanwhile:
-	// sizing stays smaller and the saturation probe
-	// still grows a capped buffer.
+	// near the usable window: below it the window
+	// is not full and no queue of this buffer's
+	// making stands, above it the sample exceeds
+	// what a full window can explain, and inside it
+	// queue and a lengthened route capped by the
+	// same window are indistinguishable in one
+	// window. The band is wide, because rate jitter
+	// and a lagging smoothed sample move the product
+	// by tens of percent around a full window, and
+	// a narrow band lets those windows expire the
+	// baseline to the standing queue between the
+	// windows that judge it ambiguous. Inside the
+	// band expiry and shrink both wait for the route
+	// probe below, which steps the level and reads
+	// whether the sample moves with the window. A
+	// stale-low baseline is the safe direction
+	// meanwhile: sizing stays smaller and the
+	// saturation probe still grows a capped buffer.
 	suspectSample := sample.recentRTT
 	if suspectSample == 0 && sample.minRTT > dir.minRTT {
 		suspectSample = sample.minRTT
 	}
 	usableNow := trunkUsableRatio * float64(dir.level)
+	fullRatio := 0.0
+	if suspectSample > 0 && usableNow > 0 {
+		fullRatio = rate * suspectSample.Seconds() /
+			usableNow
+	}
 	ambiguousFull := dir.minRTT > 0 && suspectSample > 0 &&
-		rate*suspectSample.Seconds() > 0.92*usableNow &&
-		rate*suspectSample.Seconds() <= 1.04*usableNow
+		fullRatio > 0.80 && fullRatio <= 1.15
+	// Near a full window the sample is queue-shaped
+	// however the product flickers: ordinary expiry
+	// waits there, since the queue sample never
+	// confirms the baseline and the confirmation
+	// clock is always stale, and suspect evidence
+	// needs the longer persistence below.
+	nearFull := fullRatio > 0.60 && fullRatio <= 1.60
 	loaded := dir.minRTT > 0 &&
 		rate*dir.minRTT.Seconds() > usableNow
 	// A small excess over the baseline at a bulk rate
@@ -6995,7 +7174,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// rate where the sizing consequence is negligible,
 	// is learned outside the ambiguous band.
 	expiryOK := func(excess time.Duration) bool {
-		return !loaded && !ambiguousFull &&
+		return mature && !loaded && !ambiguousFull &&
+			!nearFull &&
 			(rate < 32<<10 || excess > 100*time.Millisecond)
 	}
 	// A recent sample over 50ms above the baseline,
@@ -7085,6 +7265,17 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.routeDelta = 0
 		dir.routeWindows = 0
 		dir.routeAt = time.Time{}
+		// A queue verdict judged the old baseline's
+		// window; the learned baseline is new
+		// evidence its gate does not explain. A
+		// verdict that learns the baseline sets a
+		// fresh gate after expiring.
+		dir.queueUntil = time.Time{}
+		dir.queueRate = 0
+		dir.queueLevel = 0
+		dir.queueRecent = 0
+		dir.queueDrain = false
+		dir.queueCap = false
 		dir.expiries++
 		trunkBufStat(write, "mux_trunk_buf_baseline_expiry")
 		// Probe suppression stands across expiry:
@@ -7107,22 +7298,33 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.routeDelta = 0
 		dir.routeWindows = 0
 		dir.routeAt = time.Time{}
+		dir.queueUntil = time.Time{}
+		dir.queueRate = 0
+		dir.queueLevel = 0
+		dir.queueRecent = 0
+		dir.queueDrain = false
+		dir.queueCap = false
 		routeSuspect = false
-	} else if routeSuspect && !dir.warmup &&
+	} else if routeSuspect && !dir.warmup && mature &&
 		dir.routeFromLevel == 0 && !dir.drainPending {
 		// A suspect sample still rising past the
 		// run's smallest is a queue building, cross
-		// traffic included, not a route standing
-		// still: restart the run at the new sample
-		// instead of expiring the baseline to a
-		// queued value. A stable excess expires to
-		// the run's smallest sample. While a route
-		// probe or drain stands, the sample is the
-		// probe's response and neither suspect
-		// count may preempt its verdict.
+		// traffic included, and one falling far
+		// under it is a queue draining through a
+		// lagging smoothed sample, not a route
+		// standing still either way: restart the
+		// run at the new sample instead of expiring
+		// the baseline to a queued value. A stable
+		// excess expires to the run's smallest
+		// sample. While a route probe or drain
+		// stands, the sample is the probe's response
+		// and neither suspect count may preempt its
+		// verdict.
 		if dir.suspectMin == 0 ||
 			suspectSample >
-				dir.suspectMin+trunkBaselineBand(dir.minRTT) {
+				dir.suspectMin+trunkBaselineBand(dir.minRTT) ||
+			suspectSample <
+				dir.suspectMin-trunkBaselineBand(dir.minRTT)/2 {
 			dir.suspectWindows = 0
 			dir.suspectMin = suspectSample
 		} else if suspectSample < dir.suspectMin {
@@ -7130,23 +7332,81 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		}
 		dir.suspectWindows++
 		dir.downWindows = 0
-		if dir.suspectWindows >= 3 ||
-			now.Sub(dir.minRTTAt) > 30*time.Second {
+		// Near a full window the excess is as
+		// consistent with jitter pushing a standing
+		// queue outside the band as with a route
+		// change, so it persists far longer before
+		// expiring, and the stale-confirmation
+		// shortcut does not apply: a queue sample
+		// never confirms the baseline, so that
+		// clock is always stale exactly where the
+		// shortcut would ratchet it. Far from full,
+		// a few windows or a stale clock suffice.
+		suspectNeeded := 3
+		if nearFull {
+			// Mature windows are spaced by about
+			// the baseline RTT, so the count
+			// scales to a persistence time, not
+			// a fixed count that stretches over
+			// tens of seconds on a long route.
+			suspectNeeded = int(2400 *
+				time.Millisecond / dir.minRTT)
+			if suspectNeeded < 3 {
+				suspectNeeded = 3
+			}
+			if suspectNeeded > 12 {
+				suspectNeeded = 12
+			}
+		}
+		if dir.suspectWindows >= suspectNeeded ||
+			!nearFull && dir.suspectWindows >= 2 &&
+				now.Sub(dir.minRTTAt) > 30*time.Second {
 			expireBaseline(dir.suspectMin)
 		}
-	} else if downSuspect && !dir.warmup &&
+	} else if downSuspect && !dir.warmup && mature &&
 		dir.routeFromLevel == 0 && !dir.drainPending {
 		dir.downWindows++
 		dir.suspectWindows = 0
-		if dir.downWindows >= 3 {
+		// A sample under the baseline at a full
+		// window is still queue-inflated, so near
+		// full it persists longer before the
+		// baseline expires down to it.
+		downNeeded := 3
+		if nearFull {
+			downNeeded = int(2400 *
+				time.Millisecond / dir.minRTT)
+			if downNeeded < 3 {
+				downNeeded = 3
+			}
+			if downNeeded > 12 {
+				downNeeded = 12
+			}
+		}
+		if dir.downWindows >= downNeeded {
 			expireBaseline(sample.recentRTT)
 		}
 	} else if sample.recentRTT > 0 || suspectSample > 0 {
 		// A sample that is neither suspect clears
 		// both counts; no sample at all holds them.
+		// An ambiguous-full window only decays the
+		// suspect count: jitter flickering across
+		// the band edge neither proves the route
+		// nor clears the evidence outright, and a
+		// count that merely held would accumulate
+		// across flickers until it expired to the
+		// queued sample.
 		if !routeSuspect {
-			dir.suspectWindows = 0
-			dir.suspectMin = 0
+			if ambiguousFull && mature {
+				if dir.suspectWindows > 0 {
+					dir.suspectWindows--
+				}
+				if dir.suspectWindows == 0 {
+					dir.suspectMin = 0
+				}
+			} else if !ambiguousFull {
+				dir.suspectWindows = 0
+				dir.suspectMin = 0
+			}
 		}
 		if !downSuspect {
 			dir.downWindows = 0
@@ -7234,93 +7494,6 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.minRTTAt = now
 	}
 	minRTT := dir.minRTT
-	// Bound the measured rate by wire movement: bytes
-	// acknowledged (write) or received (read) since
-	// the anchor. The bound applies on every window,
-	// not only once the anchor spans an RTT: on a path
-	// longer than the 200ms window most windows close
-	// with a young anchor, and leaving those unbounded
-	// counted the kernel fill a growth had just opened
-	// as path rate, growing the buffer again on fill
-	// alone while the wire rate never moved. A young
-	// anchor bounds by its delta over a full RTT,
-	// which understates a steady wire rate rather than
-	// overstating it, and the anchor is not rebased
-	// until it spans an RTT, so the delta keeps
-	// accumulating toward the true rate instead of
-	// restarting the understatement every window. A
-	// counter that moved backwards (an estimate that
-	// subtracts queued bytes dips when a burst queues)
-	// or went missing cannot prove growth: its wire
-	// bound is zero, and leaving the window unbounded
-	// counted kernel fill as path rate and grew the
-	// buffer on fill alone. Such a window also does
-	// not count as low, since the bound says nothing
-	// about demand; the anchor is kept while the dip
-	// is younger than the baseline RTT, so the
-	// recovery window is bounded by the whole delta
-	// over the whole span, and rebased once a dip
-	// outlasts that RTT: an estimate that stays
-	// below its anchor under a standing queue is
-	// the new counter value, and holding the old
-	// anchor froze the level for as long as the
-	// queue stood. Growth proof is required
-	// whenever the sample came from the socket query
-	// or a counter was seen before; a supplied sizing
-	// simulation with neither keeps the app-rate
-	// proof.
-	wire, wireOK := sample.received, sample.receivedOK
-	if write {
-		wire, wireOK = sample.acked, sample.ackedOK
-	}
-	wireAnchored := false
-	wireYoung := false
-	wireProof := true
-	if wireOK {
-		switch {
-		case !dir.wireSeen:
-			dir.wireBase, dir.wireAt, dir.wireSeen =
-				wire, now, true
-			dir.wireDipSince = time.Time{}
-			wireAnchored = true
-			wireYoung = true
-			wireProof = false
-		case wire < dir.wireBase:
-			dir.wireDips++
-			trunkBufStat(write, "mux_trunk_buf_wire_dip")
-			wireProof = false
-			if dir.wireDipSince.IsZero() {
-				dir.wireDipSince = now
-			} else if bound := dir.minRTT; now.Sub(
-				dir.wireDipSince) > bound {
-				dir.wireBase, dir.wireAt = wire, now
-				dir.wireDipSince = time.Time{}
-				wireYoung = true
-			}
-		case now.After(dir.wireAt):
-			dir.wireDipSince = time.Time{}
-			age := now.Sub(dir.wireAt)
-			span := age
-			if dir.minRTT > span {
-				span = dir.minRTT
-			}
-			wireRate := float64(wire-dir.wireBase) /
-				span.Seconds()
-			if wireRate < rate {
-				rate = wireRate
-			}
-			wireYoung = age < dir.minRTT
-			if age >= dir.minRTT {
-				dir.wireBase, dir.wireAt = wire, now
-			}
-		default:
-			wireProof = false
-		}
-	} else if queried || dir.wireSeen {
-		dir.wireMissing++
-		trunkBufStat(write, "mux_trunk_buf_wire_missing")
-		wireProof = false
-	}
 	// Route-probe verdict: the level stepped one
 	// finer level against an excess sample the full
 	// window could explain either way. Queue delay
@@ -7344,8 +7517,18 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		case !dir.warmup && wireProof && !wireYoung &&
 			sample.recentRTT > 0 && dir.routeRate > 0:
 			dir.routeWindows++
-			needed := int(dir.routeRecent /
-				(200 * time.Millisecond))
+			// Mature windows are spaced by about
+			// the baseline RTT, the anchor span,
+			// so the verdict waits about two
+			// route RTTs of mature windows rather
+			// than a fixed count that stretches
+			// a drain chain over tens of seconds
+			// on a long baseline.
+			spacing := dir.minRTT
+			if spacing < 200*time.Millisecond {
+				spacing = 200 * time.Millisecond
+			}
+			needed := int(2 * dir.routeRecent / spacing)
 			if needed < 2 {
 				needed = 2
 			}
@@ -7372,12 +7555,39 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					moved > expected/2 ||
 					dir.routeDelta < 0 &&
 						moved < -expected/2
-				rateMoved := dir.routeDelta > 0 &&
-					rate >= dir.routeRate*1.07 ||
+				// A sample that moved most of the
+				// expected queue change is queue
+				// proof even if the rate jittered
+				// past the moved threshold in the
+				// same window; the rate thresholds
+				// sit past ordinary rate jitter,
+				// inside the finer level step's
+				// cap change.
+				queueStrong := dir.routeDelta > 0 &&
+					moved > expected*3/4 ||
 					dir.routeDelta < 0 &&
-						rate <= dir.routeRate*0.93
+						moved < -expected*3/4
+				rateMoved := dir.routeDelta > 0 &&
+					rate >= dir.routeRate*1.15 ||
+					dir.routeDelta < 0 &&
+						rate <= dir.routeRate*0.87
+				// A sample drifting in the queue
+				// direction inside the flat
+				// tolerance is a smoothed sample
+				// still lagging the step, not a
+				// route standing still: wait for
+				// it to settle or cross the queue
+				// threshold instead of expiring
+				// the baseline to the lagging
+				// value.
+				driftQueue := dir.routeDelta > 0 &&
+					moved > flatTol/4 ||
+					dir.routeDelta < 0 &&
+						moved < -flatTol/4
 				switch {
 				case (flat || rateMoved) &&
+					(!driftQueue ||
+						dir.routeWindows >= needed+5) &&
 					!queueMoved:
 					to := sample.recentRTT
 					if dir.routeRecent < to {
@@ -7389,9 +7599,22 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					// not a probe return.
 					dir.probeFromLevel = 0
 					dir.probeRate = 0
+					routeDelta := dir.routeDelta
+					// A flat sample inside the
+					// queue allowance past the
+					// baseline does not expire
+					// it up: a lagging smoothed
+					// sample crossing the step
+					// can stand there while the
+					// queue it reports is still
+					// draining, and expiring to
+					// it ratchets the baseline
+					// by allowance steps.
 					if to > dir.minRTT+
 						trunkBaselineBand(
-							dir.minRTT) ||
+							dir.minRTT) &&
+						to > dir.minRTT+
+							50*time.Millisecond ||
 						to < dir.minRTT-
 							trunkBaselineBand(
 								dir.minRTT)/2 {
@@ -7405,22 +7628,80 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						// regrows the queue
 						// the drain removed.
 						expireBaseline(to)
-					} else {
-						if dir.routeDelta < 0 {
-							// The drain
-							// proved the
-							// baseline: space
-							// the next drain
-							// probe instead
-							// of re-arming
-							// on the standing
-							// excess at once.
-							dir.queueUntil =
-								now.Add(time.Minute)
-							dir.queueRate =
-								dir.routeRate
+						// The step proved
+						// the propagation
+						// delay, and the
+						// level regrows to
+						// the sizing want at
+						// the learned
+						// baseline, whose
+						// queue allowance
+						// excess would
+						// re-arm the probe
+						// at once and drain
+						// again in a cycle.
+						// Gate re-probing at
+						// that want and its
+						// allowance sample;
+						// a rate collapse or
+						// sample jump past
+						// the gate is new
+						// evidence and
+						// re-arms it.
+						dir.queueUntil =
+							now.Add(5 * time.Minute)
+						dir.queueRate = rate
+						dir.queueLevel =
+							trunkBufWantRTT(
+								rate, to)
+						if !write {
 							dir.queueLevel =
-								dir.routeFromLevel
+								trunkBufWantRead(
+									rate, to)
+						}
+						dir.queueRecent =
+							to + 50*time.Millisecond
+						dir.queueDrain = false
+						dir.queueCap = false
+						if dir.queueUntil.After(
+							dir.probeSuppressUntil) {
+							dir.probeSuppressUntil =
+								dir.queueUntil
+							dir.probeSuppressRate =
+								rate
+							dir.probeSuppressLevel =
+								dir.queueLevel
+						}
+					} else {
+						// The step proved the
+						// baseline: space the
+						// next probe instead
+						// of re-arming on the
+						// standing allowance
+						// excess at once, and
+						// hold the want at
+						// the level the step
+						// landed on while the
+						// verdict explains
+						// the window.
+						gate := 5 * time.Minute
+						if routeDelta < 0 {
+							gate = 30 * time.Second
+						}
+						dir.queueUntil = now.Add(gate)
+						dir.queueRate = rate
+						dir.queueLevel = dir.level
+						dir.queueRecent =
+							sample.recentRTT
+						dir.queueDrain = false
+						dir.queueCap = false
+						if dir.queueUntil.After(
+							dir.probeSuppressUntil) {
+							dir.probeSuppressUntil =
+								dir.queueUntil
+							dir.probeSuppressRate = rate
+							dir.probeSuppressLevel =
+								dir.queueLevel
 						}
 						dir.routeFromLevel = 0
 						dir.routeRate = 0
@@ -7429,7 +7710,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						dir.routeWindows = 0
 						dir.routeAt = time.Time{}
 					}
-				case queueMoved && !rateMoved ||
+				case queueMoved &&
+					(!rateMoved || queueStrong) ||
 					dir.routeWindows >= needed+5:
 					// A down step whose sample
 					// fell with the window at
@@ -7446,13 +7728,42 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					// gating held the long
 					// route's level and queue
 					// for the whole cooldown.
+					// A sample that fell to
+					// the baseline itself at
+					// a saturated want drains
+					// too: it is as
+					// consistent with a
+					// shortened route's
+					// queue reaching the
+					// stale baseline as with
+					// that baseline standing,
+					// the want regrows into
+					// the queue either way,
+					// and only draining until
+					// the window cap bites or
+					// the sample stands still
+					// separates the two. The
+					// flat verdict that ends
+					// such a drain gates
+					// re-probing, so a route
+					// that truly stands pays
+					// the drain on the gate's
+					// period, not in a cycle.
+					saturatedWant := rate*(dir.minRTT+
+						50*time.Millisecond).Seconds()/
+						trunkUsableRatio >=
+						float64(dir.level)*0.9
 					if queueMoved &&
+						(!rateMoved || queueStrong) &&
 						dir.routeDelta < 0 &&
 						dir.level > trunkBufMin &&
+						rate >= dir.routeRate*0.88 &&
 						(sample.recentRTT >
 							dir.minRTT+50*time.Millisecond ||
 							sample.recentRTT <
-								dir.minRTT-trunkBaselineBand(dir.minRTT)/2) {
+								dir.minRTT-trunkBaselineBand(dir.minRTT)/2 ||
+							sample.recentRTT >=
+								dir.minRTT && saturatedWant) {
 						dir.drainPending = true
 						dir.drainRate = rate
 						dir.routeFromLevel = 0
@@ -7464,9 +7775,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						break
 					}
 					// A drainable verdict, a
-					// level above the floor
-					// holding a large excess
-					// at about its want,
+					// level above the floor,
 					// re-probes on the short
 					// gate: while the window
 					// stands full a shortened
@@ -7478,20 +7787,56 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					// and keeps the long gate.
 					gate := 5 * time.Minute
 					if dir.level > trunkBufMin &&
-						dir.routeRecent-dir.minRTT >=
-							100*time.Millisecond &&
 						dir.routeRate*(dir.minRTT+
 							50*time.Millisecond).Seconds()/
 							trunkUsableRatio >=
-							float64(dir.level)*0.75 {
-						gate = time.Minute
+							float64(dir.level)/2 {
+						gate = 30 * time.Second
+					}
+					// A drained sample under
+					// the baseline that cannot
+					// drain further, at the
+					// floor or with the rate
+					// fallen away, expires the
+					// baseline down to it:
+					// sizing by the stale
+					// baseline regrew past
+					// the gate's level and
+					// recreated the queue the
+					// drain removed, in a
+					// cycle the gate keying
+					// never caught. The gate
+					// then keys to the level
+					// the drain landed on,
+					// the rate and sample it
+					// landed at, and holds
+					// the want there while
+					// it explains the window.
+					expiredDown := sample.recentRTT <
+						dir.minRTT-trunkBaselineBand(
+							dir.minRTT) &&
+						dir.minRTT-sample.recentRTT >
+							100*time.Millisecond
+					if expiredDown {
+						expireBaseline(
+							sample.recentRTT)
 					}
 					dir.queueUntil = now.Add(gate)
-					dir.queueRate = dir.routeRate
-					dir.queueLevel =
-						dir.routeFromLevel
+					dir.queueRate = rate
+					dir.queueLevel = dir.level
+					dir.queueRecent = sample.recentRTT
+					dir.queueDrain =
+						dir.level > trunkBufMin
+					// A baseline learned down
+					// sizes the want correctly,
+					// so the gate spaces
+					// re-probing without
+					// capping regrowth to the
+					// drained level under the
+					// link rate.
+					dir.queueCap = !expiredDown
 					if until := now.Add(
-						5 * time.Minute); until.After(
+						10 * time.Minute); until.After(
 						dir.probeSuppressUntil) {
 						dir.probeSuppressUntil =
 							until
@@ -7539,6 +7884,61 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		wantRaw = rate * (minRTT +
 			50*time.Millisecond).Seconds() /
 			trunkUsableRatio
+	}
+	// A queue verdict explains the window only near
+	// the rate and sample it was reached at: a rate
+	// collapsed far under the verdict rate, or a
+	// sample jumped far past the verdict sample, is
+	// a route that lengthened behind the gate, and
+	// gating on the upper bounds alone held the
+	// probe disarmed while shrink collapsed the
+	// level for the gate's whole span. While the
+	// verdict explains the window the want does not
+	// regrow past the level it landed on: sizing by
+	// a baseline the drain proved stale-high, or by
+	// the allowance the verdict already judged,
+	// recreated the queue the verdict drained and
+	// escaped the gate's level keying in a cycle. A
+	// level at or under the sizing want is explained
+	// at any gate level: the verdict rate that keyed
+	// the gate can be cap-limited under the settled
+	// rate, and regrowth to the want escaping the
+	// keying re-armed the probe in a fast cycle.
+	queueStanding := !dir.queueUntil.IsZero() &&
+		now.Before(dir.queueUntil) && dir.queueLevel > 0 &&
+		dir.queueRate > 0
+	queueExplained := queueStanding &&
+		(dir.level <= trunkBufLevelUp(dir.queueLevel) ||
+			dir.level <= want) &&
+		rate >= dir.queueRate*0.75 &&
+		rate <= dir.queueRate*1.25 &&
+		(dir.queueRecent == 0 || suspectSample == 0 ||
+			suspectSample <= dir.queueRecent*5/4+
+				trunkBaselineBand(dir.minRTT) &&
+				suspectSample >= dir.queueRecent*3/4-
+					trunkBaselineBand(dir.minRTT))
+	queueInvalid := queueStanding &&
+		(rate < dir.queueRate*0.75 ||
+			dir.queueRecent > 0 && suspectSample >
+				dir.queueRecent*5/4+
+					trunkBaselineBand(dir.minRTT))
+	queueCapWant := queueExplained && dir.queueCap &&
+		dir.level <= dir.queueLevel &&
+		(suspectSample > dir.minRTT+50*time.Millisecond ||
+			dir.level <= trunkBufMin &&
+				suspectSample >= dir.queueRecent)
+	if queueCapWant && want > dir.queueLevel {
+		// The cap holds only while excess stands,
+		// or at the floor under the verdict sample,
+		// and only at or under the verdict level:
+		// a sample confirming the baseline at a
+		// cap-limited rate is sizing growth the
+		// verdict level would otherwise pin under
+		// the link rate for its whole gate, and a
+		// level already regrown to its want is not
+		// shrunk back to the verdict level in a
+		// cycle.
+		want = dir.queueLevel
 	}
 	dir.want = want
 	// Jump and probe growth past the BDP want needs
@@ -7667,12 +8067,17 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// Route-probe arming: an excess sample inside
 	// the ambiguous band, judged by the wire-bounded
 	// rate, on three consecutive mature windows. A
-	// queue verdict at about this rate and level
-	// disarms it until its deadline; a rate or level
-	// past the verdict is new evidence and re-arms.
-	// The step is one finer level up where the want
-	// reaches half the level but not the level
-	// itself, and one finer level down where the
+	// queue verdict near its rate, level, and sample
+	// disarms it until its deadline; evidence past
+	// the verdict re-arms it. The step is one finer
+	// level up where the want reaches half the level
+	// but not the level itself, or where a standing
+	// verdict was invalidated by a rate collapse or
+	// sample jump, the signature of a route that
+	// lengthened behind the gate and needs the
+	// larger window a saturated lengthened route
+	// proves by a flat sample; and one finer level
+	// down where the
 	// want already reaches the level, does not reach
 	// half of it, or the ceiling leaves no room up:
 	// a level at its want holding excess queue is
@@ -7680,30 +8085,78 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// and stepping it up only deepens the queue the
 	// probe is meant to judge, while the down step
 	// drains it and its response separates queue
-	// from route as surely as growing does. The
-	// probe does not arm while a saturation probe
-	// return is pending at about its rate, and jump
-	// and saturation growth wait on an ambiguous
-	// excess, so the two probes never stack on the
-	// same evidence. While a route probe stands,
-	// shrink holds, so the response is the step's
-	// alone.
-	ambiguousExcess := minRTT > 0 && suspectSample > 0 &&
+	// from route as surely as growing does. While a
+	// saturation probe return is pending and the
+	// want sits under the level, the return shrink
+	// resolves the excursion and the route probe
+	// does not stack on it; where the want reaches
+	// the level no shrink can return it, or a
+	// standing verdict was invalidated and the
+	// shrink holds for the route probe, a far longer
+	// ambiguous excess preempts the pending return
+	// with the drain step instead of deadlocking
+	// against it. Jump and saturation growth wait
+	// on an ambiguous excess, so the two probes
+	// never stack on the same evidence. While a
+	// route probe stands, shrink holds, so the
+	// response is the step's alone.
+	// An excess inside the confirmation band at a
+	// saturated want is ambiguous too: on a long
+	// baseline the band is wider than the queue
+	// allowance, so a shortened route's standing
+	// queue sits inside it, confirms the stale
+	// baseline, and never arms the drain that would
+	// learn it. A demand-limited want in the same
+	// range is the allowance standing as sized and
+	// does not probe.
+	ambiguousExcess := minRTT > 0 &&
+		suspectSample > 0 &&
 		suspectSample-minRTT > 50*time.Millisecond &&
-		suspectSample > minRTT+trunkBaselineBand(minRTT) &&
-		rate*suspectSample.Seconds() > 0.92*usable &&
-		rate*suspectSample.Seconds() <= 1.04*usable
-	queueExplained := now.Before(dir.queueUntil) &&
-		dir.level <= trunkBufLevelUp(dir.queueLevel) &&
-		rate <= dir.queueRate*1.25
+		(suspectSample >
+			minRTT+trunkBaselineBand(minRTT) ||
+			wantRaw >= float64(dir.level)*0.9) &&
+		fullRatio > 0.80 && fullRatio <= 1.15
+	// Jump and saturation growth also wait on any
+	// standing excess near a full window, not only
+	// the ambiguous band: jitter flickering the
+	// product outside the band otherwise lets an
+	// excursion stack on the queue the route probe
+	// is judging.
+	queueStandingSample := minRTT > 0 &&
+		suspectSample-minRTT > 50*time.Millisecond &&
+		nearFull
 	probePending := dir.probeFromLevel > 0 &&
 		dir.level > dir.probeFromLevel &&
 		rate <= dir.probeRate*1.25
+	probeBlock := probePending && want < dir.level &&
+		!queueInvalid
 	if !wireYoung && wireProof {
 		if ambiguousExcess && !queueExplained &&
-			dir.routeFromLevel == 0 && !probePending {
+			dir.routeFromLevel == 0 && !probeBlock {
 			dir.excessWindows++
-		} else if queueExplained || probePending ||
+			if probePending && want >= dir.level &&
+				suspectSample <= minRTT+
+					trunkBaselineBand(minRTT) &&
+				dir.excessWindows >= 3 {
+				// The want reaches the level
+				// the probe grew to and the
+				// sample sits inside the
+				// confirmation band: the
+				// level is the sizing want
+				// standing in its allowance,
+				// not an excursion awaiting
+				// return, and draining it
+				// would cycle against the
+				// want. The pending return
+				// clears; an excess past the
+				// band still preempts it with
+				// the drain step on the
+				// longer persistence.
+				dir.probeFromLevel = 0
+				dir.probeRate = 0
+				dir.excessWindows = 0
+			}
+		} else if queueExplained || probeBlock ||
 			!ambiguousExcess &&
 				!(suspectSample-minRTT >
 					50*time.Millisecond &&
@@ -7727,23 +8180,74 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// The drain steps again at once while the
 		// rate holds; a rate that fell away took
 		// the queue with it and cancels the drain.
+		// The step is to about three quarters of
+		// the level: one finer level per verdict
+		// stretched a long-baseline drain chain
+		// over tens of seconds of mature-window
+		// spacing, and the sample response separates
+		// queue from route at the larger step as
+		// surely.
 		dir.drainPending = false
-		if rate >= dir.drainRate*0.93 &&
+		if rate >= dir.drainRate*0.88 &&
 			dir.level > trunkBufMin &&
 			sample.recentRTT > 0 {
 			routeTarget = trunkBufLevelDown(
-				dir.level - 1)
+				dir.level * 3 / 4)
 			want = routeTarget
 			routeShrinkRaised = true
 			routeRaiseRecent = sample.recentRTT
 		}
 		dir.drainRate = 0
 	}
-	if dir.excessWindows >= 3 && !wireYoung &&
+	if dir.queueDrain && !dir.queueUntil.IsZero() &&
+		!now.Before(dir.queueUntil) &&
+		!wireYoung && wireProof &&
+		dir.routeFromLevel == 0 && !routeShrinkRaised &&
+		dir.level > trunkBufMin &&
+		dir.level <= trunkBufLevelUp(dir.queueLevel) &&
+		rate >= dir.queueRate*0.88 &&
+		rate <= dir.queueRate*1.25 &&
+		suspectSample >= minRTT && fullRatio > 0.80 {
+		// A queue verdict that never separated its
+		// queue from a shortened route hiding behind
+		// it expires at a still-full window: drain
+		// one step from the level the verdict held,
+		// instead of regrowing into the queue and
+		// re-probing the same step in a cycle. The
+		// verdict chain drains further while the
+		// sample falls at a held rate, or gates
+		// again at the level it lands on.
+		routeTarget = trunkBufLevelDown(dir.level - 1)
+		want = routeTarget
+		routeShrinkRaised = true
+		routeRaiseRecent = suspectSample
+		dir.queueUntil = time.Time{}
+		dir.queueRate = 0
+		dir.queueLevel = 0
+		dir.queueRecent = 0
+		dir.queueDrain = false
+		dir.queueCap = false
+		dir.excessWindows = 0
+	}
+	excessNeeded := 3
+	if probePending && minRTT > 0 {
+		excessNeeded = int(3000 *
+			time.Millisecond / minRTT)
+		if excessNeeded < 8 {
+			excessNeeded = 8
+		}
+		if excessNeeded > 15 {
+			excessNeeded = 15
+		}
+	}
+	if dir.excessWindows >= excessNeeded && !wireYoung &&
 		wireProof && dir.routeFromLevel == 0 &&
 		!routeShrinkRaised {
 		dir.excessWindows = 0
-		if want >= dir.level/2 && want < dir.level &&
+		if (want >= dir.level/2 && want < dir.level &&
+			suspectSample <=
+				minRTT+100*time.Millisecond ||
+			queueInvalid) &&
 			dir.level < trunkBufMax &&
 			(dir.maxLevel == 0 ||
 				dir.maxLevel > dir.level) {
@@ -7788,7 +8292,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// tuner has grown it there.
 	if saturated && !probeSuppressed && !routeActive &&
 		!routeRaised && !routeShrinkRaised &&
-		!ambiguousExcess &&
+		!queueStandingSample &&
 		rate > 4*float64(dir.level) && want < dir.level*4 {
 		want = dir.level * 4
 	}
@@ -7827,7 +8331,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.satWindows < 3
 	if probeSaturated && !probeSuppressed &&
 		!routeActive && !routeRaised &&
-		!routeShrinkRaised && !ambiguousExcess &&
+		!routeShrinkRaised && !queueStandingSample &&
 		(minRTT >= 100*time.Millisecond ||
 			deepOnlyProbe) &&
 		want < dir.level*2 &&
@@ -7873,6 +8377,30 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	}
 	if routeActive && want > dir.level {
 		want = dir.level
+	}
+	if want > dir.level && !routeRaised &&
+		suspectSample > minRTT+
+			trunkBaselineBand(minRTT) &&
+		wantRaw < float64(dir.level)*1.1 {
+		// A raw want barely past the level, rate
+		// jitter crossing a quantization boundary,
+		// does not grow into standing excess: the
+		// excursion opens queue the route probe
+		// then drains, in a cycle whose lagging
+		// sample can expire the baseline. A want
+		// well past the level is demand proof and
+		// grows as before.
+		want = dir.level
+	}
+	if queueCapWant && !routeRaised &&
+		want > dir.queueLevel {
+		// Jump and saturation growth do not excursion
+		// past a level a queue verdict already judged
+		// while that verdict explains the window; the
+		// route probe's own step is the exception,
+		// and it arms only on evidence the verdict
+		// does not explain.
+		want = dir.queueLevel
 	}
 	if dir.maxLevel > 0 &&
 		(dir.maxLevelAt.IsZero() ||
@@ -7984,20 +8512,37 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// The count stands until the baseline
 		// expires or the excess clears.
 	} else if want < dir.level && !routeShrinkRaised &&
-		(routeActive ||
-			ambiguousExcess && !queueExplained &&
-				want >= dir.level/2) {
+		routeActive {
+		// A route probe stands: shrink holds so the
+		// response is the step's alone, pending
+		// saturation return included, since the
+		// route step itself records one.
+	} else if want < dir.level && !routeShrinkRaised &&
+		(!probePending || queueInvalid) &&
+		ambiguousExcess && !queueExplained {
 		// The excess sample is inside the ambiguous
 		// band and the route probe is arming or
 		// standing: shrinking on the stale baseline
 		// is the moderate-lengthening pin, and it
 		// would also move the window under the
 		// probe's response. The count stands until
-		// the verdict; a queue verdict releases it,
-		// and a want far under the level shrinks
-		// through the down-step probe instead.
+		// the verdict, however far under the level
+		// the stale want sits: a rate collapse
+		// behind a queue gate sized exactly such a
+		// want and halved the level before the probe
+		// could read its step. A queue verdict
+		// releases the count, and the down-step
+		// probe is the shrink that separates queue
+		// from route meanwhile. A pending saturation
+		// probe return is exempt: its excursion
+		// opened the standing queue, the route probe
+		// does not arm over its return, and holding
+		// the shrink against both deadlocked the
+		// level at the excursion with its queue
+		// standing.
 	} else if want < dir.level && deepSaturated &&
-		!probeSuppressed && !routeShrinkRaised {
+		!probeSuppressed && !routeShrinkRaised &&
+		!ambiguousExcess {
 		// The BDP sits past the deep mark of the
 		// usable window while the want quantizes
 		// under the level: that is the depressed
@@ -8006,7 +8551,12 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// back before the tier's evidence can
 		// accumulate. Under suppression the
 		// probe already answered, so lows count
-		// and the level settles.
+		// and the level settles; under an
+		// ambiguous excess the standing queue
+		// already proves the level overshot, and
+		// holding the shrink for deep evidence
+		// the excess blocks from probing would
+		// stand the queue for the gate's span.
 	} else if want < dir.level {
 		dir.lowWindows++
 		// A probe the next windows do not prove
@@ -8130,18 +8680,34 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.lowWindows = 0
 		if wireProof {
 			dir.provenAt, dir.provenLevel = now, dir.level
+			if mature && suspectSample <=
+				minRTT+trunkBaselineBand(
+					minRTT)+50*time.Millisecond {
+				dir.probeProveWindows++
+			} else {
+				dir.probeProveWindows = 0
+			}
 			if dir.probeFromLevel > 0 &&
 				dir.level > dir.probeFromLevel &&
 				(wantRaw >= float64(dir.level) ||
-					rate > dir.probeRate*1.25) {
-				// The raw want, or a rate well
-				// past the probe's, proves the
-				// level the probe reached: a
-				// later shrink is ordinary and
-				// must not inherit the probe
-				// return's long suppression.
+					rate > dir.probeRate*1.25 ||
+					dir.probeProveWindows >= 8) {
+				// The raw want, a rate well past
+				// the probe's, or the quantized
+				// want standing at the level
+				// with an allowance sample
+				// persisting proves the level
+				// the probe reached: a later
+				// shrink is ordinary and must
+				// not inherit the probe
+				// return's long suppression,
+				// and a pending return that no
+				// shrink can resolve does not
+				// stand forever against the
+				// want.
 				dir.probeFromLevel = 0
 				dir.probeRate = 0
+				dir.probeProveWindows = 0
 			}
 		}
 	}

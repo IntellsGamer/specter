@@ -374,3 +374,34 @@ func TestDarwinACLGrants(t *testing.T) {
 		}
 	}
 }
+
+// An execute-only directory on a filesystem that can
+// carry an NFSv4 ACL fails closed on the carrier
+// alone, overlayfs ancestors included: the presence
+// check needs a readable handle, and a delete-child
+// grant there is bounded by neither mode nor sticky
+// bit. A readable overlayfs ancestor is judged by
+// that check itself, not by this table.
+func TestNFS4CarrierPathOnly(t *testing.T) {
+	cases := []struct {
+		name   string
+		typ    int64
+		parent bool
+		want   bool
+	}{
+		{"overlay ancestor", fsTypeOverlay, false, true},
+		{"overlay parent", fsTypeOverlay, true, false},
+		{"cephfs ancestor", 0x00C36400, false, true},
+		{"cephfs parent", 0x00C36400, true, true},
+		{"lustre ancestor", 0x0BD00BD0, false, true},
+		{"ext4 ancestor", 0xEF53, false, false},
+		{"tmpfs ancestor", 0x01021994, false, false},
+	}
+	for _, c := range cases {
+		if got := nfs4CarrierPathOnly(c.typ,
+			c.parent); got != c.want {
+			t.Errorf("%s: nfs4CarrierPathOnly(%#x, %v) = %v, want %v",
+				c.name, c.typ, c.parent, got, c.want)
+		}
+	}
+}
