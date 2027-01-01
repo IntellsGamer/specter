@@ -42,6 +42,12 @@ in the server log as well.
   `specter-client-windows-amd64.exe`, `specter-client-windows-arm64.exe`
 - Server: `specter-server-linux-amd64`, `specter-server-linux-arm64`
 
+Verify a downloaded binary against the SHA-256 digest published
+with its release before running it (`sha256sum <file>` on Linux,
+`shasum -a 256 <file>` on macOS, `Get-FileHash <file>` in
+PowerShell); a digest that does not match the release page means
+the file is not the released binary — do not run it.
+
 The server is **Linux-only**: only Linux server builds are
 provided and supported, and the server's config/PSK trust
 checks assume Linux filesystem and ACL semantics. The Go
@@ -103,7 +109,10 @@ specter/
 │   ├── client.py
 │   └── config.example.json
 ├── docs/SPEC.md             # full wire protocol specification
+├── primtest/                # primitive test vectors (Go + Python)
 ├── specter-server.service   # hardened systemd unit
+├── .gitignore               # keeps configs/keys/tickets out of git
+├── LICENSE                  # MIT
 └── README.md
 ```
 
@@ -1760,7 +1769,9 @@ is not a PSK for this refusal: it is a publicly known dummy
 value — the all-zero key or an exact placeholder spelling,
 `REPLACE_WITH_64_HEX_CHARS` or
 `REPLACE_WITH_64_HEX_CHARS_FROM_SERVER` (a `REPLACE` prefix on
-any other value, a real key included, is not a placeholder) —
+any other value, a real key included, is not a placeholder, and
+neither is a padded spelling: surrounding whitespace makes the
+value neither placeholder nor valid key) —
 so a group/world-readable
 auto-discovered config
 whose only PSK value is the placeholder is not refused for
@@ -1838,7 +1849,9 @@ are filled with their defaults and the file is rewritten
 atomically as pretty JSON, preserving existing values, the file
 mode — permission bits plus setuid, setgid, and sticky bits,
 with the one exception that a `0000` mode is rewritten as
-`0600` rather than preserved — the owner, and the access ACL. The migrated file always
+`0600` rather than preserved — the owner, and the access ACL.
+Extended attributes other than the access ACL are not carried
+across the rewrite. The migrated file always
 carries both PSK keys, `psk` and `psk_file`, with the unused
 one empty: an empty value means unset, so the pair as migrated
 is not the both-set error below, which takes both keys
@@ -3137,4 +3150,4 @@ included, so those same states are silent there at `error`.
 
 ## License
 
-MIT — do what you want, don't blame us.
+MIT — see [LICENSE](LICENSE). Do what you want, don't blame us.

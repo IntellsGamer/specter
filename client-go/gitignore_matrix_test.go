@@ -48,7 +48,9 @@ func TestGitignoreMatrix(t *testing.T) {
 		sql rdb enc jwk encrypted cipher crt cer cert
 		p7b pkcs7 rdp salt seed mnemonic vault history
 		p7 p7c p7m p7r p7s pkcs8 pkcs keyring keyrings
-		tfplan envrc sst dbtmp leveldb session hist`)
+		tfplan envrc sst dbtmp leveldb session hist
+		service doc docx xls xlsx ppt pptx odt ods odp
+		rtf`)
 	suffixes := []string{"", ".copy", "-1", "_2", "2",
 		".", "..", "...", " ", "  ", ". ", " .",
 		":stream", " :stream", ".:stream", "..:stream",
@@ -92,7 +94,8 @@ func TestGitignoreMatrix(t *testing.T) {
 		"history", ".bash_history", ".zsh_history",
 		"shell-history", "specter-history", "totp",
 		"jwt", "oauth", "truststore", "keypair",
-		"current", "lock", "manifest", "log", "hist"}
+		"current", "lock", "manifest", "log", "hist",
+		"run.sh", "run.ps1", "run.bat"}
 	// The same names with a copy suffix after the
 	// log-test segment, in the opposite order: a
 	// trailing suffix does not turn the secret-bearing

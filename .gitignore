@@ -1374,6 +1374,41 @@ __[pP][yY][cC][aA][cC][hH][eE]__/
 !master_key.[gG][oO]
 !master_key_[tT][eE][sS][tT].[gG][oO]
 
+# Unit files, launcher scripts and office exports can
+# carry a PSK or a converted config just as a config
+# file can, under the same plain, suffix-copy,
+# trailing, stream and log-test spellings. The
+# checked-in unit stays trackable by exact path.
+*.[sS][eE][rR][vV][iI][cC][eE]
+*.[dD][oO][cC]
+*.[dD][oO][cC][xX]
+*.[xX][lL][sS]
+*.[xX][lL][sS][xX]
+*.[pP][pP][tT]
+*.[pP][pP][tT][xX]
+*.[oO][dD][tT]
+*.[oO][dD][sS]
+*.[oO][dD][pP]
+*.[rR][tT][fF]
+[rR][uU][nN].[sS][hH]
+[rR][uU][nN].[pP][sS]1
+[rR][uU][nN].[bB][aA][tT]
+*.[sS][eE][rR][vV][iI][cC][eE][ .:0-9_-]*
+*.[dD][oO][cC][ .:0-9_-]*
+*.[dD][oO][cC][xX][ .:0-9_-]*
+*.[xX][lL][sS][ .:0-9_-]*
+*.[xX][lL][sS][xX][ .:0-9_-]*
+*.[pP][pP][tT][ .:0-9_-]*
+*.[pP][pP][tT][xX][ .:0-9_-]*
+*.[oO][dD][tT][ .:0-9_-]*
+*.[oO][dD][sS][ .:0-9_-]*
+*.[oO][dD][pP][ .:0-9_-]*
+*.[rR][tT][fF][ .:0-9_-]*
+[rR][uU][nN].[sS][hH][ .:0-9_-]*
+[rR][uU][nN].[pP][sS]1[ .:0-9_-]*
+[rR][uU][nN].[bB][aA][tT][ .:0-9_-]*
+!/specter-server.service
+
 # Release-style binary names carrying a version, with
 # either separator and any platform, suffix-copy,
 # trailing-dot/space, alternate-stream or log-test

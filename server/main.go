@@ -321,7 +321,11 @@ func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 // placeholder-only.
 func pskListPlaceholderOnly(raw string) bool {
 	for _, part := range strings.Split(raw, ",") {
-		part = strings.TrimSpace(part)
+		// Exact spellings only: a padded
+		// placeholder is not the placeholder,
+		// and judging it as one exempted a
+		// value that is not publicly known
+		// from the readability refusal.
 		switch part {
 		case "REPLACE_WITH_64_HEX_CHARS",
 			"REPLACE_WITH_64_HEX_CHARS_FROM_SERVER":
@@ -340,25 +344,27 @@ func pskListPlaceholderOnly(raw string) bool {
 }
 
 // pskObjectKeySecret reports whether an object key in
-// the raw psk value carries key material: a long hex
-// spelling, or a REPLACE-prefixed spelling that is not
-// an exact placeholder. Ordinary field names wrapping
-// a placeholder value are not secrets.
+// the raw psk value may carry key material. A wrapped
+// raw value fails closed: any key that is not an
+// exact placeholder or a plain field name counts,
+// because key material split across short keys, or
+// spelled in base64 or with dashes, is still key
+// material standing in the file. A plain lowercase
+// field name wrapping a placeholder is not a secret.
 func pskObjectKeySecret(key string) bool {
-	key = strings.TrimSpace(key)
-	if key == "" || pskListPlaceholderOnly(key) {
+	if strings.TrimSpace(key) == "" ||
+		pskListPlaceholderOnly(key) {
 		return false
 	}
-	if strings.HasPrefix(key, "REPLACE") {
-		return true
-	}
-	if len(key) < 32 {
-		return false
-	}
-	for _, c := range key {
-		if !('0' <= c && c <= '9' ||
-			'a' <= c && c <= 'f' ||
-			'A' <= c && c <= 'F') {
+	if len(key) <= 16 {
+		plain := true
+		for _, c := range key {
+			if !('a' <= c && c <= 'z' || c == '_') {
+				plain = false
+				break
+			}
+		}
+		if plain {
 			return false
 		}
 	}
@@ -491,6 +497,33 @@ func loadPSKs(getenv func(string) (string, bool), fc *fileConfig, configDir stri
 		configSourcedFile = filePath != ""
 	} else if file != "" && env != "" {
 		return nil, errors.New("SPECTER_PSK_FILE and SPECTER_PSK are both set; set only one")
+	}
+	if (file != "" || env != "") && !configSourcedFile &&
+		fc != nil && fc.PSKFile != nil &&
+		strings.TrimSpace(*fc.PSKFile) != "" &&
+		cleanPathString(*fc.PSKFile) {
+		// An environment source overriding a config
+		// psk_file does not make the named file's
+		// readability inert: the secret still stands
+		// in it, on the same terms as a config psk
+		// under the override. Judge its mode without
+		// reading it: refusal for an auto-discovered
+		// config, a warning otherwise.
+		p := *fc.PSKFile
+		if !filepath.IsAbs(p) && configDir != "" {
+			p = configDir + string(filepath.Separator) + p
+		}
+		if fi, err := os.Stat(p); err == nil &&
+			fi.Mode().Perm()&0o077 != 0 {
+			problem := accessProblem("PSK file", p,
+				fi.Mode().Perm(), 0o077, 0o4, nil)
+			if autoConfig {
+				return nil, fmt.Errorf(
+					"%s (named by an auto-discovered config)",
+					problem)
+			}
+			log.Printf("warn: %s", problem)
+		}
 	}
 	var raw string
 	if file != "" {
@@ -2588,7 +2621,7 @@ func loadFileConfig(path string) (*loadedConfig, error) {
 	for key, msg := range raw {
 		dst, ok := fields[key]
 		if !ok {
-			return nil, fmt.Errorf("config file %s: unknown key %q", path, key)
+			return nil, fmt.Errorf("config file %s: unknown key %q", path, safeKeyName(key))
 		}
 		if string(msg) == "null" {
 			continue
@@ -2716,7 +2749,7 @@ func checkConfigObjectBody(dec *json.Decoder, depth int) error {
 			return errors.New("must be a JSON object")
 		}
 		if seen[key] {
-			return fmt.Errorf("duplicate key %q", key)
+			return fmt.Errorf("duplicate key %q", safeKeyName(key))
 		}
 		seen[key] = true
 		if err := checkConfigValue(dec, depth+1); err != nil {
@@ -2756,6 +2789,36 @@ func checkConfigValue(dec *json.Decoder, depth int) error {
 	default:
 		return errors.New("must be a JSON object")
 	}
+}
+
+// safeKeyName renders a config key name for an error
+// or log line only when it is a plain identifier that
+// cannot be key material: short, lowercase identifier
+// spelling, and not a long hex spelling. Anything
+// else is redacted, because a secret pasted where a
+// key belongs must not echo into logs.
+func safeKeyName(key string) string {
+	if len(key) == 0 || len(key) > 32 {
+		return "(redacted)"
+	}
+	hexLike := len(key) >= 16
+	for i, c := range key {
+		isHex := '0' <= c && c <= '9' ||
+			'a' <= c && c <= 'f'
+		if !isHex {
+			hexLike = false
+		}
+		switch {
+		case 'a' <= c && c <= 'z' || c == '_':
+		case '0' <= c && c <= '9' && i > 0:
+		default:
+			return "(redacted)"
+		}
+	}
+	if hexLike {
+		return "(redacted)"
+	}
+	return key
 }
 
 const defaultConfigName = "specter-server.json"
@@ -3428,7 +3491,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 			return false, nil
 		case "":
 		default:
-			return false, fmt.Errorf("%s must be on or off (got %q)", envName, v)
+			return false, fmt.Errorf("%s must be on or off", envName)
 		}
 		if fc != nil && fileVal != nil {
 			return bool(*fileVal), nil
@@ -3453,7 +3516,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	}
 	hostAddr, port, listenOK := parseListenAddr(c.listen)
 	if !listenOK {
-		return c, fmt.Errorf("%s %q must be an IP literal or empty host with a decimal port 1-65535", listenLabel, c.listen)
+		return c, fmt.Errorf("%s must be an IP literal or empty host with a decimal port 1-65535", listenLabel)
 	}
 	listenPort = port
 	listenIP = hostAddr
@@ -3462,7 +3525,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	case "both", "tcp", "udp":
 		c.transport = t
 	default:
-		return c, fmt.Errorf("%s must be tcp, udp, or both (got %q)", transportLabel, t)
+		return c, fmt.Errorf("%s must be tcp, udp, or both", transportLabel)
 	}
 	var muxVal, blockVal *onOff
 	if fc != nil {
@@ -3526,7 +3589,7 @@ func parseConfigInternal(configPath string, searchDirs []string, getenv func(str
 	case "aimd":
 		c.udpCCDelay = false
 	default:
-		return c, fmt.Errorf("%s must be delay or aimd (got %q)", ccLabel, cc)
+		return c, fmt.Errorf("%s must be delay or aimd", ccLabel)
 	}
 	if c.blockPrivate, err = pickOnOff("SPECTER_BLOCK_PRIVATE", blockVal, true); err != nil {
 		return c, err
@@ -6308,13 +6371,24 @@ func newRecordWriter(sk *sessionKeys, keys *dirKeys, maxData int) *recordWriter 
 
 // appendRecord seals one record onto dst.
 func (w *recordWriter) appendRecord(dst []byte, typ byte, data []byte) []byte {
+	out, _ := w.appendRecordOK(dst, typ, data)
+	return out
+}
+
+// appendRecordOK seals one record onto dst and
+// reports whether it was written: a retired key or an
+// oversize record is omitted silently, and callers
+// settling charges or completion callbacks for the
+// record must not settle them for a record that never
+// reached the wire.
+func (w *recordWriter) appendRecordOK(dst []byte, typ byte, data []byte) ([]byte, bool) {
 	if w.seq >= seqCeiling {
 		w.exhausted = true
-		return dst
+		return dst, false
 	}
 	if w.keys.retired.Load() || len(data) > w.maxData {
 		statInc("record_oversize_drop")
-		return dst
+		return dst, false
 	}
 	full := len(data) >= w.maxData
 	total := 2 + 16 + 3 + len(data)
@@ -6331,7 +6405,7 @@ func (w *recordWriter) appendRecord(dst []byte, typ byte, data []byte) []byte {
 	ct := w.keys.aead.Seal(pt[:0], nonceFor(w.keys, w.seq), pt, w.sk.ad(1, 0, w.seq))
 	_ = ct
 	w.seq++
-	return dst
+	return dst, true
 }
 
 type recordReader struct {
@@ -6514,10 +6588,14 @@ const (
 // not double the usable window (and the queue behind
 // it) on a long path. The probe and jump still move
 // in doublings where the evidence carries them; the
-// finer steps are where a proven rate settles.
+// finer steps are where a proven rate settles. Levels
+// under the floor exist only for the proven-slow
+// drain: a slow link whose floor window queues
+// hundreds of milliseconds steps down through them
+// under a queue verdict, never by sizing alone.
 var trunkBufLevels = []int{
-	12 << 10, 16 << 10, 20 << 10, 24 << 10,
-	32 << 10, 40 << 10,
+	6 << 10, 8 << 10, 10 << 10, 12 << 10, 14 << 10,
+	16 << 10, 20 << 10, 24 << 10, 32 << 10, 40 << 10,
 	48 << 10, 64 << 10, 80 << 10, 96 << 10, 128 << 10,
 	160 << 10, 192 << 10, 256 << 10, 320 << 10,
 	384 << 10, 512 << 10, 640 << 10, 768 << 10,
@@ -6566,13 +6644,22 @@ func trunkBufWantDiv(rate float64, minRTT time.Duration,
 	}
 	want := int(rate * 0.25)
 	if minRTT > 0 {
-		want = int(rate * (minRTT + 50*time.Millisecond).Seconds() / div)
+		// The sizing allowance is 50ms of queue
+		// past the BDP: a smaller allowance
+		// quantizes a level under the want on a
+		// lengthened route whose baseline has not
+		// learned yet, and the window caps the
+		// tail under the link rate. Sizing never
+		// goes under the floor; only the
+		// proven-slow drain steps there.
+		want = int(rate * (minRTT + 50*time.Millisecond).Seconds() /
+			div)
 	}
 	for _, level := range trunkBufLevels {
+		if level < trunkBufMin {
+			continue
+		}
 		if want <= level {
-			if level < trunkBufMin {
-				return trunkBufMin
-			}
 			return level
 		}
 	}
@@ -6680,7 +6767,7 @@ func trunkBufActual(c net.Conn, write bool) (int, int, bool) {
 // trunkBufLevelDown quantizes a request size down to a
 // tuner level, the floor when it is below every level.
 func trunkBufLevelDown(size int) int {
-	level := trunkBufMin
+	level := 6 << 10
 	for _, l := range trunkBufLevels {
 		if size >= l {
 			level = l
@@ -6871,16 +6958,22 @@ type trunkBufDir struct {
 	// last moved by more than a factor of two:
 	// sizing then applies at once, uncapped by a
 	// verdict the old baseline produced.
-	drainSample     time.Duration
-	drainCount      int
-	routeInvalid    bool
-	deepFromLevel   int
-	deepRate        float64
-	sampleMin       time.Duration
-	sampleMinAt     time.Time
-	routeVerdictAt  time.Time
-	growAt          time.Time
-	baselineShiftAt time.Time
+	// baselineShiftDown records that the shift was
+	// a shortening: the standing sample then
+	// carries the old level's queue over the new
+	// route, and expiry up into it would absorb
+	// that queue as the baseline again.
+	drainSample       time.Duration
+	drainCount        int
+	routeInvalid      bool
+	deepFromLevel     int
+	deepRate          float64
+	sampleMin         time.Duration
+	sampleMinAt       time.Time
+	routeVerdictAt    time.Time
+	growAt            time.Time
+	baselineShiftAt   time.Time
+	baselineShiftDown bool
 	// queueCap records a queue verdict, as opposed
 	// to a flat verdict that proved the baseline:
 	// only a queue verdict holds the want at its
@@ -7697,10 +7790,24 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// the window can explain, and only the route
 	// probe's step separates them. Suspect expiry is
 	// for samples the window cannot explain at all.
+	// A shortening shift holds suspect expiry up
+	// while the old level's queue stands over the
+	// new route: the excess sample is that queue,
+	// and expiring into it re-absorbs it as the
+	// baseline and seals the level. The drain
+	// steps below separate queue from route
+	// instead; a genuine lengthening inside the
+	// hold still learns once the queue drains or
+	// the hold lapses.
+	shorteningHold := dir.baselineShiftDown &&
+		!dir.baselineShiftAt.IsZero() &&
+		now.Sub(dir.baselineShiftAt) < 30*time.Second &&
+		suspectSample-dir.minRTT > 75*time.Millisecond
 	routeSuspect := dir.minRTT > 0 && suspectSample > 0 &&
 		suspectSample-dir.minRTT > 50*time.Millisecond &&
 		suspectSample >
 			dir.minRTT+trunkBaselineBand(dir.minRTT) &&
+		!shorteningHold &&
 		(!nearFull || fullRatio > 1.60 &&
 			rate*(dir.minRTT+
 				50*time.Millisecond).Seconds()/
@@ -7753,6 +7860,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			if dir.minRTT > 0 &&
 				sample.minRTT*2 < dir.minRTT {
 				dir.baselineShiftAt = now
+				dir.baselineShiftDown = true
 			}
 			dir.minRTT, dir.minRTTAt, dir.recentMin =
 				sample.minRTT, now, 0
@@ -7790,6 +7898,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			// at once, uncapped by the old
 			// baseline's verdict.
 			dir.baselineShiftAt = now
+			dir.baselineShiftDown = to < dir.minRTT
 		}
 		dir.minRTT, dir.minRTTAt, dir.recentMin = to, now, 0
 		dir.suspectWindows, dir.downWindows = 0, 0
@@ -8444,7 +8553,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 				// step is the old route's and does
 				// not block learning the new one.
 				expiryUpOK := !(sampleMinConfirms &&
-					dir.sampleMinAt.After(dir.routeAt))
+					dir.sampleMinAt.After(dir.routeAt)) &&
+					!shorteningHold
 				// A sample still moving
 				// monotonically across a large
 				// range when the verdict falls
@@ -8669,6 +8779,19 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						// also keeps the want
 						// cap, since its queue
 						// was never separated.
+						// Under a shortening
+						// hold the excess is
+						// the old level's
+						// queue: drain again
+						// at once instead of
+						// gating it standing.
+						if shorteningHold &&
+							dir.routeDelta < 0 &&
+							avgSample > dir.minRTT+
+								75*time.Millisecond {
+							dir.drainPending = true
+							dir.drainRate = avgRate
+						}
 						gate := 5 * time.Minute
 						if dir.routeDelta < 0 &&
 							avgRate > 0 &&
@@ -8905,7 +9028,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					auditChain := dir.auditActive &&
 						queueMoved &&
 						dir.routeDelta < 0 &&
-						dir.level > trunkBufMin &&
+						dir.level > trunkBufLevels[0] &&
 						dir.lifeMinRTT > 0 &&
 						rate >= dir.auditRate*0.90 &&
 						sample.recentRTT >
@@ -8914,7 +9037,10 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					if auditChain || queueMoved &&
 						(!rateMoved || queueStrong) &&
 						dir.routeDelta < 0 &&
-						dir.level > trunkBufMin &&
+						dir.level > trunkBufLevels[0] &&
+						(dir.level > trunkBufMin ||
+							dir.auditActive ||
+							shorteningHold) &&
 						rate >= dir.routeRate*0.75 &&
 						(sample.recentRTT >
 							dir.minRTT+50*time.Millisecond &&
@@ -9095,7 +9221,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 						(sample.recentRTT <=
 							dir.lifeMinRTT+
 								60*time.Millisecond ||
-							dir.level <= trunkBufMin ||
+							dir.level <= trunkBufLevels[0] ||
 							rate < dir.auditRate*0.90 &&
 								sample.recentRTT <=
 									dir.lifeMinRTT*3/2)
@@ -10180,7 +10306,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		// then does the drain step past the want.
 		dir.drainPending = false
 		if rate >= dir.drainRate*0.88 &&
-			dir.level > trunkBufMin &&
+			dir.level > trunkBufLevels[0] &&
+			(dir.level > trunkBufMin || dir.auditActive ||
+				shorteningHold) &&
 			sample.recentRTT > 0 {
 			routeTarget = trunkBufLevelDown(
 				dir.level * 3 / 4)
@@ -10311,7 +10439,11 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	// stand over 200ms of queue on a slow path whose
 	// BDP is far under it; the same audit steps one
 	// finer level under the floor, and a rate that
-	// falls with the step restores the verdict.
+	// falls with the step restores the verdict. The
+	// excess threshold is deep: a moderate floor
+	// queue is the sizing allowance at a slow rate,
+	// and draining under the floor there seals a
+	// later lengthening at the drained level.
 	floorVerdictAudit := queueStanding &&
 		dir.level <= trunkBufMin &&
 		(dir.floorAuditAt.IsZero() ||
@@ -10319,7 +10451,7 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		dir.shareFromLevel == 0 && !dir.shareChain &&
 		!dir.queueSince.IsZero() &&
 		now.Sub(dir.queueSince) >= 20*time.Second &&
-		suspectSample > minRTT+150*time.Millisecond &&
+		suspectSample > minRTT+250*time.Millisecond &&
 		suspectSample <= minRTT+2500*time.Millisecond &&
 		wantRaw <= float64(dir.level)*0.65 &&
 		fullRatio > 0.80 && fullRatio <= 1.35
@@ -10424,7 +10556,9 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			stepDir := dir.routeRearmDir
 			dir.routeRearm = false
 			dir.routeRearmDir = 0
-			if stepDir < 0 && dir.level > trunkBufMin {
+			if stepDir < 0 && dir.level > trunkBufLevels[0] &&
+				(dir.level > trunkBufMin || dir.auditActive ||
+					shorteningHold) {
 				routeTarget = trunkBufLevelDown(
 					dir.level - 1)
 				if suspectSample > dir.minRTT+
@@ -10460,9 +10594,12 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 			sampleJumpHeld := sampleJumpInvalid &&
 				dir.queueRate > 0 &&
 				rate >= dir.queueRate*0.90 &&
-				dir.level > trunkBufMin
+				dir.level > trunkBufLevels[0]
 			if (want >= dir.level*3/4 && want < dir.level ||
 				queueInvalid && !sampleJumpHeld) &&
+				!(dir.level < trunkBufMin &&
+					suspectSample > dir.minRTT+
+						75*time.Millisecond) &&
 				dir.level < trunkBufMax &&
 				(dir.maxLevel == 0 ||
 					dir.maxLevel > dir.level) {
@@ -10471,18 +10608,35 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					want = routeTarget
 				}
 				routeRaised = true
-			} else if dir.level > trunkBufMin {
+			} else if dir.level > trunkBufLevels[0] &&
+				(dir.level > trunkBufMin || dir.auditActive ||
+					shorteningHold) {
+				// Below the floor a down step
+				// needs own-queue proof: an audit
+				// chain whose sample moved with
+				// the window, or a shortening
+				// hold. Sizing far under the
+				// level is not proof: a share
+				// window under cross traffic
+				// sizes small by its collapsed
+				// rate, and draining it drains
+				// share while its flat verdict
+				// expires the baseline through
+				// the cross queue.
 				routeTarget = trunkBufLevelDown(
 					dir.level - 1)
 				want = routeTarget
 				routeShrinkRaised = true
 			} else if dir.level < trunkBufMax &&
+				!(dir.level < trunkBufMin &&
+					suspectSample > dir.minRTT+
+						75*time.Millisecond) &&
 				(dir.maxLevel == 0 ||
 					dir.maxLevel > dir.level) {
-				// At the floor there is no down
-				// step: the up step is the only
-				// probe a slow link's standing
-				// queue admits.
+				// At the drain floor there is
+				// no down step: the up step is
+				// the only probe a slow link's
+				// standing queue admits.
 				routeTarget = trunkBufLevelUp(dir.level)
 				if want < routeTarget {
 					want = routeTarget
@@ -10639,6 +10793,10 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 		!regrowRaised &&
 		!windowCapped && !standingFull &&
 		!probeSaturated &&
+		!(dir.level <= trunkBufMin &&
+			want <= trunkBufLevelUp(trunkBufMin) &&
+			suspectSample > minRTT+150*time.Millisecond &&
+			dir.sampleMin > minRTT+100*time.Millisecond) &&
 		suspectSample > minRTT+
 			trunkBaselineBand(minRTT) &&
 		wantRaw < float64(dir.level)*1.1 {
@@ -10711,6 +10869,35 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 	if dir.maxLevel > 0 && want > dir.maxLevel &&
 		dir.maxLevel >= dir.level {
 		want = dir.maxLevel
+	}
+	if dir.level < trunkBufMin && want > dir.level &&
+		suspectSample <= minRTT+150*time.Millisecond &&
+		fullRatio > 0.80 && fullRatio <= 1.35 &&
+		!routeRaised && !shareRaised {
+		// A level drained under the floor at a
+		// held rate is proven-slow: sizing want
+		// never goes under the floor, so uncapped
+		// it regrows the queue the drain just
+		// removed in one window, and jump or
+		// probe growth stacked on it undoes the
+		// drain outright. While excess stands the
+		// level holds; once it clears, regrowth
+		// steps one finer level at a time, each
+		// step judged by its own sample, instead
+		// of jumping back to the floor want whose
+		// queue the drain already measured. A
+		// faster link moves the sample and the
+		// rate, and the steps follow it up. A
+		// large excess releases the cap: that is
+		// a lengthened route capping the rate at
+		// the drained level, not the queue the
+		// drain measured, and holding there seals
+		// the tail under the link rate.
+		if suspectSample > minRTT+75*time.Millisecond {
+			want = dir.level
+		} else if up := trunkBufLevelUp(dir.level); want > up {
+			want = up
+		}
 	}
 	if want > dir.level && !wireProof {
 		// No wire proof this window: a first counter
@@ -11009,7 +11196,8 @@ func (b *trunkBufTuner) observeAtSample(c net.Conn, n int,
 					}
 					dir.probeFromLevel = 0
 					dir.probeRate = 0
-					if !floorVerdictAudit {
+					if !floorVerdictAudit &&
+						!dir.auditActive {
 						dir.probes++
 						trunkBufStat(write,
 							"mux_trunk_buf_probe")
@@ -13689,6 +13877,25 @@ func (w *muxWriter) gather() []outItem {
 	}
 	synackCursor := w.synackCursor
 	w.mu.Unlock()
+	// The bulk guarantee slice is one fair share of
+	// the batch: smaller starves bulk below its
+	// share beside small frames, larger charges
+	// debt the per-gather accrual cannot repay and
+	// the next guarantee is refused.
+	guaranteeSlice := batchCap
+	if n := len(backloggedSids); n > 0 {
+		guaranteeSlice = batchCap / n
+	}
+	if guaranteeSlice < 64 {
+		guaranteeSlice = 64
+	}
+	if guaranteeSlice > 1024 {
+		guaranteeSlice = 1024
+	}
+	if guaranteeSlice > batchCap/2 {
+		guaranteeSlice = batchCap / 2
+	}
+	guaranteeReserve := guaranteeSlice + 288
 	bulkBacklogged := len(bulkSids) > 0
 	sort.Slice(newSids, func(i, j int) bool { return newSids[i] < newSids[j] })
 	// Rotate the new-stream lane past the last SYNACK served:
@@ -13894,6 +14101,19 @@ func (w *muxWriter) gather() []outItem {
 	if quarter := batchCap / 4; winShare > quarter {
 		winShare = quarter
 	}
+	// Priority shares leave room for the bulk
+	// guarantee slice where a large bulk queue
+	// waits: the guarantee is sliced to the batch
+	// room now, so shares filling the batch first
+	// would starve the queue it exists to move.
+	priorityCap := batchCap
+	if len(bulkSids) > 0 && batchCap > guaranteeReserve*2 {
+		priorityCap = batchCap - guaranteeReserve
+		if ctrlShare+winShare > priorityCap/2 {
+			ctrlShare = priorityCap / 3
+			winShare = priorityCap / 6
+		}
+	}
 	takeControl(ctrlShare)
 	takeWins(winShare)
 	// Fair-share accrual: every backlogged stream
@@ -14047,7 +14267,7 @@ func (w *muxWriter) gather() []outItem {
 			if head.synack && synackBytes > 0 && synackBytes+wl > synackCap {
 				break
 			}
-			if total+wl > batchCap && len(frames) > 0 && !head.synack {
+			if total+wl > priorityCap && len(frames) > 0 && !head.synack {
 				break
 			}
 			if interactiveBytes+wl > interactiveCap && !head.synack {
@@ -14188,7 +14408,7 @@ func (w *muxWriter) gather() []outItem {
 		}
 		return charge, true
 	}
-	serveOne := func(sid uint32, idx int) bool {
+	serveOneLimit := func(sid uint32, idx, limit int) bool {
 		w.mu.Lock()
 		q := w.queues[sid]
 		if q == nil {
@@ -14205,6 +14425,9 @@ func (w *muxWriter) gather() []outItem {
 		if !ok {
 			w.mu.Unlock()
 			return false
+		}
+		if limit > 0 && slice > limit {
+			slice = limit
 		}
 		// Pop and protect under w.mu: the registered
 		// queue guards the generation until the frame
@@ -14256,6 +14479,32 @@ func (w *muxWriter) gather() []outItem {
 			}
 		}
 		return true
+	}
+	serveOne := func(sid uint32, idx int) bool {
+		return serveOneLimit(sid, idx, 0)
+	}
+	// serveGuarantee serves one guarantee frame
+	// sliced to the room the batch cap leaves, so a
+	// slow link's small batch is not overshot by a
+	// whole bulk frame standing ahead of the next
+	// interactive frame. No room, no guarantee this
+	// gather: accrual and the next batch serve it.
+	serveGuarantee := func(sid uint32, idx int) bool {
+		// Room leaves worst-case record padding
+		// and frame overhead past the slice. The
+		// slice itself is small: the guarantee is
+		// progress, not share, and a slice the
+		// per-gather accrual cannot repay puts
+		// the queue in debt that then refuses
+		// the next guarantee.
+		room := batchCap - total - 288
+		if room < 64 {
+			return false
+		}
+		if room > guaranteeSlice {
+			room = guaranteeSlice
+		}
+		return serveOneLimit(sid, idx, room)
 	}
 	// pick returns the highest-credit stream whose
 	// head frame passes accept, ties broken by the
@@ -14319,6 +14568,24 @@ func (w *muxWriter) gather() []outItem {
 	// service: the bulk guarantee below keys to
 	// it, not to a batch DRR data itself filled.
 	priorityTotal := total
+	// DRR fill leaves room for the bulk guarantee
+	// slice where a large bulk queue with
+	// nonnegative credit waits unserved: filling
+	// the batch with small frames first left no
+	// room to slice into, and the guarantee the
+	// batch bound now requires starved the bulk
+	// queue it exists to move.
+	drrCap := batchCap
+	w.mu.Lock()
+	for sid := range largeBulkSids {
+		if needBulkSid(sid) && w.deficits[sid] >= -2*guaranteeSlice {
+			if batchCap > guaranteeReserve*2 {
+				drrCap = batchCap - guaranteeReserve
+			}
+			break
+		}
+	}
+	w.mu.Unlock()
 	// Rounds repeat the accrual and service while the
 	// batch still has room a backlogged head frame
 	// fits: one accrual pass underfills the batch
@@ -14331,83 +14598,88 @@ func (w *muxWriter) gather() []outItem {
 	// paying any stream past its share of the room
 	// it actually contests. Credit caps at a quantum
 	// past one share each round, as the first accrual.
-	roundsLimit := 128
-	for round := 0; ; round++ {
-		for total < batchCap {
-			sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
-				return deficit >= charge &&
-					total+wl <= batchCap
-			})
-			if !ok || !serveOne(sid, idx) {
+	fillDRR := func(fillCap int) {
+		roundsLimit := 128
+		for round := 0; ; round++ {
+			for total < fillCap {
+				sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
+					return deficit >= charge &&
+						total+wl <= fillCap
+				})
+				if !ok || !serveOne(sid, idx) {
+					break
+				}
+			}
+			if total >= fillCap || round >= roundsLimit {
 				break
 			}
-		}
-		if total >= batchCap || round >= roundsLimit {
-			break
-		}
-		remaining := batchCap - total
-		w.mu.Lock()
-		var still []uint32
-		for sid, q := range w.queues {
-			head, ok := q.peek()
-			if !ok {
-				continue
+			remaining := fillCap - total
+			w.mu.Lock()
+			var still []uint32
+			for sid, q := range w.queues {
+				head, ok := q.peek()
+				if !ok {
+					continue
+				}
+				if frameWireLen(head.frame) <= remaining ||
+					!largeBulkSids[sid] {
+					still = append(still, sid)
+				}
 			}
-			if frameWireLen(head.frame) <= remaining ||
-				!largeBulkSids[sid] {
-				still = append(still, sid)
+			if len(still) == 0 {
+				w.mu.Unlock()
+				break
 			}
-		}
-		if len(still) == 0 {
+			// The share denominator counts every
+			// backlogged stream, not only heads that
+			// fit the room left: bulk frames too large
+			// for the remaining batch still contest
+			// the share, and dividing by fitting heads
+			// alone minted the whole remaining batch
+			// to a small-frame queue beside them.
+			denom := len(still)
+			if len(backloggedSids) > denom {
+				denom = len(backloggedSids)
+			}
+			share := remaining / denom
+			if share < 16 {
+				share = 16
+			}
+			if round == 0 {
+				// Minting past one quantum of credit
+				// cannot change service: every head
+				// its credit could cover already
+				// had the chance.
+				roundsLimit = drrQuantum/share + 2
+				if roundsLimit > 128 {
+					roundsLimit = 128
+				}
+			}
+			creditCap := drrQuantum + share
+			for _, sid := range still {
+				w.deficits[sid] += share
+				if w.deficits[sid] > creditCap {
+					w.deficits[sid] = creditCap
+				}
+			}
 			w.mu.Unlock()
-			break
 		}
-		// The share denominator counts every
-		// backlogged stream, not only heads that
-		// fit the room left: bulk frames too large
-		// for the remaining batch still contest
-		// the share, and dividing by fitting heads
-		// alone minted the whole remaining batch
-		// to a small-frame queue beside them.
-		denom := len(still)
-		if len(backloggedSids) > denom {
-			denom = len(backloggedSids)
-		}
-		share := remaining / denom
-		if share < 16 {
-			share = 16
-		}
-		if round == 0 {
-			// Minting past one quantum of credit
-			// cannot change service: every head
-			// its credit could cover already
-			// had the chance.
-			roundsLimit = drrQuantum/share + 2
-			if roundsLimit > 128 {
-				roundsLimit = 128
-			}
-		}
-		creditCap := drrQuantum + share
-		for _, sid := range still {
-			w.deficits[sid] += share
-			if w.deficits[sid] > creditCap {
-				w.deficits[sid] = creditCap
-			}
-		}
-		w.mu.Unlock()
 	}
+	fillDRR(drrCap)
 	if !dataServed {
 		// Progress guarantee: a batch with no stream
 		// data yet serves the highest-credit
-		// backlogged frame even past the cap or its
-		// credit, so a frame larger than a
-		// rate-sized batch, or credit still accruing
-		// toward it, never wedges the writer. The
-		// charge stands against its share.
+		// backlogged frame past its credit, sliced
+		// to the batch room, so a frame larger than
+		// a rate-sized batch, or credit still
+		// accruing toward it, never wedges the
+		// writer and never overshoots the batch by
+		// a whole frame. The charge stands against
+		// its share.
 		if sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
 			return true
 		}); ok {
-			serveOne(sid, idx)
+			serveGuarantee(sid, idx)
 		}
 	}
 	// Bulk guarantee: one large bulk queue with
@@ -14420,35 +14692,40 @@ func (w *muxWriter) gather() []outItem {
 	// rate-sized batch. The charge stands into
 	// debt even where priority shares filled the
 	// batch: forgiving it let the same queue take
-	// the guarantee every gather. A queue in debt
-	// does not take the guarantee: it already
-	// borrowed its share. Overshoot stays bounded
-	// by the two guaranteed frames past the cap,
-	// the waited small frame exempt from the
-	// half-batch ceiling as before.
+	// the guarantee every gather. Debt past two
+	// guarantee slices refuses the guarantee, sole
+	// queue included: it already borrowed more
+	// than a share, and accrual repays it within
+	// a few gathers while interactive shares
+	// serve meanwhile. The
+	// guarantee frame is sliced to the batch room,
+	// so the batch stays within its cap plus frame
+	// overhead however large the bulk frame is.
 	priorityFilled := priorityTotal*3 >= batchCap*2
-	if total <= batchCap+batchCap/2 {
+	if total < batchCap {
 		if sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
-			// A sole large queue has no peer to
-			// rotate the guarantee to; debt
-			// alone must not starve it beside
-			// small refill.
 			return largeBulkSids[sid] &&
 				needBulkSid(sid) &&
-				(deficit >= 0 ||
-					len(largeBulkSids) == 1)
+				deficit >= -2*guaranteeSlice
 		}); ok {
-			serveOne(sid, idx)
+			serveGuarantee(sid, idx)
 		}
 	}
 	if priorityFilled {
 		if sid, idx, ok := pick(func(sid uint32, deficit, wl, charge int) bool {
 			return bulkSids[sid] &&
 				!largeBulkSids[sid] &&
-				needBulkSid(sid) && deficit >= 0
+				needBulkSid(sid) &&
+				deficit >= -2*guaranteeSlice
 		}); ok {
-			serveOne(sid, idx)
+			serveGuarantee(sid, idx)
 		}
+	}
+	// The guarantee reserve room the slice did not
+	// use fills with ordinary DRR service, so the
+	// batch stays work-conserving.
+	if drrCap < batchCap {
+		fillDRR(batchCap)
 	}
 	// Fill remaining batch space with leftover control/WIN frames,
 	// but only while no stream data is backlogged: filling to the
@@ -15131,9 +15408,11 @@ func (w *muxWriter) run() {
 		}
 		*buf = (*buf)[:0]
 		recordAt := make([]int, len(frames))
+		recordWritten := make([]bool, len(frames))
 		for i, f := range frames {
 			recordAt[i] = len(*buf)
-			*buf = w.rec.appendRecord(*buf, recData, f.frame)
+			*buf, recordWritten[i] = w.rec.appendRecordOK(
+				*buf, recData, f.frame)
 		}
 		if w.rec.exhausted {
 			for _, f := range frames {
@@ -15161,6 +15440,12 @@ func (w *muxWriter) run() {
 					end = recordAt[i+1]
 				}
 				switch {
+				case !recordWritten[i]:
+					// Omitted record: it never
+					// reached the wire, so its
+					// charge refunds and no
+					// completion fires.
+					f.charge.refund()
 				case end <= n:
 					f.charge.commit()
 				case recordAt[i] < n:
@@ -15175,14 +15460,20 @@ func (w *muxWriter) run() {
 		}
 		// Reply charges commit at the wire write:
 		// gather and queueing settled nothing, and a
-		// failed write above refunded instead.
-		for _, f := range frames {
-			f.charge.commit()
+		// failed write above refunded instead. An
+		// omitted record refunds and fires no
+		// completion: it never reached the wire.
+		for i, f := range frames {
+			if recordWritten[i] {
+				f.charge.commit()
+			} else {
+				f.charge.refund()
+			}
 		}
 		w.releaseFrames(frames)
 		w.trunk.bufTuner.observe(w.trunk.conn, len(*buf), true)
-		for _, f := range frames {
-			if f.onSent != nil {
+		for i, f := range frames {
+			if recordWritten[i] && f.onSent != nil {
 				f.onSent()
 			}
 		}
@@ -17895,9 +18186,13 @@ func (s *singleSession) sendRecord(typ byte, data []byte) bool {
 	defer s.wmu.Unlock()
 	buf := getBuf()
 	defer putBuf(buf)
-	*buf = s.wrec.appendRecord((*buf)[:0], typ, data)
+	var written bool
+	*buf, written = s.wrec.appendRecordOK((*buf)[:0], typ, data)
 	if s.wrec.exhausted {
 		s.closeAll()
+		return false
+	}
+	if !written {
 		return false
 	}
 	s.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
@@ -17928,10 +18223,15 @@ func (s *singleSession) sendRecordCharged(
 	}
 	buf := getBuf()
 	defer putBuf(buf)
-	*buf = s.wrec.appendRecord((*buf)[:0], recUDPDG, data)
+	var written bool
+	*buf, written = s.wrec.appendRecordOK((*buf)[:0], recUDPDG, data)
 	if s.wrec.exhausted {
 		charge.refund()
 		s.closeAll()
+		return true
+	}
+	if !written {
+		charge.refund()
 		return true
 	}
 	s.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
@@ -21513,6 +21813,40 @@ const (
 	ccMinInflight = 4 * udpDataMax
 )
 
+// ccInflightHardCap bounds inflight bytes and, through
+// it, unacked packet count: the bound scales with the
+// estimated BDP so a fast long path is not capped
+// under its delivery rate by a fixed window, under a
+// per-session memory bound.
+func ccInflightHardCap(estRate float64,
+	srtt time.Duration) int {
+	hard := float64(2 << 20)
+	if estRate > 0 && srtt > 0 {
+		if want := estRate * srtt.Seconds() * 1.5; want > hard {
+			hard = want
+		}
+	}
+	if hard > 32<<20 {
+		hard = 32 << 20
+	}
+	return int(hard)
+}
+
+// ccPacketHardCap bounds unacked packets at the byte
+// bound's packet count with headroom for small
+// packets, so the packet bound never binds first.
+func ccPacketHardCap(estRate float64,
+	srtt time.Duration) int {
+	n := ccInflightHardCap(estRate, srtt) / udpDataMax * 2
+	if n < 1024 {
+		n = 1024
+	}
+	if n > 65536 {
+		n = 65536
+	}
+	return n
+}
+
 // ccInflightCap bounds bytes in flight to the estimated BDP plus one
 // queue-target worth of bytes and a floor scaled to the rate, so slow
 // links keep a usable window without a standing queue and fast links
@@ -21556,8 +21890,8 @@ func ccInflightCap(estRate float64, minRTT, srtt time.Duration) int {
 	}
 	// Clamp in float space: converting an unbounded estimate to int
 	// overflows on 32-bit builds before any int clamp can run.
-	if capF > 2<<20 {
-		return 2 << 20
+	if hard := float64(ccInflightHardCap(estRate, srtt)); capF > hard {
+		return int(hard)
 	}
 	cap := int(capF)
 	if cap < ccMinInflight {
@@ -21666,9 +22000,14 @@ func (s *udpSession) ccSuspectStable(now time.Time) bool {
 // other traffic holds: without it the cap delivers
 // cap/srtt under a stable cross queue, the
 // estimate follows delivery down, and the share
-// spirals between re-baseline steps. The slice cap
-// keeps a depression queue's excess from sizing a
-// window that stands in it.
+// spirals between re-baseline steps. The slice
+// stands only under a proven-stable trough: an
+// unproven excess is as likely this sender's own
+// queue, and slicing it into the cap sizes the
+// window to stand in that queue. Drain pacing
+// past a moderate excess is the proof test: an
+// own queue drains and its trough falls out of
+// the stable band, a cross queue does not move.
 func (s *udpSession) ccCapTime(now time.Time) time.Duration {
 	capTime := s.minRTT + ccQueueTarget
 	if excess := s.ccTroughExcess(now); excess > ccQueueTarget &&
@@ -21676,9 +22015,23 @@ func (s *udpSession) ccCapTime(now time.Time) time.Duration {
 		if t := s.srtt - (excess - ccQueueTarget); t > capTime {
 			capTime = t
 		}
-		slice := excess / 2
-		if slice > 100*time.Millisecond {
-			slice = 100 * time.Millisecond
+		var slice time.Duration
+		if excess > 100*time.Millisecond && s.srtt < time.Second &&
+			!s.ccSuspectSince.IsZero() &&
+			now.Sub(s.ccSuspectSince) >= time.Second &&
+			s.ccRateCollapsed(now) {
+			// A deep excess standing past the
+			// suspect arm with the estimate
+			// collapsed under its peak is a
+			// lengthened route: half of it
+			// clocks the window so delivery
+			// does not spiral under the
+			// estimate while the trough
+			// proves stable.
+			slice = excess / 2
+			if slice > 100*time.Millisecond {
+				slice = 100 * time.Millisecond
+			}
 		}
 		if s.ccSuspectStable(now) {
 			// Stable deep trough: clock the
@@ -21696,6 +22049,17 @@ func (s *udpSession) ccCapTime(now time.Time) time.Duration {
 			}
 		}
 		capTime += slice
+	}
+	if s.ccRecoverPeak > 0 && s.estRate < s.ccRecoverPeak &&
+		now.Before(s.ccRecoverUntil) && s.srtt < time.Second &&
+		s.ccTroughExcess(now) <= 50*time.Millisecond {
+		// Recovery toward the proven peak: the
+		// cap sized from the collapsed estimate
+		// clocks delivery at the estimate, so
+		// the sample never proves more. A slice
+		// of window lets delivery run past it
+		// while no queue stands.
+		capTime += 100 * time.Millisecond
 	}
 	return capTime
 }
@@ -21728,8 +22092,9 @@ func (s *udpSession) ccInflightCapNow(now time.Time) int {
 			capF = s.estRate * eff.Seconds() * ccInflightGain
 		}
 		capF += 2 * udpDataMax
-		if capF > 2<<20 {
-			capF = 2 << 20
+		hard := ccInflightHardCap(s.estRate, s.srtt)
+		if capF > float64(hard) {
+			capF = float64(hard)
 		}
 		if int(capF) > capBytes {
 			capBytes = int(capF)
@@ -21737,8 +22102,8 @@ func (s *udpSession) ccInflightCapNow(now time.Time) int {
 		if s.ccRateCollapsed(now) &&
 			s.ccTroughConfirms(now) {
 			capBytes *= 2
-			if capBytes > 2<<20 {
-				capBytes = 2 << 20
+			if capBytes > hard {
+				capBytes = hard
 			}
 		}
 	}
@@ -21979,8 +22344,9 @@ func (s *udpSession) ccRouteSuspect(now time.Time,
 		// as the recovery probe target.
 		if bdp := s.estRate * to.Seconds(); s.cwnd < bdp {
 			s.cwnd = bdp
-			if s.cwnd > 4<<20 {
-				s.cwnd = 4 << 20
+			if hard := float64(ccInflightHardCap(
+				s.estRate, s.srtt)); s.cwnd > hard {
+				s.cwnd = hard
 			}
 		}
 		if s.ssthresh < s.cwnd {
@@ -22262,8 +22628,8 @@ func (s *udpSession) ccSeedCap(rtt time.Duration) float64 {
 		window = ccMinInflight
 	}
 	seedCap := 2 * window / rateSRTT(effRTT).Seconds()
-	if seedCap > 2<<20 {
-		seedCap = 2 << 20
+	if seedCap > 32<<20 {
+		seedCap = 32 << 20
 	}
 	return seedCap
 }
@@ -22493,18 +22859,14 @@ func (s *udpSession) ccDeliverySample(now time.Time, ackedBytes int, rtt time.Du
 		(seeding && !(provenSeed && s.ackWinBytes >= ccMinInflight)) {
 		return
 	}
+	// Counted bytes only: the anchor chunk was
+	// counted in the interval it completed (or
+	// delivered before an idle wait), so adding it
+	// again inflates every sample by one chunk per
+	// interval, worst on slow links where the chunk
+	// is a large slice of the window.
 	counted := s.ackWinBytes
 	numerator := counted
-	if !seeding {
-		// The anchor chunk was delivered inside the
-		// interval too: excluding it dilutes a long
-		// rise interval by one chunk, and a sample
-		// systematically under delivery seals the
-		// estimate under the rate pacing proves.
-		// Seeds keep the exclusion, where the anchor
-		// may follow an idle wait.
-		numerator += s.ackWinStartBytes
-	}
 	if seeding && numerator > ccMinInflight {
 		// One bunched chunk larger than the minimum
 		// window proves no spacing for the excess:
@@ -22697,14 +23059,25 @@ func (s *udpSession) ccGrowCwndAt(now time.Time,
 	probe := cfg.udpCCDelay &&
 		((s.ccRateCollapsed(now) &&
 			s.ccTroughConfirms(now)) ||
-			s.ccSuspectStable(now))
+			s.ccSuspectStable(now) ||
+			// A re-baseline kept the proven peak
+			// as a recovery target: probing at
+			// slow-start pace toward it is how
+			// delivery re-proves the rate the
+			// lengthened route still carries.
+			s.ccRecoverPeak > 0 &&
+				s.estRate < s.ccRecoverPeak &&
+				now.Before(s.ccRecoverUntil) &&
+				s.srtt < time.Second &&
+				s.ccTroughConfirms(now))
 	if s.cwnd < s.ssthresh || s.cwnd < provenBDP || probe {
 		s.cwnd += float64(ackedBytes)
 	} else {
 		s.cwnd += float64(udpDataMax) * float64(ackedBytes) / s.cwnd
 	}
-	if s.cwnd > 4<<20 {
-		s.cwnd = 4 << 20
+	if hard := float64(ccInflightHardCap(
+		s.estRate, s.srtt)); s.cwnd > hard {
+		s.cwnd = hard
 	}
 }
 
@@ -22738,8 +23111,8 @@ func (s *udpSession) onAck(ackNext, sack uint64, rwnd, echoTs uint32) {
 		}
 		contigAck++
 	}
-	if rwnd > 2<<20 {
-		rwnd = 2 << 20
+	if rwnd > 32<<20 {
+		rwnd = 32 << 20
 	}
 	now := time.Now()
 	ackedBytes := 0
@@ -23557,20 +23930,32 @@ func (s *udpSession) pacerRateAt(now time.Time) float64 {
 			if gain < 0.85 {
 				gain = 0.85
 			}
-			// Drain pacing below the estimate
-			// only under deep excess: under a
-			// moderate stable excess the queue is
-			// other traffic's or a lengthened
-			// route's, the cap already bounds the
-			// window this sender stands, and
-			// pacing at or under the estimate
-			// makes delivery follow pacing in a
-			// seal no sample can probe past. A
-			// small probe floor keeps delivery
-			// proving share while the cap and the
-			// queue ceiling bound the queue.
-			if (excess <= 250*time.Millisecond ||
-				s.ccSuspectStable(now)) &&
+			// Past a moderate excess, pacing
+			// drains at most 0.85 of the estimate
+			// until the trough proves stable
+			// under that drain: a queue this
+			// sender stands falls out of the
+			// stable band, while a queue other
+			// traffic holds does not move and
+			// only then earns share probing. A
+			// probe floor under an unproven
+			// excess paces above the link into
+			// the sender's own queue and holds
+			// it standing. The floor also needs
+			// the estimate at or under proven
+			// delivery: an estimate standing
+			// above delivery is already probing,
+			// and flooring its gain compounds
+			// the overstatement into queue.
+			if excess > 50*time.Millisecond &&
+				!s.ccSuspectStable(now) {
+				if gain > 0.85 {
+					gain = 0.85
+				}
+			} else if (excess <= 50*time.Millisecond ||
+				(s.ccSuspectStable(now) &&
+					s.lastSample > 0 &&
+					s.estRate <= s.lastSample)) &&
 				gain < 1.05 {
 				gain = 1.05
 			}
@@ -23969,7 +24354,9 @@ func (s *udpSession) trySend() {
 			s.close()
 			return
 		}
-		if len(s.unacked) >= 1024 || s.inflight >= 2<<20 {
+		hardCap := ccInflightHardCap(s.estRate, s.srtt)
+		if len(s.unacked) >= ccPacketHardCap(s.estRate, s.srtt) ||
+			s.inflight >= hardCap {
 			return
 		}
 		chunkLen := len(s.sendBuf)
@@ -23979,8 +24366,8 @@ func (s *udpSession) trySend() {
 		} else if chunkLen > udpDataMax {
 			chunkLen = udpDataMax
 		}
-		if chunkLen > (2<<20)-s.inflight {
-			chunkLen = (2 << 20) - s.inflight
+		if chunkLen > hardCap-s.inflight {
+			chunkLen = hardCap - s.inflight
 		}
 		// The advertised rwnd is a hard cap, including rwnd=0; the
 		// only exception is a 1-byte persist probe armed by tick.
@@ -29110,7 +29497,7 @@ func main() {
 	}
 	*configPath = resolvedConfig
 	if flag.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "unexpected arguments: %q\n", flag.Args())
+		fmt.Fprintf(os.Stderr, "unexpected arguments (%d, redacted)\n", flag.NArg())
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -29148,6 +29535,9 @@ func main() {
 	}
 	if !cfg.blockPrivate {
 		log.Printf("warn: private/LAN destination blocking is off: clients can reach private/LAN addresses through this server")
+	}
+	if !cfg.muxOn {
+		log.Printf("warn: mux is off: mux and udp-mux clients will be refused")
 	}
 	logf(logInfo, "specter-server %s starting transport=%s mux=%v block_private=%v psks=%d",
 		version, cfg.transport, cfg.muxOn, cfg.blockPrivate, len(cfg.psks))

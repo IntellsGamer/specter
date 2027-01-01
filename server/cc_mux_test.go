@@ -112,13 +112,15 @@ func TestCCInflightCap(t *testing.T) {
 	if float64(got) < 7_300_000*0.068*0.9 {
 		t.Fatalf("ack-clock floor cap = %d, throttles below estimate", got)
 	}
-	// Huge estimate clamps in float space (32-bit int safety).
-	if got := ccInflightCap(1e18, time.Second, time.Second); got != 2<<20 {
+	// Huge estimate clamps in float space (32-bit int safety)
+	// at the memory bound.
+	if got := ccInflightCap(1e18, time.Second, time.Second); got != 32<<20 {
 		t.Fatalf("huge estimate cap = %d", got)
 	}
-	// Fast path: cap clamps at the session maximum.
-	if got := ccInflightCap(50<<20, 100*time.Millisecond, 100*time.Millisecond); got != 2<<20 {
-		t.Fatalf("fast cap = %d", got)
+	// Fast path: cap scales with estimate and RTT under the
+	// memory bound instead of sealing at the slow-path cap.
+	if got := ccInflightCap(50<<20, 100*time.Millisecond, 100*time.Millisecond); got <= 2<<20 {
+		t.Fatalf("fast cap = %d, sealed at slow-path cap", got)
 	}
 }
 

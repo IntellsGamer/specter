@@ -1,6 +1,7 @@
 // Specter client (Go): SOCKS5 -> Specter v4 protocol.
 // Config: config.json next to the executable (or argv path). Env overrides:
-// SPECTER_SERVER/PORT/PSK/TRANSPORT/MUX, SPECTER_SOCKS_USER/PASS, SPECTER_LOG.
+// SPECTER_SERVER/PORT/PSK/TRANSPORT/MUX, SPECTER_SOCKS_LISTEN/USER/PASS,
+// SPECTER_UDP_MBPS/UDP_CC, SPECTER_LOG, SPECTER_STRICT_CONFIG.
 package main
 
 import (
@@ -23,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -419,6 +421,46 @@ var configDefaults = map[string]string{
 
 var errDuplicateConfigKey = errors.New("duplicate config key")
 
+// safeConfigKeyName is the form of a config key that
+// may appear in an error: a known key, or a short
+// plain identifier that cannot be a misplaced
+// credential. A long hex string in key position is
+// a key pasted where a name belongs, and echoing it
+// would put the credential in the log; anything
+// else is named only as redacted.
+func safeConfigKeyName(key string) string {
+	switch key {
+	case "server", "port", "psk", "transport", "mux",
+		"mux_trunks", "early_reply", "socks_listen",
+		"socks_user", "socks_pass",
+		"allow_insecure_bind", "server_ip",
+		"idle_timeout_sec", "udp_mbps", "udp_cc":
+		return strconv.Quote(key)
+	}
+	if len(key) == 0 || len(key) > 32 {
+		return "<redacted>"
+	}
+	hexOnly := true
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case c == '_' || ('a' <= c && c <= 'z') ||
+			('A' <= c && c <= 'Z'):
+			if !(('a' <= c && c <= 'f') ||
+				('A' <= c && c <= 'F')) {
+				hexOnly = false
+			}
+		case '0' <= c && c <= '9':
+		default:
+			return "<redacted>"
+		}
+	}
+	if hexOnly && len(key) >= 16 {
+		return "<redacted>"
+	}
+	return strconv.Quote(key)
+}
+
 // parseConfigFields decodes a config object preserving each
 // value's original JSON, rejecting a non-object document,
 // duplicate keys, and trailing data. Duplicate keys are
@@ -445,7 +487,8 @@ func parseConfigFields(data []byte) (map[string]json.RawMessage, error) {
 			return nil, errors.New("config key is not a string")
 		}
 		if _, dup := fields[key]; dup {
-			return nil, fmt.Errorf("%w %q", errDuplicateConfigKey, key)
+			return nil, fmt.Errorf("%w %s", errDuplicateConfigKey,
+				safeConfigKeyName(key))
 		}
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
@@ -733,7 +776,7 @@ func serverIPPlaceholder(s string) bool {
 // placeholder text, hiding a malformed key behind
 // the first-run message instead of refusing it.
 func pskPlaceholder(s string) bool {
-	switch strings.TrimSpace(s) {
+	switch s {
 	case "REPLACE_WITH_64_HEX_CHARS",
 		"REPLACE_WITH_64_HEX_CHARS_FROM_SERVER":
 		return true
@@ -862,8 +905,14 @@ func validServerValue(s string) bool {
 // session under a key anyone can reproduce.
 func validPSKValue(s string) bool {
 	text := strings.TrimSpace(s)
-	if text == "" || pskPlaceholder(text) {
+	if text == "" || pskPlaceholder(s) {
 		return true
+	}
+	if pskPlaceholder(text) {
+		// A padded placeholder is not the exact
+		// unset spelling: it is a malformed value,
+		// not the first-run placeholder.
+		return false
 	}
 	if len(text) != 64 {
 		return false
@@ -896,7 +945,8 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 	invalid := func() (json.RawMessage, error) {
 		// The value itself is not echoed: it may be a
 		// malformed credential field.
-		return nil, fmt.Errorf("config key %q has an invalid value", key)
+		return nil, fmt.Errorf("config key %s has an invalid value",
+			safeConfigKeyName(key))
 	}
 	if string(raw) == "null" {
 		if def, ok := configDefaults[key]; ok {
@@ -993,7 +1043,8 @@ func normalizeConfigValue(key string, raw json.RawMessage) (json.RawMessage, err
 		}
 		return raw, nil
 	}
-	return nil, fmt.Errorf("unknown config key %q", key)
+	return nil, fmt.Errorf("unknown config key %s",
+		safeConfigKeyName(key))
 }
 
 // validateConfigFileValues checks every value present
@@ -1015,7 +1066,8 @@ func validateConfigFileValues(
 			s, _ := decodeConfigString(raw)
 			if !validPSKValue(s) {
 				return fmt.Errorf(
-					"config key %q has an invalid value", key)
+					"config key %s has an invalid value",
+					safeConfigKeyName(key))
 			}
 		}
 	}
@@ -1294,10 +1346,20 @@ func specterEnvSetButEmpty(name, value string) bool {
 // known because both may share one environment. A name
 // carrying characters no setting name carries is not
 // echoed, so a crafted environment cannot inject log
-// lines through it.
+// lines through it. A long hex suffix is a credential
+// pasted where a name belongs and is not echoed
+// either. Environment names are case-insensitive on
+// Windows, where a case variant of a known name is
+// honored by lookup, so it is known there and must
+// not be warned about as ignored.
 func unknownSpecterEnv(environ []string) []string {
-	known := map[string]bool{}
-	for _, name := range []string{
+	return unknownSpecterEnvFor(environ,
+		runtime.GOOS == "windows")
+}
+
+func unknownSpecterEnvFor(environ []string,
+	foldCase bool) []string {
+	knownNames := []string{
 		"SPECTER_SERVER", "SPECTER_PORT", "SPECTER_PSK",
 		"SPECTER_PSK_FILE", "SPECTER_LISTEN",
 		"SPECTER_TRANSPORT", "SPECTER_MUX",
@@ -1306,15 +1368,34 @@ func unknownSpecterEnv(environ []string) []string {
 		"SPECTER_UDP_MBPS", "SPECTER_UDP_GLOBAL_MBPS",
 		"SPECTER_SOCKS_LISTEN", "SPECTER_SOCKS_USER",
 		"SPECTER_SOCKS_PASS", "SPECTER_STRICT_CONFIG",
-	} {
+	}
+	known := map[string]bool{}
+	for _, name := range knownNames {
 		known[name] = true
+	}
+	isKnown := func(name string) bool {
+		if known[name] {
+			return true
+		}
+		if foldCase {
+			for _, k := range knownNames {
+				if strings.EqualFold(name, k) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	var unknown []string
 	seen := map[string]bool{}
 	for _, kv := range environ {
 		name, _, _ := strings.Cut(kv, "=")
-		if !strings.HasPrefix(name, "SPECTER_") ||
-			known[name] || seen[name] {
+		prefix := strings.HasPrefix(name, "SPECTER_")
+		if foldCase && len(name) >= len("SPECTER_") {
+			prefix = strings.EqualFold(
+				name[:len("SPECTER_")], "SPECTER_")
+		}
+		if !prefix || isKnown(name) || seen[name] {
 			continue
 		}
 		// The name is written to the log verbatim, so
@@ -1333,6 +1414,24 @@ func unknownSpecterEnv(environ []string) []string {
 		}
 		if !plain {
 			continue
+		}
+		// A suffix that is one long hex string is
+		// not a setting name; naming it would echo
+		// a misplaced credential into the log.
+		if suffix := name[len("SPECTER_"):]; len(suffix) >= 16 {
+			hexOnly := true
+			for i := 0; i < len(suffix); i++ {
+				c := suffix[i]
+				if !(('0' <= c && c <= '9') ||
+					('a' <= c && c <= 'f') ||
+					('A' <= c && c <= 'F')) {
+					hexOnly = false
+					break
+				}
+			}
+			if hexOnly {
+				continue
+			}
 		}
 		seen[name] = true
 		unknown = append(unknown, name)
@@ -12184,6 +12283,16 @@ func (t *muxTrunk) writerLoop() {
 	// instead of re-serving the same streams every
 	// batch while later ones wait.
 	var smallCursor uint32
+	// dgDebt is datagram overshoot past the quarter
+	// share still owed to bulk: a first datagram
+	// frame larger than the share gathers whole, so
+	// a lone datagram is never held, and the excess
+	// is repaid from later gathers' datagram share
+	// while bulk waits. Without the debt the
+	// first-frame exemption repeats every gather
+	// and oversize datagrams take most of a small
+	// batch beside bulk indefinitely.
+	dgDebt := 0
 	tuner := trunkBufTuner{write: true, level: trunkBufMin,
 		probeMinRTT: t.pingMinRTT, probeRecentRTT: t.lastRTT}
 	for !t.dead.Load() {
@@ -12368,6 +12477,25 @@ func (t *muxTrunk) writerLoop() {
 			if dgBudget < 1500 {
 				dgBudget = 1500
 			}
+			// Overshoot debt repays at an eighth
+			// of the batch per gather beside bulk,
+			// not the floored budget: the floor
+			// exists so one ordinary datagram fits
+			// a small batch, and repaying at the
+			// quarter share clears an oversize
+			// frame's excess in one gather, while
+			// the batch that carried it served
+			// bulk only in its remainder, so the
+			// datagram share over the cycle still
+			// stands near half.
+			if dgDebt > 0 && pendingData == nil {
+				dgDebt -= batchCap / 8
+				if dgDebt < 0 {
+					dgDebt = 0
+				}
+			}
+		} else {
+			dgDebt = 0
 		}
 		dgBytes := 0
 		// Held WIN credit reserves one frame of the
@@ -12415,6 +12543,15 @@ func (t *muxTrunk) writerLoop() {
 				dgBytes > 0 && dgBytes+len(f) > dgBudget {
 				break
 			}
+			if len(f) >= muxFrameHdr && f[4] == muxUDPDG &&
+				dataWaiting && dgDebt > 0 {
+				// Overshoot from an earlier oversize
+				// frame is still owed: datagrams wait
+				// while bulk spends the gathers that
+				// repay it. A datagram with no bulk
+				// waiting never waits on the debt.
+				break
+			}
 			if len(f) >= muxFrameHdr && f[4] == muxWIN && len(f) == muxFrameHdr+4 {
 				sid := binary.BigEndian.Uint32(f[0:4])
 				t.sendWINFor(sid, binary.BigEndian.Uint32(f[muxFrameHdr:]), item.stream)
@@ -12444,6 +12581,9 @@ func (t *muxTrunk) writerLoop() {
 			ctrlBytes += est
 			if len(f) >= muxFrameHdr && f[4] == muxUDPDG {
 				dgBytes += len(f)
+				if dataWaiting && len(f) > dgBudget {
+					dgDebt += len(f) - dgBudget
+				}
 			}
 			if t.udp == nil && len(f) >= muxFrameHdr &&
 				f[4] == muxSYN && item.stream != nil {
@@ -12714,14 +12854,24 @@ func (t *muxTrunk) writerLoop() {
 				// waiting, so a flood of new streams cannot
 				// starve bulk indefinitely. The small-queue
 				// lane is bounded the same way while bulk
-				// waits; the first bulk frame still fits
-				// past the cap below, so bulk progresses
-				// every batch beside the lane.
+				// waits. The two lanes together are bounded
+				// to three quarters of the batch while bulk
+				// waits: each lane's own half bound lets
+				// fresh churn plus small refills jointly
+				// fill the whole batch gather after gather,
+				// and the bulk first-frame exemption below
+				// never fires once the batch stands full,
+				// so bulk share falls to zero under churn.
 				if freshSet[id] && establishedWaiting && freshBytes >= batchCap/2 {
 					continue
 				}
 				if smallSet[id] && len(rest) > 0 &&
 					smallBytes >= batchCap/2 {
+					continue
+				}
+				if (freshSet[id] || smallSet[id]) &&
+					len(rest) > 0 &&
+					freshBytes+smallBytes >= 3*batchCap/4 {
 					continue
 				}
 				s.mu.Lock()
@@ -12755,6 +12905,26 @@ func (t *muxTrunk) writerLoop() {
 					fdc := frameDataCap
 					if freshSet[id] && establishedWaiting && fdc > batchCap/2 {
 						fdc = batchCap / 2
+					}
+					if (freshSet[id] || smallSet[id]) &&
+						len(rest) > 0 {
+						// Slice to the combined lane
+						// share left, so one lane frame
+						// cannot spend past the three
+						// quarter bound the skip above
+						// enforces between frames.
+						room := 3*batchCap/4 - freshBytes -
+							smallBytes -
+							(sealedRecordLen(modeMux, muxFrameHdr) - muxFrameHdr)
+						if room < 0 {
+							room = 0
+						}
+						if fdc > room {
+							fdc = room
+						}
+						if fdc <= 0 && len(s.outQ) > 0 {
+							break
+						}
 					}
 					if smallSet[id] && len(rest) > 0 {
 						room := batchCap/2 - smallBytes -
@@ -12880,7 +13050,7 @@ func (t *muxTrunk) writerLoop() {
 					s.notifyLocked()
 					s.mu.Unlock()
 					if freshSet[id] {
-						freshBytes += len(frame)
+						freshBytes += est
 					} else if smallSet[id] {
 						// The lane does not spend the
 						// first-established exemption:
@@ -15237,10 +15407,10 @@ type udpSession struct {
 	ccMinSamplePrev time.Duration
 	ccMinSampleAt   time.Time
 	// Fast trough: the minimum sample over a short
-	// recent span (at least the last few samples on
-	// a sparse path), so a queue building now lifts
-	// it within a fraction of an RTT while jitter's
-	// low samples keep it at propagation. A
+	// recent time span (at least the last few
+	// samples on a sparse path), so a queue building
+	// now lifts it within a fraction of an RTT while
+	// jitter's low samples keep it at propagation. A
 	// time-constant rise toward standing samples
 	// creeps up through positive jitter instead,
 	// since most samples sit above it. The slow
@@ -16245,15 +16415,20 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 	if now.Sub(u.ccSuspectSince) < span {
 		return
 	}
-	// Re-base toward the trough less the queue
-	// target, capped by the chain total. The
-	// trough carries the standing queue slice the
-	// cap admits on top of the baseline, so
-	// absorbing it whole stands that slice again
-	// above the new baseline and the next cycle
-	// ratchets from there; leaving the slice out
-	// keeps the cap window at the trough while
-	// the excess still drains. The previous
+	// Re-base toward the trough less a small
+	// slice, capped by the chain total. The trough
+	// carries the standing queue slice the cap
+	// admits on top of the baseline, so absorbing
+	// it whole stands that slice again above the
+	// new baseline and the next cycle ratchets
+	// from there. Leaving the whole queue target
+	// out instead leaves that excess standing
+	// permanently: pacing gain at the target is
+	// under unity at a long baseline, delivery
+	// seals at the collapsed estimate, and the
+	// recovery gate above it never arms. A small
+	// slice keeps gain above unity while the
+	// excess drains. The previous
 	// window minimum goes with it: keeping it
 	// would hold the stale baseline in effect for
 	// another window through the two-window
@@ -16263,7 +16438,7 @@ func (u *udpSession) ccRouteSuspectLocked(now time.Time) {
 		u.ccAbsorbPeak = peakRef
 		u.ccAbsorbSteps = 0
 	}
-	target := trough - ccQueueTarget
+	target := trough - 15*time.Millisecond
 	if capBase := u.ccAbsorbBase +
 		u.ccAbsorbCapLocked(); target > capBase {
 		target = capBase
@@ -17263,7 +17438,22 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				// retransmission; discard it.
 			case u.ccTroughExcessLocked(now) > ccQueueTarget &&
 				u.bwEst <= inst*23/20 &&
-				inst >= u.paceRateLocked()*17/20:
+				inst >= u.paceRateLocked()*17/20 &&
+				(u.paceRateLocked() <= inst ||
+					u.bwEst <= inst*21/20 ||
+					(u.ccAbsorbBase > 0 &&
+						u.ccAbsorbBase <=
+							300*time.Millisecond) ||
+					(u.ccAbsorbBase == 0 &&
+						u.ccMinRTTAtLocked(now) <=
+							300*time.Millisecond) ||
+					u.ccTroughExcessLocked(now) >
+						150*time.Millisecond ||
+					u.srtt-u.ccTroughLocked(now) >
+						50*time.Millisecond ||
+					(u.ccBwPeak > 0 &&
+						u.ccDelivered <
+							u.ccBwPeak*17/20)):
 				// Delivery at the pacing rate with a
 				// queue standing is pacing- or
 				// cap-limited, not capacity-limited:
@@ -17271,13 +17461,29 @@ func (u *udpSession) ccSampleLocked(rtt time.Duration, ackedBytes int, now time.
 				// the paced rate, and decaying the
 				// estimate toward it spirals, since
 				// pacing and the cap are both
-				// proportional to the estimate. An
-				// estimate well above delivery is
-				// inflated instead, and holding it
-				// paces above the link into a queue
-				// that never drains. A real rate drop
-				// delivers well under the pacing rate
-				// and still decays above.
+				// proportional to the estimate. The
+				// hold needs pacing at or under
+				// delivery, or an estimate within a
+				// twentieth of it: an estimate a
+				// seventh above delivery, as ACK
+				// bunching leaves it, paces above
+				// the link at drain gain, and
+				// holding it there stands the queue
+				// indefinitely instead of draining
+				// it. That estimate decays below,
+				// while delivery stands near the
+				// proven peak and the queue is this
+				// sender's own, behind a long stale
+				// baseline a shortened route left.
+				// Delivery collapsed under the peak,
+				// excess far past the target, or a
+				// short baseline is a sealed share or a
+				// queue other traffic holds: decaying
+				// there spirals the cap against the
+				// stale baseline and arms absorption
+				// of that queue. A real rate drop
+				// delivers well under the pacing
+				// rate and still decays above.
 			default:
 				// Decay toward the sample with a time constant
 				// of several srtt, not per sample: per-sample
@@ -17570,7 +17776,8 @@ func (u *udpSession) paceRateLocked() float64 {
 		// the flip overshoots the queue on every
 		// probe phase, most on a long path where
 		// the trough lags the queue it reports.
-		// Jitter spread trims the gain further: the
+		// Jitter spread trims the gain further
+		// while a queue stands past the target: the
 		// estimate under jitter reads ACK bunching
 		// as capacity, and probing a full gain past
 		// an inflated estimate builds the queue the
@@ -17616,7 +17823,12 @@ func (u *udpSession) paceRateLocked() float64 {
 				// alone is jitter occupancy the cap
 				// already admits, and trimming for it
 				// drains pacing under the link for as
-				// long as the jitter lasts.
+				// long as the jitter lasts. With a
+				// queue standing, spread past the
+				// trough is delivery bunching the
+				// estimate reads as capacity, and
+				// probing past it builds the queue
+				// the trough then judges.
 				frac := float64(spread) /
 					float64(200*time.Millisecond)
 				if frac > 1 {

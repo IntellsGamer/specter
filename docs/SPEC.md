@@ -2702,8 +2702,12 @@ current retransmission timeout (RTO).
 
 Sender rules:
 
-- Unacknowledged data is capped at 2 MiB and 1024 datagrams;
-  backpressure is applied to the local stream when full.
+- Unacknowledged data is capped (reference server: the larger
+  of 2 MiB and 1.5× the estimated bandwidth-delay product, at
+  most 32 MiB, with the datagram count scaled likewise between
+  1024 and 65536, so a fast long path is not capped under its
+  delivery rate by a fixed window); backpressure is applied to
+  the local stream when full.
 - Retransmissions are byte-identical (Section 5.1). Pacing-exempt
   traffic (retransmissions, out-of-band control, standalone
   ACKs, and server STATUS/RST datagrams) draws from one
@@ -3159,11 +3163,11 @@ Sender rules:
     short-baseline paths and 0 when minRTT exceeds 25 ms, the
     floor is 10 ms of estimated rate clamped to [1–2 datagrams,
     16 KiB], the cap never goes below 4 datagrams (4800 bytes)
-    and never above the 2 MiB unacknowledged cap. Before any
+    and never above the unacknowledged hard cap above. Before any
     estimate exists the cap is 32 KiB, bounding slow start's
     first flight. A collapsed estimate (under 0.6 of its
     recent peak) under a confirming trough doubles that cap,
-    still at most the 2 MiB unacknowledged cap, and cwnd grows
+    still at most the unacknowledged hard cap, and cwnd grows
     at slow-start pace while it stands, since a cap sized by
     the collapsed estimate clocked by a longer propagation
     delay delivers exactly the collapsed rate and no sample
